@@ -15,6 +15,18 @@ pub(super) struct PreparedNode {
 impl PreparedNode {
     pub(super) async fn load(configuration: String, startup: Startup) -> Result<Self, JsValue> {
         let input: ConfigurationInput = serde_json::from_str(&configuration).map_err(error)?;
+        let selecting_member_identity = matches!(startup, Startup::Create | Startup::Join(_));
+        let alias = input
+            .device_alias
+            .as_deref()
+            .map(DeviceAlias::new)
+            .transpose()
+            .map_err(error)?;
+        if alias.is_some() && !selecting_member_identity {
+            return Err(error(
+                "device_alias is only accepted when creating or joining a network",
+            ));
+        }
         let lease = Lease(acquire_node().await?.as_f64().ok_or_else(rejected)? as u32);
         let stored = read_node_parts(lease.0).await?;
         let (mut saved, raw) = if stored.is_null() {
@@ -120,11 +132,12 @@ impl PreparedNode {
         let pairing_receiver = matches!(startup, Startup::Pairing);
         // A verified, selected network is usable locally regardless of its
         // admission history (including a creator awaiting card confirmation).
-        let restoring_identity = matches!(startup, Startup::Existing)
-            && raw.is_some()
-            && (saved.invitation.is_some()
-                || saved.rotation.is_some()
-                || saved.migration.is_some());
+        let restoring_identity = matches!(startup, Startup::Restore(_))
+            || matches!(startup, Startup::Existing)
+                && raw.is_some()
+                && (saved.invitation.is_some()
+                    || saved.rotation.is_some()
+                    || saved.migration.is_some());
         match startup {
             Startup::Recovery(card, contact) => saved.prepare_device_recovery(card, contact)?,
             Startup::Restore(backup) => {
@@ -157,11 +170,18 @@ impl PreparedNode {
         if let Some(policy) = input.business_channel {
             configuration.business_channel = policy;
         }
-        if let Some(name) = input.host_device_name {
+        let key = SigningKey::from_bytes(&saved.key);
+        let host_name = input.host_device_name.as_deref();
+        if restoring_identity {
             saved
                 .device_naming
-                .names
-                .seed_local(&SigningKey::from_bytes(&saved.key), &name);
+                .refresh_system_name(&key, host_name)
+                .map_err(error)?;
+        } else {
+            saved
+                .device_naming
+                .initialize_local(&key, host_name, alias.as_ref())
+                .map_err(error)?;
         }
         if let Some(permissions) = input.resource_permissions {
             configuration.resource_permissions = permissions;

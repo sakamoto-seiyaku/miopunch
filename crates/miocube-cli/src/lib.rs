@@ -135,6 +135,7 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
             alias,
         },
         Command::Pair { cancel: true, .. } => Request::PairCancel,
+        Command::Pair { current: true, .. } => Request::PairCurrent,
         Command::Pair { alias, .. } => Request::PairStart { alias },
         Command::Set(args) => set_request(args, out)?,
         Command::Invite(args) if args.precode => Request::InvitePrecode {
@@ -465,8 +466,11 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
                     confirm: true,
                 },
                 Admin::Custody => Action::CustodyStatus,
-                Admin::Rotate { trigger: false } => Action::RotationStatus,
-                Admin::Rotate { trigger: true } => Action::RotationTrigger,
+                Admin::Rotate {
+                    confirm: Some(id), ..
+                } => Action::RotationConfirm { id },
+                Admin::Rotate { trigger: true, .. } => Action::RotationTrigger,
+                Admin::Rotate { .. } => Action::RotationStatus,
                 Admin::Migrate => Action::MigrationStatus,
                 Admin::ReplaceStatus => {
                     return replacement(&mut session, Action::ReplacementStatus, None, out).await;

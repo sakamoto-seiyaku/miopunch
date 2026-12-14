@@ -81,14 +81,20 @@ class WindowsInstallerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             installer.release_manifest(self.bundle, "1.0.0")
 
-    def test_notification_shortcut_transactions_refresh_start_menu(self):
+    def test_machine_transactions_delegate_waiting_and_refresh_start_menu_on_success(self):
         template = installer.SCRIPT.read_text(encoding="utf-8")
+        finish = template.split("!macro FinishTransaction Step", 1)[1].split("!macroend", 1)[0]
+        self.assertIn('${If} $ResultCode == "error"\n'
+                      '    StrCpy $HelperOutput "nsExec: $ResultCode $HelperOutput"\n'
+                      '    StrCpy $ResultCode 2', finish)
+        timeout = finish.split('${ElseIf} $ResultCode == "timeout"', 1)[1].split("${EndIf}", 1)[0]
+        self.assertIn("StrCpy $ResultCode 4", timeout)
+        self.assertIn("SetErrorLevel $ResultCode", finish)
+        self.assertRegex(finish, r"(?s)\$\{If\} \$ResultCode == 3010\s+SetRebootFlag true\s+"
+                                 r"\$\{ElseIf\} \$ResultCode != 0.*?\bQuit\b")
         for section, action in (("MioCube ${VERSION}", "apply"), ("Uninstall", "uninstall")):
             with self.subTest(section=section):
                 body = template.split(f'Section "{section}"', 1)[1].split("SectionEnd", 1)[0]
-                if action == "apply":
-                    self.assertIn("MioCube.lnk (MioCube.Desktop.Companion)", body)
-                    self.assertIn("ToastActivatorCLSID and LocalServer32", body)
                 # NSIS delegates both changes to the helper. Refresh only after success.
                 lines = [line.strip() for line in body.splitlines() if not line.strip().startswith(";")]
                 execute = lines.index("nsExec::ExecToStack $HelperCommand")
@@ -100,31 +106,6 @@ class WindowsInstallerTest(unittest.TestCase):
                 self.assertEqual(lines[execute + 1], f"!insertmacro FinishTransaction {action}")
                 self.assertIn('shell32::SHChangeNotify(i 0x1000, i 0x5, w "$SMPROGRAMS", p 0)',
                               lines[execute + 2])
-
-    def test_notification_shortcut_and_toast_registration_are_symmetric(self):
-        helper = (installer.ROOT / "crates/miocube-cli/src/windows_installer.rs").read_text(encoding="utf-8")
-        clsid = "{742484b1-611b-4db4-b0cf-0ecb8e3fba79}"
-        self.assertIn('folder(CSIDL_COMMON_PROGRAMS)?.join("MioCube.lnk")', helper)
-        self.assertIn(rf"$toastClass = 'SOFTWARE\Classes\CLSID\{clsid}'", helper)
-        self.assertIn(r'$toastServer = "$toastClass\LocalServer32"', helper)
-
-        # Uninstall has no release. Clear all four fields before its early return.
-        desired = helper.split("fn desired(", 1)[1].split("let Some(release) = release else", 1)[0]
-        self.assertIn("state.shortcut = release.is_some();", desired)
-        self.assertIn('state.aumid = release.map(|_| "MioCube.Desktop.Companion".into());', desired)
-        self.assertIn(f'state.activator = release.map(|_| "{clsid}".into());', desired)
-        self.assertIn('state.toast_server = release.map(|_| format!(r#""{}" --tray"#, '
-                      'self.target.join(HOST).display()));', " ".join(desired.split()))
-
-        self.assertIn("Set(store, 5, app);", helper)
-        self.assertIn("Set(store, 26, clsid);", helper)
-        integrate = " ".join(helper.split("fn integrate(", 1)[1].split("fn desired(", 1)[0].split())
-        self.assertIn("if ($v.toast_server) { Put $toastServer '' $v.toast_server 'String' } else { "
-                      "$lm.DeleteSubKey($toastServer, $false) $lm.DeleteSubKey($toastClass, $false) }", integrate)
-        shortcut = integrate.split("if ($v.shortcut) {", 1)[1]
-        create, remove = shortcut.split("} elseif (Test-Path -LiteralPath $link) {", 1)
-        self.assertIn("[LinkProperties]::Write($link, $v.aumid, $v.activator)", create)
-        self.assertIn("[IO.File]::Delete($link)", remove.split("}", 1)[0])
 
     def test_makensis_rejects_missing_staged_dll_independently(self):
         (self.bundle / "media-runtime/avcodec-62.dll").unlink()

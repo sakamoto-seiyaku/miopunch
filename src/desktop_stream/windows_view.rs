@@ -298,6 +298,31 @@ impl PresentationSlot {
         self.shown = None;
         self.generation
     }
+
+    fn take_cursor(&mut self, applied_generation: u64) -> CursorDelivery {
+        CursorDelivery {
+            stream_generation: self.stream_generation,
+            reset: applied_generation != self.stream_generation,
+            update: self.cursor.take(),
+        }
+    }
+}
+
+struct CursorDelivery {
+    stream_generation: u64,
+    reset: bool,
+    update: Option<CursorUpdate>,
+}
+
+impl CursorDelivery {
+    fn apply(self, cursor: &mut ViewerCursorState) {
+        if self.reset {
+            cursor.reset_remote();
+        }
+        if let Some(update) = self.update {
+            cursor.apply_remote_update(&update);
+        }
+    }
 }
 
 fn pack_size(width: u32, height: u32) -> u64 {
@@ -886,44 +911,40 @@ impl WindowState {
         self.refresh_cursor(window);
     }
 
-    /// Drain the pending host cursor update on the window thread.
-    fn apply_pending_cursor(&self, window: HWND) {
-        let Some(update) = self.shared.lock_state().cursor.take() else {
+    /// Both messages are wakeups: adoption and draining must sample the
+    /// same stream generation, before touching any window-owned cursor state.
+    fn sync_cursor(&self, window: HWND) {
+        let mut delivery = self
+            .shared
+            .lock_state()
+            .take_cursor(self.stream_generation.get());
+        if !delivery.reset && delivery.update.is_none() {
             return;
-        };
+        }
+        self.stream_generation.set(delivery.stream_generation);
+        let mut replace_shape = delivery.reset;
         let mut handle = None;
-        let mut applied = update.clone();
-        if let Some(shape) = update.shape.as_ref() {
-            match WinCursorHandle::from_shape(shape) {
-                Ok(created) => handle = Some(created),
-                Err(_) => {
-                    // Unusable shape: fall back to the local arrow, never a
-                    // stale or guessed image.
-                    applied.shape = None;
-                    applied.clear_shape = true;
+        if let Some(update) = delivery.update.as_mut() {
+            replace_shape |= update.clear_shape || update.shape.is_some();
+            if let Some(shape) = update.shape.as_ref() {
+                match WinCursorHandle::from_shape(shape) {
+                    Ok(created) => handle = Some(created),
+                    Err(_) => {
+                        // Fall back to the local arrow, never a stale image.
+                        update.shape = None;
+                        update.clear_shape = true;
+                    }
                 }
             }
         }
-        self.cursor.borrow_mut().apply_remote_update(&applied);
-        let replaced = if applied.clear_shape && applied.shape.is_none() {
-            self.cursor_handle.borrow_mut().take()
-        } else if handle.is_some() {
-            self.cursor_handle
-                .borrow_mut()
-                .replace(handle.take().unwrap())
+        delivery.apply(&mut self.cursor.borrow_mut());
+        let replaced = if replace_shape {
+            self.cursor_handle.replace(handle)
         } else {
             None
         };
         self.refresh_cursor(window);
-        // Destroy the superseded HCURSOR only after it stopped being current.
-        drop(replaced);
-    }
-
-    /// New stream or epoch: forget the previous host's cursor.
-    fn reset_cursor(&self, window: HWND) {
-        self.cursor.borrow_mut().reset_remote();
-        let replaced = self.cursor_handle.borrow_mut().take();
-        self.refresh_cursor(window);
+        // Destroy the superseded HCURSOR only after refreshing the cursor.
         drop(replaced);
     }
 
@@ -1674,10 +1695,7 @@ unsafe fn window_proc_inner(window: HWND, message: u32, wparam: WPARAM, lparam: 
             return 0;
         }
         WM_STREAM_SYNC => {
-            let (generation, stream_generation) = {
-                let slot = state.shared.lock_state();
-                (slot.generation, slot.stream_generation)
-            };
+            let generation = state.shared.lock_state().generation;
             if state.generation.get() != generation {
                 state.release(Boundary::StreamEnded);
                 state.generation.set(generation);
@@ -1685,16 +1703,13 @@ unsafe fn window_proc_inner(window: HWND, message: u32, wparam: WPARAM, lparam: 
                     SetWindowTextW(window, state.waiting_title.as_ptr());
                 }
             }
-            if state.stream_generation.get() != stream_generation {
-                state.stream_generation.set(stream_generation);
-                state.reset_cursor(window);
-            }
+            state.sync_cursor(window);
             state.sync_immersive();
             state.sync_overlay(window, true);
             return 0;
         }
         WM_STREAM_CURSOR => {
-            state.apply_pending_cursor(window);
+            state.sync_cursor(window);
             return 0;
         }
         WM_STREAM_IMMERSIVE_ESCAPE => {
@@ -2822,28 +2837,62 @@ mod tests {
     }
 
     #[test]
-    fn presentation_slot_restart_epoch_preserves_stream_generation_and_cursor() {
-        let mut slot = PresentationSlot::default();
-        let (gen1, _) = slot.bump_generation();
-        assert_eq!(gen1, 1);
-        assert_eq!(slot.stream_generation, 1);
-        slot.cursor = Some(CursorUpdate {
-            visible: false,
-            clear_shape: false,
-            shape: None,
-        });
+    fn cursor_wakeups_adopt_the_latest_stream_before_applying_updates() {
+        use super::super::cursor_sync::{CursorShape, CursorShapeKind};
 
-        // Media epoch reset bumps generation but keeps stream_generation and cursor intact.
-        let gen2 = slot.restart_epoch();
-        assert_eq!(gen2, 2);
-        assert_eq!(slot.stream_generation, 1);
-        assert!(slot.cursor.is_some());
+        for delayed in [false, true] {
+            let mut slot = PresentationSlot::default();
+            let mut cursor = ViewerCursorState::new();
+            cursor.set_window_focused(true);
+            cursor.set_in_viewport(true);
+            let mut window_generation = 0;
+            let mut wake = |slot: &mut PresentationSlot, cursor: &mut ViewerCursorState| {
+                let delivery = slot.take_cursor(window_generation);
+                window_generation = delivery.stream_generation;
+                delivery.apply(cursor);
+                cursor.effective()
+            };
+            let shape = CursorShape {
+                kind: CursorShapeKind::Color,
+                width: 1,
+                height: 1,
+                pitch: 4,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                data: vec![0, 0, 0, 255],
+            };
 
-        // New stream / reconnect bumps stream_generation and clears cursor.
-        let (gen3, _) = slot.bump_generation();
-        assert_eq!(gen3, 3);
-        assert_eq!(slot.stream_generation, 2);
-        assert!(slot.cursor.is_none());
+            slot.bump_generation();
+            slot.cursor = Some(CursorUpdate::new(true, Some(shape.clone())));
+            assert_eq!(wake(&mut slot, &mut cursor), EffectiveCursor::RemoteShape);
+            slot.cursor = Some(CursorUpdate::new(true, Some(shape.clone()))); // A's late wake
+            slot.bump_generation(); // B reconnects
+            assert!(slot.cursor.is_none());
+            if !delayed {
+                assert_eq!(wake(&mut slot, &mut cursor), EffectiveCursor::LocalDefault);
+            }
+            slot.cursor = Some(CursorUpdate::new(false, Some(shape)));
+
+            // A's old CURSOR can arrive first and consume B's update. B's SYNC
+            // and then CURSOR must not reset it again.
+            for _ in 0..3 {
+                assert_eq!(wake(&mut slot, &mut cursor), EffectiveCursor::Hidden);
+            }
+            assert_eq!(
+                cursor.set_window_focused(false),
+                EffectiveCursor::LocalDefault
+            );
+            assert_eq!(cursor.set_window_focused(true), EffectiveCursor::Hidden);
+            slot.cursor = Some(CursorUpdate::new(true, None));
+            slot.restart_epoch();
+            assert_eq!(wake(&mut slot, &mut cursor), EffectiveCursor::RemoteShape);
+            slot.cursor = Some(CursorUpdate {
+                visible: true,
+                clear_shape: true,
+                shape: None,
+            });
+            assert_eq!(wake(&mut slot, &mut cursor), EffectiveCursor::LocalDefault);
+        }
     }
 
     #[test]

@@ -20,7 +20,8 @@ use zeroize::Zeroizing;
 use crate::admission_gate::ProtocolScope;
 use crate::admission_proof::{AdmissionScope, AdmissionSecret, BootstrapProof};
 pub use crate::admission_rotation_wire::{
-    ADMISSION_ROTATION_ALPN, ROTATION_DELIVERY_ALPN, RotationProgress, RotationStage,
+    ADMISSION_ROTATION_ALPN, ROTATION_DELIVERY_ALPN, RotationInitiatorConfirmation,
+    RotationProgress, RotationStage,
 };
 use crate::admission_rotation_wire::{
     COMPLETION_QUERY, CommitConsent, CommitDecision, CompletionQuery, MAX_QUERY_PROPOSALS,
@@ -35,6 +36,14 @@ use crate::management_store::{ManagementRecord, ManagementStore, StoreError};
 use crate::native_network::{NativeNetwork, NodeError, write_private};
 
 const MAX_UNRESOLVED_ROTATIONS: i64 = MAX_QUERY_PROPOSALS as i64;
+
+/// One verified durable round together with this runtime's local consent.
+#[derive(Debug)]
+pub struct RotationStatus {
+    pub progress: RotationProgress,
+    pub activation_pending: bool,
+    pub confirmation: RotationInitiatorConfirmation,
+}
 
 /// Wire-only mutations after genuine durable receipt. Available exclusively
 /// to explicit fault builds; signing, transport and storage remain real.
@@ -797,6 +806,72 @@ impl NativeNetwork {
             return Ok(None);
         };
         Ok(Some(self.projection_progress(&rotation, retained).await?))
+    }
+
+    fn initiator_confirmation(
+        &self,
+        rotation: &SavedRotation,
+        consent: Option<&CommitConsent>,
+    ) -> RotationInitiatorConfirmation {
+        let local = self.node_key.verifying_key();
+        let staged = rotation.completion.is_none()
+            && rotation.proposal.initiator == *local.as_bytes()
+            && staged_material(&self.directory, rotation).is_ok();
+        rotation.initiator_confirmation(
+            local,
+            self.scope.secret_generation(),
+            &self.retained_members(),
+            staged,
+            consent,
+        )
+    }
+
+    pub(crate) async fn rotation_status_with_consent(
+        &self,
+        consent: Option<&CommitConsent>,
+    ) -> Result<Option<RotationStatus>, RotationError> {
+        let Some((rotation, retained)) = self.store.rotation_projection().await? else {
+            return Ok(None);
+        };
+        let confirmation = self.initiator_confirmation(&rotation, consent);
+        let progress = self.projection_progress(&rotation, retained).await?;
+        Ok(Some(RotationStatus {
+            activation_pending: rotation.completion.is_some()
+                && progress.stage == RotationStage::Distributing,
+            progress,
+            confirmation,
+        }))
+    }
+
+    /// Management surfaces can re-arm this round, but never start a successor
+    /// or take over. Check and arm under the caller's single node write guard.
+    pub(crate) async fn confirm_pending_initiator_rotation(
+        &mut self,
+        session: &mut ManagementSession,
+        credential: GenesisCredential,
+        id: [u8; 16],
+    ) -> Result<RotationProgress, RotationError> {
+        self.check_management_session(session)?;
+        let author = self.checked_genesis_key(credential)?;
+        self.store.apply_ready().await?;
+        self.refresh_authorization();
+        if self.secret.is_none() {
+            return Err(RotationError::Rejected);
+        }
+        let rotation = self
+            .store
+            .saved_rotation()
+            .await?
+            .ok_or(RotationError::Rejected)?;
+        match self.initiator_confirmation(&rotation, session.rotation.as_ref()) {
+            RotationInitiatorConfirmation::Required(current) if current == id => {
+                self.arm_rotation(session, &rotation, author).await
+            }
+            RotationInitiatorConfirmation::Confirmed(current) if current == id => {
+                self.progress_of(&rotation).await
+            }
+            _ => Err(RotationError::Rejected),
+        }
     }
 
     async fn projection_progress(

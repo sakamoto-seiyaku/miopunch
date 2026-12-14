@@ -160,6 +160,33 @@ impl Drop for PairingPermission {
     }
 }
 
+fn can_consume_guest_service(service: crate::service_policy::Service) -> bool {
+    use crate::service_policy::Service::*;
+    match service {
+        Files => files::capable(),
+        TcpForward | UdpForward | Web | Terminal => true,
+        Clipboard | DesktopInput | DesktopStream | Notifications => false,
+    }
+}
+
+fn checked_guest_invitation(
+    invitation: &str,
+) -> Result<
+    (
+        crate::service_policy::GuestInvitation,
+        crate::service_policy::GuestStatus,
+    ),
+    JsValue,
+> {
+    let invitation =
+        crate::service_policy::GuestInvitation::decode(invitation.as_bytes()).map_err(error)?;
+    let scope = invitation
+        .consumer_scope(can_consume_guest_service)
+        .map_err(error)?
+        .ok_or_else(|| error("此浏览器无法使用受邀功能，请用支持该功能的设备打开原邀请。"))?;
+    Ok((invitation, scope))
+}
+
 #[wasm_bindgen]
 impl BrowserNetwork {
     /// A new independently identified creator. The complete credential and
@@ -181,9 +208,15 @@ impl BrowserNetwork {
         configuration: String,
         invitation: String,
     ) -> Result<BrowserNetwork, JsValue> {
-        let invitation =
-            crate::service_policy::GuestInvitation::decode(invitation.as_bytes()).map_err(error)?;
+        let (invitation, _) = checked_guest_invitation(&invitation)?;
         Self::start_onboarding(configuration, Startup::Guest(invitation)).await
+    }
+
+    /// Validate and classify an invitation without opening storage or contacting
+    /// the issuer. Returns the same scope the new guest entry can present.
+    pub fn preflight_guest(invitation: String) -> Result<String, JsValue> {
+        let (_, scope) = checked_guest_invitation(&invitation)?;
+        serde_json::to_string(&scope).map_err(error)
     }
 
     /// Pre-network receiver. Possessing a node ID or route is insufficient:

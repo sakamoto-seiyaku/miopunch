@@ -1,9 +1,50 @@
 #!/bin/sh
 set -eu
+
+stop_debian_host() {
+    unit=miocube.service
+    fragment=/usr/lib/systemd/system/$unit
+    exe=/usr/bin/miocube
+    systemctl daemon-reload || return 1
+    pid=$(systemctl show --property=MainPID --value "$unit") || return 1
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    active=$(systemctl show --property=ActiveState --value "$unit") || return 1
+    case "$active:$pid" in inactive:0|failed:0) return 0 ;; esac
+    effective=$(systemctl show --property=FragmentPath --value "$unit") || return 1
+    case "$effective" in
+        "$fragment") ;;
+        /lib/systemd/system/"$unit") [ "$effective" -ef "$fragment" ] || return 1 ;;
+        *) return 1 ;;
+    esac
+    [ -f "$fragment" ] && [ ! -L "$fragment" ] || return 1
+    start=$(systemctl show --property=ExecStart --value "$unit") || return 1
+    expected="{ path=$exe ; argv[]=$exe daemon --data-dir /var/lib/miocube --socket /run/miocube/localapi.sock ; "
+    case "${start#"$expected"}" in
+        "$start"|*'{'*) return 1 ;;
+        *' }') ;;
+        *) return 1 ;;
+    esac
+    if [ "$pid" -ne 0 ]; then
+        running=$(readlink "/proc/$pid/exe") || return 1
+        case "$running" in
+            "$exe") [ "$exe" -ef "/proc/$pid/exe" ] || return 1 ;;
+            "$exe (deleted)") ;; # A failed Debian upgrade can leave its old inode running.
+            *) return 1 ;;
+        esac
+    fi
+    deb-systemd-invoke stop "$unit" || return 1
+    pid=$(systemctl show --property=MainPID --value "$unit") || return 1
+    active=$(systemctl show --property=ActiveState --value "$unit") || return 1
+    case "$active:$pid" in inactive:0|failed:0) return 0 ;; *) return 1 ;; esac
+}
+
 case "$1" in
     remove)
         if [ -d /run/systemd/system ]; then
-            deb-systemd-invoke stop miocube.service
+            stop_debian_host || {
+                echo "MioCube: could not stop the Debian host safely. Verify the effective miocube.service and its running executable before retrying removal." >&2
+                exit 1
+            }
         fi ;;
     upgrade|deconfigure|failed-upgrade|abort-*) : ;;
     *) echo "Unexpected prerm action: $1" >&2; exit 1 ;;

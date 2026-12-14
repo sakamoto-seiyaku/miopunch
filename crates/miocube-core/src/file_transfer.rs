@@ -19,6 +19,7 @@ use n0_future::time::{Instant, sleep, timeout};
 use p2panda_core::Hash;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -53,6 +54,24 @@ const MEMBER_CLOSE_WAIT: Duration = Duration::from_secs(2);
 pub type FileFuture<'a, T, E = FileError> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 #[cfg(target_arch = "wasm32")]
 pub type FileFuture<'a, T, E = FileError> = Pin<Box<dyn Future<Output = Result<T, E>> + 'a>>;
+
+/// At the selected length, verify that this read actually reached EOF and that
+/// the same open handle still has the selected version. Run after hashing and
+/// before opening a peer upload, then again before releasing the buffered last
+/// upload batch. An empty upload is committed by opening it, so check first.
+pub async fn verify_upload_source_end<R: AsyncRead + Unpin>(
+    source: &mut R,
+    matches_selected_version: impl AsyncFnOnce(&mut R) -> std::io::Result<bool>,
+) -> std::io::Result<()> {
+    let mut extra = [0];
+    if source.read(&mut extra).await? != 0 || !matches_selected_version(source).await? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file changed after selection",
+        ));
+    }
+    Ok(())
+}
 
 /// Per-file stop codes shared by member streams and dedicated connections.
 pub fn stop_code(reason: FileError) -> u32 {
@@ -737,6 +756,39 @@ pub struct TreeEntry {
 pub enum TreeKind {
     Directory,
     File { size: u64, sha256: String },
+}
+
+/// Expand just one path from a dense manifest. IDs are one-based; 0 is the
+/// root, whose relative path is empty. The projection returns the parent ID,
+/// basename and whether the entry is a directory. Only the selected parent
+/// chain is inspected; this is not a substitute for validating the manifest.
+pub fn tree_relative_path<T>(
+    manifest: &[T],
+    mut id: u64,
+    component: impl Fn(&T) -> (usize, &str, bool),
+) -> Result<PathBuf, FileError> {
+    if manifest.len() as u64 > MAX_TREE_ENTRIES || id > manifest.len() as u64 {
+        return Err(FileError::InvalidFile);
+    }
+    let mut parts = Vec::new();
+    let mut max_parts = usize::from(MAX_TREE_DEPTH) + 1;
+    while id != 0 {
+        let (parent, name, directory) = component(&manifest[id as usize - 1]);
+        if parts.is_empty() && directory {
+            max_parts -= 1;
+        }
+        if parent >= id as usize
+            || (!parts.is_empty() && !directory)
+            || !is_basename(name)
+            || name.encode_utf16().count() > MAX_BASENAME
+            || parts.len() == max_parts
+        {
+            return Err(FileError::InvalidFile);
+        }
+        parts.push(name);
+        id = parent as u64;
+    }
+    Ok(parts.into_iter().rev().collect())
 }
 
 struct TreeDepths {
@@ -3902,6 +3954,97 @@ pub fn path_status(connection: &Connection) -> serde_json::Value {
 mod storage_tests {
     use super::*;
     use std::{io::Write, path::PathBuf};
+
+    #[tokio::test]
+    async fn upload_boundary_rejects_growth_and_a_different_version_at_eof() {
+        use std::{
+            fs,
+            time::{Duration, UNIX_EPOCH},
+        };
+        use tokio::io::AsyncSeekExt;
+
+        let directory = Directory::new();
+        let path = directory.0.join("upload.txt");
+        let timestamp = UNIX_EPOCH + Duration::from_secs(1_750_000_000);
+        fs::write(&path, b"one").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(timestamp)
+            .unwrap();
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+
+        for (contents, changed_at, unchanged) in [
+            (b"one".as_slice(), timestamp, true),
+            // Same timestamp to show that EOF is checked independently.
+            (b"longer".as_slice(), timestamp, false),
+            (b"two".as_slice(), timestamp + Duration::from_secs(5), false),
+        ] {
+            fs::write(&path, contents).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(changed_at)
+                .unwrap();
+            file.rewind().await.unwrap();
+            let mut pending = [0; 3];
+            file.read_exact(&mut pending).await.unwrap();
+            let result = verify_upload_source_end(&mut file, async |source| {
+                Ok(source.metadata().await?.modified()? == timestamp)
+            })
+            .await;
+            assert_eq!(result.is_ok(), unchanged);
+        }
+
+        fs::write(&path, b"").unwrap();
+        file.rewind().await.unwrap();
+        verify_upload_source_end(&mut file, async |_| Ok(true))
+            .await
+            .unwrap();
+        fs::write(&path, b"added").unwrap();
+        assert!(
+            verify_upload_source_end(&mut file, async |_| Ok(true))
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn tree_path_visits_only_the_chosen_chain_at_the_depth_and_entry_limits() {
+        let depth = usize::from(MAX_TREE_DEPTH);
+        let mut manifest = (0..depth)
+            .map(|parent| (parent, "dir", true))
+            .collect::<Vec<_>>();
+        manifest.resize(MAX_TREE_ENTRIES as usize, (depth, "leaf", false));
+        let calls = std::cell::Cell::new(0);
+        let path = tree_relative_path(&manifest, MAX_TREE_ENTRIES, |&(parent, name, dir)| {
+            calls.set(calls.get() + 1);
+            (parent, name, dir)
+        })
+        .unwrap();
+        assert_eq!(calls.get(), depth + 1);
+        assert_eq!(
+            path,
+            std::iter::repeat_n("dir", depth)
+                .chain(["leaf"])
+                .collect::<PathBuf>()
+        );
+        let resolve = |entries: &[(usize, &str, bool)], id| {
+            tree_relative_path(entries, id, |&(parent, name, dir)| (parent, name, dir))
+        };
+        assert_eq!(resolve(&manifest, 0).unwrap(), PathBuf::new());
+        assert!(resolve(&manifest, MAX_TREE_ENTRIES + 1).is_err());
+        manifest.push((0, "extra", false));
+        assert!(resolve(&manifest, 1).is_err());
+        manifest.truncate(depth);
+        manifest.push((depth, "too-deep", true));
+        assert!(resolve(&manifest, depth as u64 + 1).is_err());
+        assert!(resolve(&[(0, "file", false), (1, "leaf", false)], 2).is_err());
+        assert!(resolve(&[(1, "cycle", true)], 1).is_err());
+        assert!(resolve(&[(0, "..", false)], 1).is_err());
+    }
 
     #[tokio::test]
     async fn dedicated_file_connections_decode_previous_and_current_stop_causes() {

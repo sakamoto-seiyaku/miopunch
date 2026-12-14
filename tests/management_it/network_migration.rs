@@ -171,6 +171,11 @@ async fn migrated_and_restored_runtimes_keep_host_adapters_and_the_current_devic
 
     mover.use_system_device_name().await.unwrap();
     let machine_name = mover.status().await.display_name.unwrap();
+    assert!(mover.member_links().await.member_data_relay_enabled);
+    // The target has already been prepared. This edit must outlive both a
+    // failed cutover and the eventual switch, without replacing target resources.
+    mover.set_member_data_relay_enabled(false).await.unwrap();
+    assert!(!mover.member_links().await.member_data_relay_enabled);
     // Make the validated destination fail its actual endpoint bind. Only the
     // reopened source will have a TCP listener while the target port is held.
     assert!(mover.tcp_listen_addrs().is_empty());
@@ -178,6 +183,7 @@ async fn migrated_and_restored_runtimes_keep_host_adapters_and_the_current_devic
     let blocker = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let target_config = source_path.join("migration-target/resources.json");
     let mut target_resources = ResourceConfig::load(&target_config).unwrap();
+    assert!(!target_resources.member_data_relay_disabled);
     target_resources.tcp_direct_disabled = false;
     target_resources.tcp_listen = Some(blocker.local_addr().unwrap());
     std::fs::write(
@@ -185,6 +191,7 @@ async fn migrated_and_restored_runtimes_keep_host_adapters_and_the_current_devic
         serde_json::to_vec(&target_resources).unwrap(),
     )
     .unwrap();
+    let mut source_resources = ResourceConfig::load(&source_path.join("resources.json")).unwrap();
     source_resources.tcp_direct_disabled = false;
     source_resources.tcp_listen = Some((Ipv4Addr::LOCALHOST, 0).into());
     std::fs::write(
@@ -201,6 +208,7 @@ async fn migrated_and_restored_runtimes_keep_host_adapters_and_the_current_devic
     .await
     .expect("failed destination bind must restore a live source runtime");
     assert_eq!(mover.status().await.node.anchor, source_anchor);
+    assert!(!mover.member_links().await.member_data_relay_enabled);
     let progress = mover.migration_progress().unwrap();
     assert_eq!(progress.phase, MigrationPhase::Validated);
     assert!(!progress.switched);
@@ -219,6 +227,13 @@ async fn migrated_and_restored_runtimes_keep_host_adapters_and_the_current_devic
 
     assert_migration_host(&mover, &attached).await;
     let status = mover.status().await;
+    assert!(!mover.member_links().await.member_data_relay_enabled);
+    let mut expected_resources = target_resources;
+    expected_resources.member_data_relay_disabled = true;
+    assert_eq!(
+        ResourceConfig::load(&target_config).unwrap(),
+        expected_resources
+    );
     assert_eq!(status.node.node_id, id);
     assert_eq!(status.node.anchor, destination.status().await.node.anchor);
     assert_eq!(status.display_name.as_deref(), Some(machine_name.as_str()));
@@ -237,6 +252,9 @@ async fn migrated_and_restored_runtimes_keep_host_adapters_and_the_current_devic
     );
     let mover = host.open(&source_path, Ipv4Addr::LOCALHOST).await.unwrap();
     assert_migration_host(&mover, &attached).await;
+    assert!(!mover.member_links().await.member_data_relay_enabled);
+    mover.set_member_data_relay_enabled(true).await.unwrap();
+    assert!(mover.member_links().await.member_data_relay_enabled);
     assert_eq!(
         mover.migration_progress().unwrap().source_exit,
         miocube_native::native_client::SourceExit::GenesisConfirmationRequired

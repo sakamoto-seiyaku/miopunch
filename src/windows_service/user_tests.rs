@@ -50,8 +50,8 @@ use crate::{
         leases::LeaseRegistry,
         user_bridge::{
             ControlAckError, ProxiedViewerAudio, ProxiedViewerInput, ProxiedViewerSession,
-            ProxiedViewerVideo, RouteSampler, UserBridgeHub, UserControlBackend, UserControlClient,
-            UserViewerClient, UserViewerOpenFailure, UserViewerSessionOpener,
+            ProxiedViewerVideo, RouteSampler, ServiceLinkLog, UserBridgeHub, UserControlBackend,
+            UserControlClient, UserViewerClient, UserViewerOpenFailure, UserViewerSessionOpener,
         },
         user_protocol::{
             DesktopStreamHostStatusDto, LinkThroughputStopReasonDto, MemberLinksDto, MemberPingDto,
@@ -515,8 +515,7 @@ async fn conn1_privilege_tiers_reject_before_dispatch() {
         .unwrap(),
         agent,
         LeaseRegistry::new(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         backend.clone(),
         Arc::new(MockViewerOpener {
             pending: Mutex::new(None),
@@ -668,8 +667,7 @@ async fn conn1_reloads_the_operator_policy_on_an_existing_connection() {
         config,
         agent,
         LeaseRegistry::new(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         backend.clone(),
         Arc::new(MockViewerOpener {
             pending: Mutex::new(None),
@@ -745,8 +743,7 @@ async fn file_data_requires_the_authenticated_control_sid_before_welcome() {
         ServiceConfig::new(Some("MioCubeSidTest".into()), Some(dir.path().into())).unwrap(),
         new_test_agent_hub(),
         leases.clone(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         cancel.clone(),
     );
     let (mut foreign, server) = tokio::io::duplex(16 * 1024);
@@ -868,7 +865,8 @@ async fn file_data_requires_the_authenticated_control_sid_before_welcome() {
 async fn control_rpc_conn1_snapshot_ping_and_host_mute_propagation() {
     let temp = tempfile::tempdir().expect("tempdir");
     let data_dir = temp.path().to_path_buf();
-    let active_log_path = data_dir.join("logs").join("link-20260417-service.log");
+    let log_path = data_dir.join("link-20260417-service.log");
+    let log = crate::native_client::LinkLog::start(&log_path).unwrap();
     let config = ServiceConfig::new(Some("MioCubeTestSvc".to_owned()), Some(data_dir.clone()))
         .expect("service config");
     let agent_hub = new_test_agent_hub();
@@ -880,8 +878,7 @@ async fn control_rpc_conn1_snapshot_ping_and_host_mute_propagation() {
         config,
         Arc::clone(&agent_hub),
         leases.clone(),
-        Some(active_log_path.clone()),
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Live(log.status()),
         Arc::clone(&backend) as Arc<dyn UserControlBackend>,
         opener as Arc<dyn UserViewerSessionOpener>,
     );
@@ -916,7 +913,22 @@ async fn control_rpc_conn1_snapshot_ping_and_host_mute_propagation() {
         other => panic!("unexpected response: {other:?}"),
     };
     assert_eq!(snap.runtime.service_name, "MioCubeTestSvc");
-    assert_eq!(snap.runtime.active_log_path, Some(active_log_path.clone()));
+    assert_eq!(
+        snap.runtime.link_log.readable_path.as_deref(),
+        Some(log_path.as_path())
+    );
+    assert_eq!(
+        snap.runtime.link_log.writer,
+        miocube_types::host_ipc::LinkLogWriterState::Recording,
+    );
+    let UserControlResponse::RedactedLog { text } = client
+        .call(UserControlRequest::ExportRedactedServiceLog { max_bytes: None })
+        .await
+        .unwrap()
+    else {
+        panic!("expected export of the actual writer's file");
+    };
+    assert!(text.contains("link-log-started"));
     assert!(!snap.runtime.host_mute_enabled);
 
     // Service toggles + live host mute propagation to AgentBridgeHub + disk persistence.
@@ -1016,7 +1028,7 @@ async fn control_rpc_conn1_snapshot_ping_and_host_mute_propagation() {
         other => panic!("unexpected diagnostics response: {other:?}"),
     };
     assert_eq!(diag.active_companion_pid, Some(4101));
-    assert_eq!(diag.runtime.active_log_path, Some(active_log_path));
+    assert_eq!(diag.runtime.link_log.readable_path, Some(log_path));
     assert!(diag.runtime.host_mute_enabled);
 
     // Disconnect Conn #1 -> lease released -> a new companion can cleanly re-attach!
@@ -1068,8 +1080,7 @@ async fn conn1_throughput_reserves_before_ack_and_stops_only_its_own_run() {
         ServiceConfig::new(Some("MioCubeThroughput".into()), Some(dir.path().into())).unwrap(),
         new_test_agent_hub(),
         LeaseRegistry::new(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         shutdown.clone(),
     );
     let host = hub.service_node_host().unwrap();
@@ -1441,8 +1452,7 @@ async fn viewer_window_cancellation_failed_open_and_late_close_are_generation_sc
         ServiceConfig::new(Some("MioCubeWindowTest".into()), Some(temp.path().into())).unwrap(),
         agent.clone(),
         leases.clone(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         MockControlBackend::new(agent, temp.path().into()),
         Arc::new(MockViewerOpener {
             pending: Mutex::new(None),
@@ -1508,6 +1518,131 @@ async fn viewer_window_cancellation_failed_open_and_late_close_are_generation_sc
 }
 
 #[tokio::test]
+async fn conn2_view_only_preserves_presentation_without_forwarding_controls() {
+    use crate::desktop_stream::ViewerCapabilities;
+    use miocube_types::desktop_stream::ViewerInputIntent;
+
+    struct ViewOnlyOpener(Arc<MockViewerOpener>);
+    impl UserViewerSessionOpener for ViewOnlyOpener {
+        fn open<'a>(
+            &'a self,
+            _: p2panda_core::VerifyingKey,
+            _: StreamSettings,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            panic!("must not open an interactive session");
+        }
+
+        fn open_with_capabilities<'a>(
+            &'a self,
+            peer: p2panda_core::VerifyingKey,
+            settings: StreamSettings,
+            _: ViewerCapabilities,
+            intent: ViewerInputIntent,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            assert_eq!(intent, ViewerInputIntent::ViewOnly);
+            self.0.open(peer, settings)
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().to_path_buf();
+    let config = ServiceConfig::new(Some("MioCubeViewOnly".into()), Some(data.clone())).unwrap();
+    let agent = new_test_agent_hub();
+    let leases = LeaseRegistry::new();
+    let backend = MockControlBackend::new(agent.clone(), data);
+    let (opener, mut harness) = MockViewerOpener::with_session(None);
+    let hub = UserBridgeHub::new(
+        config,
+        agent,
+        leases.clone(),
+        ServiceLinkLog::Inactive,
+        backend,
+        Arc::new(ViewOnlyOpener(opener)),
+    );
+    let cancel = CancellationToken::new();
+    let (control_io, control_task) = spawn_hub_connection(&hub, 5099, 1, cancel.clone());
+    let control = UserControlClient::connect_stream(control_io, 5099, 1)
+        .await
+        .unwrap();
+    let (viewer_io, viewer_task) = spawn_hub_connection(&hub, 5099, 1, cancel.clone());
+    let peer = SigningKey::generate().verifying_key();
+    let viewer = UserViewerClient::open_stream_with_intent(
+        viewer_io,
+        5099,
+        1,
+        peer.to_string(),
+        StreamSettings::default(),
+        ViewerInputIntent::ViewOnly,
+    )
+    .await
+    .unwrap();
+    let epoch = viewer.info().media_epoch;
+    assert_eq!(leases.total_lease_count(), 1);
+    let (mut video, mut input, _audio, _route) = viewer.into_parts();
+
+    harness
+        .video_tx
+        .send(Ok(ViewerMediaEvent::Frame {
+            media_epoch: epoch,
+            frame: Frame {
+                sequence: 1,
+                capture_us: 0,
+                random_access: true,
+                data: vec![1, 2, 3],
+            },
+        }))
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), video.next_event()).await.unwrap().unwrap(),
+        ViewerMediaEvent::Frame { media_epoch, .. } if media_epoch == epoch
+    ));
+    for event in [
+        ViewerEvent::Key {
+            usage: 4,
+            down: true,
+        },
+        ViewerEvent::SendCtrlAltDel,
+        ViewerEvent::ReleaseInput,
+        ViewerEvent::Presented {
+            media_epoch: epoch,
+            sequence: 1,
+        },
+    ] {
+        input.send(event).await.unwrap();
+    }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), harness.input_rx.recv())
+            .await
+            .unwrap(),
+        Some(RecordedInputCall::Event(ViewerEvent::Presented {
+            media_epoch: epoch,
+            sequence: 1
+        }))
+    );
+    input
+        .release_and_finish(&HeldControls::default())
+        .await
+        .unwrap();
+    viewer_task.await.unwrap();
+    control.disconnect();
+    cancel.cancel();
+    control_task.await.unwrap();
+}
+
+#[tokio::test]
 async fn viewer_conn2_coexists_with_conn1_and_roundtrips_media_audio_cursor_and_ctrl_alt_del() {
     let temp = tempfile::tempdir().expect("tempdir");
     let data_dir = temp.path().to_path_buf();
@@ -1522,8 +1657,7 @@ async fn viewer_conn2_coexists_with_conn1_and_roundtrips_media_audio_cursor_and_
         config,
         agent_hub,
         leases.clone(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         backend as Arc<dyn UserControlBackend>,
         opener as Arc<dyn UserViewerSessionOpener>,
     );
@@ -1865,8 +1999,7 @@ async fn abrupt_viewer_pipe_eof_releases_held_input_but_keeps_suspension_across_
         config,
         agent_hub,
         leases.clone(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         backend as Arc<dyn UserControlBackend>,
         opener.clone(),
     );
@@ -2036,8 +2169,7 @@ async fn viewer_conn2_requires_matching_conn1_and_cancels_when_conn1_closes() {
         config,
         agent_hub,
         leases.clone(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         backend as Arc<dyn UserControlBackend>,
         opener as Arc<dyn UserViewerSessionOpener>,
     );
@@ -2194,8 +2326,7 @@ async fn viewer_egress_handles_epoch_reset_route_clear_and_backpressure_keyframe
         config,
         agent_hub,
         leases,
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         backend as Arc<dyn UserControlBackend>,
         opener as Arc<dyn UserViewerSessionOpener>,
     );
@@ -2653,8 +2784,7 @@ async fn conn1_cancelled_calls_restore_capacity_while_the_host_is_still_busy() {
         config,
         agent_hub,
         leases,
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         Arc::clone(&backend) as Arc<dyn UserControlBackend>,
         opener as Arc<dyn UserViewerSessionOpener>,
     );
@@ -2770,8 +2900,7 @@ async fn conn1_archive_backpressure_delivers_the_urgent_ack_or_disconnects_befor
         ServiceConfig::new(Some("MioCubeUrgentTest".into()), Some(temp.path().into())).unwrap(),
         new_test_agent_hub(),
         LeaseRegistry::new(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         backend.clone(),
         Arc::new(MockViewerOpener {
             pending: Mutex::new(None),
@@ -2898,8 +3027,7 @@ async fn conn1_urgent_deadline_and_late_replies_across_operator_changes_and_reco
         ServiceConfig::new(Some("MioCubeUrgentTest".into()), Some(temp.path().into())).unwrap(),
         agent,
         LeaseRegistry::new(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         backend.clone(),
         Arc::new(MockViewerOpener {
             pending: Mutex::new(None),
@@ -3022,8 +3150,7 @@ async fn service_node_host_rejects_user_file_io_and_companion_writes_recovery_ca
         run_id: None,
         service_name: "MioCubeFileIoTest".to_owned(),
         service_pid: 4242,
-        active_log_path: None,
-        log_error: None,
+        link_log: Default::default(),
         agent_connected: false,
         agent_session_id: None,
         host_mute_enabled: false,
@@ -3198,8 +3325,7 @@ async fn explicit_quit_suspends_only_desktop_hosts_until_a_new_companion_attache
         ServiceConfig::new(Some("MioCubeTrayExit".into()), Some(base))?,
         agent.clone(),
         LeaseRegistry::new(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         shutdown.clone(),
     );
     let host = hub.service_node_host().unwrap();
@@ -3229,7 +3355,7 @@ async fn explicit_quit_suspends_only_desktop_hosts_until_a_new_companion_attache
     use miocube_types::notifications::{
         NotificationCapabilityState as Capability, NotificationHostEvent,
     };
-    let (collab, session) =
+    let (collab, session, _notification_rx) =
         attach_notification_companion(hub.clone(), 4051, shutdown.clone()).await;
     let lane = collab.conn().notification_lane().unwrap();
     assert_eq!(client.notification_status().receive, Capability::Ready);
@@ -3384,7 +3510,7 @@ async fn explicit_quit_suspends_only_desktop_hosts_until_a_new_companion_attache
             .await?,
         UserControlResponse::Pong { seq: 1 }
     ));
-    let (restored, next_session) =
+    let (restored, next_session, _notification_rx) =
         attach_notification_companion(hub.clone(), 4052, shutdown.clone()).await;
     assert_ne!(session, next_session);
     assert_eq!(client.notification_status().receive, Capability::Ready);
@@ -3487,8 +3613,7 @@ async fn conn1_replays_saved_invitation_and_drives_only_the_new_attempt_after_di
             ServiceConfig::new(None, Some(dir)).unwrap(),
             new_test_agent_hub(),
             LeaseRegistry::new(),
-            None,
-            Arc::new(Mutex::new(None)),
+            ServiceLinkLog::Inactive,
             shutdown.clone(),
         )
     };
@@ -3503,14 +3628,61 @@ async fn conn1_replays_saved_invitation_and_drives_only_the_new_attempt_after_di
     let (control, conn) = target
         .connect_control_duplex(5091, 1, shutdown.clone())
         .await?;
-    let UserControlResponse::Code { code } =
-        admin.call(UserControlRequest::CreateInvitation).await?
-    else {
-        panic!("missing ordinary invitation")
+    use miocube_types::host_ipc::PrecodeQuery;
+    let query = PrecodeQuery {
+        run_id: source.runtime_snapshot().run_id.unwrap(),
+        cursor: None,
     };
-    assert!(code.starts_with(miocube_core::client_invitation::LINK));
-    let invitation = miocube_core::client_invitation::ClientInvitation::decode(code.as_bytes())?;
-    assert_eq!(invitation.address().id, issuer.address().id);
+    let UserControlResponse::Precodes { page: before } = admin
+        .call(UserControlRequest::ListPrecodes { query })
+        .await?
+    else {
+        panic!("missing precode inventory");
+    };
+    for _ in 0..2 {
+        let UserControlResponse::Code { code } =
+            admin.call(UserControlRequest::CreateInvitation).await?
+        else {
+            panic!("missing ordinary invitation");
+        };
+        assert!(code.starts_with(miocube_core::client_invitation::LINK));
+        let invitation =
+            miocube_core::client_invitation::ClientInvitation::decode(code.as_bytes())?;
+        assert_eq!(invitation.address().id, issuer.address().id);
+        assert!(invitation.precode_bytes()?.is_none());
+    }
+    let UserControlResponse::Precodes { page: after } = admin
+        .call(UserControlRequest::ListPrecodes { query })
+        .await?
+    else {
+        panic!("missing precode inventory after the ordinary invitations");
+    };
+    assert_eq!(after, before);
+    let response = admin
+        .call(UserControlRequest::CreatePrecode {
+            note: None,
+            ttl_secs: 3600,
+            max_uses: 1,
+        })
+        .await?;
+    let UserControlResponse::PrecodeCreated {
+        invitation_text, ..
+    } = response
+    else {
+        panic!("missing explicitly issued precode");
+    };
+    assert!(
+        miocube_core::client_invitation::ClientInvitation::decode(invitation_text.as_bytes())?
+            .precode_bytes()?
+            .is_some()
+    );
+    let UserControlResponse::Precodes { page: issued } = admin
+        .call(UserControlRequest::ListPrecodes { query })
+        .await?
+    else {
+        panic!("missing inventory after explicit issuance");
+    };
+    assert_eq!(issued.entries.len(), before.entries.len() + 1);
 
     let UserControlResponse::Code { code } = control
         .call(UserControlRequest::StartPairing { alias: None })
@@ -3680,8 +3852,7 @@ async fn companion_cancel_and_failed_pair_open_keep_the_published_node() -> Resu
             ServiceConfig::new(None, Some(data.clone()))?,
             new_test_agent_hub(),
             LeaseRegistry::new(),
-            None,
-            Arc::new(Mutex::new(None)),
+            ServiceLinkLog::Inactive,
             shutdown.clone(),
         );
         let host = hub.service_node_host().unwrap();
@@ -3689,10 +3860,38 @@ async fn companion_cancel_and_failed_pair_open_keep_the_published_node() -> Resu
             .connect_control_duplex(5081, 1, shutdown.clone())
             .await?;
         let start = UserControlRequest::StartPairing { alias: None };
-        assert!(matches!(
-            control.call(start.clone()).await?,
-            UserControlResponse::Code { .. }
-        ));
+        let UserControlResponse::Code { code } = control.call(start.clone()).await? else {
+            panic!("expected first pairing");
+        };
+        let receiver = crate::invitation_pairing::PairingInfo::decode(code.as_bytes())?.receiver();
+        control.disconnect();
+        conn.await??;
+        let (readonly_io, readonly_task) =
+            spawn_hub_connection_with_identity(&hub, 5082, 1, shutdown.clone(), || {
+                AuthenticatedCompanion::for_duplex(
+                    "S-1-5-21-1-2-3-1000",
+                    CliPrivilegeTier::ReadOnlyUser,
+                )
+            });
+        let readonly = UserControlClient::connect_stream(readonly_io, 5082, 1).await?;
+        let read = control_snapshot(&readonly).await?;
+        assert_eq!(read.stage, ServiceNodeStage::Pairing);
+        assert!(read.pairing_code.is_none());
+        readonly.disconnect();
+        readonly_task.await?;
+
+        let (control, conn) = hub
+            .connect_control_duplex(5083, 1, shutdown.clone())
+            .await?;
+        let reattached = control_snapshot(&control).await?;
+        assert_eq!(reattached.stage, ServiceNodeStage::Pairing);
+        let code = reattached
+            .pairing_code
+            .expect("Admin reattaches to the existing listener");
+        assert_eq!(
+            crate::invitation_pairing::PairingInfo::decode(code.as_bytes())?.receiver(),
+            receiver
+        );
         assert!(matches!(
             control.call(UserControlRequest::CancelPairing).await?,
             UserControlResponse::Ok
@@ -3786,8 +3985,7 @@ async fn cli_pipe_and_companion_agree_after_either_cancels_before_save_reply()
             config,
             new_test_agent_hub(),
             leases.clone(),
-            None,
-            Arc::new(Mutex::new(None)),
+            ServiceLinkLog::Inactive,
             shutdown.clone(),
         );
         let host = hub.service_node_host().unwrap();
@@ -3930,8 +4128,7 @@ async fn companion_only_shows_pending_applicants_after_replacement_qualification
         )?,
         new_test_agent_hub(),
         LeaseRegistry::new(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         work,
     );
     let host = hub.service_node_host().unwrap();
@@ -4028,8 +4225,7 @@ async fn conn1_demoting_a_guest_issuer_only_deactivates_its_own_grant() -> Resul
         )?,
         new_test_agent_hub(),
         LeaseRegistry::new(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         shutdown.clone(),
     );
     let host = hub.service_node_host().unwrap();
@@ -4212,8 +4408,7 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
             ServiceConfig::new(Some("MioCubeF56Test".into()), Some(base.clone())).unwrap(),
             new_test_agent_hub(),
             LeaseRegistry::new(),
-            None,
-            Arc::new(Mutex::new(None)),
+            ServiceLinkLog::Inactive,
             shutdown,
         )
     };
@@ -4295,8 +4490,7 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
         )?,
         new_test_agent_hub(),
         LeaseRegistry::new(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         guest_shutdown.clone(),
     );
     let guest_host = guest_hub.service_node_host().unwrap();
@@ -4503,7 +4697,7 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
     assert_eq!(features.guests.as_ref(), Some(&expected));
     assert!(!serde_json::to_string(features)?.contains(invitation_text.as_str()));
 
-    let id = features.serve_rules[0].id.clone();
+    let id = features.serve_rules.as_ref().unwrap()[0].id.clone();
     assert!(matches!(
         control
             .call(UserControlRequest::SetServeRuleEnabled {
@@ -4636,8 +4830,7 @@ async fn conn1_host_features_publish_inventory_and_encrypted_backup_without_user
         ServiceConfig::new(Some("MioCubeStage0BTest".into()), Some(base)).unwrap(),
         new_test_agent_hub(),
         LeaseRegistry::new(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         shutdown.clone(),
     );
     let host = hub.service_node_host().unwrap();
@@ -4908,6 +5101,185 @@ async fn conn1_host_features_publish_inventory_and_encrypted_backup_without_user
     Ok(())
 }
 
+#[tokio::test]
+async fn conn3_receive_stays_live_through_repeated_provider_off_and_popup_refresh()
+-> Result<(), ClientError> {
+    use super::collab_proto::NotificationFrame;
+    use crate::{
+        native_pairing::test_delivery::issuer,
+        service_policy::{Service, ServiceRule, now},
+    };
+    use miocube_types::notifications::{
+        NotificationCapabilityState as Capability, NotificationCounter, NotificationDirection,
+        NotificationHostCommand, NotificationHostEvent, NotificationPostDto,
+        NotificationPreferencesDto, NotificationPreviewPolicy, NotificationSourceKind,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let source = issuer(&tmp.path().join("source")).await?;
+    source.notifications().set_capabilities(
+        Capability::Ready,
+        Capability::Ready,
+        Capability::Unsupported,
+    );
+    let source_bridge = source.notifications().attach_bridge();
+    source.enable_notifications().await?;
+    let invite = source.issue_precode(now() + 300, Some(1)).await?;
+    let data = tmp.path().join("service");
+    let sink = Arc::new(
+        NativeClient::join_with_resources(
+            data.join("node"),
+            &invite,
+            std::net::Ipv4Addr::LOCALHOST,
+            crate::resources::ResourceConfig {
+                replacement: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .await?,
+    );
+    assert_eq!(
+        sink.request_admission(&invite).await?,
+        crate::manual_admission::AdmissionStage::Complete
+    );
+    source
+        .set_service_rule(
+            source.status().await.node.node_id,
+            Service::Notifications,
+            None,
+            ServiceRule {
+                allowed: [sink.status().await.node.node_id].into_iter().collect(),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    let shutdown = CancellationToken::new();
+    let hub = UserBridgeHub::with_service_node_host(
+        ServiceConfig::new(None, Some(data))?,
+        new_test_agent_hub(),
+        LeaseRegistry::new(),
+        ServiceLinkLog::Inactive,
+        shutdown.clone(),
+    );
+    let host = Arc::clone(hub.service_node_host().unwrap());
+    host.set_external_client(Some(sink.clone())).await;
+    let (control, conn) = hub
+        .connect_control_duplex(4053, 1, shutdown.clone())
+        .await?;
+    let (collab, session, mut inbox) =
+        attach_notification_companion(hub, 4053, shutdown.clone()).await;
+    let lane = collab.conn().notification_lane().unwrap();
+
+    let preference = |user_session, peer, direction| NotificationHostEvent::Preferences {
+        user_session,
+        peer,
+        direction,
+        preferences: NotificationPreferencesDto {
+            enabled: true,
+            preview: NotificationPreviewPolicy::Always,
+            ..Default::default()
+        },
+    };
+    source_bridge
+        .events
+        .send(preference(
+            source_bridge.user_session,
+            NodeId::from_bytes(*sink.address().id.as_bytes()),
+            NotificationDirection::Provide,
+        ))
+        .await
+        .unwrap();
+    assert!(lane.send(NotificationFrame::Event(preference(
+        session,
+        NodeId::from_bytes(*source.address().id.as_bytes()),
+        NotificationDirection::Receive,
+    ))));
+    sink.sync_services(source.address()).await?;
+    let wait = Duration::from_secs(10);
+    tokio::time::timeout(wait, async {
+        while sink.notification_status().active_subscriptions != 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    let generation = lane.generation();
+
+    for lifetime in 1..=2 {
+        if lifetime == 2 {
+            for _ in 0..2 {
+                assert!(matches!(
+                    control
+                        .call(UserControlRequest::SetLocalServiceEnabled {
+                            service: AclService::Notifications,
+                            enabled: false,
+                        })
+                        .await?,
+                    UserControlResponse::Ok
+                ));
+            }
+            assert!(lane.send(NotificationFrame::Capabilities {
+                capture: Capability::Unsupported,
+                popup: Capability::Ready,
+            }));
+            tokio::time::timeout(wait, async {
+                while sink.notification_status().popup != Capability::Ready {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await?;
+        }
+        source_bridge
+            .events
+            .send(NotificationHostEvent::Post {
+                user_session: source_bridge.user_session,
+                post: NotificationPostDto {
+                    lifetime: NotificationCounter(lifetime),
+                    revision: NotificationCounter(1),
+                    app_id: "org.example.chat".into(),
+                    app_name: "Chat".into(),
+                    title: Some(format!("Notification {lifetime}")),
+                    preview: None,
+                    source: NotificationSourceKind::Ordinary,
+                    ongoing: false,
+                    foreground_service: false,
+                    clearable: true,
+                    private_or_hidden: false,
+                    sensitive: false,
+                    single_remote_input: false,
+                },
+            })
+            .await
+            .unwrap();
+        let Some((
+            actual_generation,
+            _,
+            NotificationFrame::Command(NotificationHostCommand::Show {
+                user_session,
+                popup,
+                item,
+            }),
+        )) = tokio::time::timeout(wait, inbox.recv()).await?
+        else {
+            panic!("expected a new live card without reattaching");
+        };
+        assert_eq!((actual_generation, user_session), (generation, session));
+        assert_eq!(
+            item.card.title.as_deref(),
+            Some(format!("Notification {lifetime}").as_str())
+        );
+        assert_eq!(popup, lifetime == 2);
+    }
+
+    collab.close("test complete").await;
+    control.disconnect();
+    shutdown.cancel();
+    conn.await??;
+    host.shutdown().await;
+    source.close().await?;
+    Ok(())
+}
+
 async fn attach_notification_companion(
     hub: Arc<UserBridgeHub>,
     pid: u32,
@@ -4915,6 +5287,7 @@ async fn attach_notification_companion(
 ) -> (
     super::collab_bridge::CollabClient,
     miocube_types::notifications::NotificationCounter,
+    super::collab_bridge::NotificationInbox,
 ) {
     use super::{
         collab_bridge::CollabClient,
@@ -4992,5 +5365,5 @@ async fn attach_notification_companion(
     })
     .await
     .unwrap();
-    (client, user_session)
+    (client, user_session, rx)
 }

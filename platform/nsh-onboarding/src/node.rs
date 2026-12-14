@@ -1573,13 +1573,6 @@ pub(super) mod linux {
                 Some(submission) => Some(submission),
                 None => None,
             };
-            let starts_pairing = matches!(
-                &action,
-                Some(Submission {
-                    action: Action::Pair(_),
-                    ..
-                })
-            ) && snapshot.stage == Stage::New;
             let conflict_query = match &action {
                 Some(Submission {
                     action: Action::SubnetConflicts(query),
@@ -1627,7 +1620,7 @@ pub(super) mod linux {
                     _ = exit.notified() => break,
                     next = project_attached(&mut attached, &view) => next,
                 };
-                snapshot = merge_reply(snapshot, next, starts_pairing, result);
+                snapshot = merge_reply(snapshot, next, result);
             }
             if *view.lock().unwrap_or_else(|e| e.into_inner()) != snapshot {
                 publish(&view, snapshot.clone());
@@ -1644,13 +1637,14 @@ pub(super) mod linux {
     fn merge_reply(
         snapshot: Snapshot,
         mut next: Snapshot,
-        starts_pairing: bool,
         result: Option<Result<Response, String>>,
     ) -> Snapshot {
         let same = snapshot.scope == next.scope;
         if same {
-            next.code = snapshot.code;
-            if next.stage == Stage::Ready || next.stage == Stage::Recovery {
+            if next.stage == Stage::Ready {
+                next.code = snapshot.code;
+            }
+            if matches!(next.stage, Stage::Ready | Stage::Recovery | Stage::Down) {
                 next.netcheck = snapshot.netcheck;
             }
             next.provider_acl = snapshot.provider_acl;
@@ -1662,16 +1656,7 @@ pub(super) mod linux {
                 next.message = snapshot.message;
             }
         }
-        // PairStart deliberately changes Unconfigured to Pairing on this
-        // live connection. No other old-owner result crosses a revision.
-        let pairing = starts_pairing
-            && next.stage == Stage::Pairing
-            && next.service_access_tier == Some(Tier::Admin)
-            && matches!(result, Some(Ok(Response::PairingStarted { .. })));
-        match result.filter(|_| same || pairing) {
-            Some(Ok(Response::PairingStarted { pairing_text })) if next.stage == Stage::Pairing => {
-                next.code = pairing_text.as_str().into()
-            }
+        match result.filter(|_| same) {
             Some(Ok(Response::Invitation { invitation_text })) if next.stage == Stage::Ready => {
                 next.code = invitation_text.as_str().into()
             }
@@ -1722,42 +1707,16 @@ pub(super) mod linux {
     }
 
     async fn project_attached(companion: &mut Companion, view: &View) -> Snapshot {
-        use super::{AclService, AclServiceSummary, LocalAclSnapshot, linux_feed};
-        let mut next = project(companion);
+        use super::linux_feed;
+        let next = project(companion);
         if !crate::notifications_v3::active(&next)
             || next.service_access_tier == Some(Tier::ReadOnly)
         {
             linux_feed::retire(view);
-            return next;
-        }
-        if let Some((desktop, mount)) = linux_feed::probe(view).await
+        } else if let Some((desktop, mount)) = linux_feed::probe(view).await
             && let Ok(session) = companion.notifications(desktop).await
         {
             linux_feed::attach(mount, session);
-        }
-        // The ordinary daemon projection omits ACLs. Use the same pinned
-        // connection and generation as the member-only edit commands.
-        if let Some(provider) = companion.view().and_then(|v| v.status.node_id)
-            && let Ok(Response::Acl { services }) =
-                companion.dispatch(next.scope, Request::AclGet).await
-            && let Some(row) = services.into_iter().find(|r| r.service == "notifications")
-        {
-            let capture = next.notifications.capture
-                == miocube_types::notifications::NotificationCapabilityState::Ready;
-            next.host_features.get_or_insert_default().local_acl = Some(LocalAclSnapshot {
-                provider,
-                services: vec![AclServiceSummary {
-                    service: AclService::Notifications,
-                    supported: capture,
-                    enabled: row.enabled,
-                    active: Some(capture && row.enabled),
-                    peer_rules: row.peer_rules,
-                }],
-            });
-        }
-        if companion.view().is_none() {
-            linux_feed::retire(view);
-            return disconnected(io::ErrorKind::NotConnected.into());
         }
         next
     }
@@ -1809,18 +1768,27 @@ pub(super) mod linux {
             runtime_mode: mode(true),
             service_access_tier: Some(status.access_tier),
             network_paused: stage == Stage::Down,
+            code: if stage == Stage::Pairing && status.access_tier == Tier::Admin {
+                view.pairing_text
+                    .as_ref()
+                    .map_or_else(String::new, |text| text.as_str().into())
+            } else {
+                String::new()
+            },
             stage,
             guest_mode: status.guest_phase.is_some(),
-            display_name: status.alias.clone(),
+            display_name: status.display_name.clone(),
             devices,
-            has_device_alias: status.alias.is_some(),
-            host_features: view
-                .forwards
-                .as_ref()
-                .map(|entries| super::HostFeaturesSnapshot {
-                    forward_rules: Some(entries.clone()),
-                    ..Default::default()
-                }),
+            has_device_alias: status.has_device_alias,
+            host_features: (view.forwards.is_some()
+                || view.serve_rules.is_some()
+                || view.local_acl.is_some())
+            .then(|| super::HostFeaturesSnapshot {
+                forward_rules: view.forwards.clone(),
+                serve_rules: view.serve_rules.clone(),
+                local_acl: view.local_acl.clone(),
+                ..Default::default()
+            }),
             virtual_network: view.virtual_network.clone(),
             message: companion.hint().unwrap_or_default().into(),
             ..Default::default()
@@ -1875,6 +1843,7 @@ pub(super) mod linux {
             PauseNetwork => Request::Down,
             ResumeNetwork => Request::Up,
             SaveAlias(alias) => Request::SetConfig(ConfigEdit::SetAlias { alias }),
+            UseSystemName => Request::SetConfig(ConfigEdit::UseSystemName {}),
             Create(name) => Request::Init { alias: alias(name) },
             Join {
                 invitation,
@@ -1903,7 +1872,15 @@ pub(super) mod linux {
                 return Ok(Response::Ok);
             }
             RecoverySaved => Request::AcknowledgeRecoverySaved,
-            Invite => Request::InviteOneTime,
+            Invite => {
+                if tier == Tier::ReadOnly {
+                    return Err("仅可查看诊断信息，需要本机操作员权限。".into());
+                }
+                return companion
+                    .ordinary_invitation(scope)
+                    .await
+                    .map_err(|_| "连接或权限已变化，请刷新后重试。".into());
+            }
             Decide(applicant, request_id, true) => Request::ApproveRequest {
                 applicant,
                 request_id,
@@ -2035,31 +2012,6 @@ pub(super) mod linux {
         };
         use tokio::sync::oneshot;
 
-        #[test]
-        fn only_expected_pairing_receipt_crosses_the_transition() {
-            let previous = Snapshot {
-                stage: Stage::New,
-                ..Default::default()
-            };
-            let mut next = Snapshot {
-                stage: Stage::Pairing,
-                service_access_tier: Some(Tier::Admin),
-                ..Default::default()
-            };
-            next.scope.advance();
-            let receipt = || {
-                Some(Ok(Response::PairingStarted {
-                    pairing_text: String::from("pair").into(),
-                }))
-            };
-            assert!(
-                merge_reply(previous.clone(), next.clone(), false, receipt())
-                    .code
-                    .is_empty()
-            );
-            assert_eq!(merge_reply(previous, next, true, receipt()).code, "pair");
-        }
-
         async fn prepare(companion: &mut Companion) -> super::super::PreparedRecoveryFile {
             let (receipt, reply) = oneshot::channel();
             let submission = Submission {
@@ -2167,6 +2119,47 @@ pub(super) mod linux {
             else {
                 panic!()
             };
+            let (mut pair_window, _) = discover(Some(&socket)).await.unwrap().unwrap();
+            let Response::PairingStarted { pairing_text } = pair_window
+                .call(Request::PairStart { alias: None })
+                .await
+                .unwrap()
+            else {
+                panic!("expected an active pairing");
+            };
+            let pairing_id = |value: &str| {
+                miocube_native::invitation_pairing::PairingInfo::decode(value.as_bytes())
+                    .unwrap()
+                    .session_id()
+            };
+            let original = pairing_id(pairing_text.as_str());
+            drop(pair_window);
+            let Launch::Attached(mut reopened) =
+                Launch::resolve(Some(&socket), false).await.unwrap()
+            else {
+                panic!("expected attached desktop");
+            };
+            let initial = project(&reopened);
+            assert_eq!(initial.stage, Stage::Pairing);
+            assert_eq!(pairing_id(&initial.code), original);
+            reopened.refresh().await.unwrap();
+            let refreshed = merge_reply(initial, project(&reopened), None);
+            assert_eq!(pairing_id(&refreshed.code), original);
+            assert!(matches!(
+                reopened
+                    .dispatch(reopened.generation, Request::PairCancel)
+                    .await
+                    .unwrap(),
+                Response::Ok
+            ));
+            reopened.refresh().await.unwrap();
+            assert!(
+                merge_reply(refreshed, project(&reopened), None)
+                    .code
+                    .is_empty()
+            );
+            drop(reopened);
+            companion.refresh().await.unwrap();
             let create = async |owner: &mut Companion, name: &str| {
                 let submission = Submission {
                     scope: owner.generation,
@@ -2244,6 +2237,8 @@ pub(super) mod linux {
             let mut old = project(&companion);
             assert_eq!(old.stage, Stage::Ready);
             assert!(old.administrator);
+            assert_eq!(old.display_name.as_deref(), Some("alpha"));
+            assert!(old.has_device_alias);
             let own = old.devices.iter().find(|row| row.own).unwrap();
             assert!(own.administrator);
             let provider = super::super::virtual_network_key(&own.id).unwrap();
@@ -2308,15 +2303,64 @@ pub(super) mod linux {
                 &saved.ciphertext,
             )
             .unwrap();
-            let invitation = dispatch(
+            let saved = dispatch(
                 &mut companion,
                 Submission {
                     scope: old.scope,
-                    action: Action::Invite,
+                    action: Action::AddServeRule {
+                        target: "127.0.0.1:8080".into(),
+                        label: None,
+                        allowed_peers: Vec::new(),
+                    },
                 },
             )
-            .await;
-            assert!(matches!(&invitation, Ok(Response::Invitation { .. })));
+            .await
+            .unwrap();
+            assert!(matches!(saved, Response::Ok));
+            companion.refresh().await.unwrap();
+            let inventory = project(&companion).host_features.unwrap();
+            let rules = inventory.serve_rules.unwrap();
+            assert_eq!(rules.len(), 1);
+            assert_eq!(
+                rules[0].target,
+                "127.0.0.1:8080".parse::<std::net::SocketAddr>().unwrap()
+            );
+            assert!(inventory.forward_rules.unwrap().is_empty());
+            assert_eq!(inventory.local_acl.unwrap().services.len(), 9);
+            assert!(matches!(
+                dispatch(
+                    &mut companion,
+                    Submission {
+                        scope: old.scope,
+                        action: Action::UseSystemName,
+                    }
+                )
+                .await
+                .unwrap(),
+                Response::Ok
+            ));
+            companion.refresh().await.unwrap();
+            assert!(!project(&companion).has_device_alias);
+
+            let mut invitation = None;
+            for _ in 0..2 {
+                let result = dispatch(
+                    &mut companion,
+                    Submission {
+                        scope: old.scope,
+                        action: Action::Invite,
+                    },
+                )
+                .await;
+                let Ok(Response::Invitation { invitation_text }) = &result else {
+                    panic!("expected ordinary invitation");
+                };
+                use miocube_native::native_client::{ClientInvitation, NativeInvitationExt};
+                let decoded =
+                    ClientInvitation::decode(invitation_text.as_str().as_bytes()).unwrap();
+                assert!(decoded.code().unwrap().is_none());
+                invitation = Some(result);
+            }
             stop.cancel();
             task.await.unwrap().unwrap();
             let error = companion
@@ -2362,7 +2406,7 @@ pub(super) mod linux {
             );
             companion.refresh().await.unwrap();
             assert_eq!(
-                companion.view().unwrap().status.alias.as_deref(),
+                companion.view().unwrap().status.display_name.as_deref(),
                 Some("beta")
             );
             assert!(
@@ -2400,15 +2444,41 @@ pub(super) mod linux {
             assert_ne!(replacement.scope, restarted.scope);
             replacement.netcheck = NetcheckState::Running;
             assert_eq!(
-                merge_reply(replacement.clone(), restarted, false, None).netcheck,
+                merge_reply(replacement.clone(), restarted, None).netcheck,
                 NetcheckState::Idle
             );
+            assert!(matches!(
+                cli.call(Request::Down).await.unwrap(),
+                Response::Ok
+            ));
+            companion.refresh().await.unwrap();
+            let paused = project(&companion);
+            assert_eq!(paused.stage, Stage::Down);
+            let report = dispatch(
+                &mut companion,
+                Submission {
+                    scope: paused.scope,
+                    action: Action::RunNetcheck,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(report, Response::Netcheck { .. }));
+            companion.refresh().await.unwrap();
+            let completed = merge_reply(paused, project(&companion), Some(Ok(report)));
+            assert!(matches!(completed.netcheck, NetcheckState::Ready(_)));
+            let mut current = completed.clone();
+            for _ in 0..2 {
+                companion.refresh().await.unwrap();
+                current = merge_reply(current, project(&companion), None);
+                assert_eq!(current.netcheck, completed.netcheck);
+            }
+            assert!(matches!(cli.call(Request::Up).await.unwrap(), Response::Ok));
+            companion.refresh().await.unwrap();
+            let resumed = merge_reply(current, project(&companion), None);
+            assert_eq!(resumed.netcheck, NetcheckState::Idle);
             drop(cli);
-            assert!(
-                merge_reply(old, replacement, false, Some(invitation))
-                    .code
-                    .is_empty()
-            );
+            assert!(merge_reply(old, replacement, invitation).code.is_empty());
             stop.cancel();
             task.await.unwrap().unwrap();
             fs::remove_dir_all(dir).unwrap();

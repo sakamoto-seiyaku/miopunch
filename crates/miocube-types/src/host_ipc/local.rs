@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FileTaskStatusDto, GuestPhase, MemberLinksDto, MemberPingDto, MemberRoleDto, NodeRunId,
-    RecoveryExportOrigin, RecoveryPassphrase, ServiceJoinRequestDto, ThroughputResultDto,
-    ThroughputSampleDto, optional_ula, wipe_rpc_secret,
+    FileTaskStatusDto, GuestPhase, LocalAclSnapshot, MemberLinksDto, MemberPingDto, MemberRoleDto,
+    NodeRunId, RecoveryExportOrigin, RecoveryPassphrase, ServeRuleSummary, ServiceJoinRequestDto,
+    ThroughputResultDto, ThroughputSampleDto, optional_ula, wipe_rpc_secret,
 };
 use crate::{
     DigestId, NetworkId, NodeId, VerifyingKeyId,
@@ -135,6 +135,7 @@ pub enum LocalApiServerMessage {
 #[serde(tag = "edit", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ConfigEdit {
     SetAlias { alias: String },
+    UseSystemName {},
     SetOperator { operator: String },
     ClearOperator {},
 }
@@ -161,6 +162,8 @@ pub enum LocalApiRequest {
     PairStart {
         alias: Option<String>,
     },
+    /// Admin-only read of the current listener. Never starts or renews pairing.
+    PairCurrent,
     PairCancel,
     SetConfig(ConfigEdit),
     Peers,
@@ -196,6 +199,8 @@ pub enum LocalApiRequest {
         request_id: String,
     },
     AclGet,
+    /// Complete local ACL matrix with host-observed support and activity.
+    HostLocalAcl,
     AclSetService {
         service: String,
         enabled: bool,
@@ -206,6 +211,8 @@ pub enum LocalApiRequest {
         allowed: bool,
     },
     ServeList,
+    /// Provider inventory in the host's native rule format, not client listeners.
+    ProviderRules,
     ServeAdd {
         target: String,
         label: Option<String>,
@@ -408,6 +415,7 @@ impl std::fmt::Debug for LocalApiRequest {
             Self::Init { .. } => "Init",
             Self::Join { .. } => "Join",
             Self::PairStart { .. } => "PairStart",
+            Self::PairCurrent => "PairCurrent",
             Self::PairCancel => "PairCancel",
             Self::SetConfig(_) => "SetConfig",
             Self::Peers => "Peers",
@@ -421,9 +429,11 @@ impl std::fmt::Debug for LocalApiRequest {
             Self::ApproveRequest { .. } => "ApproveRequest",
             Self::RejectRequest { .. } => "RejectRequest",
             Self::AclGet => "AclGet",
+            Self::HostLocalAcl => "HostLocalAcl",
             Self::AclSetService { .. } => "AclSetService",
             Self::AclSetPeerRule { .. } => "AclSetPeerRule",
             Self::ServeList => "ServeList",
+            Self::ProviderRules => "ProviderRules",
             Self::ServeAdd { .. } => "ServeAdd",
             Self::ServeRemove { .. } => "ServeRemove",
             Self::ForwardList => "ForwardList",
@@ -499,6 +509,10 @@ pub enum LocalApiAdminAction {
     CustodyStatus,
     RotationStatus,
     RotationTrigger,
+    /// Explicitly re-confirm the named pending rotation on its original initiator.
+    RotationConfirm {
+        id: [u8; 16],
+    },
     MigrationStatus,
     /// Read the durable replacement state, including after a daemon restart.
     ReplacementStatus,
@@ -716,6 +730,10 @@ pub enum LocalApiResponse {
     PairingStarted {
         pairing_text: LocalApiSecret,
     },
+    CurrentPairing {
+        /// None means no active pairing; authorization failures are errors.
+        pairing_text: Option<LocalApiSecret>,
+    },
     Peers {
         peers: Vec<LocalApiPeerDto>,
     },
@@ -741,8 +759,14 @@ pub enum LocalApiResponse {
     Acl {
         services: Vec<LocalApiServiceAclDto>,
     },
+    HostLocalAcl {
+        snapshot: LocalAclSnapshot,
+    },
     Serve {
         entries: Vec<LocalApiServeEntryDto>,
+    },
+    ProviderRules {
+        rules: Vec<ServeRuleSummary>,
     },
     Forwards {
         entries: Vec<LocalApiForwardEntryDto>,
@@ -932,7 +956,10 @@ pub struct LocalApiStatusDto {
     pub host_mode: LocalApiHostMode,
     pub access_tier: LocalApiAccessTier,
     pub operator: Option<String>,
-    pub alias: Option<String>,
+    /// Effective name, whether explicitly chosen or supplied by the system.
+    pub display_name: Option<String>,
+    /// Read the stored naming choice; do not infer it from the display text.
+    pub has_device_alias: bool,
     /// Live local data planes. `virtual_network` follows route status `running`,
     /// not the saved `enabled` preference. This list grants no access.
     pub active_services: Vec<String>,
@@ -1147,8 +1174,7 @@ pub enum LocalApiAdminResult {
         holds_genesis: bool,
     },
     RotationStatus {
-        stage: Option<String>,
-        pending_peers: Vec<VerifyingKeyId>,
+        progress: Option<LocalApiRotationProgressDto>,
     },
     MigrationStatus {
         /// None means no migration, not a migration whose exit has yet to start.
@@ -1156,9 +1182,114 @@ pub enum LocalApiAdminResult {
     },
 }
 
+/// Local durable rotation progress and the host's current confirmation state.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiRotationProgressDto {
+    pub id: [u8; 16],
+    pub initiator: VerifyingKeyId,
+    pub pending_peers: Vec<VerifyingKeyId>,
+    pub phase: LocalApiRotationPhase,
+    /// Local confirmation is independent of the number of pending receipts.
+    pub confirmation: LocalApiRotationConfirmation,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalApiRotationPhase {
+    Distributing,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalApiRotationConfirmation {
+    /// The round is complete or the current node did not initiate it.
+    NotApplicable,
+    /// The initiator cannot resume this round with the current local material.
+    Unavailable,
+    /// The initiator can explicitly re-confirm this exact round by `id`.
+    Required,
+    Confirmed,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_pairing_is_a_separate_read_with_a_private_optional_code() {
+        let request = LocalApiRequest::PairCurrent;
+        let wire = serde_json::json!({ "op": "pair_current" });
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
+        assert!(matches!(
+            serde_json::from_value::<LocalApiRequest>(wire).unwrap(),
+            LocalApiRequest::PairCurrent
+        ));
+        let response = LocalApiResponse::CurrentPairing {
+            pairing_text: Some("example pairing code".to_owned().into()),
+        };
+        assert!(!format!("{response:?}").contains("example pairing code"));
+        let wire = serde_json::to_value(response).unwrap();
+        let LocalApiResponse::CurrentPairing { pairing_text } =
+            serde_json::from_value(wire).unwrap()
+        else {
+            panic!("expected current pairing");
+        };
+        assert_eq!(pairing_text.unwrap().as_str(), "example pairing code");
+    }
+
+    #[test]
+    fn system_name_edit_has_no_alias_argument() {
+        let wire = serde_json::json!({ "op": "set_config", "edit": "use_system_name" });
+        let request = LocalApiRequest::SetConfig(ConfigEdit::UseSystemName {});
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
+        let mut invalid = wire.clone();
+        invalid["alias"] = "desk".into();
+        assert!(serde_json::from_value::<LocalApiRequest>(invalid).is_err());
+        assert!(matches!(
+            serde_json::from_value::<LocalApiRequest>(wire).unwrap(),
+            LocalApiRequest::SetConfig(ConfigEdit::UseSystemName {})
+        ));
+    }
+
+    #[test]
+    fn rotation_reconfirmation_is_bound_to_the_reported_round() {
+        let progress = LocalApiRotationProgressDto {
+            id: [7; 16],
+            initiator: VerifyingKeyId::from_bytes([9; 32]),
+            pending_peers: vec![],
+            phase: LocalApiRotationPhase::Distributing,
+            confirmation: LocalApiRotationConfirmation::Required,
+        };
+        let response = LocalApiAdminResult::RotationStatus {
+            progress: Some(progress.clone()),
+        };
+        let status = serde_json::to_value(response).unwrap();
+        assert_eq!(status["progress"]["confirmation"], "required");
+        let LocalApiAdminResult::RotationStatus { progress: decoded } =
+            serde_json::from_value(status).unwrap()
+        else {
+            panic!("expected rotation status");
+        };
+        assert_eq!(decoded, Some(progress.clone()));
+        let request = LocalApiRequest::AdminAction {
+            action: LocalApiAdminAction::RotationConfirm { id: progress.id },
+        };
+        let wire = serde_json::to_value(request).unwrap();
+        assert_eq!(wire["action"]["kind"], "rotation_confirm");
+        assert!(matches!(
+            serde_json::from_value::<LocalApiRequest>(wire).unwrap(),
+            LocalApiRequest::AdminAction {
+                action: LocalApiAdminAction::RotationConfirm { id }
+            } if id == progress.id
+        ));
+        assert!(
+            serde_json::from_value::<LocalApiAdminAction>(
+                serde_json::json!({ "kind": "rotation_confirm" })
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn down_requires_identity_evidence_and_starting_is_not_a_final_state() {
@@ -1173,7 +1304,8 @@ mod tests {
             host_mode: LocalApiHostMode::WindowsService,
             access_tier: LocalApiAccessTier::Admin,
             operator: None,
-            alias: None,
+            display_name: None,
+            has_device_alias: false,
             active_services: vec![],
             notifications: Default::default(),
             pending_actions: vec![],
@@ -1197,6 +1329,24 @@ mod tests {
             status.configuration_identity(),
             Err(LocalApiErrorCode::Conflict)
         );
+    }
+
+    #[test]
+    fn the_same_display_name_can_round_trip_with_either_naming_choice() {
+        let wire = serde_json::json!({
+            "stage": "running", "run_id": null, "guest_phase": null,
+            "node_id": null, "network_id": null, "host_mode": "unix_daemon",
+            "access_tier": "admin", "operator": null,
+            "display_name": "desk", "has_device_alias": false,
+            "active_services": [], "pending_actions": []
+        });
+        let mut status: LocalApiStatusDto = serde_json::from_value(wire).unwrap();
+        assert_eq!(status.display_name.as_deref(), Some("desk"));
+        assert!(!status.has_device_alias);
+        status.has_device_alias = true;
+        let restored: LocalApiStatusDto =
+            serde_json::from_value(serde_json::to_value(&status).unwrap()).unwrap();
+        assert_eq!(restored, status);
     }
 
     #[test]

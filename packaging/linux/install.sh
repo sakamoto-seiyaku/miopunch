@@ -2,16 +2,38 @@
 set -eu
 umask 022
 cd "$(dirname "$0")"
-if [ -e /usr/bin/miocube ] || [ -e /usr/bin/MioCube-Onboarding ] ||
-    [ "$(dpkg-query -W -f='${db:Status-Status}' miocube 2>/dev/null || :)" = installed ]; then
-    echo "MioCube already installed by the system; refusing to shadow it" >&2
+debian_conflict() {
+    echo "MioCube: uninstall the Debian package with apt remove miocube before installing the tar package." >&2
     exit 1
-fi
+}
+for path in /usr/bin/miocube /usr/bin/MioCube-Onboarding \
+    /usr/lib/systemd/system/miocube.service /lib/systemd/system/miocube.service; do
+    if [ -e "$path" ] || [ -L "$path" ]; then debian_conflict; fi
+done
+case "$(dpkg-query -W -f='${db:Status-Status}' miocube 2>/dev/null || :)" in
+    ''|not-installed|config-files) ;;
+    *) debian_conflict ;;
+esac
+tar_unit_conflict() {
+    echo "MioCube: $unit is occupied by a different or running system host. Stop and uninstall the old package, or move the conflicting unit or override aside before retrying." >&2
+    exit 1
+}
 
 # Share scope, lock, path validation and pending-transaction recovery with
 # the archive uninstaller. The lock remains held until this shell exits.
 set -- "${1:---user}" --prepare
 . ./uninstall.sh
+if [ "$scope" = --system ]; then
+    override=/etc/systemd/system/$unit
+    if [ -e "$override" ] || [ -L "$override" ]; then tar_unit_conflict; fi
+    if systemd_running; then
+        systemctl daemon-reload
+        # There must be no effective fragment or running instance before publication.
+        load=$(systemctl show --property=LoadState --value "$unit") ||
+            [ "$load" = not-found ] || tar_unit_conflict
+        [ "$load" = not-found ] && verify_inactive_system_unit || tar_unit_conflict
+    fi
+fi
 mkdir "$state"
 token=$(cat /proc/sys/kernel/random/uuid)
 (cd payload && find bin share lib/systemd -type f -print) >"$state/list"
@@ -81,7 +103,15 @@ mv -T "$state/publishing" "$state/manifest"
 sync -f "$state"
 rm "$state/list" "$state/plan"
 sync -f "$state"
-if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then systemctl "$scope" daemon-reload || :; fi
+if [ "$scope" = --system ] && systemd_running; then
+    systemctl daemon-reload
+    if ! verify_tar_unit || ! verify_inactive_system_unit; then
+        echo "MioCube: tar files were installed, but systemd did not select the inactive tar host. Undo with $prefix/$replay_entry $scope before retrying." >&2
+        exit 1
+    fi
+elif [ "$scope" = --user ] && command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
+    systemctl "$scope" daemon-reload || :
+fi
 if [ -f "$prefix/share/applications/miocube.desktop" ]; then
     if command -v update-desktop-database >/dev/null; then update-desktop-database -q "$prefix/share/applications" || :; fi
     if command -v gtk-update-icon-cache >/dev/null; then gtk-update-icon-cache -q -t "$prefix/share/icons/hicolor" || :; fi

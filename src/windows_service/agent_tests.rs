@@ -1901,6 +1901,99 @@ async fn wait_for_agent_frame(
     .expect("agent feedback");
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn stream_ignores_both_unmapped_key_edges_and_keeps_injecting() {
+    let backend = MockAgentBackend::new();
+    let (mut service, mut reader, agent) = connect_raw_desktop_agent(backend.clone()).await;
+    wait_for_agent_frame(&mut reader, &mut service, |frame| {
+        matches!(
+            frame,
+            IpcFrame::Control(ControlMessage::DesktopInputSnapshot {
+                interactive: true,
+                ..
+            })
+        )
+    })
+    .await;
+    write_control_with_timeout(
+        &mut service,
+        &ControlMessage::StreamStart {
+            stream_id: 1,
+            settings: StreamSettings::default(),
+            host_mute_enabled: true,
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    wait_for_agent_frame(&mut reader, &mut service, |frame| {
+        matches!(
+            frame,
+            IpcFrame::Control(ControlMessage::StreamReady { stream_id: 1, .. })
+        )
+    })
+    .await;
+    // StreamReady can precede promotion of the capture handle. Wait for the
+    // active handle to acknowledge the input generation before sending keys.
+    write_control_with_timeout(
+        &mut service,
+        &ControlMessage::StreamInputRelease {
+            stream_id: 1,
+            input_generation: 2,
+        },
+        WRITE_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    let stream = backend.take_stream().unwrap();
+    wait_until(Duration::from_secs(2), || {
+        stream.release_count.load(Ordering::Acquire) > 0
+    })
+    .await;
+    let releases = stream.release_count.load(Ordering::Acquire);
+
+    for (usage, down) in [(0x87, true), (0x87, false), (0x04, true), (0x04, false)] {
+        let frame = encode_input_packet(&AgentInputPacket::StreamViewer {
+            stream_id: 1,
+            input_generation: 2,
+            event: StreamInputWireEvent::Key { usage, down },
+        });
+        write_frame_with_timeout(&mut service, &frame, WRITE_TIMEOUT)
+            .await
+            .unwrap();
+    }
+
+    wait_until(Duration::from_secs(2), || {
+        matches!(
+            stream.received_viewer_events.lock().unwrap().last(),
+            Some(ViewerEvent::Key {
+                usage: 0x04,
+                down: false,
+            })
+        )
+    })
+    .await;
+    assert!(matches!(
+        stream.received_viewer_events.lock().unwrap().as_slice(),
+        [
+            ViewerEvent::Key {
+                usage: 0x04,
+                down: true,
+            },
+            ViewerEvent::Key {
+                usage: 0x04,
+                down: false,
+            },
+        ]
+    ));
+    assert!(!stream.stopped.load(Ordering::Acquire));
+    assert_eq!(stream.release_count.load(Ordering::Acquire), releases);
+
+    drop(service);
+    agent.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn p1_worker_overflow_releases_owned_input_without_disabling_capture() {
     let backend = MockAgentBackend::new();

@@ -46,9 +46,12 @@ pub const CAP_NOTIFICATIONS_V1: &str = "notifications_v1";
 pub(crate) const NOTIFICATION_QUEUE_CAP: usize = 64;
 pub(crate) const NOTIFICATION_FRAME_LIMIT: usize = 16 * 1024;
 
-use miocube_types::notifications::{
-    NotificationCapabilityState, NotificationCounter, NotificationHostCommand,
-    NotificationHostEvent,
+use miocube_types::{
+    NodeId,
+    notifications::{
+        NotificationCapabilityState, NotificationCounter, NotificationFeedItemDto,
+        NotificationHostCommand, NotificationHostEvent, NotificationId,
+    },
 };
 
 /// Private Conn #3 payload. The outer string lets the mux reject oversized or
@@ -78,6 +81,22 @@ pub(crate) enum NotificationFrame {
     },
     Event(NotificationHostEvent),
     Command(NotificationHostCommand),
+    /// Logical handoff. Only a complete, ordered batch reaches the companion.
+    #[serde(skip)]
+    Recovery {
+        user_session: NotificationCounter,
+        origin_device_id: NodeId,
+        epoch: NotificationId,
+        items: Vec<NotificationFeedItemDto>,
+    },
+    RecoveryPart {
+        user_session: NotificationCounter,
+        origin_device_id: NodeId,
+        epoch: NotificationId,
+        offset: usize,
+        total: usize,
+        items: Vec<NotificationFeedItemDto>,
+    },
     Stop,
     Cleared,
 }
@@ -94,7 +113,8 @@ impl NotificationFrame {
                 | E::Post { user_session, .. }
                 | E::Remove { user_session, .. }
                 | E::Intent { user_session, .. }
-                | E::Outcome { user_session, .. },
+                | E::Outcome { user_session, .. }
+                | E::CheckInvocation { user_session, .. },
             )
             | Self::Command(
                 C::Show { user_session, .. }
@@ -103,9 +123,12 @@ impl NotificationFrame {
                 | C::Pending { user_session, .. }
                 | C::Invoke { user_session, .. }
                 | C::Result { user_session, .. }
-                | C::Navigate { user_session, .. },
+                | C::Navigate { user_session, .. }
+                | C::InvocationChecked { user_session, .. },
             )
-            | Self::Start { user_session } => Some(*user_session),
+            | Self::Start { user_session }
+            | Self::Recovery { user_session, .. }
+            | Self::RecoveryPart { user_session, .. } => Some(*user_session),
             _ => None,
         }
     }

@@ -26,6 +26,7 @@ use std::{
     time::Duration,
 };
 
+use miocube_core::connection_coordinator::connection_diagnostic::LinkLogStatus;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite},
     sync::{Notify, Semaphore, mpsc, oneshot, watch},
@@ -81,13 +82,13 @@ use crate::{
     client_host::HostLease,
     desktop_stream::{
         AudioStreamReceiver, Frame, HeldControls, InputCapabilities, PROTOCOL_VERSION, Viewer,
-        ViewerAudioEvent, ViewerCapabilities, ViewerEvent, ViewerInput, ViewerMediaEvent,
-        ViewerVideo, cursor_sync::CursorUpdate,
+        ViewerAudioEvent, ViewerCapabilities, ViewerEvent, ViewerInput, ViewerInputIntent,
+        ViewerMediaEvent, ViewerVideo, cursor_sync::CursorUpdate,
     },
     desktop_stream_wire::{
         AudioFrame, AudioHostState, KeyframeReason, StreamIssue, StreamSettings, ViewerPresentation,
     },
-    file_transfer::{FileError, FileFuture, FileSource, FileState},
+    file_transfer::{FileError, FileFuture, FileSource, FileState, tree_relative_path},
     invitation_pairing::PairingInfo,
     local_api::{self, LocalApiLiveClient, archive, host_features},
     manual_admission::AdmissionRequest,
@@ -108,7 +109,8 @@ use miocube_types::host_ipc::{
 };
 
 use miocube_types::host_ipc::{
-    AclService, LocalApiAccessTier, LocalApiErrorCode, NodeRunId, RemoteProviderPolicyDto,
+    AclService, LinkLogStatusDto, LinkLogWriterState, LocalApiAccessTier, LocalApiErrorCode,
+    NodeRunId, RemoteProviderPolicyDto,
 };
 
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -385,10 +387,20 @@ pub trait UserViewerSessionOpener: Send + Sync {
         peer: VerifyingKey,
         settings: StreamSettings,
         _caps: ViewerCapabilities,
+        input_intent: ViewerInputIntent,
     ) -> Pin<
         Box<dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>> + Send + 'a>,
     > {
-        self.open(peer, settings)
+        match input_intent {
+            ViewerInputIntent::Interactive => self.open(peer, settings),
+            ViewerInputIntent::ViewOnly => {
+                Box::pin(std::future::ready(Err(UserViewerOpenFailure {
+                    issue: Some(StreamIssue::Denied),
+                    message: "viewer opener does not support view-only sessions".into(),
+                    retryable: false,
+                })))
+            }
+        }
     }
 
     fn open<'a>(
@@ -520,6 +532,21 @@ struct ServiceNodeState {
     opening_existing: bool,
     suspended: bool,
     node_work: Option<ServiceNodeWork>,
+}
+
+impl ServiceNodeState {
+    fn current_pairing_text(&self) -> Result<Option<String>, ClientError> {
+        if self.onboarding_busy || self.opening_existing || self.shutting_down {
+            return Ok(None);
+        }
+        let Some(pairing) = &self.pairing else {
+            return Ok(None);
+        };
+        Ok(pairing
+            .current_information()?
+            .map(|info| info.text())
+            .transpose()?)
+    }
 }
 
 type InitialAdmission = oneshot::Receiver<Result<(), String>>;
@@ -1066,7 +1093,6 @@ impl Drop for ApprovedCompanionShare {
 struct CompanionShareSource {
     approval: Arc<ApprovedCompanionShare>,
     manifest: Vec<crate::native_file_transfer::DragEntry>,
-    paths: Vec<PathBuf>,
 }
 
 impl CompanionShareSource {
@@ -1077,18 +1103,7 @@ impl CompanionShareSource {
             .hub
             .describe_share_entry(&approval.share_id, approval.entry, &approval.path)
             .await?;
-        let mut paths = vec![PathBuf::new()];
-        for item in &manifest {
-            paths.push(paths[item.parent].join(&item.name));
-        }
-        Ok((
-            descriptor,
-            Arc::new(Self {
-                approval,
-                manifest,
-                paths,
-            }),
-        ))
+        Ok((descriptor, Arc::new(Self { approval, manifest })))
     }
 }
 
@@ -1096,10 +1111,12 @@ impl crate::native_file_transfer::DragSource for CompanionShareSource {
     fn open(&self, _index: usize, entry: Option<u64>, size: u64) -> Box<dyn FileSource + Send> {
         Box::new(CompanionSendSource {
             approval: self.approval.clone(),
-            path: entry.map_or_else(
-                || self.approval.path.clone(),
-                |id| self.paths[id as usize].clone(),
-            ),
+            path: match entry {
+                None | Some(0) => Ok(self.approval.path.clone()),
+                Some(id) => tree_relative_path(&self.manifest, id, |item| {
+                    (item.parent, item.name.as_str(), item.size.is_none())
+                }),
+            },
             entry,
             size,
             cursor: None,
@@ -1125,7 +1142,7 @@ impl crate::native_file_transfer::DragSource for CompanionShareSource {
 struct CompanionSendSource {
     approval: Arc<ApprovedCompanionShare>,
     entry: Option<u64>,
-    path: PathBuf,
+    path: Result<PathBuf, FileError>,
     size: u64,
     cursor: Option<(u64, FileDataReader)>,
 }
@@ -1137,6 +1154,7 @@ impl FileSource for CompanionSendSource {
                 .checked_add(length as u64)
                 .filter(|end| *end <= self.size)
                 .ok_or(FileError::SourceFailed)?;
+            let path = self.path.as_deref().map_err(|err| *err)?;
             let previous = self.cursor.take();
             let approval = &self.approval;
             let work = async {
@@ -1150,7 +1168,7 @@ impl FileSource for CompanionSendSource {
                                 &approval.share_id,
                                 approval.entry,
                                 self.entry,
-                                &self.path,
+                                path,
                                 offset,
                             )
                             .await
@@ -2019,11 +2037,11 @@ impl ServiceNodeHost {
             let client = self.active_client();
             runtime.run_id = guard.node_work.as_ref().map(|work| work.run_id);
             let starting = guard.opening_existing || (client.is_none() && guard.onboarding_busy);
-            let code = guard
-                .pairing
-                .as_ref()
-                .map(|p| p.information_snapshot().and_then(|info| info.text()))
-                .transpose();
+            let code = if runtime.caller_access_tier == Some(LocalApiAccessTier::Admin) {
+                guard.current_pairing_text()
+            } else {
+                Ok(None)
+            };
             let (code, last_error) = match code {
                 Ok(code) => (code, guard.last_error.clone()),
                 Err(err) => (None, Some(err.to_string())),
@@ -2067,7 +2085,6 @@ impl ServiceNodeHost {
 
         let snapshot = client.membership_view(ViewScope::Host).await?;
         let view = snapshot.view;
-        let node_dir = snapshot.directory;
         let holds_genesis = snapshot.holds_genesis;
         let samples = samples.ok_or("node run retired")?;
         let (sample, links_raw) = samples.read(&client).await;
@@ -2188,7 +2205,6 @@ impl ServiceNodeHost {
             runtime.features = Some(
                 host_features::read_host_features(
                     &client,
-                    &node_dir,
                     self.collab_hub.clipboard_ready(),
                     cfg!(windows),
                 )
@@ -2814,6 +2830,15 @@ impl ServiceNodeHost {
                     })?;
                 Ok(ApiResponse::PairingStarted {
                     pairing_text: code.into(),
+                })
+            }
+            ApiRequest::PairCurrent => {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let code = state.current_pairing_text().map_err(|_| {
+                    local_api::error(ApiCode::Internal, "could not encode pairing information")
+                })?;
+                Ok(ApiResponse::CurrentPairing {
+                    pairing_text: code.map(Into::into),
                 })
             }
             ApiRequest::PairCancel => {
@@ -3651,8 +3676,11 @@ impl UserControlBackend for ServiceNodeHost {
                     }
                 }
                 UserControlRequest::ExportRedactedServiceLog { max_bytes } => {
-                    match read_redacted_service_log(runtime.active_log_path.as_deref(), max_bytes)
-                        .await
+                    match read_redacted_service_log(
+                        runtime.link_log.readable_path.as_deref(),
+                        max_bytes,
+                    )
+                    .await
                     {
                         Ok(text) => UserControlResponse::RedactedLog { text },
                         Err(message) => UserControlResponse::Error { message },
@@ -4201,7 +4229,12 @@ impl UserViewerSessionOpener for ServiceViewerOpener {
     ) -> Pin<
         Box<dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>> + Send + 'a>,
     > {
-        self.open_with_capabilities(peer, settings, ViewerCapabilities::desktop(settings.codec))
+        self.open_with_capabilities(
+            peer,
+            settings,
+            ViewerCapabilities::desktop(settings.codec),
+            ViewerInputIntent::Interactive,
+        )
     }
 
     fn open_with_capabilities<'a>(
@@ -4209,9 +4242,11 @@ impl UserViewerSessionOpener for ServiceViewerOpener {
         peer: VerifyingKey,
         settings: StreamSettings,
         caps: ViewerCapabilities,
+        input_intent: ViewerInputIntent,
     ) -> Pin<
         Box<dyn Future<Output = Result<ProxiedViewerSession, UserViewerOpenFailure>> + Send + 'a>,
     > {
+        let caps = caps.with_input_intent(input_intent);
         Box::pin(async move {
             let Some(client) = self.host.active_client() else {
                 return Err(UserViewerOpenFailure {
@@ -4257,13 +4292,51 @@ struct ActiveCompanionSession {
     cancel: CancellationToken,
 }
 
+/// Source of diagnostic state for the lifetime of a Windows service run.
+#[derive(Default)]
+pub enum ServiceLinkLog {
+    #[default]
+    Inactive,
+    Live(LinkLogStatus),
+    CreationFailed(String),
+}
+
+impl ServiceLinkLog {
+    fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Live(log) => Some(log.path()),
+            _ => None,
+        }
+    }
+
+    fn snapshot(&self) -> LinkLogStatusDto {
+        let writer = match self {
+            Self::Inactive => LinkLogWriterState::Inactive,
+            Self::CreationFailed(error) => LinkLogWriterState::Failed {
+                error: error.clone(),
+            },
+            Self::Live(log) => match log.write_error() {
+                Some(error) => LinkLogWriterState::Failed { error },
+                None => LinkLogWriterState::Recording,
+            },
+        };
+        let readable_path = self.path().and_then(|path| {
+            let file = std::fs::File::open(path).ok()?;
+            file.metadata().ok()?.is_file().then(|| path.to_owned())
+        });
+        LinkLogStatusDto {
+            readable_path,
+            writer,
+        }
+    }
+}
+
 /// Coordinates all incoming User Companion Named Pipe connections inside Session 0.
 pub struct UserBridgeHub {
     config: ServiceConfig,
     agent_hub: Arc<AgentBridgeHub>,
     leases: LeaseRegistry,
-    active_log_path: Option<PathBuf>,
-    log_error: Arc<Mutex<Option<String>>>,
+    link_log: ServiceLinkLog,
     control_backend: Arc<dyn UserControlBackend>,
     viewer_opener: Arc<dyn UserViewerSessionOpener>,
     service_node_host: Option<Arc<ServiceNodeHost>>,
@@ -4371,8 +4444,7 @@ impl UserBridgeHub {
         config: ServiceConfig,
         agent_hub: Arc<AgentBridgeHub>,
         leases: LeaseRegistry,
-        active_log_path: Option<PathBuf>,
-        log_error: Arc<Mutex<Option<String>>>,
+        link_log: ServiceLinkLog,
         control_backend: Arc<dyn UserControlBackend>,
         viewer_opener: Arc<dyn UserViewerSessionOpener>,
     ) -> Arc<Self> {
@@ -4380,8 +4452,7 @@ impl UserBridgeHub {
             config,
             agent_hub,
             leases,
-            active_log_path,
-            log_error,
+            link_log,
             control_backend,
             viewer_opener,
             service_node_host: None,
@@ -4399,8 +4470,7 @@ impl UserBridgeHub {
         config: ServiceConfig,
         agent_hub: Arc<AgentBridgeHub>,
         leases: LeaseRegistry,
-        active_log_path: Option<PathBuf>,
-        log_error: Arc<Mutex<Option<String>>>,
+        link_log: ServiceLinkLog,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
         let collab_hub = Arc::new(CollabHub::new());
@@ -4420,8 +4490,7 @@ impl UserBridgeHub {
             config,
             agent_hub,
             leases,
-            active_log_path,
-            log_error,
+            link_log,
             control_backend: Arc::clone(&host) as Arc<dyn UserControlBackend>,
             viewer_opener: opener as Arc<dyn UserViewerSessionOpener>,
             service_node_host: Some(host),
@@ -4466,12 +4535,7 @@ impl UserBridgeHub {
             run_id: self.service_node_host().and_then(|host| host.run_id()),
             service_name: self.config.service_name.clone(),
             service_pid: std::process::id(),
-            active_log_path: self.active_log_path.clone(),
-            log_error: self
-                .log_error
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            link_log: self.link_log.snapshot(),
             agent_connected: agent.is_some(),
             agent_session_id: agent.map(|(_, sid)| sid),
             host_mute_enabled: self.agent_hub.host_mute_enabled(),
@@ -5210,6 +5274,15 @@ impl UserBridgeHub {
                             }
                         },
                     }
+                } else if let (
+                    UserControlRequest::ExportRedactedServiceLog { max_bytes },
+                    Some(path),
+                ) = (&envelope.request, hub.link_log.path())
+                {
+                    match read_redacted_service_log(Some(path), *max_bytes).await {
+                        Ok(text) => UserControlResponse::RedactedLog { text },
+                        Err(message) => UserControlResponse::Error { message },
+                    }
                 } else {
                     let mut runtime = hub.runtime_snapshot();
                     if matches!(envelope.request, UserControlRequest::GetUiSnapshot) {
@@ -5311,7 +5384,7 @@ impl UserBridgeHub {
     {
         let (mut read_half, mut write_half) = tokio::io::split(stream);
 
-        // First message MUST be `UserViewerClientMessage::Open { peer, settings }`.
+        // First message must carry the settings and input intent for this attempt.
         let open_raw = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return Ok(()),
@@ -5325,7 +5398,7 @@ impl UserBridgeHub {
                 }
             }
         };
-        let (peer_str, settings, capabilities) = match open_raw {
+        let (peer_str, settings, capabilities, input_intent) = match open_raw {
             (FrameKind::ControlJson, payload) => {
                 if payload.len() > miocube_core::desktop_stream_wire::HELLO_BYTES {
                     return Err(IpcError::ProtocolViolation("oversized viewer offer".into()));
@@ -5337,9 +5410,11 @@ impl UserBridgeHub {
                     ));
                 }
                 match open.request {
-                    UserViewerClientMessage::Open { peer, settings } => {
-                        (peer, settings, open.capabilities)
-                    }
+                    UserViewerClientMessage::Open {
+                        peer,
+                        settings,
+                        input_intent,
+                    } => (peer, settings, open.capabilities, input_intent),
                     other => {
                         return Err(IpcError::ProtocolViolation(format!(
                             "expected UserViewerClientMessage::Open, got {other:?}"
@@ -5382,9 +5457,12 @@ impl UserBridgeHub {
         // Keep local pipe EOF/Close and companion revocation observable WHILE
         // awaiting the remote viewer opener.
         let session = {
-            let open_fut =
-                self.viewer_opener
-                    .open_with_capabilities(peer_vk, settings, capabilities);
+            let open_fut = self.viewer_opener.open_with_capabilities(
+                peer_vk,
+                settings,
+                capabilities,
+                input_intent,
+            );
             tokio::pin!(open_fut);
             let open_res = loop {
                 tokio::select! {
@@ -5440,7 +5518,7 @@ impl UserBridgeHub {
         let initial_route = session.info.initial_route;
         let opened = ViewerOpened {
             version: PROTOCOL_VERSION,
-            inputs: session.inputs,
+            inputs: input_intent.offered(session.inputs),
             video_capture: session.video_capture,
             audio_capture: session.audio_capture,
             response: UserViewerServerMessage::Opened {
@@ -5897,6 +5975,11 @@ impl UserBridgeHub {
                                 UserViewerClientMessage::Input { event } => {
                                     if payload.len() > miocube_core::desktop_stream_wire::VIEWER_CONTROL_BYTES {
                                         break Some("oversized viewer input".into());
+                                    }
+                                    if input_intent == ViewerInputIntent::ViewOnly
+                                        && !matches!(event, ViewerEvent::Presented { .. } | ViewerEvent::KeepAlive | ViewerEvent::RequestKeyframe { .. })
+                                    {
+                                        continue;
                                     }
                                     let pointer = matches!(event, ViewerEvent::Pointer { .. })
                                         .then_some(geometry_generation);
@@ -7466,7 +7549,29 @@ impl UserViewerClient {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        Self::open_stream_checked(stream, pid, session_id, peer, settings, None).await
+        Self::open_stream_with_intent(
+            stream,
+            pid,
+            session_id,
+            peer,
+            settings,
+            ViewerInputIntent::Interactive,
+        )
+        .await
+    }
+
+    pub async fn open_stream_with_intent<S>(
+        stream: S,
+        pid: u32,
+        session_id: u32,
+        peer: String,
+        settings: StreamSettings,
+        input_intent: ViewerInputIntent,
+    ) -> Result<Self, UserViewerOpenFailure>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::open_stream_checked(stream, pid, session_id, peer, settings, input_intent, None).await
     }
 
     async fn open_stream_checked<S>(
@@ -7475,6 +7580,7 @@ impl UserViewerClient {
         session_id: u32,
         peer: String,
         settings: StreamSettings,
+        input_intent: ViewerInputIntent,
         expected_service: Option<(&str, u32)>,
     ) -> Result<Self, UserViewerOpenFailure>
     where
@@ -7547,7 +7653,11 @@ impl UserViewerClient {
             &ViewerOpen {
                 version: PROTOCOL_VERSION,
                 capabilities: ViewerCapabilities::desktop(settings.codec),
-                request: UserViewerClientMessage::Open { peer, settings },
+                request: UserViewerClientMessage::Open {
+                    peer,
+                    settings,
+                    input_intent,
+                },
             },
             WRITE_TIMEOUT,
         )
@@ -7859,6 +7969,24 @@ impl UserViewerClient {
         peer: String,
         settings: StreamSettings,
     ) -> Result<Self, UserViewerOpenFailure> {
+        Self::open_named_pipe_with_intent(
+            pipe_name,
+            service_name,
+            peer,
+            settings,
+            ViewerInputIntent::Interactive,
+        )
+        .await
+    }
+
+    #[cfg(windows)]
+    pub async fn open_named_pipe_with_intent(
+        pipe_name: &str,
+        service_name: &str,
+        peer: String,
+        settings: StreamSettings,
+        input_intent: ViewerInputIntent,
+    ) -> Result<Self, UserViewerOpenFailure> {
         use super::ipc::{ServicePipeConnectError, connect_verified_service_pipe};
 
         let (pipe, expected_pid) =
@@ -7885,6 +8013,7 @@ impl UserViewerClient {
             session_id,
             peer,
             settings,
+            input_intent,
             Some((service_name, expected_pid)),
         )
         .await
@@ -8768,8 +8897,7 @@ mod viewer_lifetime_and_audio_tests {
             ServiceConfig::default(),
             agent,
             leases.clone(),
-            None,
-            Arc::new(Mutex::new(None)),
+            ServiceLinkLog::Inactive,
             backend as Arc<dyn UserControlBackend>,
             Arc::new(DummyViewerOpener),
         );
@@ -8879,8 +9007,7 @@ mod viewer_lifetime_and_audio_tests {
             ServiceConfig::default(),
             agent,
             leases.clone(),
-            None,
-            Arc::new(Mutex::new(None)),
+            ServiceLinkLog::Inactive,
             backend as Arc<dyn UserControlBackend>,
             Arc::new(DummyViewerOpener),
         );

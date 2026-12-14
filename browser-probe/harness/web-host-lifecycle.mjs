@@ -2,7 +2,142 @@
 // Hold only the remote response boundaries. The workbench, observer,
 // membership, file traffic, mutable writes and Web Locks are real.
 import assert from 'node:assert/strict';
-import { admit, allowFiles, call, close, start, status, withWorkbench } from './startup-recovery.mjs';
+import { admit, allowFiles, call, close, online, start, status, withWorkbench } from './startup-recovery.mjs';
+
+async function fileNames(sender, provider) {
+  for (const [original, expected] of [
+    ['.gitignore', '.gitignore'], ['gitignore', 'gitignore'],
+    ['a'.repeat(240) + '.txt', 'a'.repeat(240) + '.txt'],
+    ['.gitignore', '.gitignore (2)'],
+  ]) {
+    const id = await sender.evaluate(([provider, name, content]) =>
+      node.send_file(provider, new File([content], name)), [provider, original, expected]);
+    await sender.waitForFunction(id => JSON.parse(node.file_status()).tasks.some(task =>
+      task.id === id && ['complete', 'failed', 'not_sent', 'cancelled'].includes(task.state)), id);
+    const row = JSON.parse(await call(sender, 'file_status')).tasks.find(task => task.id === id);
+    assert.equal(row.state, 'complete');
+    assert.equal(row.name, original);
+    assert.equal(row.receipt.saved_name, expected);
+  }
+}
+
+async function refuseUnsupportedGuest(issuer, applicant) {
+  const provider = await call(issuer, 'id');
+  await call(issuer, 'set_service_rule', provider, 'clipboard', undefined,
+    JSON.stringify({members: false, guests: true, allowed: [], denied: []}));
+  const invite = await call(issuer, 'issue_service_guest', JSON.stringify({id: provider, addrs: []}),
+    'clipboard', BigInt(Math.floor(Date.now() / 1000) + 600));
+  await start(applicant);
+  const before = await status(applicant);
+  await close(applicant);
+  await applicant.evaluate(async () => { window.host = await import('./miocube_web_host.js'); });
+  await applicant.waitForFunction(() => window.__miocubeWebHost?.nodeReady);
+  await applicant.evaluate(async invite => {
+    await host.dispatch(JSON.stringify(['join', invite, 'Guest']));
+  }, invite);
+  await applicant.getByText('此浏览器无法使用受邀功能，请用支持该功能的设备打开原邀请。', {exact: true}).waitFor();
+  await applicant.evaluate(() => host.closeNode());
+  await start(applicant);
+  assert.equal((await status(applicant)).id, before.id);
+  assert.equal((await status(applicant)).network, null);
+  const guest = JSON.parse(await call(issuer, 'service_status')).guests.find(row => row.service === 'clipboard');
+  assert.equal(guest.phase, 'pending');
+  assert.equal(guest.guest, null);
+  await close(applicant);
+}
+
+async function restoreThenLeave(profile) {
+  const [creator, member, restored] = await Promise.all([profile(), profile(), profile()]);
+  await start(creator, 'create', undefined, {host_device_name: 'Same name', device_alias: 'Same name'});
+  await call(creator, 'export_paper_recovery_card', true);
+  await call(creator, 'acknowledge_recovery_saved');
+  await admit(creator, member);
+  const creatorId = await call(creator, 'id');
+  const passphrase = 'browser replacement qualification';
+  await close(member);
+  const backup = await call(creator, 'prepare_node_replacement', passphrase);
+  await close(creator);
+
+  const config = JSON.stringify({relays: [process.env.MIOCUBE_TEST_RELAY], rtc_enabled: false,
+    maintenance: {exploration_interval_ms: 500, contact_timeout_ms: 2_000, path_retry_base_ms: 500}});
+  await restored.evaluate(async ([config, backup, passphrase]) => {
+    window.node = await Network.restore_node_replacement(config, backup, passphrase);
+  }, [config, backup, passphrase]);
+  assert.equal((await status(restored)).stage, 'RestoringAuthorization');
+  await close(restored);
+  await start(restored, 'start', undefined, JSON.parse(config));
+  assert.equal((await status(restored)).stage, 'RestoringAuthorization');
+  await start(member, 'start', undefined, JSON.parse(config));
+  await online(member);
+  await restored.waitForFunction(() => JSON.parse(node.status()).stage === 'Complete');
+  const saved = JSON.parse(await call(restored, 'node_replacement_status'));
+  assert.equal(saved.ready, true);
+  assert.ok(saved.restoration.receipt);
+  await close(restored);
+  await start(restored, 'start', undefined, {host_device_name: 'Other machine'});
+  const reopened = await status(restored);
+  assert.equal(reopened.id, creatorId);
+  assert.equal(reopened.display_name, 'Same name');
+  assert.equal(reopened.has_alias, true);
+  assert.deepEqual(JSON.parse(await call(restored, 'node_replacement_status')).restoration.receipt,
+    saved.restoration.receipt);
+
+  await close(restored);
+  const session = await call(member, 'begin_management_session');
+  const record = await call(member, 'leave', session);
+  const departure = async () => JSON.parse(await call(member, 'device_operations')).operations
+    .find(operation => operation.record === record);
+  assert.equal((await status(member)).stage, 'Removed');
+  assert.equal((await departure()).first_delivery.stage, 'pending');
+  await close(member);
+  await start(member, 'start', undefined, JSON.parse(config));
+  assert.equal((await departure()).first_delivery.stage, 'pending');
+  await start(restored);
+  await online(restored);
+  await member.waitForFunction(record => JSON.parse(node.device_operations()).operations
+    .some(op => op.record === record && op.first_delivery?.stage === 'confirmed'), record);
+  const originals = JSON.parse(await call(restored, 'admission_material_receipt')).records;
+  assert.equal(originals.filter(id => id === record).length, 1);
+  await close(member);
+  await start(member);
+  assert.equal((await departure()).first_delivery.recipient, creatorId);
+  await close(member);
+  await close(restored);
+}
+
+async function relayChoiceThroughMigration(profile) {
+  const [mover, destination] = await Promise.all([profile(), profile()]);
+  for (const page of [mover, destination]) {
+    await start(page, 'create', undefined, {maintenance: {
+      exploration_interval_ms: 500, contact_timeout_ms: 5_000, path_retry_base_ms: 500,
+    }});
+    await call(page, 'export_paper_recovery_card', true);
+    await call(page, 'acknowledge_recovery_saved');
+  }
+  const source = (await status(mover)).network;
+  const target = (await status(destination)).network;
+  const invitation = await call(destination, 'invitation');
+  const {admission} = JSON.parse(await call(mover, 'begin_network_migration', invitation));
+  await mover.waitForFunction(() => JSON.parse(node.migration_progress()).admission?.progress === 'Delivered');
+  assert.equal(await call(mover, 'member_data_relay_enabled'), true);
+  await call(mover, 'set_member_data_relay_enabled', false);
+  assert.equal((await status(mover)).network, source);
+  await call(destination, 'approve_admission', await call(mover, 'id'), admission.request_id);
+  await mover.waitForFunction(() => JSON.parse(node.migration_progress()).switched);
+  async function check(enabled) {
+    assert.equal((await status(mover)).network, target);
+    assert.equal(await call(mover, 'member_data_relay_enabled'), enabled);
+    assert.equal(JSON.parse(await call(mover, 'resource_configuration')).member_data_relay_disabled, !enabled);
+  }
+  await check(false);
+  await close(mover);
+  await start(mover);
+  await check(false);
+  await call(mover, 'set_member_data_relay_enabled', true);
+  await check(true);
+  await close(mover);
+  await close(destination);
+}
 
 async function mount(page) {
   await page.evaluate(async () => {
@@ -142,6 +277,7 @@ await withWorkbench(async profile => {
       JSON.stringify({ members: false, guests: false, allowed: [provider], denied: [] }));
   }
   await call(member, 'sync_services', provider);
+  await refuseUnsupportedGuest(admin, await profile());
   const invitation = await call(admin, 'invitation');
   await close(admin);
   await mount(admin);
@@ -159,6 +295,7 @@ await withWorkbench(async profile => {
   await admin.getByText('Renamed during request', {exact: true}).waitFor();
   await member.evaluate(peer => node.send_file(peer, new File(['hello'], 'progress.txt')), provider);
   await admin.getByText('progress.txt · 已存入本站', {exact: true}).waitFor();
+  await fileNames(member, provider);
   await admin.evaluate(async rule => {
     await command('rule', rule);
     await command('rule', rule);
@@ -169,6 +306,13 @@ await withWorkbench(async profile => {
   const reopened = await profile(admin.context());
   await start(reopened);
   assert.equal((await status(reopened)).id, provider);
+  for (const name of ['.gitignore', 'gitignore', 'a'.repeat(240) + '.txt', '.gitignore (2)']) {
+    const contents = await reopened.evaluate(async name => {
+      const file = await node.received_file(name);
+      return [file.name, await file.text()];
+    }, name);
+    assert.deepEqual(contents, [name, name]);
+  }
   await close(reopened);
   await mount(reopened);
   await reopened.evaluate(async rule => {
@@ -191,7 +335,11 @@ await withWorkbench(async profile => {
   const next = await profile(applicant.context());
   await start(next);
   assert.equal((await status(next)).admission_attempt.progress, 'Created');
+  assert.equal((await status(next)).display_name, 'Applicant');
+  assert.equal((await status(next)).has_alias, true);
   await close(next);
   await next.goto(new URL('/', next.url()).href);
   await next.getByText('尚未确认申请送达', {exact: true}).waitFor();
+  await restoreThenLeave(profile);
+  await relayChoiceThroughMigration(profile);
 });

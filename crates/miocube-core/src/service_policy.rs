@@ -82,6 +82,19 @@ impl GuestInvitation {
     pub fn details(&self) -> Result<GuestStatus, PolicyError> {
         self.validate()
     }
+
+    /// Preflight a new host-driven join before selecting the network or
+    /// redeeming the invitation. `Ok(None)` means the host cannot consume the
+    /// invited service; the invitation remains usable by a capable host.
+    /// This does not check remote ACLs or change how a bound guest reopens.
+    pub fn consumer_scope(
+        &self,
+        can_consume: impl FnOnce(Service) -> bool,
+    ) -> Result<Option<GuestStatus>, PolicyError> {
+        let scope = self.details()?;
+        Ok(can_consume(scope.service).then_some(scope))
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, PolicyError> {
         self.validate()?;
         let bytes = serde_json::to_vec(self).map_err(|_| PolicyError::Rejected)?;
@@ -4636,6 +4649,86 @@ mod tests {
         let mut auth = ManagementAuth::new(anchor);
         auth.accept(&header).unwrap();
         (anchor, auth)
+    }
+
+    #[test]
+    fn guest_consumer_fit_does_not_change_protocol_support_or_bind_the_invitation() {
+        let provider = SigningKey::generate();
+        let guest = SigningKey::generate().verifying_key();
+        let (anchor, auth) = test_auth(&SigningKey::generate(), &provider);
+        let provider_id = provider.verifying_key();
+        let address = iroh::EndpointAddr::new(
+            iroh_base::EndpointId::from_bytes(provider_id.as_bytes()).unwrap(),
+        );
+        for service in [Service::Clipboard, Service::TcpForward] {
+            let ledger = ServiceLedger::for_network(anchor);
+            let rule = ledger
+                .author(
+                    anchor,
+                    &auth,
+                    &provider,
+                    ServiceAction::SetRule {
+                        provider: provider_id,
+                        service,
+                        previous: None,
+                        rule: ServiceRule {
+                            guests: true,
+                            ..Default::default()
+                        },
+                    },
+                )
+                .unwrap();
+            let ledger = ledger.merge(anchor, &auth, &[rule]).unwrap();
+            let token = [7; 32];
+            let record = ledger
+                .author(
+                    anchor,
+                    &auth,
+                    &provider,
+                    ServiceAction::InviteGuest {
+                        provider: provider_id,
+                        service,
+                        token_hash: Hash::digest(token),
+                        created: 1,
+                        expires: 60,
+                    },
+                )
+                .unwrap();
+            let ledger = ledger
+                .merge(anchor, &auth, std::slice::from_ref(&record))
+                .unwrap();
+            let invitation = GuestInvitation {
+                anchor,
+                issuer: address.clone(),
+                provider: address.clone(),
+                bootstrap: Default::default(),
+                record,
+                token,
+            };
+            let link = invitation.text().unwrap();
+            let invitation = GuestInvitation::decode(link.as_bytes()).unwrap();
+
+            let limited = invitation
+                .consumer_scope(|s| s == Service::TcpForward)
+                .unwrap();
+            assert_eq!(
+                limited.map(|scope| scope.service),
+                (service == Service::TcpForward).then_some(service)
+            );
+            let capable = invitation.consumer_scope(|_| true).unwrap().unwrap();
+            assert_eq!(capable.service, service);
+            assert_eq!(capable.expires, 60);
+            assert!(
+                ledger
+                    .redeem(invitation.id(), &token, guest, &auth, 2)
+                    .unwrap()
+            );
+            assert!(
+                ledger
+                    .redeem(invitation.id(), &token, guest, &auth, 60)
+                    .is_err()
+            );
+        }
     }
 
     #[test]

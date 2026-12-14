@@ -274,11 +274,11 @@ function notificationCommand(raw, tag) {
   feedChanged();
 }
 
-function suspendNotifications() {
-  const active = userSession;
+function suspendNotifications(pageHidden = false) {
   userSession = undefined;
   try {
-    if (active) feed.suspend();
+    if (pageHidden) feed?.suspend_page_hidden();
+    else feed?.suspend();
   } finally {
     clearCards();
     for (const key of popups.keys()) closePopup(key);
@@ -352,14 +352,15 @@ export function setNotificationPreferences(peer, prefs) {
 export async function sendNotificationIntent(originId, epoch, itemId, revision, intent) {
   if (!userSession || document.hidden || getNotificationStatus().receive !== 'ready') return 'stale';
   const item = cards.get(cardKey(originId, epoch, itemId));
-  if (!item || item.card.revision !== revision) return 'stale';
+  if (!item || (intent !== 'hide_local' && item.card.revision !== revision)) return 'stale';
   if (intent === 'dismiss' || intent?.reply) {
     const kind = intent === 'dismiss' ? 'dismiss' : 'reply';
     const action = item.card.actions.find(action => action.kind === kind);
     if (!action) return 'stale';
     intent = { act: { action_id: action.action_id, action: intent } };
   }
-  const viewer = intent === 'click' && !desktopUnavailable() && (!desktop || desktop.peer === originId);
+  const viewer = intent === 'click' && !desktopUnavailable() &&
+    (!desktop || (desktop.peer === originId && desktop.inputIntent === 'view_only'));
   const input = JSON.stringify({ origin_device_id: originId, epoch, item_id: itemId, revision, intent });
   // Pending and even an immediate local Result are synchronous effects.
   // Bind the promise before crossing WASM; keep neither intent nor text.
@@ -450,8 +451,11 @@ function observeFiles(node) {
   });
 }
 
+const UNSUPPORTED_GUEST = '此浏览器无法使用受邀功能，请用支持该功能的设备打开原邀请。';
+
 function failure(error) {
   const detail = String(error);
+  if (detail.includes(UNSUPPORTED_GUEST)) return UNSUPPORTED_GUEST;
   if (/service rule changed|stale.?revision/i.test(detail)) return '规则已更新，请检查后重新操作。';
   if (/already active|lock held/i.test(detail)) return '此身份已在另一个标签页使用。请先关闭该页，再重新打开。';
   if (/Web Locks required|not supported|storage unavailable/i.test(detail)) return '平台不支持所需存储或锁，请检查浏览器权限。';
@@ -522,13 +526,23 @@ async function open() {
 
 // Only an unadmitted identity can select a network. Close and await Web
 // Lock release before reopening the same SDK store. Never retry as "create".
-async function enter(node, kind, alias, link) {
+async function enter(node, kind, alias, link, guestServices) {
   if (!node) throw new Error('no node');
   const empty = await lease.run('state_snapshot', current => !JSON.parse(current.state_snapshot()).status.network);
   if (!empty || lease.closing) throw new Error('network already selected');
+  if (kind === 'guest') {
+    // Preflight on the same WASM boundary as join_guest. Neither release the
+    // current page identity nor send a redemption for an unusable invitation.
+    const scope = JSON.parse(BrowserNetwork.preflight_guest(link));
+    if (!Array.isArray(guestServices) || !guestServices.includes(scope.service)) {
+      throw new Error(UNSUPPORTED_GUEST);
+    }
+  }
   await lease.release();
   if (lease.closing) return;
-  const config = JSON.stringify(alias.trim() ? { host_device_name: alias.trim() } : {});
+  const name = alias.trim();
+  const config = JSON.stringify(!name ? {} : kind === 'guest'
+    ? { host_device_name: name } : { device_alias: name });
   try {
     if (kind === 'create') lease.bind(await BrowserNetwork.create(config));
     else if (kind === 'guest') lease.bind(await BrowserNetwork.join_guest(config, link));
@@ -639,69 +653,126 @@ async function setRule(node, { provider, service, revision, peer, allow }) {
   return '已在本地保存规则，其他设备同步后生效。';
 }
 
-// A bounded response, never a navigation in the node's origin. No script,
-// network, forms, inherited credentials or follow-up navigation from content.
+const MAX_PREVIEW_REDIRECTS = 5;
+
+function previewRedirect(head, requested, visited) {
+  if (head.preview?.kind !== 'redirect') return { error: '此重定向没有有效的目标地址。' };
+  try {
+    const source = new URL(head.url);
+    const target = new URL(head.preview.location, source);
+    if (!['http:', 'https:'].includes(target.protocol) || target.origin !== source.origin ||
+        source.origin !== new URL(requested).origin || target.username || target.password) {
+      return { error: '已停止预览：只能继续访问同一来源的 HTTP 网页。' };
+    }
+    source.hash = target.hash = '';
+    visited.add(source.href);
+    if (visited.has(target.href)) return { error: '已停止预览：网页反复重定向。' };
+    if (visited.size > MAX_PREVIEW_REDIRECTS) return { error: '已停止预览：重定向次数过多。' };
+    return { target: target.href };
+  } catch {
+    return { error: '此重定向没有有效的目标地址。' };
+  }
+}
+
+// The preview owns one request at a time. Even confirmed redirects go
+// through the same provider and its authorization checks, not the iframe.
 async function preview(node, { peer, url }) {
-  if (previewOwner || byId('preview').open) return '请先关闭当前预览。';
   const dialog = byId('preview');
+  if (previewOwner || dialog.open) return '请先关闭当前预览。';
+  const frame = dialog.querySelector('iframe');
+  const response = byId('response');
+  const follow = byId('preview-follow');
   const generation = lease.generation;
+  const visited = new Set();
   const owner = previewOwner = {
     cancel() {
       if (previewOwner !== owner) return;
       previewOwner = undefined;
-      if (owner.id && generation === lease.generation && !lease.closing)
-        lease.run('cancel_web_request', current => current.cancel_web_request(owner.id).catch(() => {}));
+      follow.onclick = null;
+      follow.hidden = true;
+      if (owner.id && generation === lease.generation && !lease.closing) {
+        const id = owner.id;
+        lease.run('cancel_web_request', current => current.cancel_web_request(id).catch(() => {}));
+      }
     },
   };
   const active = () => previewOwner === owner && generation === lease.generation && !lease.closing && dialog.open;
-  byId('response').textContent = '正在读取网页…';
-  dialog.onclose = () => {
+  const fail = error => {
+    if (!active()) return;
     owner.cancel();
-    dialog.querySelector('iframe').srcdoc = '';
+    response.textContent = failure(error);
+  };
+
+  async function request(current, target) {
+    if (!active()) return;
+    follow.hidden = true;
+    follow.onclick = null;
+    frame.hidden = true;
+    frame.srcdoc = '';
+    response.textContent = '正在读取网页…';
+    try {
+      const { id } = JSON.parse(await current.begin_web_response(peer, JSON.stringify({ url: target })));
+      if (!active()) {
+        await current.cancel_web_request(id).catch(() => {});
+        return;
+      }
+      owner.id = id;
+      const decoder = new TextDecoder();
+      const parts = [];
+      let head;
+      function finish() {
+        owner.id = undefined;
+        if (!head) throw new Error('incomplete Web response');
+        if (head.preview?.kind === 'body') {
+          parts.push(decoder.decode());
+          showPreview(head, parts.join(''));
+          frame.hidden = false;
+          return;
+        }
+        const redirect = previewRedirect(head, target, visited);
+        if (!redirect.target) {
+          response.textContent = 'HTTP ' + head.status + ' · ' + redirect.error;
+          return;
+        }
+        response.textContent = 'HTTP ' + head.status + ' · 重定向到 ' + redirect.target;
+        follow.hidden = false;
+        follow.onclick = () => {
+          if (!active() || follow.hidden) return;
+          follow.hidden = true;
+          return lease.run('begin_web_response', current => request(current, redirect.target));
+        };
+      }
+      const drain = async current => {
+        try {
+          for (let i = 0; i < 16 && active(); ++i) {
+            const value = await current.read_web_binary(id);
+            if (!active()) return;
+            if (value === undefined) return schedule(25);
+            if (value === null) return finish();
+            if (typeof value === 'string') head = JSON.parse(value);
+            else if (head?.preview?.kind === 'body') parts.push(decoder.decode(value, { stream: true }));
+          }
+          if (active()) schedule(0);
+        } catch (error) {
+          fail(error);
+        }
+      };
+      function schedule(delay) {
+        setTimeout(() => { if (active()) lease.run('read_web_binary', drain); }, delay);
+      }
+      schedule(0);
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  dialog.onclose = () => {
+    if (dialog.open) return;
+    owner.cancel();
+    frame.srcdoc = '';
   };
   dialog.showModal();
-  try {
-    const { id } = JSON.parse(await node.begin_web_response(peer, JSON.stringify({ url })));
-    if (!active()) {
-      await node.cancel_web_request(id).catch(() => {});
-      return;
-    }
-    owner.id = id;
-    const decoder = new TextDecoder();
-    const parts = [];
-    let head;
-    const drain = async current => {
-      try {
-        for (let i = 0; i < 16 && active(); ++i) {
-          const value = await current.read_web_binary(id);
-          if (!active()) return;
-          if (value === undefined) return schedule(25);
-          if (value === null) {
-            owner.id = undefined;
-            parts.push(decoder.decode());
-            showPreview(head, parts.join(''));
-            previewOwner = undefined;
-            return;
-          }
-          if (typeof value === 'string') head = JSON.parse(value);
-          else parts.push(decoder.decode(value, { stream: true }));
-        }
-        if (active()) schedule(0);
-      } catch (error) {
-        if (!active()) return;
-        owner.cancel();
-        byId('response').textContent = failure(error);
-      }
-    };
-    function schedule(delay) {
-      setTimeout(() => { if (active()) lease.run('read_web_binary', drain); }, delay);
-    }
-    schedule(0);
-  } catch (error) {
-    owner.cancel();
-    dialog.close();
-    throw error;
-  }
+  await request(node, url);
 }
 
 function showPreview(result, body) {
@@ -894,7 +965,10 @@ async function perform(node, [name, arg, second, third], file) {
       finally { terminal = undefined; }
       break;
     case 'web': return preview(node, arg);
-    case 'openDesktopStream': return openDesktopStream(node, arg);
+    case 'openDesktopStream': return openDesktopStream(node, arg, second);
+    case 'desktopResume':
+      if (desktop?.peer === arg) desktop.show();
+      return '';
     case 'closeDesktopStream':
       if (desktop?.peer === arg) desktop.close();
       return '已断开桌面串流。';
@@ -950,6 +1024,7 @@ const methods = {
   abandon: 'abandon_file', clearPartial: 'clear_file_partial', terminal: 'attach_terminal',
   input: 'send_terminal_line', detach: 'detach_terminal', web: 'begin_web_response',
   openDesktopStream: 'open_desktop_stream_cancellable', closeDesktopStream: 'state_snapshot',
+  desktopResume: 'state_snapshot',
 };
 
 export async function dispatch(command) {
@@ -965,7 +1040,7 @@ export async function dispatch(command) {
   if (name === 'create' || name === 'join') {
     void lease.transition(() => name === 'create'
       ? enter(lease.node, name, arg)
-      : enter(lease.node, arg.startsWith('miocube://guest/') ? 'guest' : 'join', args[2], arg));
+      : enter(lease.node, arg.startsWith('miocube://guest/') ? 'guest' : 'join', args[2], arg, args[3]));
     return;
   }
   if (name === 'forward') {
@@ -1074,21 +1149,24 @@ function desktopFailure(error) {
   return '桌面串流已中断，请检查网络和对端状态后重新连接。';
 }
 
-async function openDesktopStream(node, peer) {
+async function openDesktopStream(node, peer, inputIntent) {
+  if (inputIntent !== 'interactive' && inputIntent !== 'view_only') return '无法确认桌面观看方式。';
   const reason = desktopUnavailable();
   if (reason) return reason;
   if (desktop) {
     if (desktop.peer !== peer) return '请先断开另一台设备的桌面串流。';
+    if (desktop.inputIntent !== inputIntent) return '请先断开现有串流，再切换观看方式。';
     desktop.show();
     return '';
   }
-  const viewer = new DesktopViewer(peer);
+  const viewer = new DesktopViewer(peer, inputIntent);
   desktop = viewer;
   try {
     viewer.show();
     viewer.opening = node.desktop_opening();
     const handle = await node.open_desktop_stream_cancellable(viewer.opening, peer, JSON.stringify({
       typed_media: true,
+      input_intent: inputIntent,
       codecs: Object.keys(capabilities.video), opus_48k_stereo: capabilities.opus, inputs: capabilities.inputs,
     }), (type, data, epoch, seq, time, flag, discontinuity) => {
       if (desktop !== viewer) return;
@@ -1156,8 +1234,10 @@ function initialization(codec, bytes) {
 }
 
 class DesktopViewer {
-  constructor(peer) {
+  constructor(peer, inputIntent) {
     this.peer = peer;
+    this.inputIntent = inputIntent;
+    this.viewOnly = inputIntent === 'view_only';
     this.dialog = byId('desktop-stream-viewer');
     this.surface = byId('desktop-surface');
     this.canvas = byId('desktop-canvas');
@@ -1166,6 +1246,7 @@ class DesktopViewer {
     this.keys = new Set();
     this.buttons = new Set();
     this.touches = new Map();
+    this.touchMode = navigator.maxTouchPoints > 0 && matchMedia('(any-hover: none)').matches;
     this.gesture = 0;
     this.pending = new Map();
     this.soundEpoch = 0;
@@ -1310,10 +1391,9 @@ class DesktopViewer {
         clearTimeout(this.receiptTimer);
         this.receiptTimer = undefined;
         this.grant = event.stamp;
-        if (this.paused || this.recovering || !this.last || !document.hasFocus()) return this.release();
-        this.caps = this.viewOnly ? {} : event.caps;
-        byId('lock-pointer').disabled = !this.caps.relative_pointer;
-        byId('ime-toggle').disabled = !this.caps.text_commit;
+        if (this.viewOnly || this.paused || this.recovering || !this.last ||
+            !document.hasFocus() || !this.inputInScope()) return this.release();
+        this.caps = event.caps;
         break;
       case 'released':
         if (this.grant?.input_epoch === event.stamp.input_epoch) this.clearInput();
@@ -1480,11 +1560,40 @@ class DesktopViewer {
     // changes must not restore a retired input capability.
     this.viewOnly ||= !(caps.absolute_pointer || caps.relative_pointer || caps.keyboard ||
       caps.native_touch || caps.text_commit || caps.sas);
+    byId('lock-pointer').disabled = this.viewOnly || !caps.relative_pointer;
+    byId('ime-toggle').disabled = this.viewOnly || !caps.text_commit;
+  }
+
+  mouseInPicture() {
+    return document.pointerLockElement === this.canvas ||
+      Boolean(this.mousePosition && this.point(this.mousePosition, false));
+  }
+
+  imeFocused() {
+    const field = byId('desktop-ime');
+    return !field.hidden && document.activeElement === field;
+  }
+
+  inputInScope() {
+    return this.imeFocused() ||
+      (document.activeElement === this.canvas && (this.touchMode || this.mouseInPicture()));
+  }
+
+  updateMouse(event) {
+    this.touchMode = false;
+    this.mousePosition = event && { clientX: event.clientX, clientY: event.clientY };
+    const pos = event && this.point(event, false);
+    if (pos || document.pointerLockElement === this.canvas) this.present();
+    else if ((this.grant || this.receipts) && !this.imeFocused()) this.release();
+    return pos;
   }
 
   present() {
     if (!this.last || !this.handle || this.grant || this.receiptTimer || this.paused ||
         !document.hasFocus() || this.recovering || this.receipts >= 3) return;
+    // In interactive mode Presented can cause a new grant. While the
+    // pointer is out, keep the video and channel alive without renewing input.
+    if (!this.viewOnly && !this.inputInScope()) return;
     this.handle.presented(this.last.media_epoch, this.last.sequence);
     if (++this.receipts < 3) {
       this.receiptTimer = setTimeout(() => {
@@ -1617,6 +1726,7 @@ class DesktopViewer {
       fn();
     });
     this.canvas.style.cursor = 'default';
+    byId('lock-pointer').disabled = byId('ime-toggle').disabled = true;
     this.settingsEnabled(false);
     byId('desktop-stats').textContent = this.status;
     byId('fps').value = 'fps60';
@@ -1637,17 +1747,24 @@ class DesktopViewer {
     });
     click('keyframe', () => this.handle?.request_keyframe());
     click('sound', () => this.toggleSound());
-    click('ime-toggle', () => {
+    this.on(byId('ime-toggle'), 'click', () => {
       const field = byId('desktop-ime');
-      field.hidden = !field.hidden;
-      if (!field.hidden) field.focus();
+      const opening = field.hidden;
+      this.release();
+      if (opening) {
+        field.hidden = false;
+        field.focus();
+        this.present();
+      } else {
+        this.canvas.focus();
+      }
     });
     click('fullscreen', async () => {
       try {
         if (document.fullscreenElement) await document.exitFullscreen();
         else {
           await this.surface.requestFullscreen();
-          if (document.fullscreenElement === this.surface) {
+          if (!this.viewOnly && document.fullscreenElement === this.surface) {
             // Keyboard Lock is optional; the UA may retain reserved shortcuts.
             await navigator.keyboard?.lock([...hid.keys()].filter(code => code !== 'Escape')).catch(() => {});
           }
@@ -1668,6 +1785,7 @@ class DesktopViewer {
     this.on(document, 'pointerlockchange', () => {
       this.release();
       const locked = document.pointerLockElement === this.canvas;
+      if (!locked) this.mousePosition = undefined;
       byId('lock-pointer').textContent = locked ? '解除锁定' : '锁定指针';
       this.notice(locked ? '按 Esc 解除指针锁定' : '');
       this.present();
@@ -1752,12 +1870,13 @@ class DesktopViewer {
     this.keys.clear();
     this.buttons.clear();
     this.touches.clear();
-    byId('lock-pointer').disabled = byId('ime-toggle').disabled = true;
     byId('desktop-ime').hidden = true;
     byId('desktop-ime').value = '';
   }
 
   release() {
+    clearTimeout(this.motionTimer);
+    this.motion = undefined;
     if (this.grant) this.send('release_input');
     this.clearInput();
   }
@@ -1766,7 +1885,7 @@ class DesktopViewer {
     const { width, height } = this.canvas;
     const rect = this.canvas.getBoundingClientRect();
     const scale = Math.min(rect.width / width, rect.height / height);
-    if (!scale) return;
+    if (!scale || !Number.isFinite(scale)) return;
     const x = (event.clientX - rect.left - (rect.width - width * scale) / 2) / (width * scale);
     const y = (event.clientY - rect.top - (rect.height - height * scale) / 2) / (height * scale);
     if (!clamp && (x < 0 || y < 0 || x > 1 || y > 1)) return;
@@ -1812,43 +1931,59 @@ class DesktopViewer {
     const prevent = event => event.preventDefault();
     this.on(canvas, 'contextmenu', prevent);
     this.on(canvas, 'auxclick', prevent);
-    this.on(window, 'blur', () => this.release());
+    this.on(window, 'blur', () => {
+      this.mousePosition = undefined;
+      this.release();
+    });
     this.on(window, 'focus', () => this.present());
     this.on(document, 'visibilitychange', () => this.visibility());
-    this.on(canvas, 'blur', () => {
-      if (this.keys.size || this.buttons.size || this.touches.size) this.release();
+    this.on(canvas, 'blur', event => {
+      if (event.relatedTarget !== byId('desktop-ime')) this.release();
     });
     this.on(canvas, 'focus', () => this.present());
+    this.on(window, 'resize', () => {
+      if (!this.inputInScope()) this.release();
+      else this.present();
+    });
+    this.on(canvas, 'pointerenter', event => {
+      if (!this.viewOnly && event.pointerType === 'mouse' && !locked()) this.updateMouse(event);
+    });
+    this.on(canvas, 'pointerleave', event => {
+      if (!this.viewOnly && event.pointerType === 'mouse' && !locked()) this.updateMouse();
+    });
     for (const phase of ['down', 'move', 'up', 'cancel']) {
       this.on(canvas, 'pointer' + phase, event => {
         if (this.viewOnly) return;
         if (phase === 'down') canvas.focus();
         if (event.pointerType === 'mouse') {
-          if (phase === 'down' && !locked()) canvas.setPointerCapture(event.pointerId);
-          if (phase === 'cancel') this.release();
+          if (locked()) {
+            if (phase === 'move' && this.grant)
+              this.queueMotion('relative', fixed(event.movementX), fixed(event.movementY));
+          } else if (phase !== 'cancel') {
+            const pos = this.updateMouse(event);
+            if (phase === 'down' && pos) canvas.setPointerCapture(event.pointerId);
+            if (phase === 'move' && pos && !this.imeFocused()) this.send('pointer', pos);
+          }
+          if (phase === 'cancel') this.updateMouse();
         } else {
           prevent(event);
+          if (phase === 'down' && this.point(event, false)) {
+            this.touchMode = true;
+            this.present();
+          }
           this.touch(event, phase);
         }
       });
     }
     // Mouse events include chord transitions that pointerdown/up omit.
-    this.on(canvas, 'mousemove', event => {
-      if (!this.grant || this.viewOnly) return;
-      if (locked()) {
-        this.queueMotion('relative', fixed(event.movementX), fixed(event.movementY));
-      } else {
-        const pos = this.point(event, this.buttons.size > 0);
-        if (pos) this.send('pointer', pos);
-      }
-    });
     for (const down of [true, false]) {
       this.on(canvas, down ? 'mousedown' : 'mouseup', event => {
         prevent(event);
         const button = ['left', 'middle', 'right', 'x1', 'x2'][event.button];
-        if (this.viewOnly || !this.grant || !button || (!down && !this.buttons.has(button))) return;
+        if (this.viewOnly || this.touchMode || !this.grant || !button ||
+            (!down && !this.buttons.has(button))) return;
         if (!locked()) {
-          const pos = this.point(event, !down);
+          const pos = this.updateMouse(event);
           if (!pos) return;
           this.send('pointer', pos);
         }
@@ -1870,7 +2005,7 @@ class DesktopViewer {
           if (locked() || document.fullscreenElement) return;
         }
         const usage = hid.get(event.code);
-        if (!usage || !this.caps?.keyboard) return;
+        if (!usage || !this.caps?.keyboard || !this.mouseInPicture()) return;
         event.preventDefault();
         event.stopPropagation();
         if (event.repeat || this.keys.has(usage) === down) return;
@@ -1883,7 +2018,7 @@ class DesktopViewer {
       prevent(event);
       if (this.viewOnly || !this.grant) return;
       if (!locked()) {
-        const pos = this.point(event, false);
+        const pos = this.updateMouse(event);
         if (!pos) return;
         this.send('pointer', pos);
         if (!this.grant) return;
@@ -1895,15 +2030,18 @@ class DesktopViewer {
       });
     }, { passive: false });
     const field = byId('desktop-ime');
+    this.on(field, 'blur', () => {
+      if (!field.hidden) this.release();
+    });
     this.on(field, 'compositionend', event => {
       field.value = '';
-      if (!event.data || !this.grant || !this.caps.text_commit) return;
+      if (field.hidden || !event.data || !this.grant || !this.caps.text_commit) return;
       if (new TextEncoder().encode(event.data).length > 1024) return this.notice('每次最多提交 1024 字节。');
       this.send('text_commit', { geometry_generation: this.grant.geometry_generation, tx: '0', text: event.data });
     });
     this.on(field, 'keydown', event => {
       if (event.code === 'Escape' && !event.isComposing) {
-        field.hidden = true;
+        this.release();
         canvas.focus();
       }
     });
@@ -1946,7 +2084,8 @@ async function start() {
     getNotificationSession, getNotificationStatus, getNotificationCards, setNotificationPreferences,
     sendNotificationIntent, requestBrowserNotificationPermission, onNotificationFeedChange,
     desktopStream: Object.freeze({
-      open: peer => dispatch(JSON.stringify(['openDesktopStream', peer])),
+      open: (peer, inputIntent = 'interactive') =>
+        dispatch(JSON.stringify(['openDesktopStream', peer, inputIntent])),
       close: () => dispatch(JSON.stringify(['closeDesktopStream', desktop?.peer])),
       status: () => desktop?.projection() ?? { unavailable: desktopUnavailable() },
       requestKeyframe: () => desktop?.handle?.request_keyframe(),
@@ -1956,13 +2095,13 @@ async function start() {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) return suspendNotifications();
+  if (document.hidden) return suspendNotifications(true);
   // Expiry timers may have been throttled while this tab was hidden.
   lease.run('state_snapshot', refresh);
 });
 window.addEventListener('offline', () => lease.run('state_snapshot', refresh));
 window.addEventListener('online', () => lease.run('state_snapshot', refresh));
-window.addEventListener('beforeunload', suspendNotifications);
+window.addEventListener('beforeunload', () => suspendNotifications());
 window.addEventListener('pagehide', closeNode, { once: true });
 window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
 start().catch(() => {

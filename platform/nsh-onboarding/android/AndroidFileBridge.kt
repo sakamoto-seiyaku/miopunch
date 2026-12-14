@@ -355,11 +355,8 @@ internal object AndroidFileBridge {
         if (published.pending != 0 || name.isNullOrBlank() || path.isNullOrBlank()) {
             throw DownloadFailure("Cannot confirm published Downloads item")
         }
-        runCatching {
-            notifySaved(context, published.uri, name, published.mime ?: "application/octet-stream")
-        }
         success().put("outcome", "published").put("uri", id.uri().toString())
-            .put("display_name", name).put("relative_path", path).toString()
+            .put("display_name", name).put("relative_path", path).put("mime_type", published.mime).toString()
     }
 
     fun cleanupPendingDownload(context: Context, pendingUri: String): String = downloadOperation {
@@ -394,14 +391,16 @@ internal object AndroidFileBridge {
         success().toString()
     }
 
-    private fun notifySaved(context: Context, uri: Uri, name: String, mime: String) {
+    fun notifyPublishedDownload(context: Context, publishedUri: String, name: String, mime: String?) {
         if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) return
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        val uri = downloadId(publishedUri).uri()
         val channel = "miocube-files"
         manager.createNotificationChannel(NotificationChannel(channel, "文件接收", NotificationManager.IMPORTANCE_DEFAULT))
-        val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime ?: "application/octet-stream")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         val open = PendingIntent.getActivity(context, 0, view, PendingIntent.FLAG_IMMUTABLE)
         manager.notify(uri.toString(), 1, Notification.Builder(context, channel)
             .setOnlyAlertOnce(true).setSmallIcon(android.R.drawable.stat_sys_download_done).setContentTitle("已接收文件")
@@ -438,16 +437,14 @@ internal object AndroidFileBridge {
                 }
             }
             copied = true
-            return PickedFile(file.absolutePath, safeName(name.orEmpty()))
+            // Only an absent name gets a fallback. The send task validates
+            // provider-supplied names; a reselect keeps the original task name.
+            return PickedFile(file.absolutePath, name.orEmpty().ifEmpty { "MioCube-file" })
         } finally {
             HostService.workProgress(token, file.name, false)
             if (!copied) Files.deleteIfExists(file.toPath())
         }
     }
-
-    private fun safeName(name: String): String =
-        name.map { if (it == '/' || it == '\\' || it.isISOControl()) '_' else it }
-            .joinToString("").trim().trim('.').take(240).ifBlank { "MioCube-file" }
 }
 
 // Standalone JVM regression: a new instance models a cold process, not a new Activity.

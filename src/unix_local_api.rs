@@ -1108,6 +1108,9 @@ mod tests {
             LocalApiRequest::SetVirtualNetworkEnabled { enabled: true },
             LocalApiRequest::Down,
             LocalApiRequest::AclGet,
+            LocalApiRequest::HostLocalAcl,
+            LocalApiRequest::ProviderRules,
+            LocalApiRequest::PairCurrent,
             LocalApiRequest::ServeAdd {
                 target: "127.0.0.1:8080".to_owned(),
                 label: None,
@@ -1540,6 +1543,72 @@ mod tests {
         let mover = NativeClient::open(&profile, Ipv4Addr::LOCALHOST)
             .await
             .unwrap();
+        // A CLI-issued note belongs to the switched issuer, not the leased source.
+        let mover = Arc::new(mover);
+        let id = mover.status().await.node.node_id;
+        mover
+            .set_service_rule(
+                id,
+                crate::service_policy::Service::Files,
+                None,
+                crate::service_policy::ServiceRule {
+                    guests: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let control = LocalApiServer::with_client(
+            mover,
+            data.clone(),
+            LocalApiHostMode::Standalone,
+            None,
+            LeaseRegistry::new(),
+        );
+        let admin = LocalApiConnectionContext {
+            tier: LocalApiAccessTier::Admin,
+            caller_id: "owner".into(),
+            transport_label: "in-process".into(),
+        };
+        let LocalApiResponse::GuestInvitations { outcomes } = control
+            .handle_request(
+                &admin,
+                LocalApiRequest::InviteGuest {
+                    alias: Some("Visiting laptop".into()),
+                    services: vec!["files".into()],
+                    ttl_secs: 300,
+                },
+            )
+            .await
+        else {
+            panic!("expected a guest invitation batch");
+        };
+        let [miocube_types::host_ipc::LocalApiGuestOutcome::Issued(issued)] = outcomes.as_slice()
+        else {
+            panic!("expected one issued guest invitation");
+        };
+        let note = format!("guest-alias-{}.txt", issued.guest_id);
+        assert!(!profile.join(&note).exists());
+        assert_eq!(
+            fs::read_to_string(profile.join("migration-target").join(note)).unwrap(),
+            "Visiting laptop"
+        );
+        let stopped = control.handle_request(&admin, LocalApiRequest::Down).await;
+        assert!(matches!(stopped, LocalApiResponse::Ok), "{stopped:?}");
+        control.shutdown().await;
+
+        let mover = Box::pin(NativeClient::open(&profile, Ipv4Addr::LOCALHOST))
+            .await
+            .unwrap();
+        let features =
+            crate::local_api::host_features::read_host_features(&mover, false, false).await;
+        let guests = features.guests.unwrap();
+        let guest = guests
+            .iter()
+            .find(|guest| guest.id.to_string() == issued.guest_id)
+            .unwrap();
+        assert_eq!(guest.alias.as_deref(), Some("Visiting laptop"));
+
         let mut changes = mover.state_changes();
         let confirmed = mover.confirm_migration_source_exit(None).await.unwrap();
         let SourceExit::PendingDelivery { record } = confirmed.source_exit else {
@@ -1719,6 +1788,249 @@ mod tests {
         daemon.await.unwrap().unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn companion_reconnect_reads_the_same_active_pairing() {
+        use crate::invitation_pairing::PairingInfo;
+
+        let temp = tempfile::tempdir().unwrap();
+        let config = daemon_config(&temp.path().join("data"));
+        let shutdown = CancellationToken::new();
+        let daemon = tokio::spawn(run_unix_daemon(config.clone(), shutdown.clone()));
+        let mut cli = wait_for_socket(&config.socket_path).await;
+        assert!(matches!(
+            connect_and_call(&mut cli, LocalApiRequest::PairCurrent)
+                .await
+                .unwrap(),
+            LocalApiResponse::CurrentPairing { pairing_text: None }
+        ));
+        let LocalApiResponse::PairingStarted { pairing_text } =
+            connect_and_call(&mut cli, LocalApiRequest::PairStart { alias: None })
+                .await
+                .unwrap()
+        else {
+            panic!("expected an active pairing");
+        };
+        let started = PairingInfo::decode(pairing_text.as_str().as_bytes()).unwrap();
+        drop(cli);
+
+        let (mut attached, view) = companion::discover(Some(&config.socket_path))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(view.status.stage, LocalApiStage::Pairing);
+        let reopened = PairingInfo::decode(view.pairing_text.unwrap().as_str().as_bytes()).unwrap();
+        assert_eq!(reopened.session_id(), started.session_id());
+        assert!(matches!(
+            attached.call(LocalApiRequest::PairCancel).await.unwrap(),
+            LocalApiResponse::Ok
+        ));
+        let cancelled = attached.snapshot().await.unwrap();
+        assert_eq!(cancelled.status.stage, LocalApiStage::Unconfigured);
+        assert!(cancelled.pairing_text.is_none());
+        assert!(matches!(
+            attached.call(LocalApiRequest::PairCurrent).await.unwrap(),
+            LocalApiResponse::CurrentPairing { pairing_text: None }
+        ));
+        drop(attached);
+        shutdown.cancel();
+        daemon.await.unwrap().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn companion_reads_provider_inventory_and_opens_an_ordinary_invitation() {
+        use crate::native_client::{ClientInvitation, NativeInvitationExt};
+        use miocube_types::host_ipc::{AclService, NodeRunId, PrecodeQuery};
+
+        let temp = tempfile::tempdir().unwrap();
+        let config = daemon_config(&temp.path().join("data"));
+        PinnedDirectory::open(&config.data_dir, effective_uid(), DirectoryPolicy::Private).unwrap();
+        let node_dir = config.data_dir.join("node");
+        let client = ready_node(&node_dir).await;
+        client.close().await.unwrap();
+        let shutdown = CancellationToken::new();
+        let daemon = tokio::spawn(run_unix_daemon(config.clone(), shutdown.clone()));
+        drop(wait_for_socket(&config.socket_path).await);
+        let (mut attached, view) = companion::discover(Some(&config.socket_path))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(view.status.stage, LocalApiStage::Running);
+        assert!(!view.status.has_device_alias);
+        assert!(view.serve_rules.unwrap().is_empty());
+        assert!(view.forwards.unwrap().is_empty());
+        let acl = view.local_acl.unwrap();
+        assert_eq!(acl.services.len(), 9);
+        assert!(
+            acl.services
+                .iter()
+                .any(|row| row.service == AclService::Files && row.supported)
+        );
+        // A system name and a user-selected name can have the same text.
+        if let Some(system_name) = view.status.display_name {
+            use miocube_types::host_ipc::ConfigEdit;
+            assert!(matches!(
+                attached
+                    .call(LocalApiRequest::SetConfig(ConfigEdit::SetAlias {
+                        alias: system_name.clone()
+                    }))
+                    .await
+                    .unwrap(),
+                LocalApiResponse::Ok
+            ));
+            let named = attached.snapshot().await.unwrap().status;
+            assert_eq!(named.display_name.as_deref(), Some(system_name.as_str()));
+            assert!(named.has_device_alias);
+            assert!(matches!(
+                attached
+                    .call(LocalApiRequest::SetConfig(ConfigEdit::UseSystemName {}))
+                    .await
+                    .unwrap(),
+                LocalApiResponse::Ok
+            ));
+            let named = attached.snapshot().await.unwrap().status;
+            assert_eq!(named.display_name.as_deref(), Some(system_name.as_str()));
+            assert!(!named.has_device_alias);
+        }
+        let target = "127.0.0.1:8080";
+        assert!(matches!(
+            attached
+                .call(LocalApiRequest::ServeAdd {
+                    target: target.into(),
+                    label: None,
+                    allowed_peers: Vec::new(),
+                })
+                .await
+                .unwrap(),
+            LocalApiResponse::Ok
+        ));
+        let updated = attached.snapshot().await.unwrap();
+        let rules = updated.serve_rules.unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(
+            rules[0].target,
+            target.parse::<std::net::SocketAddr>().unwrap()
+        );
+        assert!(updated.forwards.unwrap().is_empty());
+
+        for _ in 0..2 {
+            let LocalApiResponse::Invitation { invitation_text } =
+                attached.ordinary_invitation().await.unwrap()
+            else {
+                panic!("expected an ordinary invitation");
+            };
+            let invite = ClientInvitation::decode(invitation_text.as_str().as_bytes()).unwrap();
+            assert!(invite.code().unwrap().is_none());
+        }
+        let LocalApiResponse::Invitation { invitation_text } =
+            attached.call(LocalApiRequest::InviteOneTime).await.unwrap()
+        else {
+            panic!("expected a one-time invitation");
+        };
+        let invite = ClientInvitation::decode(invitation_text.as_str().as_bytes()).unwrap();
+        assert!(invite.code().unwrap().is_some());
+        drop(attached);
+        shutdown.cancel();
+        daemon.await.unwrap().unwrap();
+
+        let client = NativeClient::open(&node_dir, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        let run_id = NodeRunId([1; 16]);
+        let page = crate::local_api::host_features::list_precodes(
+            &client,
+            run_id,
+            PrecodeQuery {
+                run_id,
+                cursor: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].max_uses, Some(1));
+        client.close().await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unavailable_receive_directory_does_not_replace_or_stop_the_node() {
+        use miocube_types::host_ipc::AclService;
+
+        let temp = tempfile::tempdir().unwrap();
+        let config = daemon_config(&temp.path().join("data"));
+        PinnedDirectory::open(&config.data_dir, effective_uid(), DirectoryPolicy::Private).unwrap();
+        let client = ready_node(&config.data_dir.join("node")).await;
+        let node_id = *client.address().id.as_bytes();
+        client.close().await.unwrap();
+        let receive = config.data_dir.join("received");
+        for (setup, active) in [
+            ("enable", false),
+            ("missing", false),
+            ("file", false),
+            ("directory", true),
+            ("disable_while_unavailable", false),
+            ("disabled", false),
+        ] {
+            match setup {
+                "file" | "disable_while_unavailable" => fs::write(&receive, b"preserve").unwrap(),
+                "directory" | "disabled" => fs::create_dir(&receive).unwrap(),
+                _ => {}
+            }
+            let shutdown = CancellationToken::new();
+            let daemon = tokio::spawn(run_unix_daemon(config.clone(), shutdown.clone()));
+            drop(wait_for_socket(&config.socket_path).await);
+            let (mut attached, view) = companion::discover(Some(&config.socket_path))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(view.status.stage, LocalApiStage::Running, "{setup}");
+            assert_eq!(*view.status.node_id.unwrap().as_bytes(), node_id);
+            let acl = view.local_acl.unwrap();
+            let files = acl
+                .services
+                .iter()
+                .find(|row| row.service == AclService::Files)
+                .unwrap();
+            assert_eq!(files.active, Some(active), "{setup}");
+            if setup == "enable" {
+                assert!(matches!(
+                    attached
+                        .call(LocalApiRequest::AclSetService {
+                            service: "files".into(),
+                            enabled: true
+                        })
+                        .await
+                        .unwrap(),
+                    LocalApiResponse::Ok
+                ));
+            } else if setup == "disable_while_unavailable" {
+                assert!(matches!(
+                    attached
+                        .call(LocalApiRequest::AclSetService {
+                            service: "files".into(),
+                            enabled: false
+                        })
+                        .await
+                        .unwrap(),
+                    LocalApiResponse::Ok
+                ));
+            }
+            drop(attached);
+            shutdown.cancel();
+            daemon.await.unwrap().unwrap();
+            match setup {
+                "enable" | "directory" => fs::remove_dir(&receive).unwrap(),
+                "file" | "disable_while_unavailable" => {
+                    assert_eq!(fs::read(&receive).unwrap(), b"preserve");
+                    fs::remove_file(&receive).unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
     #[tokio::test]
     async fn unix_daemon_reopens_the_node_created_by_init_or_join() {
         for request in onboarding_requests().await {
@@ -1790,7 +2102,8 @@ mod tests {
             assert_eq!(reopened.stage, expected);
             assert_eq!(reopened.pending_actions, actions);
             assert_eq!(reopened.node_id, created.node_id);
-            assert_eq!(reopened.alias.as_deref(), Some("daemon"));
+            assert_eq!(reopened.display_name.as_deref(), Some("daemon"));
+            assert!(reopened.has_device_alias);
             drop(stream);
             shutdown.cancel();
             daemon.await.unwrap().unwrap();
@@ -1900,8 +2213,9 @@ pub mod companion {
     use super::*;
     use crate::local_api::connect_and_call;
     use miocube_types::host_ipc::{
-        FileTaskStatusDto, LocalApiForwardEntryDto, LocalApiRequest as Request,
-        LocalApiResponse as Response, LocalApiStage, LocalApiStatusDto,
+        FileTaskStatusDto, LocalAclSnapshot, LocalApiForwardEntryDto, LocalApiRequest as Request,
+        LocalApiResponse as Response, LocalApiSecret, LocalApiStage, LocalApiStatusDto,
+        ServeRuleSummary,
     };
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
@@ -1916,6 +2230,12 @@ pub mod companion {
         /// None is redacted or offline, not an empty task list.
         pub files: Option<Vec<FileTaskStatusDto>>,
         pub forwards: Option<Vec<LocalApiForwardEntryDto>>,
+        /// Provider rules are independent of consumer forwarding listeners.
+        pub serve_rules: Option<Vec<ServeRuleSummary>>,
+        /// Complete matrix when read; None is unavailable or not permitted.
+        pub local_acl: Option<LocalAclSnapshot>,
+        /// Secret returned only for the current host pairing to an Admin.
+        pub pairing_text: Option<LocalApiSecret>,
     }
 
     pub struct Connection {
@@ -2109,6 +2429,15 @@ pub mod companion {
             .await
         }
 
+        /// Open the ordinary network invitation without issuing a Precode.
+        pub async fn ordinary_invitation(&mut self) -> io::Result<Response> {
+            self.exchange(async move |stream| {
+                write_read_request(stream, crate::local_api::UnixRead::OrdinaryInvitation).await?;
+                read_section(stream).await
+            })
+            .await
+        }
+
         pub async fn snapshot(&mut self) -> io::Result<Snapshot> {
             self.refresh(false).await
         }
@@ -2120,27 +2449,37 @@ pub mod companion {
         }
 
         async fn refresh(&mut self, wait_for_change: bool) -> io::Result<Snapshot> {
-            use crate::local_api::UnixRead;
-            use crate::local_frame::{WRITE_TIMEOUT, write_json_frame_with_timeout};
-
             self.exchange(async move |stream| {
-                let request = UnixRead::UnixSnapshot { wait_for_change };
-                write_json_frame_with_timeout(stream, &request, WRITE_TIMEOUT)
-                    .await
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+                write_read_request(
+                    stream,
+                    crate::local_api::UnixRead::UnixSnapshot { wait_for_change },
+                )
+                .await?;
                 read_snapshot(stream).await
             })
             .await
         }
     }
 
+    async fn write_read_request(
+        stream: &mut UnixStream,
+        request: crate::local_api::UnixRead,
+    ) -> io::Result<()> {
+        use crate::local_frame::{WRITE_TIMEOUT, write_json_frame_with_timeout};
+
+        write_json_frame_with_timeout(stream, &request, WRITE_TIMEOUT)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    async fn read_section(stream: &mut UnixStream) -> io::Result<Response> {
+        crate::local_api::read_response(stream)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+
     async fn read_snapshot(stream: &mut UnixStream) -> io::Result<Snapshot> {
-        async fn section(stream: &mut UnixStream) -> io::Result<Response> {
-            crate::local_api::read_response(stream)
-                .await
-                .map_err(|e| io::Error::other(e.to_string()))
-        }
-        let Response::Status { snapshot: status } = section(stream).await? else {
+        let Response::Status { snapshot: status } = read_section(stream).await? else {
             return Err(invalid());
         };
         if status.host_mode != LocalApiHostMode::UnixDaemon {
@@ -2152,8 +2491,20 @@ pub mod companion {
             virtual_network: None,
             files: None,
             forwards: None,
+            serve_rules: None,
+            local_acl: None,
+            pairing_text: None,
         };
         if view.status.stage != LocalApiStage::Running {
+            if view.status.stage == LocalApiStage::Pairing
+                && view.status.access_tier == LocalApiAccessTier::Admin
+            {
+                view.pairing_text = match read_section(stream).await? {
+                    Response::CurrentPairing { pairing_text } => pairing_text,
+                    Response::Error { .. } => None,
+                    _ => return Err(invalid()),
+                };
+            }
             return Ok(view);
         }
         let (kind, bytes) = crate::local_frame::read_raw_frame(stream)
@@ -2163,19 +2514,31 @@ pub mod companion {
             return Err(invalid());
         }
         view.membership = Some(serde_json::from_slice(&bytes).map_err(|_| invalid())?);
-        let Response::VirtualNetworkStatus { status } = section(stream).await? else {
+        let Response::VirtualNetworkStatus { status } = read_section(stream).await? else {
             return Err(invalid());
         };
         view.virtual_network = Some(status);
         if view.status.access_tier != LocalApiAccessTier::ReadOnly {
-            let Response::Files { tasks } = section(stream).await? else {
-                return Err(invalid());
+            view.files = match read_section(stream).await? {
+                Response::Files { tasks } => Some(tasks),
+                Response::Error { .. } => None,
+                _ => return Err(invalid()),
             };
-            let Response::Forwards { entries } = section(stream).await? else {
-                return Err(invalid());
+            view.forwards = match read_section(stream).await? {
+                Response::Forwards { entries } => Some(entries),
+                Response::Error { .. } => None,
+                _ => return Err(invalid()),
             };
-            view.files = Some(tasks);
-            view.forwards = Some(entries);
+            view.serve_rules = match read_section(stream).await? {
+                Response::ProviderRules { rules } => Some(rules),
+                Response::Error { .. } => None,
+                _ => return Err(invalid()),
+            };
+            view.local_acl = match read_section(stream).await? {
+                Response::HostLocalAcl { snapshot } => Some(snapshot),
+                Response::Error { .. } => None,
+                _ => return Err(invalid()),
+            };
         }
         Ok(view)
     }

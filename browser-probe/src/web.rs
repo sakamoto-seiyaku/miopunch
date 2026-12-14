@@ -407,7 +407,9 @@ impl BrowserNetwork {
         Ok(serde_json::json!({"id":id.to_string(),"pending":true}).to_string())
     }
 
-    /// undefined = pending, string = head, Uint8Array = bytes, null = EOF.
+    /// undefined = pending, string = head with tentative preview disposition,
+    /// Uint8Array = bytes, null = successful EOF. Only after EOF may preview
+    /// consumers act on the disposition. Location is relative to head.url.
     /// ResponseBody enforces MAX_BODY before queueing each binary chunk.
     pub async fn read_web_binary(&self, id: String) -> Result<JsValue, JsValue> {
         let id = id.parse::<u64>().map_err(error)?;
@@ -420,9 +422,18 @@ impl BrowserNetwork {
             .ok_or_else(rejected)?;
         match slot.read_event().await.map_err(error)? {
             None => Ok(JsValue::UNDEFINED),
-            Some(web::ResponseEvent::Head { response }) => Ok(JsValue::from_str(
-                &serde_json::to_string(&response).map_err(error)?,
-            )),
+            Some(web::ResponseEvent::Head { response }) => {
+                let preview = match response.preview_disposition() {
+                    Ok(web::PreviewDisposition::Body) => serde_json::json!({"kind":"body"}),
+                    Ok(web::PreviewDisposition::Redirect { location }) => {
+                        serde_json::json!({"kind":"redirect","location":location})
+                    }
+                    Err(_) => serde_json::json!({"kind":"invalid_redirect"}),
+                };
+                let mut head = serde_json::to_value(response).map_err(error)?;
+                head["preview"] = preview;
+                Ok(JsValue::from_str(&head.to_string()))
+            }
             Some(web::ResponseEvent::Chunk { body }) => {
                 Ok(js_sys::Uint8Array::from(body.as_slice()).into())
             }

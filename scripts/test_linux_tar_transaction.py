@@ -1,6 +1,7 @@
 """Fault injection at the tar archive's actual copy, link and commit boundaries."""
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -14,11 +15,20 @@ class TarTransaction(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(dir=ROOT / "scripts")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        paths = {
+            "/usr/local": '"$HOME/system"',
+            "/usr/bin/miocube": '"$HOME/deb/bin/miocube"',
+            "/usr/bin/MioCube-Onboarding": '"$HOME/deb/bin/MioCube-Onboarding"',
+            "/usr/lib/systemd/system": '"$HOME/deb/usr/lib/systemd/system"',
+            "/lib/systemd/system": '"$HOME/deb/lib/systemd/system"',
+            "/etc/systemd/system": '"$HOME/etc/systemd/system"',
+            "/run/systemd/system": '"$HOME/run/systemd/system"',
+        }
+        # The fixture has no running systemd manager. Leave its run directory
+        # absent and redirect only absolute paths, not paths below $prefix.
+        pattern = re.compile(r"(?<![\w/])(?:" + "|".join(map(re.escape, paths)) + ")")
         for script in ("install.sh", "uninstall.sh"):
-            # Redirect the fixed system prefix only in this extracted fixture.
-            text = (PACK / script).read_text().replace("/usr/local", '"$HOME/system"')
-            text = text.replace("/usr/bin/miocube", "$HOME/deb/bin/miocube")
-            text = text.replace("/usr/bin/MioCube-Onboarding", "$HOME/deb/bin/MioCube-Onboarding")
+            text = pattern.sub(lambda match: paths[match[0]], (PACK / script).read_text())
             (self.root / script).write_text(text)
         for name in ("bin/miocube", "bin/MioCube-Onboarding", "share/systemd/user/miocube-user.service",
                      "lib/systemd/system/miocube.service"):

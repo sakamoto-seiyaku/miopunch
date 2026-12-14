@@ -51,6 +51,7 @@ use crate::{
     native_member_services::{self, DatagramLease, MemberDatagramOwner, MemberService},
     native_migration::MigrationDriver,
     native_network::{NativeNetwork, NodeStatus},
+    native_node_replacement::ReplacementQualification,
     native_services::PolicyCommits,
     node_control_backup::PendingAdmissionReceipt,
     precode::Precode,
@@ -268,6 +269,7 @@ pub struct NativeClient {
     pub(crate) notifications: Arc<crate::native_notifications::NativeNotifications>,
     pub(crate) host: Arc<RwLock<NativeHostCapabilities>>,
     pub(crate) migration: Arc<MigrationDriver>,
+    #[cfg(not(target_os = "linux"))]
     file_receive_preference: PathBuf,
     _migration_cancel: tokio_util::sync::DropGuard,
 }
@@ -304,6 +306,7 @@ pub(crate) struct NativeClientRuntime {
     recovery_export_origin: RecoveryExportOrigin,
     recovery_saved: Arc<AtomicBool>,
     pub(crate) replacement_ready: Arc<AtomicBool>,
+    pub(crate) replacement_qualification: Arc<ReplacementQualification>,
     admission_operation: Mutex<()>,
     pairing_deliveries: std::sync::Mutex<BTreeMap<EndpointId, Arc<PairingDelivery>>>,
     pub(crate) rotation_confirmation: Arc<RotationConfirmation>,
@@ -375,8 +378,12 @@ impl NativeHostCapabilities {
     ) -> Result<NativeClient, ClientError> {
         let path = dir.as_ref();
         if let Some(invitation) = crate::network_migration::client_invitation(path)? {
-            let mut client = MigrationDriver::reopen(path, bind, invitation, self).await?;
-            client.file_receive_preference = file_receive_preference(path);
+            let client = MigrationDriver::reopen(path, bind, invitation, self).await?;
+            #[cfg(not(target_os = "linux"))]
+            let client = NativeClient {
+                file_receive_preference: file_receive_preference(path),
+                ..client
+            };
             return Ok(client);
         }
         NativeClient::start_with_host(NativeNetwork::open(path).await?, bind, self).await
@@ -494,6 +501,7 @@ impl NativeClient {
         host: NativeHostCapabilities,
     ) -> Result<Self, ClientError> {
         let changes = node.store.changes.clone();
+        #[cfg(not(target_os = "linux"))]
         let file_receive_preference = file_receive_preference(&node.directory);
         let runtime = NativeClientRuntime::start(
             Arc::new(Mutex::new(node)),
@@ -508,6 +516,7 @@ impl NativeClient {
             notifications: crate::native_notifications::NativeNotifications::new(&migration),
             host: Arc::new(RwLock::new(host)),
             migration,
+            #[cfg(not(target_os = "linux"))]
             file_receive_preference,
             _migration_cancel: migration_cancel,
         })
@@ -794,6 +803,8 @@ impl NativeClientRuntime {
             access,
         );
         services.set_service_sync_notify(Arc::clone(&service_sync_notify));
+        #[cfg(target_os = "linux")]
+        let receive_preference = services.loaded_linux_receive_preference();
         let services = Arc::new(Mutex::new(services));
         before_bind.await?;
         // Keep the transport bind future out of the caller's startup stack.
@@ -805,7 +816,10 @@ impl NativeClientRuntime {
             .expect("native client member owner")
             .clone();
         resources.install_member_repair();
-        let policy = Arc::new(PolicyCommits::new(&shared_node, &services, &files));
+        let policy = PolicyCommits::new(&shared_node, &services, &files);
+        #[cfg(target_os = "linux")]
+        let policy = policy.with_linux_receive_preference(receive_preference);
+        let policy = Arc::new(policy);
         notifications.start(&resources);
         virtual_network.attach_control(&policy, &resources);
         // Android publishes the matching host through android_vpn_host_ready.
@@ -845,6 +859,16 @@ impl NativeClientRuntime {
         let cancel = CancellationToken::new();
         let rotation_confirmation = Arc::new(RotationConfirmation::default());
         let removal_commits = tokio_util::task::TaskTracker::new();
+        let replacement_qualification = Arc::new(ReplacementQualification {
+            node: node.clone(),
+            services: services.clone(),
+            policy: policy.clone(),
+            resources: resources.clone(),
+            removal_commits: removal_commits.clone(),
+            ready: replacement_ready.clone(),
+            recovery_saved: recovery_saved.clone(),
+            operation: Mutex::new(()),
+        });
         let link_probes = Arc::new(crate::native_link_throughput::Probes::new(
             forwarding.channel_budget.clone(),
         ));
@@ -857,6 +881,7 @@ impl NativeClientRuntime {
             let removal_commits = removal_commits.clone();
             let recovery_saved = recovery_saved.clone();
             let replacement_ready = replacement_ready.clone();
+            let replacement_qualification = replacement_qualification.clone();
             let rotation_confirmation = rotation_confirmation.clone();
             let files = files.clone();
             let services = services.clone();
@@ -908,6 +933,9 @@ impl NativeClientRuntime {
             tokio::spawn(async move {
                 let mut handlers = tokio::task::JoinSet::new();
                 let mut background = tokio::task::JoinSet::new();
+                if !replacement_ready.load(Ordering::Acquire) {
+                    background.spawn(replacement_qualification.run());
+                }
                 background.spawn(admission_receipts(
                     node.clone(),
                     resources.clone(),
@@ -1234,6 +1262,7 @@ impl NativeClientRuntime {
             recovery_export_origin: RecoveryExportOrigin(rand::random()),
             recovery_saved,
             replacement_ready,
+            replacement_qualification,
             admission_operation: Mutex::new(()),
             pairing_deliveries: Default::default(),
             rotation_confirmation,
@@ -1783,6 +1812,19 @@ impl NativeClient {
 
 impl NativeClientRuntime {
     async fn status_of(&self, node: &NativeNetwork) -> ClientStatus {
+        Self::read_status(
+            node,
+            self.recovery_saved.load(Ordering::Acquire),
+            self.replacement_ready.load(Ordering::Acquire),
+        )
+        .await
+    }
+
+    pub(crate) async fn read_status(
+        node: &NativeNetwork,
+        recovery_saved: bool,
+        replacement_ready: bool,
+    ) -> ClientStatus {
         let admission_attempt = Self::read_admission_attempt(node).await.ok().flatten();
         let manual_rejected = if let Some(attempt) = admission_attempt {
             attempt.progress == ApplicationProgress::Rejected
@@ -1809,11 +1851,11 @@ impl NativeClientRuntime {
             recovery_exported: read_recovery_state(node)
                 .map(|state| state.is_some_and(|state| state.exported))
                 .ok(),
-            recovery_saved: self.recovery_saved.load(Ordering::Acquire),
+            recovery_saved,
             holds_genesis: node.directory.join("genesis.credential").is_file(),
             manual_rejected,
             membership_ended,
-            replacement_ready: self.replacement_ready.load(Ordering::Acquire),
+            replacement_ready,
         }
     }
 }
@@ -2029,14 +2071,19 @@ impl NativeClient {
 
     /// The saved mode and its effective location on this host.
     pub fn file_receive_folder(&self) -> Result<(FileReceiveFolder, PathBuf), ClientError> {
-        let folder = self.read_file_receive_folder()?;
-        let path = match self.runtime().files.receive_directory()? {
-            Some(active) => active,
-            None => folder.directory()?,
-        };
+        let runtime = self.runtime();
+        #[cfg(target_os = "linux")]
+        let (folder, active) = runtime.policy.linux_receive_folder()?;
+        #[cfg(not(target_os = "linux"))]
+        let (folder, active) = (
+            self.read_file_receive_folder()?,
+            runtime.files.receive_directory()?,
+        );
+        let path = active.map_or_else(|| folder.directory(), Ok)?;
         Ok((folder, path))
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn read_file_receive_folder(&self) -> Result<FileReceiveFolder, ClientError> {
         match std::fs::read(&self.file_receive_preference) {
             Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
@@ -2047,34 +2094,41 @@ impl NativeClient {
         }
     }
 
-    /// Persist the local preference, then change where new receives bind.
+    /// Set the local preference and where new receives bind.
     /// Existing partial files and saved receipts keep their original paths.
     pub async fn set_file_receive_folder(
         &self,
         folder: FileReceiveFolder,
     ) -> Result<PathBuf, ClientError> {
         let _transition = self.migration.transition.lock().await;
-        let bytes = serde_json::to_vec(&folder)?;
-        let directory = tokio::task::spawn_blocking(move || folder.writable_directory()).await??;
-        let preference = self.file_receive_preference.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::native_files::replace_private_contents(&preference, &bytes)
-        })
-        .await??;
+        let selection = folder.clone();
+        let directory =
+            tokio::task::spawn_blocking(move || selection.writable_directory()).await??;
         #[cfg(target_os = "linux")]
         self.runtime()
             .policy
-            .move_linux_receiver(directory.clone())
+            .set_linux_receive_folder(folder, directory.clone())
             .await?;
         #[cfg(not(target_os = "linux"))]
-        self.runtime()
-            .files
-            .set_receive_directory(directory.clone());
+        {
+            let bytes = serde_json::to_vec(&folder)?;
+            let preference = self.file_receive_preference.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::native_files::replace_private_contents(&preference, &bytes)
+            })
+            .await??;
+            self.runtime()
+                .files
+                .set_receive_directory(directory.clone());
+        }
         Ok(directory)
     }
 
     pub async fn enable_preferred_files(&self) -> Result<(), ClientError> {
         let _transition = self.migration.transition.lock().await;
+        #[cfg(target_os = "linux")]
+        let folder = self.runtime().policy.linux_receive_preference();
+        #[cfg(not(target_os = "linux"))]
         let folder = self.read_file_receive_folder()?;
         let directory = tokio::task::spawn_blocking(move || folder.writable_directory()).await??;
         self.enable_files(directory).await
@@ -2632,6 +2686,7 @@ impl NativeClient {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn file_receive_preference(node: &Path) -> PathBuf {
     node.join("client.file-receive-folder")
 }
@@ -3045,6 +3100,7 @@ impl NativeClientRuntime {
             Ok(())
         };
         let transport_stop = self.stop_transport().await;
+        drop(self.replacement_qualification);
         Arc::try_unwrap(self.resources)
             .map_err(|_| "client resources still owned")?
             .close()
@@ -3770,6 +3826,39 @@ mod tests {
     use std::net::Ipv6Addr;
 
     #[tokio::test]
+    async fn opening_the_ordinary_invitation_twice_never_issues_a_precode() {
+        let work = tempfile::tempdir().unwrap();
+        let client = crate::native_pairing::test_delivery::issuer(&work.path().join("admin"))
+            .await
+            .unwrap();
+        let pool = client.runtime().node.lock().await.store.pool.clone();
+        for _ in 0..2 {
+            let link = client.invitation().await.unwrap();
+            let decoded = ClientInvitation::decode(link.text().unwrap().as_bytes()).unwrap();
+            assert!(decoded.code().unwrap().is_none());
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM precodes")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            0
+        );
+        let code = client
+            .issue_precode(crate::service_policy::now() + 3600, Some(1))
+            .await
+            .unwrap();
+        assert!(code.code().unwrap().is_some());
+        let (count, uses): (i64, i64) =
+            sqlx::query_as("SELECT count(*), max(max_uses) FROM precodes")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((count, uses), (1, 1));
+        client.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn wifi_selection_cannot_follow_an_identical_prefix_to_another_network() {
         use std::{
             cell::Cell,
@@ -3900,7 +3989,31 @@ mod tests {
             .unwrap();
         assert!(!client.files_enabled());
         client.enable_files(&inbox).await.unwrap();
+        let identity = client.status().await.node.node_id;
         client.close().await.unwrap();
+        std::fs::remove_dir(&inbox).unwrap();
+        for obstruction in [None, Some(b"keep this file".as_slice())] {
+            if let Some(contents) = obstruction {
+                std::fs::write(&inbox, contents).unwrap();
+            }
+            let client = NativeClient::open(&path, Ipv4Addr::LOCALHOST)
+                .await
+                .unwrap();
+            assert_eq!(client.status().await.node.node_id, identity);
+            assert!(!client.files_enabled());
+            assert_eq!(
+                client.file_receive_folder().unwrap().0,
+                FileReceiveFolder::ChosenDirectory(inbox.clone())
+            );
+            client.close().await.unwrap();
+            if let Some(contents) = obstruction {
+                assert_eq!(std::fs::read(&inbox).unwrap(), contents);
+                std::fs::remove_file(&inbox).unwrap();
+            } else {
+                assert!(!inbox.exists());
+            }
+        }
+        std::fs::create_dir(&inbox).unwrap();
         let client = NativeClient::open(&path, Ipv4Addr::LOCALHOST)
             .await
             .unwrap();

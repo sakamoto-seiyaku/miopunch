@@ -24,25 +24,41 @@ impl FileReceiveFolder {
     }
 
     pub(crate) fn writable_directory(&self) -> io::Result<PathBuf> {
-        let path = self.directory()?;
-        if !path.is_absolute() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "an absolute folder path is required",
-            ));
-        }
-        let path = path.canonicalize()?;
-        if !path.metadata()?.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotADirectory,
-                "the selected path is not a folder",
-            ));
-        }
-        let probe = path.join(format!(".mio-{:032x}", rand::random::<u128>()));
-        drop(create_private_file(&probe)?);
-        std::fs::remove_file(probe)?;
-        Ok(path)
+        resolve_writable_directory(&self.directory()?, false)
     }
+}
+
+/// Check a previously bound location without creating it or following a
+/// redirect to a different canonical path.
+#[cfg(target_os = "linux")]
+pub(crate) fn check_pinned_receive_directory(path: &Path) -> io::Result<()> {
+    resolve_writable_directory(path, true).map(drop)
+}
+
+fn resolve_writable_directory(path: &Path, pinned: bool) -> io::Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "an absolute folder path is required",
+        ));
+    }
+    let resolved = path.canonicalize()?;
+    if pinned && resolved != path {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the saved receive folder now resolves to a different location",
+        ));
+    }
+    if !resolved.metadata()?.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "the selected path is not a folder",
+        ));
+    }
+    let probe = resolved.join(format!(".mio-{:032x}", rand::random::<u128>()));
+    drop(create_private_file(&probe)?);
+    std::fs::remove_file(probe)?;
+    Ok(resolved)
 }
 
 /// Explicit opt-in; machine-owned and ordinary native files use their own policies.

@@ -2134,7 +2134,14 @@ where
                     capture,
                     source,
                     Some(controls_rx),
-                    |event| input.enqueue(event),
+                    |event| {
+                        if let super::ViewerEvent::Key { usage, .. } = &event
+                            && !crate::windows_desktop_input::keymap::supports_stream_key(*usage)
+                        {
+                            return Ok(());
+                        }
+                        input.enqueue(event)
+                    },
                 ) => result,
             };
             cancel.cancel();

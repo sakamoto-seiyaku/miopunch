@@ -71,6 +71,7 @@ pub use crate::desktop_stream_wire::{
     TargetFps, TextCommit, TouchContact, TouchFrame, TouchPhase, TouchTool, VideoCaptureKind,
     VideoProfile, encode_dimensions_for_cap,
 };
+pub use miocube_types::desktop_stream::ViewerInputIntent;
 
 pub mod audio_engine;
 pub mod audio_session;
@@ -475,12 +476,27 @@ pub(crate) struct DirectInput {
 }
 
 impl DirectInput {
+    #[cfg(windows)]
     pub(crate) fn start<F>(
         session: &HostSession,
         init: impl FnOnce() -> F + Send + 'static,
     ) -> io::Result<Self>
     where
         F: FnMut(Option<ViewerEvent>) -> io::Result<bool>,
+    {
+        Self::start_interruptible(session, move || {
+            let mut dispatch = init();
+            move |event, _: &dyn Fn() -> bool| dispatch(event)
+        })
+    }
+
+    /// Multi-batch adapters check for a release or stop between OS calls.
+    pub(crate) fn start_interruptible<F>(
+        session: &HostSession,
+        init: impl FnOnce() -> F + Send + 'static,
+    ) -> io::Result<Self>
+    where
+        F: FnMut(Option<ViewerEvent>, &dyn Fn() -> bool) -> io::Result<bool>,
     {
         let queue = Arc::new((
             Mutex::new(DispatchQueue::default()),
@@ -497,6 +513,12 @@ impl DirectInput {
                 // still running. Keep admission closed through physical release.
                 let _lease = lease;
                 let mut dispatch = init();
+                let release_pending = || {
+                    let state = worker.0.lock().unwrap();
+                    state.stopped
+                        || cancel.is_cancelled()
+                        || state.events.front() == Some(&ViewerEvent::ReleaseInput)
+                };
                 let result = (|| {
                     let mut refresh = false;
                     loop {
@@ -521,10 +543,11 @@ impl DirectInput {
                             }
                         };
                         drop(state);
-                        refresh = dispatch(event)?;
+                        refresh = dispatch(event, &release_pending)?;
                     }
                 })();
-                let release = dispatch(Some(ViewerEvent::ReleaseInput)).map(|_| ());
+                let release =
+                    dispatch(Some(ViewerEvent::ReleaseInput), &release_pending).map(|_| ());
                 drop(dispatch);
                 let _ = tx.send(result.and(release));
             })?;
@@ -3040,6 +3063,34 @@ impl ViewerCapabilities {
             datagrams: true,
         }
     }
+
+    /// Scope the input offer before opening a member stream, leaving media and
+    /// transport capabilities unchanged.
+    pub fn with_input_intent(mut self, intent: ViewerInputIntent) -> Self {
+        self.inputs = intent.offered(self.inputs);
+        self
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn viewer_input_intent_preserves_the_media_offer() {
+    let supported = ViewerCapabilities::desktop(Codec::H264);
+    assert_eq!(
+        supported
+            .clone()
+            .with_input_intent(ViewerInputIntent::Interactive),
+        supported
+    );
+    assert_eq!(
+        supported
+            .clone()
+            .with_input_intent(ViewerInputIntent::ViewOnly),
+        ViewerCapabilities {
+            inputs: InputCapabilities::default(),
+            ..supported
+        }
+    );
 }
 
 /// Receiver-side decision only. IPC egress may retain a decodable prefix.
@@ -4321,10 +4372,26 @@ impl NativeClient {
         target: EndpointAddr,
         settings: StreamSettings,
     ) -> Result<Viewer, ClientError> {
+        self.open_desktop_stream_with_input_intent_at(
+            target,
+            settings,
+            ViewerInputIntent::Interactive,
+        )
+        .await
+    }
+
+    /// Open with an input intent that applies for this entire viewer session.
+    /// Reopens must pass the original intent.
+    pub async fn open_desktop_stream_with_input_intent_at(
+        &self,
+        target: EndpointAddr,
+        settings: StreamSettings,
+        intent: ViewerInputIntent,
+    ) -> Result<Viewer, ClientError> {
         self.open_desktop_stream_with_capabilities_at(
             target,
             settings,
-            ViewerCapabilities::desktop(settings.codec),
+            ViewerCapabilities::desktop(settings.codec).with_input_intent(intent),
         )
         .await
     }

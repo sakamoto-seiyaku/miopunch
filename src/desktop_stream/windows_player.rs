@@ -31,15 +31,15 @@ use crate::{
 
 use super::{
     Codec, DisplayTopology, Frame, HostDisplayMode, KeyframeReason, PlaybackStatus, StreamIssue,
-    StreamSettings, Viewer, ViewerEvent, ViewerInput, ViewerMediaEvent, ViewerPhase, ViewerVideo,
-    interrupted, retry_open, stream_issue_from_error,
+    StreamSettings, Viewer, ViewerEvent, ViewerInput, ViewerInputIntent, ViewerMediaEvent,
+    ViewerPhase, ViewerVideo, interrupted, retry_open, stream_issue_from_error,
     viewer_input::HeldControls,
     viewer_prefs::{ViewerPrefs, ViewerPrefsStore},
     windows_audio_player::{self, ViewerAudioControls, ViewerAudioSource},
     windows_evidence::{
         DecodePoint, Sample, Timeline, attempt_directory, hardware_session, micros, write_json,
     },
-    windows_media::stream_codec,
+    windows_media::{WindowsMedia, stream_codec},
     windows_view::{BgraFrame, ViewerInputSuspension, ViewerWindow, WindowSignal},
 };
 
@@ -50,6 +50,44 @@ enum ViewerOpenSource<'a> {
         pipe_name: &'a str,
         control: &'a UserControlClient,
     },
+}
+
+impl ViewerOpenSource<'_> {
+    async fn open(
+        self,
+        target: EndpointAddr,
+        settings: StreamSettings,
+        intent: ViewerInputIntent,
+    ) -> Result<ActiveViewer, ClientError> {
+        match self {
+            Self::Direct(client) => client
+                .open_desktop_stream_with_input_intent_at(target, settings, intent)
+                .await
+                .map(ActiveViewer::Direct),
+            Self::ServicePipe { pipe_name, control } => {
+                UserViewerClient::open_named_pipe_with_intent(
+                    pipe_name,
+                    control.service_name(),
+                    target.id.to_string(),
+                    settings,
+                    intent,
+                )
+                .await
+                .map(ActiveViewer::Proxy)
+                .map_err(proxy_open_failure_to_client_error)
+            }
+        }
+    }
+}
+
+fn viewer_event_allowed(intent: ViewerInputIntent, event: &ViewerEvent) -> bool {
+    intent == ViewerInputIntent::Interactive
+        || matches!(
+            event,
+            ViewerEvent::Presented { .. }
+                | ViewerEvent::KeepAlive
+                | ViewerEvent::RequestKeyframe { .. }
+        )
 }
 
 enum ActiveViewer {
@@ -318,6 +356,7 @@ pub async fn play_windows_view<P: WindowsVideoPresenter>(
     play(
         ViewerOpenSource::Direct(client),
         target,
+        ViewerInputIntent::Interactive,
         prefs_store,
         stop,
         PlaybackStatus::default(),
@@ -348,6 +387,7 @@ pub(super) async fn play_windows_view_with_audio<P: WindowsVideoPresenter>(
     play(
         ViewerOpenSource::Direct(client),
         sender,
+        ViewerInputIntent::Interactive,
         prefs_store,
         stop,
         PlaybackStatus::default(),
@@ -375,6 +415,7 @@ pub(super) async fn play_product<P: WindowsVideoPresenter>(
     play_product_with_source(
         ViewerOpenSource::Direct(client),
         target,
+        ViewerInputIntent::Interactive,
         prefs_store,
         stop,
         status,
@@ -400,6 +441,7 @@ pub(super) async fn play_product_via_service_pipe<P: WindowsVideoPresenter>(
     play_product_with_source(
         ViewerOpenSource::ServicePipe { pipe_name, control },
         target,
+        ViewerInputIntent::Interactive,
         prefs_store,
         stop,
         status,
@@ -410,10 +452,83 @@ pub(super) async fn play_product_via_service_pipe<P: WindowsVideoPresenter>(
     .await
 }
 
+impl WindowsMedia {
+    pub async fn run_viewer_with_intent(
+        &self,
+        client: &NativeClient,
+        peer: iroh::EndpointId,
+        intent: ViewerInputIntent,
+        prefs: ViewerPrefsStore,
+        stop: watch::Receiver<bool>,
+        status: PlaybackStatus,
+        commands: mpsc::UnboundedReceiver<ViewerCommand>,
+    ) -> Result<(), ClientError> {
+        self.run_viewer_on_source(
+            ViewerOpenSource::Direct(client),
+            peer,
+            intent,
+            prefs,
+            stop,
+            status,
+            commands,
+        )
+        .await
+    }
+
+    pub async fn run_viewer_via_service_pipe_with_intent(
+        &self,
+        pipe_name: &str,
+        control: &UserControlClient,
+        peer: iroh::EndpointId,
+        intent: ViewerInputIntent,
+        prefs: ViewerPrefsStore,
+        stop: watch::Receiver<bool>,
+        status: PlaybackStatus,
+        commands: mpsc::UnboundedReceiver<ViewerCommand>,
+    ) -> Result<(), ClientError> {
+        self.run_viewer_on_source(
+            ViewerOpenSource::ServicePipe { pipe_name, control },
+            peer,
+            intent,
+            prefs,
+            stop,
+            status,
+            commands,
+        )
+        .await
+    }
+
+    async fn run_viewer_on_source(
+        &self,
+        source: ViewerOpenSource<'_>,
+        peer: iroh::EndpointId,
+        intent: ViewerInputIntent,
+        prefs: ViewerPrefsStore,
+        stop: watch::Receiver<bool>,
+        status: PlaybackStatus,
+        commands: mpsc::UnboundedReceiver<ViewerCommand>,
+    ) -> Result<(), ClientError> {
+        let backend = self.backend();
+        play_product_with_source(
+            source,
+            EndpointAddr::new(peer),
+            intent,
+            prefs,
+            stop,
+            status,
+            self.backend(),
+            Some(commands),
+            move |hwnd, width, height| backend.open_presenter(hwnd, width, height),
+        )
+        .await
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn play_product_with_source<P: WindowsVideoPresenter>(
     source: ViewerOpenSource<'_>,
     target: EndpointAddr,
+    intent: ViewerInputIntent,
     prefs_store: ViewerPrefsStore,
     mut stop: watch::Receiver<bool>,
     status: PlaybackStatus,
@@ -439,10 +554,14 @@ async fn play_product_with_source<P: WindowsVideoPresenter>(
     let result = play(
         source,
         target,
+        intent,
         prefs_store,
         stop_token,
         status.clone(),
-        "MioCube — 桌面串流",
+        match intent {
+            ViewerInputIntent::Interactive => "MioCube — 桌面串流",
+            ViewerInputIntent::ViewOnly => "MioCube — 桌面串流（仅观看）",
+        },
         None,
         true,
         Some(audio_backend),
@@ -459,10 +578,19 @@ async fn play_product_with_source<P: WindowsVideoPresenter>(
     result
 }
 
+fn window_prefs(mut prefs: ViewerPrefs, intent: ViewerInputIntent) -> ViewerPrefs {
+    if intent == ViewerInputIntent::ViewOnly {
+        // Never install the immersive keyboard hook for a notification viewer.
+        prefs.immersive_keys = false;
+    }
+    prefs
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn play<P: WindowsVideoPresenter>(
     source: ViewerOpenSource<'_>,
     target: EndpointAddr,
+    intent: ViewerInputIntent,
     prefs_store: ViewerPrefsStore,
     stop_viewer: CancellationToken,
     status: PlaybackStatus,
@@ -480,8 +608,10 @@ async fn play<P: WindowsVideoPresenter>(
         return Ok(());
     }
     let watch_started = Instant::now();
-    let suspension = match source {
-        ViewerOpenSource::Direct(client) if product => {
+    let interactive = intent == ViewerInputIntent::Interactive;
+    let suspension = match (intent, source) {
+        (ViewerInputIntent::ViewOnly, _) => None,
+        (ViewerInputIntent::Interactive, ViewerOpenSource::Direct(client)) if product => {
             let peer = p2panda_core::VerifyingKey::from_bytes(target.id.as_bytes())?;
             let runtime = client.runtime();
             tokio::select! {
@@ -492,7 +622,7 @@ async fn play<P: WindowsVideoPresenter>(
                 }
             }
         }
-        ViewerOpenSource::ServicePipe { control, .. } => {
+        (_, ViewerOpenSource::ServicePipe { control, .. }) => {
             tokio::select! {
                 biased;
                 _ = stop_viewer.cancelled() => return Ok(()),
@@ -501,7 +631,7 @@ async fn play<P: WindowsVideoPresenter>(
                 }
             }
         }
-        ViewerOpenSource::Direct(_) => None,
+        (_, ViewerOpenSource::Direct(_)) => None,
     };
     if stop_viewer.is_cancelled() {
         return Ok(());
@@ -522,13 +652,17 @@ async fn play<P: WindowsVideoPresenter>(
     let open = open_presenter.clone();
     let opening_stop = stop_viewer.clone();
     let opening = tokio::task::spawn_blocking(move || -> Result<_, ClientError> {
-        let (window, signals) =
-            ViewerWindow::spawn(&title, playback, initial_prefs, product, suspension).map_err(
-                |error| {
-                    eprintln!("Windows desktop viewer could not open: {error}");
-                    super::RemoteIssue(StreamIssue::Window, "could not open desktop viewer window")
-                },
-            )?;
+        let (window, signals) = ViewerWindow::spawn(
+            &title,
+            playback,
+            window_prefs(initial_prefs, intent),
+            product && interactive,
+            suspension,
+        )
+        .map_err(|error| {
+            eprintln!("Windows desktop viewer could not open: {error}");
+            super::RemoteIssue(StreamIssue::Window, "could not open desktop viewer window")
+        })?;
         if opening_stop.is_cancelled() || window.closed().is_cancelled() {
             return Ok(None);
         }
@@ -567,7 +701,7 @@ async fn play<P: WindowsVideoPresenter>(
         vsync: &vsync_flag,
         apply_audio: &|prefs| audio_controls.apply_prefs(prefs),
         status: &status,
-        set_window: &|prefs| window.set_prefs(prefs),
+        set_window: &|prefs| window.set_prefs(window_prefs(prefs, intent)),
     };
 
     let result = 'watch: loop {
@@ -579,34 +713,10 @@ async fn play<P: WindowsVideoPresenter>(
             if retrying {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            match source {
-                ViewerOpenSource::Direct(client) => {
-                    let viewer = if product {
-                        client
-                            .open_desktop_stream_with_settings(dial_target.id, dial_settings)
-                            .await?
-                    } else {
-                        client
-                            .open_desktop_stream_with_settings_at(
-                                dial_target.clone(),
-                                dial_settings,
-                            )
-                            .await?
-                    };
-                    Ok::<ActiveViewer, ClientError>(ActiveViewer::Direct(viewer))
-                }
-                ViewerOpenSource::ServicePipe { pipe_name, control } => {
-                    let proxy = UserViewerClient::open_named_pipe(
-                        pipe_name,
-                        control.service_name(),
-                        dial_target.id.to_string(),
-                        dial_settings,
-                    )
-                    .await
-                    .map_err(proxy_open_failure_to_client_error)?;
-                    Ok(ActiveViewer::Proxy(proxy))
-                }
-            }
+            // The watch lifetime owns the intent; no recovery path renegotiates it.
+            source
+                .open(dial_target.clone(), dial_settings, intent)
+                .await
         };
         let open = async move {
             if product || phase == ViewerPhase::Connecting {
@@ -748,6 +858,7 @@ async fn play<P: WindowsVideoPresenter>(
             &stop_viewer,
             &status,
             product,
+            intent,
             &mut presented,
         )
         .await;
@@ -1566,6 +1677,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     stop_viewer: &CancellationToken,
     status: &PlaybackStatus,
     product: bool,
+    intent: ViewerInputIntent,
     presented: &mut bool,
 ) -> (Result<End, AttemptError>, Option<P>) {
     let initial_codec = preferences.settings.codec;
@@ -2144,6 +2256,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
         }
     };
 
+    let interactive = intent == ViewerInputIntent::Interactive;
     let mut sent = HeldControls::default();
     let mut writing = false;
     let send_generation = active_generation.clone();
@@ -2202,7 +2315,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         ActiveViewerInput::Direct(v) => v.readiness(),
                         ActiveViewerInput::Proxy(v) => v.readiness(),
                     };
-                    if !focused || window.minimized() {
+                    if (interactive && !focused) || window.minimized() {
                         retry_receipt.release();
                     }
                     let event = retry_receipt.retry(latest_epoch.load(Ordering::Acquire), readiness, Instant::now().into_std());
@@ -2212,7 +2325,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 pres = presented_rx.recv() => {
                     let Some((media_epoch, sequence)) = pres else { continue };
                     if media_epoch != latest_epoch.load(Ordering::Acquire)
-                        || restoring == Some(media_epoch) || !focused || window.minimized() {
+                        || restoring == Some(media_epoch) || (interactive && !focused) || window.minimized() {
                         continue;
                     }
                     restoring = None;
@@ -2238,7 +2351,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                                 tokio::time::timeout(CONTROL_BUDGET, proxy.set_video_paused(hidden)).await??;
                                 writing = false;
                                 if visible { restoring = Some(epoch); }
-                                else { sent.record(ViewerEvent::ReleaseInput); }
+                                else if interactive { sent.record(ViewerEvent::ReleaseInput); }
                                 continue;
                             }
                             if visible {
@@ -2247,11 +2360,14 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                                 }
                                 restoring = Some(epoch);
                                 Outgoing::Keyframe(epoch, KeyframeReason::Explicit)
-                            } else {
+                            } else if interactive {
                                 Outgoing::Event(ViewerEvent::ReleaseInput, Instant::now())
+                            } else {
+                                continue;
                             }
                         }
                         WindowSignal::Focus(active) => {
+                            if !interactive { continue; }
                             focused = active;
                             retry_receipt.release();
                             if !active {
@@ -2308,6 +2424,9 @@ async fn play_attempt<P: WindowsVideoPresenter>(
             match outgoing {
                 Outgoing::Close => return Ok(()),
                 Outgoing::SendCtrlAltDel => {
+                    if !interactive {
+                        continue;
+                    }
                     let releases = sent.releases();
                     writing = true;
                     for release in releases {
@@ -2357,6 +2476,9 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     writing = false;
                 }
                 Outgoing::Event(event, created) => {
+                    if !viewer_event_allowed(intent, &event) {
+                        continue;
+                    }
                     let deadline = created + CONTROL_BUDGET;
                     if Instant::now() >= deadline {
                         if should_drop_expired_input(&event) {
@@ -2527,6 +2649,44 @@ fn should_drop_expired_input(event: &ViewerEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_only_allows_media_feedback_without_remote_input_or_local_keyboard_capture() {
+        let intent = ViewerInputIntent::ViewOnly;
+        assert!(viewer_event_allowed(intent, &ViewerEvent::KeepAlive));
+        assert!(viewer_event_allowed(
+            intent,
+            &ViewerEvent::Presented {
+                media_epoch: 2,
+                sequence: 1
+            }
+        ));
+        assert!(viewer_event_allowed(
+            intent,
+            &ViewerEvent::RequestKeyframe {
+                media_epoch: 2,
+                reason: KeyframeReason::Explicit
+            }
+        ));
+        for event in [
+            ViewerEvent::Pointer { x: 1, y: 1 },
+            ViewerEvent::Key {
+                usage: 4,
+                down: true,
+            },
+            ViewerEvent::SendCtrlAltDel,
+            ViewerEvent::ReleaseInput,
+        ] {
+            assert!(!viewer_event_allowed(intent, &event));
+            assert!(viewer_event_allowed(ViewerInputIntent::Interactive, &event));
+        }
+        let prefs = ViewerPrefs {
+            immersive_keys: true,
+            ..Default::default()
+        };
+        assert!(!window_prefs(prefs, intent).immersive_keys);
+        assert!(window_prefs(prefs, ViewerInputIntent::Interactive).immersive_keys);
+    }
 
     #[test]
     fn decoder_requires_the_requested_codec_and_a_d3d11_surface() {

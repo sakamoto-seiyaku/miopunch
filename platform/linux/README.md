@@ -56,9 +56,28 @@ decommission the identity and service account separately after backup.
 `sudo ./install.sh --system` (under `/usr/local`). The installer refuses a
 Debian installation and occupied paths. It does not enable a service.
 Add the chosen `bin` directory to PATH, including the desktop session's PATH.
-The user unit is `miocube-user.service`; start it with
-`systemctl --user enable --now miocube-user.service`. It uses private
-`%t/miocube` and `%S/miocube` directories and does not grant NET_ADMIN.
+The user unit `miocube-user.service` opens the same
+`~/.local/share/miocube` profile as a bare foreground `miocube daemon`,
+keeps its socket in private `%t/miocube` and does not grant NET_ADMIN.
+When handing off a configured node, record its node ID with `miocube status`
+and stop the foreground daemon. Start the unit with
+`systemctl --user enable --now miocube-user.service`. Verify that
+`miocube --socket "$XDG_RUNTIME_DIR/miocube/localapi.sock" status` reports
+the same node ID.
+
+If your node already lives in a different profile (for example one from an
+older unit using `%S/miocube`), keep using that profile explicitly. Run
+`systemctl --user edit miocube-user.service` and add a service override, with
+`/absolute/path/to/profile` replaced by the intended existing directory:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=%h/.local/bin/miocube daemon --data-dir "/absolute/path/to/profile" --socket %t/miocube/localapi.sock
+```
+
+Select one profile before starting the service; it does not merge or move
+identities between directories.
 
 For the system tar unit, provision a dedicated non-login system user and
 group named `miocube` first. The service needs a regular sibling lock
@@ -75,6 +94,27 @@ Use `~/.local/lib/miocube-tar/uninstall.sh --user` or
 `sudo /usr/local/lib/miocube-tar/uninstall.sh --system`. The manifest checks
 file identity and content before removal. Changed files, node data and
 operator settings survive.
+
+**Switching between a system tar install and Debian:** Record the current
+node ID before stopping the old host and use the old package's uninstaller.
+Disabling a unit does not remove its file. If the tar uninstaller preserves
+a modified unit or executable, inspect and move it aside explicitly before
+installing Debian; keep your changes for reference. Once installed, verify
+the unit and the actual running binary before accepting LocalAPI status:
+
+```sh
+systemctl show miocube.service -p FragmentPath -p ExecStart -p MainPID
+pid=$(systemctl show miocube.service -p MainPID --value)
+sudo readlink "/proc/$pid/exe"
+miocube --socket /run/miocube/localapi.sock status
+```
+
+Debian should report `/usr/lib/systemd/system/miocube.service` (or its
+`/lib` alias) and `/usr/bin/miocube`; system tar should report
+`/usr/local/lib/systemd/system/miocube.service` and `/usr/local/bin/miocube`.
+Both `ExecStart` and the process must match the new package. If the service
+is stopped, start it after confirming the fragment and command. On a
+configured node, status must report the recorded node ID.
 
 If syncing removal of the package files fails, fix the filesystem error
 and repeat the same uninstall command with the same scope. The installed

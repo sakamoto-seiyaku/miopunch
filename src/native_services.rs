@@ -14,6 +14,7 @@ use crate::{
     native_forwarding::ServeConfig,
     native_network::NativeNetwork,
     native_notifications::NotificationRuntime,
+    resources::ResourceEndpoint,
     service_policy::{
         GuestInvitation, GuestStatus, LocalGuestStatus, Service, ServiceAccess, ServiceAction,
         ServiceRule,
@@ -32,12 +33,19 @@ use tokio::sync::{Mutex, Notify};
 /// readers and management-only revocations can run during staged file I/O.
 pub(crate) struct PolicyCommits {
     writer: Arc<Mutex<()>>,
-    // Disable drains without waiting for the writer. Fence its intent against
-    // an enable that already finished NativeFiles' generation check.
-    receive_generation: std::sync::Mutex<u64>,
+    receiver: std::sync::Mutex<ReceivePolicy>,
     node: Arc<Mutex<NativeNetwork>>,
     services: Arc<Mutex<NativeServices>>,
     files: Arc<NativeFiles>,
+}
+
+#[derive(Default)]
+struct ReceivePolicy {
+    // Disable drains without waiting for the writer. Fence its intent against
+    // an enable that already finished NativeFiles' generation check.
+    generation: u64,
+    #[cfg(target_os = "linux")]
+    preference: crate::native_files::FileReceiveFolder,
 }
 
 /// An admitted deny or management correction must survive rejection of
@@ -90,11 +98,82 @@ impl PolicyCommits {
     ) -> Self {
         Self {
             writer: Arc::new(Mutex::new(())),
-            receive_generation: Default::default(),
+            receiver: Default::default(),
             node: node.clone(),
             services: services.clone(),
             files: files.clone(),
         }
+    }
+
+    pub(crate) async fn redeem_guest(
+        &self,
+        resources: &ResourceEndpoint,
+    ) -> Result<Value, ClientError> {
+        let invitation = self
+            .services
+            .lock()
+            .await
+            .guest
+            .clone()
+            .ok_or("not a guest invitation")?;
+        let connection = resources
+            .connect_control(invitation.issuer.clone(), crate::service_policy::GUEST_ALPN)
+            .await?;
+        let result = async {
+            let exchange = connection.open_control_exchange().await?;
+            crate::service_protocol::write_guest(
+                &exchange,
+                &crate::service_protocol::GuestRequest::Redeem {
+                    invitation: invitation.id(),
+                    token: invitation.token,
+                },
+            )
+            .await?;
+            let stage = self.node.lock().await.store.admission_history_stage();
+            let bundle = ServiceBundle::read_guest_history(
+                &exchange,
+                &invitation,
+                stage.checkpoint().await,
+                |checkpoint| {
+                    let stage = stage.clone();
+                    async move { stage.save(&checkpoint).await.map_err(std::io::Error::other) }
+                },
+            )
+            .await?;
+            exchange.finish_send().await?;
+            self.commit(async |tx| {
+                let tx = tx.merge(bundle).await?;
+                let access = tx.access()?;
+                if !access.ledger.guest_access(
+                    VerifyingKey::from_bytes(invitation.provider.id.as_bytes())?,
+                    invitation.details()?.service,
+                    access.local,
+                    &access.auth,
+                    crate::service_policy::now(),
+                ) {
+                    return Err("guest authorization incomplete".into());
+                }
+                Ok(())
+            })
+            .await?;
+            stage
+                .clear(Some((
+                    crate::service_protocol::guest_history_binding(&invitation),
+                    invitation.id(),
+                )))
+                .await?;
+            Ok::<_, ClientError>(())
+        }
+        .await;
+        connection.close(0u32.into(), b"guest redemption ended");
+        result?;
+        let node = self.node.lock().await;
+        self.services
+            .lock()
+            .await
+            .local_guest_status(&node)?
+            .map(|guest| guest.to_json())
+            .ok_or_else(|| "guest state missing".into())
     }
 
     async fn commit<T>(
@@ -755,7 +834,7 @@ impl PolicyCommits {
         directory: crate::native_file_transfer::ReceiveDirectory,
     ) -> Result<(), ClientError> {
         let writer = self.writer.clone().lock_owned().await;
-        let generation = *self.receive_generation.lock().unwrap();
+        let generation = self.receiver.lock().unwrap().generation;
         let base = {
             let mut tx = PolicyWrite::lock(self).await;
             tx.services.require_verified_policy()?;
@@ -767,7 +846,7 @@ impl PolicyCommits {
 
         // Exactly one directory operation. NativeFiles checks its generation
         // across the RPC; a later disable must also win during policy staging.
-        if *self.receive_generation.lock().unwrap() != generation {
+        if self.receiver.lock().unwrap().generation != generation {
             return Err("file receiver superseded during preparation".into());
         }
         self.files.enable(directory).await?;
@@ -791,7 +870,7 @@ impl PolicyCommits {
     }
 
     pub(crate) fn invalidate_file_receiver(&self) {
-        *self.receive_generation.lock().unwrap() += 1;
+        self.receiver.lock().unwrap().generation += 1;
     }
 
     pub(crate) async fn disable_file_receiver(&self) -> Result<(), ClientError> {
@@ -2208,76 +2287,8 @@ impl crate::native_client::NativeClient {
             .await
     }
     pub async fn redeem_guest(&self) -> Result<Value, ClientError> {
-        let client_runtime = self.runtime();
-        let invitation = client_runtime
-            .services
-            .lock()
-            .await
-            .guest
-            .clone()
-            .ok_or("not a guest invitation")?;
-        let connection = client_runtime
-            .resources
-            .connect_control(invitation.issuer.clone(), crate::service_policy::GUEST_ALPN)
-            .await?;
-        let result = async {
-            let exchange = connection.open_control_exchange().await?;
-            crate::service_protocol::write_guest(
-                &exchange,
-                &crate::service_protocol::GuestRequest::Redeem {
-                    invitation: invitation.id(),
-                    token: invitation.token,
-                },
-            )
-            .await?;
-            let stage = client_runtime
-                .node
-                .lock()
-                .await
-                .store
-                .admission_history_stage();
-            let bundle = ServiceBundle::read_guest_history(
-                &exchange,
-                &invitation,
-                stage.checkpoint().await,
-                |checkpoint| {
-                    let stage = stage.clone();
-                    async move { stage.save(&checkpoint).await.map_err(std::io::Error::other) }
-                },
-            )
-            .await?;
-            exchange.finish_send().await?;
-            client_runtime
-                .policy
-                .commit(async |tx| {
-                    let tx = tx.merge(bundle).await?;
-                    let access = tx.access()?;
-                    if !access.ledger.guest_access(
-                        VerifyingKey::from_bytes(invitation.provider.id.as_bytes())?,
-                        invitation.details()?.service,
-                        access.local,
-                        &access.auth,
-                        crate::service_policy::now(),
-                    ) {
-                        return Err("guest authorization incomplete".into());
-                    }
-                    Ok(())
-                })
-                .await?;
-            stage
-                .clear(Some((
-                    crate::service_protocol::guest_history_binding(&invitation),
-                    invitation.id(),
-                )))
-                .await?;
-            Ok::<_, ClientError>(json!({"saved_locally":true}))
-        }
-        .await;
-        connection.close(0u32.into(), b"guest redemption ended");
-        result?;
-        self.guest_status()
-            .await?
-            .ok_or_else(|| "guest state missing".into())
+        let runtime = self.runtime();
+        runtime.policy.redeem_guest(&runtime.resources).await
     }
 
     /// Only the absence of a guest invitation permits a member departure.

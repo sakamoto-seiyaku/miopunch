@@ -1275,6 +1275,63 @@ fn product_ui() -> Ui {
     Ui::new(worker, snapshot)
 }
 
+#[derive(Clone, PartialEq, Props)]
+struct ServeInventoryFixture {
+    has_rule: Option<bool>,
+}
+
+#[component]
+fn ServeInventory(props: ServeInventoryFixture) -> impl IntoElement {
+    let ui = product_ui();
+    ui.state.update(|snapshot| {
+        // Other sections can be present without having read provider rules.
+        let features = snapshot.host_features.as_mut().unwrap();
+        features.forward_rules = Some(Vec::new());
+        features.serve_rules = props.has_rule.map(|has_rule| {
+            if has_rule {
+                vec![node::ServeRuleSummary {
+                    id: "local-http".into(),
+                    name: "独立读回的规则".into(),
+                    protocol: node::ServeRuleProtocol::Tcp,
+                    target: "127.0.0.1:8080".parse().unwrap(),
+                    enabled: true,
+                    master_enabled: true,
+                    allowed_peers: vec![],
+                }]
+            } else {
+                Vec::new()
+            }
+        });
+    });
+    device_services_v3::local_services_view(ui.state, std::rc::Rc::new(|_| {}), UiPalette::light())
+}
+
+#[test]
+fn provider_inventory_distinguishes_unread_empty_and_reported_rules() {
+    for (has_rule, expected) in [
+        (None, "对外服务白名单不可用"),
+        (Some(false), "暂无对外服务"),
+        (Some(true), "独立读回的规则"),
+    ] {
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(1080.), Points(920.)));
+        core.set_content_culling(false);
+        core.mount_root(&element::Root::new::<ServeInventory>(move || {
+            ServeInventoryFixture { has_rule }
+        }));
+        let mounted = core.commit().unwrap();
+        for label in ["对外服务白名单不可用", "暂无对外服务", "独立读回的规则"]
+        {
+            assert_eq!(
+                mounted.items.iter().any(|item| matches!(
+                    item, MountItem::Text { text, .. } if text.text == label
+                )),
+                label == expected,
+                "{expected}: {label}"
+            );
+        }
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "host-runtime"))]
 #[test]
 fn x11_master_and_peer_switches_dispatch_from_the_same_off_row() {
@@ -1818,6 +1875,40 @@ fn pasting_an_invitation_link_preserves_precode_mode_and_requires_a_token() {
 }
 
 #[test]
+fn pairing_reattach_displays_only_the_current_admin_projection() {
+    use miocube_types::host_ipc::LocalApiAccessTier;
+
+    #[component]
+    fn PairingReattach() -> impl IntoElement {
+        let ui = product_ui();
+        ui.state.update(|state| {
+            state.stage = Stage::Pairing;
+            state.service_access_tier = Some(LocalApiAccessTier::Admin);
+            state.code = "current pairing information".into();
+        });
+        view()
+            .child(control("降为只读", move || {
+                ui.state
+                    .update(|state| state.service_access_tier = Some(LocalApiAccessTier::ReadOnly));
+            }))
+            .child(ui.screen_region())
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(1080.), Points(920.)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<PairingReattach>());
+    let ready = core.commit().unwrap().items;
+    let copy = find_press_node(&ready, "复制配对码");
+    let restricted = press(&mut core, find_press_node(&ready, "降为只读"));
+    assert!(restricted.iter().any(|item| matches!(
+        item, MountItem::Delete { id } if *id == copy
+    )));
+    assert!(restricted.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text == "配对信息仅本机管理员可查看。"
+    )));
+}
+
+#[test]
 fn paused_gallery_runs_netcheck_and_displays_the_result_without_resuming() {
     use miocube_types::host_ipc::{
         LocalApiNetcheckSummary, LocalApiRelayLatencyDto, RelayProbeOutcome::*,
@@ -1846,7 +1937,11 @@ fn paused_gallery_runs_netcheck_and_displays_the_result_without_resuming() {
                 ..Default::default()
             },
         );
+        let delivered = std::cell::Cell::new(false);
         element::set_interval(Duration::from_secs(1), move || {
+            if delivered.replace(true) {
+                return;
+            }
             ui.state.update(|state| {
                 state.netcheck = node::NetcheckState::Ready(node::NetcheckReport {
                     captured_at_unix_ms: 1000,
@@ -1923,13 +2018,24 @@ fn paused_gallery_runs_netcheck_and_displays_the_result_without_resuming() {
             && text.text.contains("探测超时") && text.text.contains("不可达")
             && text.text.ends_with("未探测")
     )));
-    find_press_node(&result.items, "复制脱敏详情");
+    let copy = find_press_node(&result.items, "复制脱敏详情");
     assert!(
         !result
             .items
             .iter()
             .any(|item| matches!(item, MountItem::Delete { id } if *id == resume))
     );
+    for _ in 0..2 {
+        clock.advance_to(clock.now() + Duration::from_secs(1));
+        core.run_component_tasks();
+        let _ = core.commit();
+    }
+    let copied = press(&mut core, copy);
+    assert!(copied.iter().any(|item| matches!(
+        item,
+        MountItem::Command { command: nsh_core::Command::SetClipboard(value), .. }
+            if value.contains("采集时间（Unix 毫秒）：1000")
+    )));
 }
 
 #[cfg(windows)]
@@ -4414,7 +4520,7 @@ fn links_snapshot_ignores_stale_member_links_seq_while_preserving_ping_round() {
     let stale_relay = make_links("p-relay-stale", MemberPathKind::Relay);
     let newer_direct = make_links("p-direct-2", MemberPathKind::Direct);
 
-    snap.refresh(10, Some(direct.clone()), None);
+    snap.refresh(10, Some(direct.clone()));
     assert_eq!(
         snap.current_links().unwrap().peers[0]
             .session
@@ -4426,7 +4532,7 @@ fn links_snapshot_ignores_stale_member_links_seq_while_preserving_ping_round() {
     );
 
     // Stale refresh (seq 8 < 10) must not overwrite newer snapshot.
-    snap.refresh(8, Some(stale_relay.clone()), None);
+    snap.refresh(8, Some(stale_relay.clone()));
     assert_eq!(
         snap.current_links().unwrap().peers[0]
             .session
@@ -5450,7 +5556,7 @@ fn service_mode_vs_standalone_badge_diagnostics_strip_and_log_path() {
         Some(links::LogAccess::Redacted(
             "link-2026-12-08-service.log".into(),
         )),
-        None,
+        Some("磁盘已满".into()),
     );
 
     *TEST_SNAPSHOT.lock().unwrap() = Some(service.clone());
@@ -5484,6 +5590,11 @@ fn service_mode_vs_standalone_badge_diagnostics_strip_and_log_path() {
         "the companion must offer redacted log export"
     );
     assert!(find_all_press_nodes(&mounted.items, "打开本次日志").is_empty());
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("日志未在记录 · 磁盘已满"))
+    );
 
     let summary = diagnostics::Summary::from_snapshot(&service);
     assert_eq!(summary.mode_badge, "服务模式");
@@ -5500,6 +5611,7 @@ fn service_mode_vs_standalone_badge_diagnostics_strip_and_log_path() {
         copied.contains("link-2026-12-08-service.log"),
         "copied summary should mention sanitized log filename: {copied}"
     );
+    assert!(copied.contains("日志未在记录 · 磁盘已满"));
     assert!(
         !copied.contains("SECRET_MUST_NOT_LEAK_SERVICE") && !copied.contains("ProgramData"),
         "copied summary must not leak secrets or raw directory paths: {copied}"
@@ -5691,8 +5803,8 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
     use miocube_native::windows_service::config::ServiceConfig;
     use miocube_native::windows_service::leases::LeaseRegistry;
     use miocube_native::windows_service::user_bridge::{
-        ProxiedViewerSession, UserBridgeCancellationToken as CancellationToken, UserBridgeHub,
-        UserControlBackend, UserViewerOpenFailure, UserViewerSessionOpener,
+        ProxiedViewerSession, ServiceLinkLog, UserBridgeCancellationToken as CancellationToken,
+        UserBridgeHub, UserControlBackend, UserViewerOpenFailure, UserViewerSessionOpener,
     };
     use miocube_native::windows_service::user_protocol::{
         DesktopStreamHostStatusDto, MemberRoleDto, ServiceDeviceDto, ServiceNodeStage,
@@ -5718,6 +5830,7 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
         replaced: AtomicBool,
         mark_exported: AtomicBool,
         card_path: PathBuf,
+        service_log: PathBuf,
     }
 
     impl UserControlBackend for StubBackend {
@@ -5735,6 +5848,10 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
                             notifications: Default::default(),
                             runtime: ServiceRuntimeSnapshot {
                                 run_id: Some(miocube_types::host_ipc::NodeRunId([1; 16])),
+                                link_log: miocube_types::host_ipc::LinkLogStatusDto {
+                                    readable_path: Some(self.service_log.clone()),
+                                    writer: miocube_types::host_ipc::LinkLogWriterState::Recording,
+                                },
                                 ..runtime
                             },
                             stage: ServiceNodeStage::Ready,
@@ -5881,13 +5998,13 @@ fn service_attached_worker_quit_keeps_service_running_and_supports_reattach() {
         replaced: AtomicBool::new(false),
         mark_exported: AtomicBool::new(false),
         card_path: card_path.clone(),
+        service_log,
     });
     let hub = UserBridgeHub::new(
         config,
         agent_hub,
         leases.clone(),
-        Some(service_log.clone()),
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         backend.clone(),
         Arc::new(NoopViewerOpener),
     );
@@ -6363,20 +6480,22 @@ fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_error
     use miocube_native::windows_service::config::ServiceConfig;
     use miocube_native::windows_service::leases::LeaseRegistry;
     use miocube_native::windows_service::user_bridge::{
-        ProxiedViewerSession, UserBridgeCancellationToken as CancellationToken, UserBridgeHub,
-        UserControlBackend, UserViewerOpenFailure, UserViewerSessionOpener,
+        ProxiedViewerSession, ServiceLinkLog, UserBridgeCancellationToken as CancellationToken,
+        UserBridgeHub, UserControlBackend, UserViewerOpenFailure, UserViewerSessionOpener,
     };
     use miocube_native::windows_service::user_protocol::{
         MemberRoleDto, ServiceDeviceDto, ServiceNodeStage, ServiceRuntimeSnapshot,
         ServiceUiSnapshot, UserControlRequest, UserControlResponse, UserControlServerMessage,
     };
     use miocube_types::desktop_stream::{CtrlAltDelOutcome, StreamSettings};
+    use miocube_types::host_ipc::{LinkLogStatusDto, LinkLogWriterState};
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct DiagnosticBackend {
         remote_error: Mutex<Option<String>>,
+        link_log: Mutex<LinkLogStatusDto>,
         fail_ack: AtomicBool,
         poll_count: AtomicUsize,
     }
@@ -6398,6 +6517,7 @@ fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_error
                                 notifications: Default::default(),
                                 runtime: ServiceRuntimeSnapshot {
                                     run_id: Some(miocube_types::host_ipc::NodeRunId([2; 16])),
+                                    link_log: self.link_log.lock().unwrap().clone(),
                                     ..runtime
                                 },
                                 stage: ServiceNodeStage::Ready,
@@ -6482,9 +6602,14 @@ fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_error
         .expect("valid test service config");
     let leases = LeaseRegistry::new();
     let agent_hub = AgentBridgeHub::new(Arc::new(NoopSas));
-    let log_error = Arc::new(Mutex::new(Some("远端日志旧错误".to_owned())));
     let backend = Arc::new(DiagnosticBackend {
         remote_error: Mutex::new(Some("远端服务旧错误".to_owned())),
+        link_log: Mutex::new(LinkLogStatusDto {
+            readable_path: Some("initial.log".into()),
+            writer: LinkLogWriterState::Failed {
+                error: "远端日志旧错误".into(),
+            },
+        }),
         fail_ack: AtomicBool::new(true),
         poll_count: AtomicUsize::new(0),
     });
@@ -6492,8 +6617,7 @@ fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_error
         config,
         agent_hub,
         leases,
-        None,
-        log_error.clone(),
+        ServiceLinkLog::Inactive,
         backend.clone(),
         Arc::new(NoopViewerOpener),
     );
@@ -6520,6 +6644,9 @@ fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_error
         ) {
             assert_eq!(remote.text, "远端服务旧错误");
             assert_eq!(log_err.text, "远端日志旧错误");
+            assert!(
+                matches!(snap.links.log_access(), Some(links::LogAccess::Redacted(name)) if name == "initial.log")
+            );
             break (remote.seq, log_err.seq);
         }
         assert!(
@@ -6570,14 +6697,18 @@ fn service_snapshot_refresh_does_not_reorder_stale_errors_or_clobber_local_error
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    // 3. Clear remote snapshot error and log error (with path still None):
-    //    both remote errors must clear while preserving the local action error.
+    // 3. A healthy new writer supersedes the failed writer. Switching log
+    //    paths must not clear the unrelated local action error.
     *backend.remote_error.lock().unwrap() = None;
-    *log_error.lock().unwrap() = None;
+    *backend.link_log.lock().unwrap() = LinkLogStatusDto {
+        readable_path: Some("next.log".into()),
+        writer: LinkLogWriterState::Recording,
+    };
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         let snap = worker.state.lock().unwrap().clone();
-        if snap.service_last_error.is_none()
+        if matches!(snap.links.log_access(), Some(links::LogAccess::Redacted(name)) if name == "next.log")
+            && snap.service_last_error.is_none()
             && snap.links.diagnostic(&snap.devices).latest_error.is_none()
         {
             assert_eq!(
@@ -7297,9 +7428,10 @@ fn compact_android_controls_keep_touch_size() {
 #[cfg(not(target_arch = "wasm32"))]
 mod notification_ui {
     use super::*;
-    use crate::notifications_v3::{Drawer, Key, destination, outcome_text, permitted};
+    use crate::notifications_v3::{Drawer, Feed, Key, destination, outcome_text, permitted};
     use miocube_types::{
         NodeId,
+        desktop_stream::ViewerInputIntent,
         notifications::{
             NotificationAction as CardAction, NotificationActionDto, NotificationActionKind,
             NotificationActionOutcomeDto as Outcome, NotificationCardDto,
@@ -7362,6 +7494,19 @@ mod notification_ui {
     #[test]
     fn hide_is_local_but_dismiss_waits_for_withdrawal_and_correlated_result() {
         let mut d = drawer();
+        let Command::Show { mut item, .. } = show() else {
+            unreachable!()
+        };
+        item.card.revision = Counter(KEY.3.0 + 1);
+        d.apply(
+            Command::Show {
+                user_session: USER,
+                popup: false,
+                item,
+            },
+            2,
+        );
+        assert!(d.intent(KEY, Intent::Click, 2).is_none());
         assert!(matches!(
             d.intent(KEY, Intent::HideLocal, 2),
             Some(Event::Intent {
@@ -7476,7 +7621,7 @@ mod notification_ui {
     }
 
     #[test]
-    fn reply_is_bound_to_one_live_action_and_not_rearmed_by_a_snapshot() {
+    fn reply_retries_only_after_local_rejection_and_while_the_host_still_offers_it() {
         let reply = |text| Intent::Act {
             action_id: REPLY,
             action: CardAction::Reply { text },
@@ -7484,13 +7629,93 @@ mod notification_ui {
         let mut d = drawer();
         assert!(d.intent(KEY, reply(" ".into()), 1).is_none());
         assert!(d.intent(KEY, reply("好".repeat(342)), 1).is_none());
+        d.submit_intent(KEY, reply("未入队".into()), 2, |_| false);
+        assert!(d.feedback.unwrap().contains("未提交"));
+
+        assert!(d.intent(KEY, reply("confirm".into()), 3).is_some());
+        assert!(d.intent(KEY, reply("不能双击".into()), 3).is_none());
+        let pending = |request_id| Command::Pending {
+            user_session: USER,
+            origin_device_id: KEY.0,
+            epoch: KEY.1,
+            item_id: KEY.2,
+            revision: KEY.3,
+            request_id,
+        };
+        let result = |request_id, outcome| Command::Result {
+            user_session: USER,
+            origin_device_id: KEY.0,
+            epoch: KEY.1,
+            request_id,
+            outcome,
+        };
+        let refused = Id([6; 16]);
+        d.apply_feed(
+            Feed {
+                session: USER,
+                commands: vec![pending(refused), result(refused, Outcome::Denied)],
+                items: None,
+            },
+            None,
+            4,
+        );
+        assert_eq!(d.feedback, Some(outcome_text(Outcome::Denied)));
+
         assert!(
-            matches!(d.intent(KEY, reply("好".into()), 2), Some(Event::Intent {
+            matches!(d.intent(KEY, reply("好".into()), 6), Some(Event::Intent {
             intent: Intent::Act { action_id: REPLY, action: CardAction::Reply { text } }, ..
         }) if text == "好")
         );
-        d.apply(show(), 3);
-        assert!(d.intent(KEY, reply("再发".into()), 4).is_none());
+        let accepted = Id([7; 16]);
+        d.apply(pending(accepted), 7);
+        let Command::Show { mut item, .. } = show() else {
+            unreachable!()
+        };
+        assert!(item.card.revoke_reply());
+        d.apply_feed(
+            Feed {
+                session: USER,
+                commands: vec![result(accepted, Outcome::Denied)],
+                items: Some(vec![item.clone()]),
+            },
+            None,
+            8,
+        );
+        assert!(d.intent(KEY, reply("远端拒绝不能重开".into()), 9).is_none());
+        d.apply(show(), 9);
+        assert!(
+            d.intent(KEY, reply("延迟同版卡片不能重开".into()), 9)
+                .is_none()
+        );
+        assert!(
+            d.intent(
+                KEY,
+                Intent::Act {
+                    action_id: DISMISS,
+                    action: CardAction::Dismiss
+                },
+                9
+            )
+            .is_some()
+        );
+
+        let mut d = drawer();
+        let lost = Id([8; 16]);
+        assert!(d.intent(KEY, reply("结果未知".into()), 10).is_some());
+        d.apply(pending(lost), 11);
+        d.apply(result(lost, Outcome::Unknown), 12);
+        d.apply(show(), 13);
+        assert!(d.intent(KEY, reply("不能重发".into()), 14).is_none());
+        d.apply_feed(
+            Feed {
+                session: USER,
+                commands: vec![],
+                items: Some(vec![item]),
+            },
+            None,
+            15,
+        );
+        assert!(d.intent(KEY, reply("不能重发".into()), 16).is_none());
         assert!(drawer().intent(KEY, reply("迟到".into()), 60_000).is_none());
         d.reset(Some(Counter(4)));
         d.apply(show(), 1);
@@ -7499,6 +7724,121 @@ mod notification_ui {
         assert!(outcome_text(Outcome::Dispatched).contains("已发送"));
         assert!(outcome_text(Outcome::Unknown).contains("结果未知"));
         assert!(outcome_text(Outcome::Stale).contains("过期"));
+    }
+
+    #[test]
+    fn same_revision_reply_revocation_leaves_dismissal_and_new_revision_can_reply() {
+        let mut d = drawer();
+        let Command::Show { mut item, .. } = show() else {
+            unreachable!()
+        };
+        let original = item.clone();
+        assert!(item.card.revoke_reply());
+        d.apply_feed(
+            Feed {
+                session: USER,
+                commands: vec![],
+                items: Some(vec![item]),
+            },
+            None,
+            2,
+        );
+        let reply = |action_id| Intent::Act {
+            action_id,
+            action: CardAction::Reply {
+                text: "收到".into(),
+            },
+        };
+        assert!(d.intent(KEY, reply(REPLY), 3).is_none());
+        assert!(
+            d.intent(
+                KEY,
+                Intent::Act {
+                    action_id: DISMISS,
+                    action: CardAction::Dismiss
+                },
+                3
+            )
+            .is_some()
+        );
+        let mut newer = original;
+        newer.card.revision = Counter(KEY.3.0 + 1);
+        let next_reply = Id([19; 16]);
+        newer
+            .card
+            .actions
+            .iter_mut()
+            .find(|action| action.action_id == REPLY)
+            .unwrap()
+            .action_id = next_reply;
+        let newer_key = (KEY.0, KEY.1, KEY.2, newer.card.revision);
+        d.apply_feed(
+            Feed {
+                session: USER,
+                commands: vec![],
+                items: Some(vec![newer]),
+            },
+            None,
+            4,
+        );
+        assert!(d.intent(newer_key, reply(next_reply), 5).is_some());
+    }
+
+    #[test]
+    fn private_snapshot_replaces_a_full_recovery_set_and_obeys_the_session() {
+        for count in [63, 64] {
+            let mut d = drawer();
+            let Command::Show { item, .. } = show() else {
+                unreachable!()
+            };
+            let items = (0..count)
+                .map(|i| {
+                    let mut item = item.clone();
+                    item.card.item_id = Id([i; 16]);
+                    item.card.actions.clear();
+                    item
+                })
+                .collect::<Vec<_>>();
+            let clear = Command::ClearScope {
+                user_session: USER,
+                origin_device_id: KEY.0,
+                epoch: KEY.1,
+            };
+            d.apply_feed(
+                Feed {
+                    session: USER,
+                    commands: vec![clear],
+                    items: Some(items.clone()),
+                },
+                None,
+                2,
+            );
+            assert_eq!(d.len(), count as usize);
+            d.apply_feed(
+                Feed {
+                    session: USER,
+                    commands: vec![],
+                    items: Some(vec![]),
+                },
+                None,
+                3,
+            );
+            assert_eq!(d.len(), 0);
+            d.reset(Some(Counter(USER.0 + 1)));
+            assert!(
+                d.apply_feed(
+                    Feed {
+                        session: USER,
+                        commands: vec![],
+                        items: Some(items)
+                    },
+                    None,
+                    4
+                )
+                .is_none()
+            );
+            assert_eq!(d.len(), 0);
+        }
     }
 
     fn member_snapshot() -> Snapshot {
@@ -7550,21 +7890,44 @@ mod notification_ui {
                     2,
                 )
                 .unwrap();
-            assert_eq!(destination(&s, target), Some((KEY.0.to_string(), allowed)));
+            let (device, intent) = destination(&s, target).unwrap();
+            assert_eq!(device.id, KEY.0.to_string());
+            assert_eq!(intent, allowed.then_some(ViewerInputIntent::ViewOnly));
         }
+
         let target = Target::resolve(KEY.0, true);
+        let row = &mut s
+            .host_features
+            .as_mut()
+            .unwrap()
+            .remote_acl
+            .as_mut()
+            .unwrap()
+            .services[0];
+        row.allowed = false;
+        assert_eq!(destination(&s, target.clone()).unwrap().1, None);
+        let row = &mut s
+            .host_features
+            .as_mut()
+            .unwrap()
+            .remote_acl
+            .as_mut()
+            .unwrap()
+            .services[0];
+        row.allowed = true;
+        row.supported = Some(false);
+        assert_eq!(destination(&s, target.clone()).unwrap().1, None);
         s.host_features = None;
-        assert_eq!(
-            destination(&s, target.clone()),
-            Some((KEY.0.to_string(), false))
-        );
+        let (device, intent) = destination(&s, target.clone()).unwrap();
+        assert_eq!(device.id, KEY.0.to_string());
+        assert_eq!(intent, None);
         s.devices.clear();
-        assert_eq!(destination(&s, target), None);
+        assert!(destination(&s, target).is_none());
     }
 
     #[cfg(not(target_os = "android"))]
     #[test]
-    fn desktop_click_dispatches_open_once_and_keeps_detail_as_fallback() {
+    fn desktop_click_only_dispatches_view_only_and_keeps_detail_as_fallback() {
         static WORKER: OnceLock<Worker> = OnceLock::new();
         #[component]
         fn ClickInbox() -> impl IntoElement {
@@ -7578,11 +7941,23 @@ mod notification_ui {
             let ui = Ui::new(worker, member_snapshot());
             ui.overlay.set(Some(Overlay::Notifications));
             ui.follow_notification(Target::resolve(KEY.0, true));
-            assert!(matches!(rx.try_recv().unwrap().action,
-                Action::DesktopStream(desktop_stream::Action::Open(peer)) if peer == KEY.0.to_string()));
+            #[cfg(all(windows, feature = "host-runtime"))]
+            assert!(matches!(
+                rx.try_recv().unwrap().action,
+                Action::DesktopStream(desktop_stream::Action::OpenViewOnly(peer)) if peer == KEY.0
+            ));
+            assert!(matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+            assert_eq!(ui.route.get_untracked(), Route::Device(KEY.0.to_string()));
             assert!(ui.overlay.get_untracked().is_none());
+
+            let mut denied = member_snapshot();
+            denied.host_features = None;
+            ui.apply_snapshot(denied);
             ui.navigate(Route::Devices);
-            ui.follow_notification(Target::resolve(KEY.0, false));
+            ui.follow_notification(Target::resolve(KEY.0, true));
             assert_eq!(ui.route.get_untracked(), Route::Device(KEY.0.to_string()));
             assert!(matches!(
                 rx.try_recv(),
@@ -7593,6 +7968,57 @@ mod notification_ui {
         let mut core = Core::new(ApproxTextEngine, Size::new(Points(960.), Points(900.)));
         core.mount_root(&element::Root::of::<ClickInbox>());
         core.commit().unwrap();
+    }
+
+    #[test]
+    fn windows_notification_never_reuses_an_active_window() {
+        use crate::desktop_stream::should_open_viewer;
+
+        assert_eq!(
+            should_open_viewer(false, ViewerInputIntent::ViewOnly),
+            Ok(true)
+        );
+        assert!(should_open_viewer(true, ViewerInputIntent::ViewOnly).is_err());
+        assert_eq!(
+            should_open_viewer(false, ViewerInputIntent::Interactive),
+            Ok(true)
+        );
+        assert_eq!(
+            should_open_viewer(true, ViewerInputIntent::Interactive),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn android_notification_keeps_full_preference_identity_for_same_name_peers() {
+        let mut s = member_snapshot();
+        let first = KEY.0;
+        let second = NodeId::from_bytes([32; 32]);
+        let mut same_name = s.devices[0].clone();
+        same_name.id = second.to_string();
+        s.devices.push(same_name);
+        let acl = s
+            .host_features
+            .as_mut()
+            .unwrap()
+            .remote_acl
+            .as_mut()
+            .unwrap();
+        let mut second_row = acl.services[0].clone();
+        second_row.provider = second;
+        acl.services.push(second_row);
+
+        let preferences = BTreeMap::from([
+            (first.to_string(), "DirectTouch"),
+            (second.to_string(), "OnScreenTouchpad"),
+        ]);
+        for (peer, saved_mode) in [(first, "DirectTouch"), (second, "OnScreenTouchpad")] {
+            let (device, intent) = destination(&s, Target::resolve(peer, true)).unwrap();
+            assert_eq!(intent, Some(ViewerInputIntent::ViewOnly));
+            assert_eq!(devices_v3::device_name(device), "手机");
+            assert_eq!(device.id, peer.to_string());
+            assert_eq!(preferences.get(&device.id), Some(&saved_mode));
+        }
     }
 
     #[test]

@@ -759,6 +759,35 @@ impl OperationJournal {
         });
         Ok(())
     }
+
+    /// Register an ordinary member's explicit self-departure and its first
+    /// delivery evidence. Supply the complete originals of `auth` before
+    /// departure. The host must apply the returned record and persist this
+    /// journal in the same commit, before reporting local departure.
+    pub fn record_daily_departure(
+        &mut self,
+        auth: &ManagementAuth,
+        key: &SigningKey,
+        mut history: ManagementRecords,
+    ) -> io::Result<DeviceApproval> {
+        let local = key.verifying_key();
+        let anchor = auth.anchor();
+        let operation = DeviceOperation::propose(anchor, auth, local, DeviceAction::Leave, local)?;
+        if operation.requires_genesis() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "this operation requires its own genesis confirmation",
+            ));
+        }
+        let approval = operation.approve(anchor, auth, key)?;
+        history.push((approval.record.clone(), None));
+        let mut next = self.clone();
+        next.retain(operation)?;
+        next.approve(approval.clone(), history)?;
+        *self = next;
+        Ok(approval)
+    }
+
     pub fn approve(
         &mut self,
         approval: DeviceApproval,
@@ -1573,6 +1602,75 @@ mod operations_tests {
                 .approval_decision(id, anchor, &auth, local, ApprovalContext::ConfirmGenesis)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn daily_departure_registers_the_same_original_for_delivery_after_reopen() {
+        let (_, admin, member, anchor, mut auth) = network();
+        let local = member.verifying_key();
+        let history: ManagementRecords = auth
+            .headers()
+            .iter()
+            .cloned()
+            .map(|header| (header, None))
+            .collect();
+        let mut journal = OperationJournal::default();
+        assert!(
+            journal
+                .record_daily_departure(&auth, &admin, history.clone())
+                .is_err()
+        );
+        assert!(
+            journal
+                .record_daily_departure(&auth, &member, Vec::new())
+                .is_err()
+        );
+        assert!(journal.entries.is_empty());
+
+        let approval = journal
+            .record_daily_departure(&auth, &member, history)
+            .unwrap();
+        assert!(journal.pending_departure(local, &auth).is_none());
+        auth.accept(&approval.record).unwrap();
+        assert!(auth.target_access(local).is_none());
+
+        let bytes = journal.storage_bytes(anchor).unwrap();
+        let mut reopened =
+            OperationJournal::from_storage_bytes(anchor, &bytes, usize::MAX).unwrap();
+        let entry = reopened.pending_departure(local, &auth).unwrap();
+        assert_eq!(entry.approval.as_ref(), Some(&approval));
+        assert_eq!(
+            entry.receipt_history().last(),
+            Some(&(approval.record.clone(), None))
+        );
+        assert!(
+            reopened
+                .pending_departure(admin.verifying_key(), &auth)
+                .is_none()
+        );
+
+        // A lost save receipt leaves the same record pending. Accept the
+        // eventual acknowledgement for that exact approved original only.
+        assert!(
+            reopened
+                .confirm_departure_delivery(
+                    local,
+                    approval.operation.id,
+                    anchor.genesis,
+                    admin.verifying_key(),
+                )
+                .is_err()
+        );
+        assert!(reopened.pending_departure(local, &auth).is_some());
+        reopened
+            .confirm_departure_delivery(
+                local,
+                approval.operation.id,
+                approval.record_id(),
+                admin.verifying_key(),
+            )
+            .unwrap();
+        assert!(reopened.pending_departure(local, &auth).is_none());
     }
 
     #[test]

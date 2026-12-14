@@ -673,7 +673,11 @@ mod tests {
             desktop_stream::SasDispatcher,
             resources::{ResourceConfig, ResourceTable},
             service_policy::{ServiceRule, now},
-            windows_service::{AgentBridgeHub, config::ServiceConfig, user_bridge::UserBridgeHub},
+            windows_service::{
+                AgentBridgeHub,
+                config::ServiceConfig,
+                user_bridge::{ServiceLinkLog, UserBridgeHub},
+            },
         };
         use miocube_types::{
             desktop_stream::CtrlAltDelOutcome,
@@ -728,8 +732,7 @@ mod tests {
                     .unwrap(),
                 AgentBridgeHub::new(Arc::new(NoopSas)),
                 LeaseRegistry::new(),
-                None,
-                Arc::new(Mutex::new(None)),
+                ServiceLinkLog::Inactive,
                 node_work,
             );
             let host = hub.service_node_host().unwrap();

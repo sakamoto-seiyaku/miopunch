@@ -1427,6 +1427,8 @@ impl LocalApiServer {
     async fn prepare_upload(&self, target: UploadTarget, size: u64) -> ApiResult<Resource> {
         let dir = self.file_staging_directory()?;
         let budget = self.spool_budget;
+        // Neither upload publishes the staging path. Both spool constructors
+        // tie the bytes to the open handle, including during source reselection.
         let new = matches!(target, UploadTarget::Send { .. });
         let source = disk_job(move || {
             if new {
@@ -1943,6 +1945,57 @@ mod tests {
     }
 
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_and_resume_hold_no_visible_spool_while_batching() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let staging = root.join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let client = Arc::new(
+            crate::native_pairing::test_delivery::issuer(&root.join("node"))
+                .await
+                .unwrap(),
+        );
+        let server = LocalApiServer::unconfigured(
+            staging.clone(),
+            LocalApiHostMode::UnixDaemon,
+            None,
+            crate::local_frame::LeaseRegistry::new(),
+        );
+        let size = (BATCH_FRAMES * FILE_CHUNK + 1) as u64;
+        let send = UploadTarget::Send {
+            peer: NodeId::from_bytes(*client.address().id.as_bytes()),
+            name: "example".into(),
+            expected: "0".repeat(64),
+        };
+        let resume = UploadTarget::Resume {
+            task_id: "1".repeat(32),
+        };
+        let frame = |count| {
+            let mut bytes = Zeroizing::new(vec![b'x'; count + 1]);
+            bytes[0] = BinaryChannelKind::LocalApiStream as u8;
+            BinaryFrame::decode_owned(bytes).unwrap()
+        };
+        for target in [resume, send] {
+            let new = matches!(target, UploadTarget::Send { .. });
+            let mut stream = server.prepare_upload(target, size).await.unwrap();
+            for _ in 0..BATCH_FRAMES {
+                stream.input(frame(FILE_CHUNK), &client).await.unwrap();
+            }
+            assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+            if new {
+                assert!(matches!(
+                    stream.input(frame(1), &client).await,
+                    Err(Failure(Code::InvalidArgument, message))
+                        if message == "upload SHA-256 does not match the declared file"
+                ));
+            }
+            assert!(matches!(stream, Resource::Upload(_)));
+        }
+        Arc::into_inner(client).unwrap().close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn a_delayed_upload_reads_its_own_result_and_cannot_stop_a_retry() {

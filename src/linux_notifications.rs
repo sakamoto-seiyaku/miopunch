@@ -1,7 +1,14 @@
 //! Linux notification I/O. Only the interactive process opens the session bus.
 //! Keep even transient system notifications generic: a server can retain history.
-use crate::native_notifications::{NativeNotifications, NotificationBridgeHandle, Suspension};
-use miocube_core::notifications::{MAX_CARDS, MAX_SUBSCRIPTIONS, NotificationOrigin, prepare_post};
+use crate::native_notifications::{
+    MAX_NOTIFICATION_PREFERENCES, NativeNotifications, NotificationBridgeHandle, Suspension,
+};
+use miocube_core::notifications::{
+    FDO_CREATE_CLEANUP_MS, FdoCreateReply, FdoPendingCreate, MAX_CARDS, MAX_SUBSCRIPTIONS,
+    NotificationOrigin, NotificationPreferenceUpdate, NotificationSourceContinuityLost,
+    NotificationSourceLifetimes, notification_preference_update, prepare_post,
+    validate_notification_filters,
+};
 use miocube_types::{
     NodeId,
     notifications::{
@@ -14,6 +21,7 @@ use miocube_types::{
 use std::{
     collections::{HashMap, VecDeque},
     io,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
     time::Duration,
@@ -22,7 +30,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
     sync::{Notify, mpsc},
-    time::timeout,
+    time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -216,6 +224,7 @@ struct Message {
     path: String,
     interface: String,
     member: String,
+    error_name: String,
     sig: String,
     body: Vec<u8>,
 }
@@ -253,7 +262,8 @@ impl Message {
                 (1, "o") => msg.path = fields.string()?.into(),
                 (2, "s") => msg.interface = fields.string()?.into(),
                 (3, "s") => msg.member = fields.string()?.into(),
-                (4 | 6, "s") => {
+                (4, "s") => msg.error_name = fields.string()?.into(),
+                (6, "s") => {
                     fields.string()?;
                 }
                 (5, "u") => msg.reply = fields.uint()?,
@@ -280,6 +290,28 @@ impl Message {
         Ok(text)
     }
 
+    fn fdo_create_reply(&self) -> Option<(NonZeroU32, FdoCreateReply)> {
+        let reply = match self.kind {
+            2 => {
+                let mut r = self.reader("u").ok()?;
+                let number = NonZeroU32::new(r.uint().ok()?)?;
+                r.done().then_some(FdoCreateReply::Created(number))?
+            }
+            3 if self.error_name.len() <= 255
+                && self.error_name.contains('.')
+                && self.error_name.split('.').all(|part| {
+                    part.as_bytes().first().is_some_and(|b| !b.is_ascii_digit())
+                        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                })
+                && ((self.sig.is_empty() && self.body.is_empty()) || self.value("s").is_ok()) =>
+            {
+                FdoCreateReply::Rejected
+            }
+            _ => return None,
+        };
+        Some((NonZeroU32::new(self.reply)?, reply))
+    }
+
     fn owner_changed(&self, name: &str) -> bool {
         self.kind == 4
             && self.sender == DBUS
@@ -297,6 +329,7 @@ struct Bus {
     serial: u32,
     frame: Vec<u8>,
     filled: usize,
+    write_incomplete: bool,
     pending: VecDeque<Message>,
 }
 
@@ -328,6 +361,7 @@ impl Bus {
             serial: 0,
             frame: vec![0; 16],
             filled: 0,
+            write_incomplete: false,
             pending: VecDeque::new(),
         };
         bus.unique = bus
@@ -371,6 +405,26 @@ impl Bus {
         }
     }
 
+    fn next_serial(&mut self) -> io::Result<NonZeroU32> {
+        self.serial = self.serial.checked_add(1).ok_or_else(invalid)?;
+        NonZeroU32::new(self.serial).ok_or_else(invalid)
+    }
+
+    async fn write_message(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        // If a write is cancelled mid-frame, appending another message would
+        // corrupt the stream. In particular do not append CloseNotification.
+        require(!self.write_incomplete)?;
+        while !bytes.is_empty() {
+            let count = self.stream.write(bytes).await?;
+            if count == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            bytes = &bytes[count..];
+            self.write_incomplete = !bytes.is_empty();
+        }
+        Ok(())
+    }
+
     async fn call(
         &mut self,
         dest: &str,
@@ -380,11 +434,10 @@ impl Bus {
         sig: &str,
         body: Body,
     ) -> io::Result<Message> {
-        self.serial = self.serial.checked_add(1).ok_or_else(invalid)?;
-        let serial = self.serial;
+        let serial = self.next_serial()?.get();
         let bytes = body.method(serial, dest, path, iface, member, sig);
         timeout(Duration::from_millis(750), async {
-            self.stream.write_all(&bytes).await?;
+            self.write_message(&bytes).await?;
             loop {
                 let msg = self.read().await?;
                 if matches!(msg.kind, 2 | 3) && msg.reply == serial {
@@ -678,13 +731,29 @@ impl Copies {
     }
 }
 
+struct PendingPopup {
+    started: Instant,
+    call: FdoPendingCreate<Key>,
+}
+
+impl PendingPopup {
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn cleanup_budget(&mut self) -> u64 {
+        let now = self.now_ms();
+        self.call.begin_cleanup(now).saturating_sub(now)
+    }
+}
+
 struct Popup {
     bus: Bus,
     copies: Copies,
     portal: bool,
     actions: bool,
     body: bool,
-    pending_create: Option<Key>,
+    pending_create: Option<PendingPopup>,
 }
 
 impl Popup {
@@ -823,25 +892,24 @@ impl Popup {
             });
             b.uint(remaining.min(8000));
             if replace == 0 {
-                self.pending_create = Some(key);
+                self.create(key, b).await?.get()
+            } else {
+                let reply = self
+                    .bus
+                    .call(
+                        &self.copies.owner,
+                        FDO_PATH,
+                        FDO,
+                        "Notify",
+                        "susssasa{sv}i",
+                        b,
+                    )
+                    .await?;
+                let mut r = reply.reader("u")?;
+                let id = r.uint()?;
+                require(id == replace && r.done())?;
+                id
             }
-            let reply = self
-                .bus
-                .call(
-                    &self.copies.owner,
-                    FDO_PATH,
-                    FDO,
-                    "Notify",
-                    "susssasa{sv}i",
-                    b,
-                )
-                .await;
-            self.pending_create = None;
-            let reply = reply?;
-            let mut r = reply.reader("u")?;
-            let id = r.uint()?;
-            require(id != 0 && r.done() && (replace == 0 || replace == id))?;
-            id
         };
         self.copies.ids.insert(
             key,
@@ -852,6 +920,72 @@ impl Popup {
             },
         );
         Ok(())
+    }
+
+    async fn create(&mut self, key: Key, body: Body) -> io::Result<NonZeroU32> {
+        require(self.pending_create.is_none())?;
+        let serial = self.bus.next_serial()?;
+        let owner = self.copies.owner.clone();
+        let bytes = body.method(
+            serial.get(),
+            &owner,
+            FDO_PATH,
+            FDO,
+            "Notify",
+            "susssasa{sv}i",
+        );
+        // Arm before the write, using its allocated serial. Both an elapsed
+        // call deadline and cancellation of this future leave the same record.
+        self.pending_create = Some(PendingPopup {
+            started: Instant::now(),
+            call: FdoPendingCreate::new(key, owner, serial),
+        });
+        timeout(Duration::from_millis(750), async {
+            if self
+                .bus
+                .pending
+                .iter()
+                .any(|message| message.owner_changed(FDO))
+            {
+                self.lose_fdo_owner();
+                return Err(denied());
+            }
+            self.bus.write_message(&bytes).await?;
+            loop {
+                let message = self.bus.read().await?;
+                if message.owner_changed(FDO) {
+                    self.lose_fdo_owner();
+                    return Err(denied());
+                }
+                if let Some((_, id)) = self.settle_create(&message) {
+                    return Ok(id);
+                }
+                if self.pending_create.is_none() {
+                    return Err(io::ErrorKind::Unsupported.into());
+                }
+                if message.kind == 4 {
+                    require(self.bus.pending.len() < QUEUE)?;
+                    self.bus.pending.push_back(message);
+                }
+            }
+        })
+        .await?
+    }
+
+    fn settle_create(&mut self, message: &Message) -> Option<(Key, NonZeroU32)> {
+        let (serial, reply) = message.fdo_create_reply()?;
+        let pending = self.pending_create.as_mut()?;
+        let now = pending.now_ms();
+        let result = pending.call.settle(now, &message.sender, serial, reply);
+        if !pending.call.is_pending(now) {
+            self.pending_create = None;
+        }
+        result
+    }
+
+    fn lose_fdo_owner(&mut self) {
+        self.pending_create = None;
+        self.copies.bind(String::new());
     }
 
     async fn close(&mut self, key: Key) -> io::Result<()> {
@@ -910,10 +1044,10 @@ impl Popup {
                 epoch,
                 ..
             } => {
-                let bytes = self.removals(|(peer, e, _)| peer == origin_device_id && e == epoch);
+                let bytes = self.removals(|(peer, e, _)| peer == origin_device_id && e == epoch)?;
                 timeout(
-                    Duration::from_millis(300),
-                    self.bus.stream.write_all(&bytes),
+                    Duration::from_millis(FDO_CREATE_CLEANUP_MS),
+                    self.bus.write_message(&bytes),
                 )
                 .await??;
             }
@@ -922,16 +1056,16 @@ impl Popup {
         Ok(())
     }
 
-    fn removals(&mut self, matches: impl Fn(&Key) -> bool) -> Vec<u8> {
+    fn removals(&mut self, matches: impl Fn(&Key) -> bool) -> io::Result<Vec<u8>> {
         // Batch teardown without waiting for one reply per card.
         let mut bytes = Vec::new();
         for (_, copy) in self.copies.ids.extract_if(|key, _| matches(key)) {
             let mut b = Body::default();
-            self.bus.serial = self.bus.serial.wrapping_add(1);
+            let serial = self.bus.next_serial()?.get();
             let mut call = if self.portal {
                 b.string(&copy.opaque);
                 b.method(
-                    self.bus.serial,
+                    serial,
                     &self.copies.owner,
                     PORTAL_PATH,
                     PORTAL_IFACE,
@@ -941,7 +1075,7 @@ impl Popup {
             } else {
                 b.uint(copy.number);
                 b.method(
-                    self.bus.serial,
+                    serial,
                     &self.copies.owner,
                     FDO_PATH,
                     FDO,
@@ -952,53 +1086,60 @@ impl Popup {
             call[2] = 1; // NO_REPLY_EXPECTED
             bytes.extend(call);
         }
-        bytes
+        Ok(bytes)
     }
 
     async fn clear(&mut self) {
-        let serial = self.bus.serial;
-        let bytes = self.removals(|_| true);
-        let _ = timeout(
-            Duration::from_millis(300),
-            self.bus.stream.write_all(&bytes),
-        )
-        .await;
-        // A logout may have cancelled Notify between write and reply. The
-        // server allocates the ID; finish only that reply, never retry Notify.
-        if let Some(key) = self.pending_create.take() {
-            let _ = timeout(Duration::from_millis(300), async {
-                loop {
-                    let msg = self.bus.next().await?;
-                    if msg.owner_changed(FDO) || msg.kind == 3 && msg.reply == serial {
-                        return Err(denied());
-                    }
-                    if msg.kind == 2 && msg.reply == serial && msg.sender == self.copies.owner {
-                        let mut r = msg.reader("u")?;
-                        let number = r.uint()?;
-                        require(number != 0 && r.done())?;
-                        self.copies.ids.insert(
-                            key,
-                            CopyId {
-                                revision: Counter(0),
-                                number,
-                                opaque: String::new(),
-                            },
-                        );
-                        let bytes = self.removals(|_| true);
-                        return self.bus.stream.write_all(&bytes).await;
-                    }
+        let budget = self
+            .pending_create
+            .as_mut()
+            .map_or(FDO_CREATE_CLEANUP_MS, PendingPopup::cleanup_budget);
+        let _ = timeout(Duration::from_millis(budget), async {
+            if self
+                .bus
+                .pending
+                .iter()
+                .any(|message| message.owner_changed(if self.portal { PORTAL } else { FDO }))
+            {
+                self.lose_fdo_owner();
+                return Ok(());
+            }
+            let known = self.removals(|_| true)?;
+            self.bus.write_message(&known).await?;
+            // Finish only the matching reply, never retry Notify.
+            while self.pending_create.is_some() {
+                let message = self.bus.next().await?;
+                if message.owner_changed(FDO) {
+                    self.lose_fdo_owner();
+                    break;
                 }
-            })
-            .await;
-        }
+                if let Some((key, number)) = self.settle_create(&message) {
+                    self.copies.ids.insert(
+                        key,
+                        CopyId {
+                            revision: Counter(0),
+                            number: number.get(),
+                            opaque: String::new(),
+                        },
+                    );
+                    let late = self.removals(|_| true)?;
+                    self.bus.write_message(&late).await?;
+                }
+            }
+            Ok::<(), io::Error>(())
+        })
+        .await;
+        self.pending_create = None;
     }
 }
 
 impl Drop for Popup {
     fn drop(&mut self) {
         // A runtime shutdown can drop the worker before asynchronous cleanup.
-        if !self.copies.ids.is_empty() {
-            let bytes = self.removals(|_| true);
+        if !self.bus.write_incomplete
+            && !self.copies.ids.is_empty()
+            && let Ok(bytes) = self.removals(|_| true)
+        {
             let _ = self.bus.stream.try_write(&bytes);
         }
     }
@@ -1107,12 +1248,12 @@ impl Monitor {
         let app = r.string()?;
         let id = r.string()?;
         let key = (app.to_owned(), id.to_owned());
-        if !original(app, id, copies.map(|p| &p.copies)) {
-            return self.items.post(key, user_session, None);
-        }
         if !add {
             require(r.done())?;
-            return Ok(self.items.remove(key, user_session));
+            return Ok(self.items.remove(&key, user_session));
+        }
+        if !original(app, id, copies.map(|p| &p.copies)) {
+            return self.items.post(key, user_session, None);
         }
         self.items.post(
             key,
@@ -1186,17 +1327,13 @@ fn portal_post(
 
 type SourceKey = (String, String);
 #[derive(Default)]
-struct Sources {
-    next: u64,
-    live: HashMap<SourceKey, (Counter, Counter)>,
-}
+struct Sources(NotificationSourceLifetimes<SourceKey>);
 
 impl Sources {
-    fn remove(&mut self, key: SourceKey, user_session: Counter) -> Option<Event> {
-        let (lifetime, _) = self.live.remove(&key)?;
+    fn remove(&mut self, key: &SourceKey, user_session: Counter) -> Option<Event> {
         Some(Event::Remove {
             user_session,
-            lifetime,
+            lifetime: self.0.remove(key)?,
         })
     }
 
@@ -1206,31 +1343,32 @@ impl Sources {
         user_session: Counter,
         post: Option<NotificationPostDto>,
     ) -> io::Result<Option<Event>> {
-        let (lifetime, revision) = if let Some((lifetime, revision)) = self.live.get_mut(&key) {
-            revision.0 = revision.0.checked_add(1).ok_or_else(invalid)?;
-            (*lifetime, *revision)
-        } else {
-            if post.is_none() || self.live.len() >= MAX_CARDS {
-                return Ok(None);
-            }
-            self.next = self.next.checked_add(1).ok_or_else(invalid)?;
-            let pair = (Counter(self.next), Counter(1));
-            self.live.insert(key, pair);
-            pair
+        let post = post.and_then(|post| {
+            prepare_post(
+                post,
+                &NotificationPreferencesDto {
+                    enabled: true,
+                    ..Default::default()
+                },
+                true,
+                true,
+            )
+        });
+        // Failure means the capture generation is no longer continuous.
+        // Propagate to the worker, which retires the bridge and its source keys.
+        let Some(pair) = self
+            .0
+            .observe(key, post.is_some())
+            .map_err(io::Error::other)?
+        else {
+            return Ok(None);
         };
+        let (lifetime, revision) = (pair.lifetime, pair.revision);
         let post = post
-            .and_then(|mut post| {
+            .map(|mut post| {
                 post.lifetime = lifetime;
                 post.revision = revision;
-                prepare_post(
-                    post,
-                    &NotificationPreferencesDto {
-                        enabled: true,
-                        ..Default::default()
-                    },
-                    true,
-                    true,
-                )
+                post
             })
             .unwrap_or_else(|| NotificationPostDto {
                 lifetime,
@@ -1496,7 +1634,18 @@ impl Desktop {
                     }
                 }
                 msg = async { self.monitor.as_mut().unwrap().bus.next().await }, if self.monitor.is_some() => {
-                    self.monitor.as_mut().unwrap().parse(&msg?, self.popup.as_ref(), user_session)?
+                    let parsed = self.monitor.as_mut().unwrap().parse(&msg?, self.popup.as_ref(), user_session);
+                    if let Err(error) = &parsed
+                        && error.get_ref().is_some_and(|error| error.is::<NotificationSourceContinuityLost>())
+                    {
+                        tracing::warn!("Linux notification capture retired: source continuity lost");
+                        self.authorized_monitor = None;
+                        self.monitor = None;
+                        if let Transport::Local(lease, _) = transport {
+                            self.capabilities().apply(&lease.host);
+                        }
+                    }
+                    parsed?
                 }
                 event = input.recv() => Some(event.ok_or_else(denied)?),
                 command = bridge.commands.recv() => {
@@ -1522,6 +1671,8 @@ impl Desktop {
                     if let Some(popup) = &mut self.popup
                         && popup.handle(&command).await.is_err()
                     {
+                        // Keep ownership across this await. If the run loop
+                        // is cancelled, worker teardown uses the same deadline.
                         popup.clear().await;
                         self.popup = None;
                         transport.popup_lost(self.capabilities())?;
@@ -1576,6 +1727,9 @@ pub(crate) fn validate_event(event: &mut Event, current: Counter, capture: bool)
             preferences,
             ..
         } => {
+            if preferences.enabled && validate_notification_filters(preferences).is_err() {
+                return Err(invalid());
+            }
             if *direction == NotificationDirection::Provide {
                 // A portal monitor cannot execute a source action.
                 preferences.allow_reply = false;
@@ -1639,13 +1793,21 @@ struct Drawer {
 impl Drawer {
     fn update(&self, peer: NodeId, preferences: &NotificationPreferencesDto) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
-        if preferences.enabled && crate::native_notifications::bounded_preferences(preferences) {
-            if !state.receive.contains_key(&peer) && state.receive.len() >= MAX_SUBSCRIPTIONS * 2 {
-                return Err(denied());
+        use NotificationPreferenceUpdate::*;
+        match notification_preference_update(
+            preferences,
+            state.receive.len(),
+            state.receive.contains_key(&peer),
+            MAX_NOTIFICATION_PREFERENCES,
+        ) {
+            Store => {
+                state.receive.insert(peer, preferences.clone());
             }
-            state.receive.insert(peer, preferences.clone());
-        } else {
-            state.receive.remove(&peer);
+            Remove => {
+                state.receive.remove(&peer);
+            }
+            InvalidFilters(_) => return Err(invalid()),
+            AtCapacity => return Err(denied()),
         }
         Ok(())
     }
@@ -1759,6 +1921,10 @@ impl NotificationSession {
             return Err(denied());
         }
         validate_event(&mut event, self.user_session, self.capture)?;
+        let permit = self.events.try_reserve().map_err(|_| {
+            self.lease.retire();
+            io::ErrorKind::BrokenPipe
+        })?;
         if let Event::Preferences {
             peer,
             direction: NotificationDirection::Receive,
@@ -1766,15 +1932,10 @@ impl NotificationSession {
             ..
         } = &event
         {
-            if let Err(error) = self.lease.mailbox.update(*peer, preferences) {
-                self.lease.retire();
-                return Err(error);
-            }
+            self.lease.mailbox.update(*peer, preferences)?;
         }
-        self.events.try_send(event).map_err(|_| {
-            self.lease.retire();
-            io::ErrorKind::BrokenPipe.into()
-        })
+        permit.send(event);
+        Ok(())
     }
 
     pub async fn shutdown(mut self) {
@@ -1997,6 +2158,7 @@ mod tests {
             serial: 0,
             frame: vec![0; 16],
             filled: 0,
+            write_incomplete: false,
             pending: VecDeque::new(),
         }
     }
@@ -2029,7 +2191,7 @@ mod tests {
                 _ = inflight.notified() => {}
                 _ = popup.show(key(), Counter(3), true, 5000) => panic!("early reply"),
             }
-            assert_eq!(popup.pending_create, Some(key()));
+            assert!(popup.pending_create.is_some());
             retired.notify_one();
             popup.clear().await;
             assert!(popup.pending_create.is_none() && popup.copies.ids.is_empty());
@@ -2097,6 +2259,78 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn notify_timeout_keeps_the_exact_call_until_late_cleanup() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut service = endpoint(server);
+        let mut popup = Popup {
+            bus: endpoint(client),
+            copies: Copies {
+                owner: ":1.45".into(),
+                ..Default::default()
+            },
+            portal: false,
+            actions: false,
+            body: true,
+            pending_create: None,
+        };
+        popup.bus.serial = 6;
+        let timed_out = Notify::new();
+        let desktop = async {
+            let error = popup.show(key(), Counter(1), true, 5000).await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert!(popup.pending_create.is_some());
+            timed_out.notify_one();
+            popup.clear().await;
+            popup.clear().await;
+            assert!(popup.copies.ids.is_empty() && popup.pending_create.is_none());
+            drop(popup);
+        };
+        let peer = async {
+            let request = service.next().await.unwrap();
+            assert_eq!(request.member, "Notify");
+            timed_out.notified().await;
+            for (sender, serial, id) in [
+                (":1.44", 7, 42),
+                (":1.45", 6, 42),
+                (":1.45", 7, 0),
+                (":1.45", 7, 73),
+            ] {
+                let mut reply = Body(vec![b'l', 2, 0, 1]);
+                reply.uint(4);
+                reply.uint(1);
+                reply.array(8, |b| {
+                    b.0.push(5);
+                    b.signature("u");
+                    b.uint(serial);
+                    b.align(8);
+                    b.0.push(7);
+                    b.signature("s");
+                    b.string(sender);
+                    b.align(8);
+                    b.0.push(8);
+                    b.signature("g");
+                    b.signature("u");
+                });
+                reply.align(8);
+                reply.uint(id);
+                service.stream.write_all(&reply.0).await.unwrap();
+            }
+            let close = service.next().await.unwrap();
+            assert_eq!(close.member, "CloseNotification");
+            let mut r = close.reader("u").unwrap();
+            assert_eq!(r.uint().unwrap(), 73);
+            assert!(r.done());
+            assert_eq!(
+                service.next().await.err().unwrap().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        };
+        timeout(DEADLINE, async { tokio::join!(desktop, peer) })
+            .await
+            .unwrap();
     }
 
     #[test]
@@ -2206,13 +2440,13 @@ mod tests {
             })
         ));
         assert_eq!(
-            src.remove(key.clone(), session),
+            src.remove(&key, session),
             Some(Event::Remove {
                 user_session: session,
                 lifetime: Counter(1)
             })
         );
-        assert_eq!(src.remove(key.clone(), session), None);
+        assert_eq!(src.remove(&key, session), None);
         let next = src.post(key, session, Some(post)).unwrap();
         assert!(matches!(
             next,
@@ -2225,6 +2459,80 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn sources_outlive_card_budget_and_never_reuse_keys_after_continuity_loss() {
+        use miocube_core::notifications::MAX_SOURCE_LIFETIMES;
+
+        let mut source = Sources::default();
+        let session = Counter(1);
+        let new_key = |n: usize| ("org.chat".into(), n.to_string());
+        let ordinary = crate::native_notifications::desktop_post(
+            ordinary(),
+            "org.chat".into(),
+            "Chat".into(),
+            "Message".into(),
+            None,
+        )
+        .unwrap();
+        let post = |source: &mut Sources, n, eligible| {
+            source.post(
+                new_key(n),
+                session,
+                if eligible {
+                    Some(ordinary.clone())
+                } else {
+                    None
+                },
+            )
+        };
+        for n in 0..MAX_SOURCE_LIFETIMES {
+            assert!(matches!(
+                post(&mut source, n, true).unwrap(),
+                Some(Event::Post { post, .. })
+                    if post.lifetime == Counter(n as u64 + 1) && post.revision == Counter(1)
+            ));
+        }
+        assert!(matches!(
+            post(&mut source, MAX_CARDS, false).unwrap(),
+            Some(Event::Post { post, .. })
+                if post.lifetime == Counter(MAX_CARDS as u64 + 1)
+                    && post.revision == Counter(2) && post.title.is_none()
+        ));
+        assert!(source.remove(&new_key(0), session).is_some());
+        assert!(matches!(
+            post(&mut source, 0, true).unwrap(),
+            Some(Event::Post { post, .. }) if post.lifetime == Counter(MAX_SOURCE_LIFETIMES as u64 + 1)
+        ));
+        assert!(post(&mut source, MAX_SOURCE_LIFETIMES, true).is_err());
+        assert!(post(&mut source, 0, true).is_err());
+    }
+
+    #[test]
+    fn invalid_or_excess_drawer_choices_leave_presentation_unchanged() {
+        let drawer = Drawer::default();
+        let enabled = NotificationPreferencesDto {
+            enabled: true,
+            ..Default::default()
+        };
+        for n in 1..=MAX_NOTIFICATION_PREFERENCES {
+            let peer = NodeId::from_bytes([n as u8; 32]);
+            drawer.update(peer, &enabled).unwrap();
+        }
+        let other = NodeId::from_bytes([99; 32]);
+        assert!(drawer.update(other, &enabled).is_err());
+        let bad = NotificationPreferencesDto {
+            hidden_app_names: vec!["A\u{200b}pp".into()],
+            ..enabled.clone()
+        };
+        assert!(drawer.update(key().0, &bad).is_err());
+        assert_eq!(drawer.presentation(show(key().0, 1)), show(key().0, 1));
+        drawer
+            .update(key().0, &NotificationPreferencesDto::default())
+            .unwrap();
+        drawer.update(other, &enabled).unwrap();
+        assert_eq!(drawer.presentation(show(other, 1)), show(other, 1));
     }
 
     fn show(peer: NodeId, id: u8) -> Command {

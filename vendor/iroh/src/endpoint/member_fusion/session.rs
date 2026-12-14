@@ -458,6 +458,32 @@ impl DialAttempt {
         &self.dial.cancel
     }
 
+    /// Only the shared outbound attempt waits for a position; joiners and
+    /// healthy selections never enter this queue.
+    pub(super) async fn run_build(
+        &self,
+        building: &building::Building,
+        target: EndpointId,
+        deadline: Instant,
+        work: impl Future<Output = io::Result<()>>,
+    ) -> io::Result<()> {
+        tokio::select! { biased;
+            _ = self.cancel().cancelled() => Err(io::ErrorKind::Interrupted.into()),
+            _ = time::sleep_until(deadline) => Err(io::ErrorKind::TimedOut.into()),
+            result = async {
+                let _position = building.acquire(target).await;
+                // The queue may have woken just as the caller left or ran out of time.
+                if self.cancel().is_cancelled() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                work.await
+            } => result,
+        }
+    }
+
     pub(super) fn complete(self, result: io::Result<()>) {
         let mut state = self.peer.state.lock().expect("member peer lock");
         self.dial.state.lock().expect("member dial lock").result = Some(result.map_err(Arc::new));
@@ -1375,6 +1401,34 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_healthy_session_bypasses_a_full_member_build_queue() {
+            let members = builder()
+                .member_fusion(ALPN, Loopback)
+                .bind(IDLE)
+                .await
+                .unwrap();
+            let pair = connect_peer(&members).await;
+            let held = time::timeout(Duration::from_secs(1), async {
+                let mut held = Vec::new();
+                for i in 0..MEMBER_BUILD_LIMIT {
+                    let id = crate::SecretKey::from_bytes(&[i as u8; 32]).public();
+                    held.push(members.inner.fusion.building.acquire(id).await);
+                }
+                held
+            })
+            .await
+            .expect("the original dial did not release its build position");
+            let reused = time::timeout(Duration::from_secs(1), members.connect(pair.peer.addr()))
+                .await
+                .expect("reuse waited for a build position")
+                .unwrap();
+            assert_eq!(reused.stable_id(), pair.local.stable_id());
+            drop(held);
+            members.close().await;
+            pair.peer.close().await;
+        }
+
+        #[tokio::test]
         async fn standby_data_lease_and_fresh_proof() {
             let members = builder()
                 .member_fusion(ALPN, Loopback)
@@ -1576,6 +1630,45 @@ mod tests {
         let retry_attempt = dials.started.take().expect("completion freed the slot");
         drop(retry);
         assert!(retry_attempt.cancel().is_cancelled());
+    }
+
+    #[cfg(not(wasm_browser))]
+    #[tokio::test(start_paused = true)]
+    async fn queued_build_that_expires_or_loses_its_waiter_never_dials() {
+        use crate::{SecretKey, endpoint::MEMBER_BUILD_LIMIT};
+
+        let id = |i| SecretKey::from_bytes(&[i as u8; 32]).public();
+        let building = building::Building::default();
+        let mut held: Vec<_> = (0..MEMBER_BUILD_LIMIT)
+            .map(|i| building.try_acquire(id(i)).unwrap())
+            .collect();
+        let expired = Dials::default();
+        let _caller = expired.acquire(WaitForIncoming);
+        let attempt = expired.started.take().unwrap();
+        let until = Instant::now() + Duration::from_millis(50);
+        let dial = async { panic!("expired attempt started") };
+        let mut expires =
+            std::pin::pin!(attempt.run_build(&building, id(MEMBER_BUILD_LIMIT), until, dial));
+        assert!(futures_util::poll!(expires.as_mut()).is_pending());
+
+        let abandoned = Dials::default();
+        let caller = abandoned.acquire(WaitForIncoming);
+        let attempt = abandoned.started.take().unwrap();
+        let until = Instant::now() + Duration::from_secs(1);
+        let dial = async { panic!("cancelled attempt started") };
+        let mut cancels =
+            std::pin::pin!(attempt.run_build(&building, id(MEMBER_BUILD_LIMIT + 1), until, dial));
+        assert!(futures_util::poll!(cancels.as_mut()).is_pending());
+
+        time::advance(Duration::from_millis(50)).await;
+        drop(caller);
+        drop(held.pop().unwrap());
+        assert_eq!(expires.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            cancels.await.unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(building.try_acquire(id(MEMBER_BUILD_LIMIT + 2)).is_some());
     }
 
     #[test]

@@ -464,6 +464,25 @@ pub enum Rotation {
 pub const MAX_CONTACTS: u8 = 10;
 pub const MAX_TEXT_BYTES: usize = 1024;
 
+/// An opening intent fixed for the viewer's lifetime, including media retries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerInputIntent {
+    ViewOnly,
+    Interactive,
+}
+
+impl ViewerInputIntent {
+    /// Limit the viewer's offer before negotiation. Interactive viewing still
+    /// requires the host's normal input checks and a presentation receipt.
+    pub fn offered(self, supported: InputCapabilities) -> InputCapabilities {
+        match self {
+            Self::ViewOnly => InputCapabilities::default(),
+            Self::Interactive => supported,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct InputCapabilities {
     pub absolute_pointer: bool,
@@ -614,11 +633,13 @@ pub enum ViewerEvent {
         button: MouseButton,
         down: bool,
     },
+    /// USB HID keyboard-page usage. A host may not map every physical key.
     Key {
         usage: u16,
         down: bool,
     },
-    /// Signed Q16.16 notches (positive right/up).
+    /// Signed Q16.16 notches (positive right/up). The full delta is meaningful;
+    /// host injection batch sizes do not limit the represented scroll amount.
     Wheel {
         delta_x: i32,
         delta_y: i32,
@@ -635,6 +656,22 @@ pub enum ViewerEvent {
     KeepAlive,
 }
 
+const INPUT_DELTA_SCALE: i64 = 1 << 16;
+
+/// Sub-unit carry for one axis of Q16.16 input. Reset on release or ownership
+/// change; the caller delivers all returned whole units in order.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct InputDeltaRemainder(i64);
+
+impl InputDeltaRemainder {
+    /// Accumulate a delta and return the entire signed whole-unit portion.
+    pub fn take_whole(&mut self, delta: i32) -> i32 {
+        let total = self.0 + i64::from(delta);
+        self.0 = total % INPUT_DELTA_SCALE;
+        (total / INPUT_DELTA_SCALE) as i32
+    }
+}
+
 impl ViewerEvent {
     /// Send this position reliably before advancing the action's barrier.
     /// Pass None for relative input or an already reliable position.
@@ -648,7 +685,7 @@ impl ViewerEvent {
     }
 
     pub fn wheel_units(x: i16, y: i16) -> Self {
-        let notch = |units: i16| (i64::from(units) * 65536 / 120) as i32;
+        let notch = |units: i16| (i64::from(units) * INPUT_DELTA_SCALE / 120) as i32;
         Self::Wheel {
             delta_x: notch(x),
             delta_y: notch(y),
@@ -972,6 +1009,30 @@ impl Default for ViewerStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_delta_survives_queue_coalescing_and_retains_sub_unit_carry() {
+        let run = |deltas: &[i32]| {
+            let mut remainder = InputDeltaRemainder::default();
+            let ticks: i32 = deltas
+                .iter()
+                .map(|&delta| remainder.take_whole(delta))
+                .sum();
+            (ticks, remainder)
+        };
+        let notch = 1 << 16;
+        for sign in [-1, 1] {
+            let n = sign * notch;
+            let expected = (sign * 40, InputDeltaRemainder::default());
+            assert_eq!(run(&[20 * n, 20 * n]), expected);
+            assert_eq!(run(&[40 * n]), expected);
+            assert_eq!(run(&[32 * n, 8 * n]), expected);
+            assert_eq!(run(&[n / 2, n / 2]), (sign, InputDeltaRemainder::default()));
+        }
+        assert_eq!(run(&[i32::MIN]).0, -32_768);
+        assert_eq!(run(&[i32::MAX, 1]).0, 32_768);
+        assert_eq!(run(&[notch / 2, -notch]).0, 0);
+    }
 
     #[test]
     fn video_capture_kinds_round_trip_with_stable_wire_names() {

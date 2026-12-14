@@ -10,6 +10,7 @@ use super::super::MEMBER_BUILD_LIMIT;
 
 #[derive(Debug)]
 pub(crate) struct Building {
+    #[cfg(not(wasm_browser))]
     pub(crate) physical: super::physical::Pool,
     positions: Arc<Semaphore>,
     peers: Mutex<HashMap<EndpointId, Weak<Position>>>,
@@ -19,6 +20,7 @@ impl Default for Building {
     fn default() -> Self {
         let changed = watch::Sender::default();
         Self {
+            #[cfg(not(wasm_browser))]
             physical: super::physical::Pool::new(changed.clone()),
             positions: Arc::new(Semaphore::new(MEMBER_BUILD_LIMIT)),
             peers: Mutex::default(),
@@ -51,6 +53,7 @@ impl Building {
             .collect()
     }
 
+    #[cfg(not(wasm_browser))]
     pub(crate) fn subscribe(&self) -> watch::Receiver<()> {
         self.changed.subscribe()
     }
@@ -82,6 +85,7 @@ impl Building {
             _position: position,
         }
     }
+    #[cfg(any(not(wasm_browser), test))]
     pub(crate) fn try_acquire(&self, peer: EndpointId) -> Option<BuildPermit> {
         self.existing(peer).or_else(|| {
             self.positions

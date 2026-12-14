@@ -129,7 +129,47 @@ struct Feed {
     effects: VecDeque<Command>,
 }
 
+#[cfg(all(feature = "host-runtime", any(target_os = "android", test)))]
+fn accepts_ui_event(event: &Event) -> bool {
+    use miocube_native::native_notifications::validate_notification_filters;
+    match event {
+        Event::Preferences { preferences, .. } => {
+            !preferences.enabled || validate_notification_filters(preferences).is_ok()
+        }
+        Event::Intent { .. } => true,
+        _ => false,
+    }
+}
+
 impl Feed {
+    #[cfg(any(feature = "host-runtime", test))]
+    fn allows_action(&self, event: &Event) -> bool {
+        let Event::Intent {
+            origin_device_id,
+            epoch,
+            item_id,
+            revision,
+            intent: NotificationIntent::Act { action_id, action },
+            ..
+        } = event
+        else {
+            return true;
+        };
+        self.cards
+            .get(&(*origin_device_id, *epoch, *item_id))
+            .is_some_and(|visible| {
+                let item = &visible.item;
+                let time_left = item.remaining_ms.min(item.action_remaining_ms);
+                item.card.revision == *revision
+                    && visible.received.elapsed().as_millis() < u128::from(time_left)
+                    && item
+                        .card
+                        .actions
+                        .iter()
+                        .any(|token| token.action_id == *action_id && token.kind == action.kind())
+            })
+    }
+
     // Cards are a snapshot. Action settlements belong to the authenticated
     // session, independent of both cards and best-effort navigation.
     fn apply(&mut self, command: Command) -> Option<String> {
@@ -492,8 +532,7 @@ mod host {
 
     /// Wave 3 submits only typed user preferences and explicit local intents.
     pub fn send_notification_event(generation: u64, event: Event) -> bool {
-        matches!(event, Event::Preferences { .. } | Event::Intent { .. })
-            && submit(generation, event)
+        accepts_ui_event(&event) && submit(generation, event)
     }
 
     fn submit(generation: u64, event: Event) -> bool {
@@ -512,20 +551,7 @@ mod host {
         let Some(session) = active.as_mut().filter(|s| s.matches(generation, user)) else {
             return false;
         };
-        if let Event::Intent {
-            origin_device_id,
-            epoch,
-            item_id,
-            revision,
-            intent: NotificationIntent::Act { .. },
-            ..
-        } = &event
-            && session
-                .feed
-                .cards
-                .get(&(*origin_device_id, *epoch, *item_id))
-                .is_none_or(|card| card.item.card.revision != *revision)
-        {
+        if !session.feed.allows_action(&event) {
             return false;
         }
         session
@@ -801,6 +827,125 @@ mod tests {
             preferences: Default::default(),
         };
         assert!(platform_event(&serde_json::to_string(&prefs).unwrap()).is_none());
+    }
+
+    #[cfg(feature = "host-runtime")]
+    #[test]
+    fn ui_preference_admission_checks_every_filter_list_before_queueing() {
+        use miocube_types::notifications::{NotificationDirection, NotificationPreferencesDto};
+        let accepts = |preferences| {
+            accepts_ui_event(&Event::Preferences {
+                user_session: Counter(8),
+                peer: NodeId::from_bytes([1; 32]),
+                direction: NotificationDirection::Provide,
+                preferences,
+            })
+        };
+        assert!(accepts(NotificationPreferencesDto::default())); // Explicit withdrawal.
+        let valid = NotificationPreferencesDto {
+            enabled: true,
+            app_blocklist: vec!["org.chat".into()],
+            app_allowlist: Some(vec!["org.mail".into()]),
+            hidden_app_names: vec!["Mail".into()],
+            ..Default::default()
+        };
+        assert!(accepts(valid.clone()));
+        for invalid in [
+            NotificationPreferencesDto {
+                app_blocklist: vec!["org.\u{200b}chat".into()],
+                ..valid.clone()
+            },
+            NotificationPreferencesDto {
+                app_allowlist: Some(vec!["x".repeat(257)]),
+                ..valid.clone()
+            },
+            NotificationPreferencesDto {
+                hidden_app_names: vec![String::new()],
+                ..valid.clone()
+            },
+            NotificationPreferencesDto {
+                app_blocklist: vec!["org.chat".into(); 127],
+                ..valid
+            },
+        ] {
+            assert!(!accepts(invalid));
+        }
+    }
+
+    #[test]
+    fn silent_same_revision_update_revokes_only_reply_in_android_feed() {
+        use miocube_types::notifications::{
+            NotificationAction, NotificationActionDto, NotificationActionKind,
+        };
+        let user_session = Counter(2);
+        let origin_device_id = NodeId::from_bytes([1; 32]);
+        let epoch = NotificationId([2; 16]);
+        let item_id = NotificationId([3; 16]);
+        let reply = NotificationActionDto {
+            action_id: NotificationId([4; 16]),
+            kind: NotificationActionKind::Reply,
+        };
+        let dismiss = NotificationActionDto {
+            action_id: NotificationId([5; 16]),
+            kind: NotificationActionKind::Dismiss,
+        };
+        let mut item = NotificationFeedItemDto {
+            origin_device_id,
+            epoch,
+            card: NotificationCardDto {
+                item_id,
+                revision: Counter(1),
+                app_name: "Chat".into(),
+                title: None,
+                preview: None,
+                actions: vec![reply.clone(), dismiss.clone()],
+            },
+            remaining_ms: 60_000,
+            action_remaining_ms: 60_000,
+        };
+        let intent = |revision, action_id, action| Event::Intent {
+            user_session,
+            origin_device_id,
+            epoch,
+            item_id,
+            revision: Counter(revision),
+            intent: NotificationIntent::Act { action_id, action },
+        };
+        let send_reply = |revision, action_id| {
+            intent(
+                revision,
+                action_id,
+                NotificationAction::Reply { text: "OK".into() },
+            )
+        };
+        let show = |item: &NotificationFeedItemDto, popup| Command::Show {
+            user_session,
+            item: item.clone(),
+            popup,
+        };
+
+        let mut feed = Feed::default();
+        feed.apply(show(&item, true));
+        assert!(feed.allows_action(&send_reply(1, reply.action_id)));
+        assert!(item.card.revoke_reply());
+        feed.apply(show(&item, false));
+        let visible = feed.cards[&(origin_device_id, epoch, item_id)]
+            .snapshot(Instant::now())
+            .unwrap();
+        assert_eq!(visible.card.revision, Counter(1));
+        assert!(visible.card.actions == [dismiss.clone()]);
+        assert!(!feed.allows_action(&send_reply(1, reply.action_id)));
+        assert!(feed.allows_action(&intent(1, dismiss.action_id, NotificationAction::Dismiss)));
+
+        let next_reply = NotificationId([6; 16]);
+        item.card.revision = Counter(2);
+        item.card.actions.push(NotificationActionDto {
+            action_id: next_reply,
+            ..reply
+        });
+        feed.apply(show(&item, false));
+        assert!(feed.allows_action(&send_reply(2, next_reply)));
+        assert!(!feed.allows_action(&send_reply(1, next_reply)));
     }
 
     #[test]

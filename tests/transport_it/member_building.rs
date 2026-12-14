@@ -5,7 +5,9 @@ mod native_connections;
 use crate::common::{local_direct_resource_config, spawn_local_relay_config};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId,
-    endpoint::{BeforeConnectOutcome, EndpointHooks, presets},
+    endpoint::{
+        BeforeConnectOutcome, EndpointHooks, MEMBER_BUILD_LIMIT, MemberDialOptions, presets,
+    },
 };
 use miocube_native::{
     admission_gate::ADMISSION_REQUEST_ALPN,
@@ -138,10 +140,42 @@ async fn nine_members(cancel_one: bool) {
         }
         let mut dials = JoinSet::new();
         let mut dial_handles = Vec::new();
-        for peer in &peers {
+        for (index, peer) in peers.iter().enumerate() {
             let client = client.clone();
             let target = peer.addr();
             let peer_id = target.id;
+            if index == MEMBER_BUILD_LIMIT {
+                timeout(Duration::from_secs(3), async {
+                    while hooks.started.lock().unwrap().len() < index {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                // This contact has its own short original deadline. All eight
+                // slots are held at the transport hook throughout that budget.
+                let cancel = tokio_util::sync::CancellationToken::new();
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+                let result = client
+                    .connect_with_routes_until(
+                        target.clone(),
+                        MemberDialOptions::new(vec![], vec![], vec![]),
+                        deadline,
+                        &cancel,
+                    )
+                    .await;
+                assert!(matches!(result, Err(error) if error.kind() == std::io::ErrorKind::TimedOut));
+                timeout(Duration::from_secs(2), async {
+                    while client.test_member_dial_pending(peer_id) {
+                        sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("an expired waiter must not leave a pending shared dial");
+                assert!(!hooks.started.lock().unwrap().contains(&peer_id));
+                assert_eq!(hooks.calls.load(Ordering::Relaxed), index);
+                // The long-lived attempt below is a separate explicit request.
+            }
             let handle = dials.spawn(async move {
                 let connection = client.connect(target).await.unwrap();
                 let mut stream = connection.open_bi().await.unwrap();

@@ -2,8 +2,9 @@
 //! Time, a fresh process secret, authenticated access and OS observations are inputs.
 //! No handles, persistence, wall clock or transport work lives in this module.
 use crate::forwarding::ChannelRequest;
-use miocube_types::{NetworkId, NodeId, notifications::*};
+use miocube_types::{NetworkId, NodeId, desktop_stream::InputCapabilities, notifications::*};
 use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, num::NonZeroU32};
 
 pub const WIRE_VERSION: u8 = 1;
 pub const MAX_WIRE_FRAME_BYTES: usize = 8 * 1024;
@@ -25,6 +26,186 @@ pub const CARD_TTL_MS: u64 = 300_000;
 pub const ACTION_TTL_MS: u64 = 60_000;
 pub const DISPLAY_LEASE_MS: u64 = 30_000;
 pub const RECOVERY_MS: u64 = 60_000;
+
+/// Cap source identities independently of the cards exported to one viewer.
+pub const MAX_SOURCE_LIFETIMES: usize = 1024;
+pub const FDO_CREATE_CLEANUP_MS: u64 = 300;
+
+/// A notification's OpenDesktopStream target requests a view-only session.
+/// Apply this mask throughout that session; presenting frames does not grant input.
+pub const NOTIFICATION_DESKTOP_INPUTS: InputCapabilities = InputCapabilities {
+    absolute_pointer: false,
+    keyboard: false,
+    native_touch: false,
+    max_contacts: 0,
+    relative_pointer: false,
+    extended_mouse_buttons: false,
+    horizontal_scroll: false,
+    text_commit: false,
+    sas: false,
+};
+
+/// Display-lease clock. Use consecutive deltas so a wall-clock correction
+/// cannot swallow later monotonic progress. Retry backoff uses monotonic only.
+pub struct NotificationLeaseClock {
+    monotonic_ms: u64,
+    wall_ms: u64,
+    elapsed_ms: u64,
+}
+
+impl NotificationLeaseClock {
+    pub fn new(monotonic_ms: u64, wall_ms: u64) -> Self {
+        Self {
+            monotonic_ms,
+            wall_ms,
+            elapsed_ms: 0,
+        }
+    }
+
+    pub fn sample(&mut self, monotonic_ms: u64, wall_ms: u64) -> u64 {
+        let delta = monotonic_ms
+            .saturating_sub(self.monotonic_ms)
+            .max(wall_ms.saturating_sub(self.wall_ms));
+        self.monotonic_ms = self.monotonic_ms.max(monotonic_ms);
+        self.wall_ms = wall_ms;
+        self.elapsed_ms = self.elapsed_ms.saturating_add(delta);
+        self.elapsed_ms
+    }
+}
+
+/// A platform-owned key's place in the source session's lifetime sequence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NotificationSourceRevision {
+    pub lifetime: NotificationCounter,
+    pub revision: NotificationCounter,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("notification source continuity lost")]
+pub struct NotificationSourceContinuityLost;
+
+/// Tracks authenticated, size-bounded platform keys, without retaining content.
+/// If tracking fails, retire the capture session. Never evict a live key and
+/// reinterpret a later update as a new notification in the same session.
+pub struct NotificationSourceLifetimes<K> {
+    next: u64,
+    live: BTreeMap<K, NotificationSourceRevision>,
+    lost: bool,
+}
+
+impl<K> Default for NotificationSourceLifetimes<K> {
+    fn default() -> Self {
+        Self {
+            next: 0,
+            live: BTreeMap::new(),
+            lost: false,
+        }
+    }
+}
+
+impl<K: Ord> NotificationSourceLifetimes<K> {
+    /// Only an eligible post may introduce a key. An ineligible update to a
+    /// known key still advances its revision so the adapter can withdraw it.
+    pub fn observe(
+        &mut self,
+        key: K,
+        eligible: bool,
+    ) -> Result<Option<NotificationSourceRevision>, NotificationSourceContinuityLost> {
+        if self.lost {
+            return Err(NotificationSourceContinuityLost);
+        }
+        if let Some(entry) = self.live.get_mut(&key) {
+            if let Some(next) = entry.revision.0.checked_add(1) {
+                entry.revision = NotificationCounter(next);
+                return Ok(Some(*entry));
+            }
+        } else if !eligible {
+            return Ok(None);
+        } else if self.live.len() < MAX_SOURCE_LIFETIMES
+            && let Some(next) = self.next.checked_add(1)
+        {
+            self.next = next;
+            let entry = NotificationSourceRevision {
+                lifetime: NotificationCounter(next),
+                revision: NotificationCounter(1),
+            };
+            self.live.insert(key, entry);
+            return Ok(Some(entry));
+        }
+        self.lost = true;
+        self.live.clear();
+        Err(NotificationSourceContinuityLost)
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<NotificationCounter> {
+        self.live.remove(key).map(|entry| entry.lifetime)
+    }
+}
+
+/// A matching, fully validated initial Notify response. Malformed or
+/// unrelated messages are not evidence that the create failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FdoCreateReply {
+    Created(NonZeroU32),
+    Rejected,
+}
+
+/// One possibly written initial FDO Notify, owned by the popup adapter, not its
+/// cancellable wait. Never use this for replacement calls or retry the create.
+pub struct FdoPendingCreate<K> {
+    key: Option<K>,
+    owner: String,
+    serial: NonZeroU32,
+    cleanup_until_ms: Option<u64>,
+}
+
+impl<K> FdoPendingCreate<K> {
+    /// Arm before an attempted write whose cancellation may leave a sent call.
+    /// The adapter owns the exact allocated serial and authenticated unique owner.
+    pub fn new(key: K, owner: String, serial: NonZeroU32) -> Self {
+        Self {
+            key: Some(key),
+            owner,
+            serial,
+            cleanup_until_ms: None,
+        }
+    }
+
+    /// Use the same bounded cleanup after timeout and outer cancellation.
+    /// Re-entering cleanup never extends the original deadline.
+    pub fn begin_cleanup(&mut self, now_ms: u64) -> u64 {
+        *self
+            .cleanup_until_ms
+            .get_or_insert_with(|| now_ms.saturating_add(FDO_CREATE_CLEANUP_MS))
+    }
+
+    pub fn is_pending(&mut self, now_ms: u64) -> bool {
+        if self.cleanup_until_ms.is_some_and(|until| now_ms >= until) {
+            self.key = None;
+        }
+        self.key.is_some()
+    }
+
+    /// Drop this settlement on owner change or conclusive failure to write.
+    /// A returned ID belongs to the normal copy table before cleanup, and
+    /// must be closed immediately during cleanup. It is returned only once.
+    pub fn settle(
+        &mut self,
+        now_ms: u64,
+        sender: &str,
+        reply_serial: NonZeroU32,
+        reply: FdoCreateReply,
+    ) -> Option<(K, NonZeroU32)> {
+        if !self.is_pending(now_ms) || sender != self.owner || reply_serial != self.serial {
+            return None;
+        }
+        let key = self.key.take()?;
+        match reply {
+            FdoCreateReply::Created(number) => Some((key, number)),
+            FdoCreateReply::Rejected => None,
+        }
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,6 +258,13 @@ pub enum WireFrame {
         card: NotificationCardDto,
     },
     Withdraw {
+        epoch: NotificationId,
+        seq: NotificationCounter,
+        item_id: NotificationId,
+        revision: NotificationCounter,
+    },
+    /// Remove only Reply from an exact, previously advertised revision.
+    RevokeReply {
         epoch: NotificationId,
         seq: NotificationCounter,
         item_id: NotificationId,
@@ -201,7 +389,9 @@ impl WireFrame {
                         || (actions[0].kind != actions[1].kind
                             && actions[0].action_id != actions[1].action_id))
             }
-            Self::Withdraw { seq, revision, .. } => seq.0 != 0 && revision.0 != 0,
+            Self::Withdraw { seq, revision, .. } | Self::RevokeReply { seq, revision, .. } => {
+                seq.0 != 0 && revision.0 != 0
+            }
             Self::Revalidate {
                 generation, known, ..
             } => generation.0 != 0 && valid_live(known),
@@ -454,6 +644,34 @@ pub fn preview_allowed(
         }
 }
 
+#[derive(Clone, Eq, PartialEq)]
+pub struct NotificationPreview {
+    pub title: Option<String>,
+    pub preview: Option<String>,
+}
+
+/// Check the original and the sanitized field pair independently. Keywords
+/// can span fields; OTP digit runs and digit groups cannot.
+pub fn prepare_preview(
+    title: Option<&str>,
+    preview: Option<&str>,
+    system_sensitive: bool,
+) -> Option<NotificationPreview> {
+    if system_sensitive || sensitive_pair(title, preview) {
+        return None;
+    }
+    let title = title
+        .map(|s| sanitize_text(s, MAX_TITLE_BYTES))
+        .filter(|s| !s.is_empty());
+    let preview = preview
+        .map(|s| sanitize_text(s, MAX_PREVIEW_BYTES))
+        .filter(|s| !s.is_empty());
+    if sensitive_pair(title.as_deref(), preview.as_deref()) {
+        return None;
+    }
+    Some(NotificationPreview { title, preview })
+}
+
 /// Platform observations before constructing a private Post. Absent facts
 /// never imply an ordinary, public, dismissible notification.
 #[derive(Clone, Copy, Debug, Default)]
@@ -504,7 +722,6 @@ pub fn prepare_post(
     {
         return None;
     }
-    post.sensitive |= sensitive_pair(post.title.as_deref(), post.preview.as_deref());
     if is_sensitive(&post.app_name) {
         post.app_name = "App".into();
         post.sensitive = true;
@@ -513,24 +730,23 @@ pub fn prepare_post(
     if post.app_name.is_empty() || post.app_name.eq_ignore_ascii_case("MioCube") {
         return None;
     }
-    if preview_allowed(
-        preferences.preview,
-        source_unlocked,
-        recipient_unlocked,
+    let preview = prepare_preview(
+        post.title.as_deref(),
+        post.preview.as_deref(),
         post.sensitive,
-    ) {
-        post.title = post
-            .title
-            .map(|s| sanitize_text(&s, MAX_TITLE_BYTES))
-            .filter(|s| !s.is_empty());
-        post.preview = post
-            .preview
-            .map(|s| sanitize_text(&s, MAX_PREVIEW_BYTES))
-            .filter(|s| !s.is_empty());
-        if !sensitive_pair(post.title.as_deref(), post.preview.as_deref()) {
-            return Some(post);
-        }
-        post.sensitive = true;
+    );
+    post.sensitive = preview.is_none();
+    if let Some(preview) = preview
+        && preview_allowed(
+            preferences.preview,
+            source_unlocked,
+            recipient_unlocked,
+            false,
+        )
+    {
+        post.title = preview.title;
+        post.preview = preview.preview;
+        return Some(post);
     }
 
     post.title = None;
@@ -566,6 +782,9 @@ pub enum Suspension {
     PermissionLost,
     SuspendDesktopAppsForTrayExit,
     Detached,
+    /// The same authenticated page temporarily became invisible. Real user
+    /// or permission retirement must use a different reason, even while hidden.
+    PageHidden,
 }
 
 #[derive(Debug)]
@@ -630,6 +849,12 @@ pub enum NotificationEffect {
         scope: NotificationScope,
         command: NotificationHostCommand,
     },
+    /// Complete silent drawer projection after an accepted LiveSet, even if empty.
+    ReplaceScopeDrawer {
+        scope: NotificationScope,
+        epoch: NotificationId,
+        items: Vec<NotificationFeedItemDto>,
+    },
     CancelScope {
         scope: NotificationScope,
     },
@@ -640,6 +865,205 @@ pub enum NotificationEffect {
 }
 
 type Effects = Vec<NotificationEffect>;
+
+struct DrawerCard {
+    item: NotificationFeedItemDto,
+    expires: u64,
+    action_expires: u64,
+}
+
+struct DrawerScope {
+    epoch: NotificationId,
+    cards: BTreeMap<NotificationId, DrawerCard>,
+}
+
+/// Private visible-set projection for one authenticated user generation.
+/// Update on the ordered host lane, then give a slow reader one replacement
+/// snapshot. Popup side effects, receipts and navigation are separate.
+pub struct NotificationDrawer {
+    user_session: NotificationCounter,
+    now: u64,
+    scopes: BTreeMap<NodeId, DrawerScope>,
+}
+
+impl NotificationDrawer {
+    pub fn new(user_session: NotificationCounter) -> Self {
+        Self {
+            user_session,
+            now: 0,
+            scopes: BTreeMap::new(),
+        }
+    }
+
+    /// False means the lane cannot be represented consistently; retire it.
+    /// Drop the entire projection on user retirement, even without ClearScope.
+    pub fn observe(&mut self, now_ms: u64, command: &NotificationHostCommand) -> bool {
+        self.now = self.now.max(now_ms);
+        match command {
+            NotificationHostCommand::Show {
+                user_session, item, ..
+            } if *user_session == self.user_session => {
+                if item.remaining_ms == 0 {
+                    return true;
+                }
+                if self.scopes.len() >= MAX_SUBSCRIPTIONS
+                    && !self.scopes.contains_key(&item.origin_device_id)
+                {
+                    return false;
+                }
+                let scope =
+                    self.scopes
+                        .entry(item.origin_device_id)
+                        .or_insert_with(|| DrawerScope {
+                            epoch: item.epoch,
+                            cards: BTreeMap::new(),
+                        });
+                if scope.epoch != item.epoch {
+                    return false;
+                }
+                scope.cards.retain(|_, card| card.expires > self.now);
+                let id = item.card.item_id;
+                let old = scope.cards.get(&id);
+                if old.is_some_and(|c| c.item.card.revision > item.card.revision) {
+                    return true;
+                }
+                if old.is_none() && scope.cards.len() >= MAX_CARDS {
+                    return false;
+                }
+                let mut expires = now_ms.saturating_add(item.remaining_ms.into());
+                let mut action_expires = now_ms.saturating_add(item.action_remaining_ms.into());
+                let mut item = item.clone();
+                if let Some(old) = old {
+                    expires = expires.min(old.expires);
+                    if old.item.card.revision == item.card.revision {
+                        action_expires = action_expires.min(old.action_expires);
+                        item.card
+                            .actions
+                            .retain(|a| old.item.card.actions.contains(a));
+                    }
+                }
+                action_expires = action_expires.min(expires);
+                if action_expires <= self.now {
+                    item.card.actions.clear();
+                }
+                if expires > self.now {
+                    scope.cards.insert(
+                        id,
+                        DrawerCard {
+                            item,
+                            expires,
+                            action_expires,
+                        },
+                    );
+                }
+            }
+            NotificationHostCommand::Hide {
+                user_session,
+                origin_device_id,
+                epoch,
+                item_id,
+            } if *user_session == self.user_session => {
+                if let Some(scope) = self.scopes.get_mut(origin_device_id)
+                    && scope.epoch == *epoch
+                {
+                    scope.cards.remove(item_id);
+                }
+            }
+            NotificationHostCommand::ClearScope {
+                user_session,
+                origin_device_id,
+                epoch,
+            } if *user_session == self.user_session => {
+                if self
+                    .scopes
+                    .get(origin_device_id)
+                    .is_some_and(|scope| scope.epoch == *epoch)
+                {
+                    self.scopes.remove(origin_device_id);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Publish one complete, silent recovery for the named scope. Keep the
+    /// previous set intact if the batch does not belong to this scope or is
+    /// inconsistent. The ordered lane must discard obsolete carrier batches.
+    pub fn replace_scope(
+        &mut self,
+        now_ms: u64,
+        user_session: NotificationCounter,
+        origin_device_id: NodeId,
+        epoch: NotificationId,
+        items: Vec<NotificationFeedItemDto>,
+    ) -> bool {
+        if user_session != self.user_session {
+            return true;
+        }
+        let admissible = match self.scopes.get(&origin_device_id) {
+            Some(scope) => scope.epoch == epoch,
+            None => self.scopes.len() < MAX_SUBSCRIPTIONS,
+        };
+        if !admissible || items.len() > MAX_CARDS {
+            return false;
+        }
+        let now = self.now.max(now_ms);
+        let mut cards = BTreeMap::new();
+        for item in items {
+            if item.origin_device_id != origin_device_id
+                || item.epoch != epoch
+                || item.action_remaining_ms != 0
+                || !item.card.actions.is_empty()
+            {
+                return false;
+            }
+            let expires = now_ms.saturating_add(item.remaining_ms.into());
+            if cards
+                .insert(
+                    item.card.item_id,
+                    DrawerCard {
+                        item,
+                        expires,
+                        action_expires: now,
+                    },
+                )
+                .is_some()
+            {
+                return false;
+            }
+        }
+        cards.retain(|_, card| card.expires > now);
+        self.now = now;
+        self.scopes
+            .insert(origin_device_id, DrawerScope { epoch, cards });
+        true
+    }
+
+    /// A complete silent snapshot, with only the remaining display and action time.
+    pub fn snapshot(&mut self, now_ms: u64) -> Vec<NotificationFeedItemDto> {
+        self.now = self.now.max(now_ms);
+        let now = self.now;
+        let mut items = Vec::new();
+        for scope in self.scopes.values_mut() {
+            scope.cards.retain(|_, card| card.expires > now);
+            for card in scope.cards.values_mut() {
+                if card.action_expires <= now {
+                    card.item.card.actions.clear();
+                }
+                let mut item = card.item.clone();
+                item.remaining_ms = (card.expires - now) as u32;
+                item.action_remaining_ms = if item.card.actions.is_empty() {
+                    0
+                } else {
+                    (card.action_expires - now) as u32
+                };
+                items.push(item);
+            }
+        }
+        items
+    }
+}
 
 struct Receipt {
     peer: NodeId,
@@ -811,6 +1235,40 @@ impl Card {
     fn matches(&self, item: &LiveItem) -> bool {
         self.data.item_id == item.item_id && self.data.revision == item.revision
     }
+
+    fn action_index(
+        &self,
+        id: NotificationId,
+        kind: NotificationActionKind,
+        now: u64,
+    ) -> Option<usize> {
+        if self.due.is_some() || now >= self.action_expires {
+            return None;
+        }
+        self.data
+            .actions
+            .iter()
+            .position(|a| a.action_id == id && a.kind == kind)
+    }
+
+    fn revoke_reply(&mut self) -> bool {
+        let Some(i) = self
+            .data
+            .actions
+            .iter()
+            .position(|a| a.kind == NotificationActionKind::Reply)
+        else {
+            return false;
+        };
+        self.data.actions.remove(i);
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReplyClaim {
+    lifetime: NotificationCounter,
+    revision: NotificationCounter,
 }
 
 struct InvocationToken {
@@ -867,24 +1325,90 @@ const _: () = {
     assert!(MAX_SUBSCRIPTIONS * MAX_SUBSCRIPTION_BYTES <= MAX_NODE_BYTES);
 };
 
-pub(crate) fn valid_preferences(prefs: &NotificationPreferencesDto) -> bool {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NotificationFilterError {
+    #[error("too many notification filter entries")]
+    TooManyEntries,
+    #[error("notification filters exceed the byte budget")]
+    TooManyBytes,
+    #[error("invalid blocked app identifier at index {0}")]
+    InvalidBlockedApp(usize),
+    #[error("invalid allowed app identifier at index {0}")]
+    InvalidAllowedApp(usize),
+    #[error("invalid hidden app name at index {0}")]
+    InvalidHiddenAppName(usize),
+}
+
+/// Validate the entire candidate before mutating preferences or revoking a
+/// subscription. Do not repair input: the accepted list must be exactly the
+/// list the user submitted. Enabled/disabled is independent of list shape.
+pub fn validate_notification_filters(
+    prefs: &NotificationPreferencesDto,
+) -> Result<(), NotificationFilterError> {
+    use NotificationFilterError::*;
     let allowed = prefs.app_allowlist.as_deref().unwrap_or_default();
     let hidden = &prefs.hidden_app_names;
     let sources = &prefs.app_blocklist;
-    if !prefs.enabled
-        || sources.len() + allowed.len() + hidden.len() > MAX_FILTERS
-        || hidden.iter().any(|name| name.len() > MAX_APP_BYTES)
-    {
-        return false;
+    if sources.len() + allowed.len() + hidden.len() > MAX_FILTERS {
+        return Err(TooManyEntries);
     }
-    let mut total = 0;
-    sources.iter().chain(allowed).chain(hidden).all(|s| {
-        if !clean(s, 256) {
-            return false;
+    for (apps, limit, error) in [
+        (
+            sources.as_slice(),
+            256,
+            InvalidBlockedApp as fn(usize) -> NotificationFilterError,
+        ),
+        (allowed, 256, InvalidAllowedApp),
+        (hidden.as_slice(), MAX_APP_BYTES, InvalidHiddenAppName),
+    ] {
+        if let Some(i) = apps.iter().position(|s| !clean(s, limit)) {
+            return Err(error(i));
         }
-        total += s.len();
-        total <= MAX_FILTER_BYTES
-    })
+    }
+    if sources
+        .iter()
+        .chain(allowed)
+        .chain(hidden)
+        .map(String::len)
+        .sum::<usize>()
+        > MAX_FILTER_BYTES
+    {
+        return Err(TooManyBytes);
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_preferences(prefs: &NotificationPreferencesDto) -> bool {
+    prefs.enabled && validate_notification_filters(prefs).is_ok()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NotificationPreferenceUpdate {
+    Remove,
+    Store,
+    InvalidFilters(NotificationFilterError),
+    AtCapacity,
+}
+
+/// Decide before mutating the adapter's table. Disabled removes the active
+/// choice; absence is never consent to Provide. Rejections leave existing
+/// choices and subscriptions unchanged, even if the table is full.
+pub fn notification_preference_update(
+    value: &NotificationPreferencesDto,
+    stored: usize,
+    replacing: bool,
+    limit: usize,
+) -> NotificationPreferenceUpdate {
+    use NotificationPreferenceUpdate::*;
+    if !value.enabled {
+        Remove
+    } else if let Err(error) = validate_notification_filters(value) {
+        InvalidFilters(error)
+    } else if !replacing && stored >= limit {
+        AtCapacity
+    } else {
+        Store
+    }
 }
 
 /// The popup budget survives subscription replacement, including an epoch change.
@@ -911,6 +1435,7 @@ pub struct NotificationSync {
     now: u64,
     user: NotificationCounter,
     active: bool,
+    page_hidden: bool,
     last_scope: NotificationCounter,
     last_lifetime: NotificationCounter,
     subscriptions: Vec<Subscription>,
@@ -927,6 +1452,7 @@ impl NotificationSync {
             now: 0,
             user: NotificationCounter(0),
             active: false,
+            page_hidden: false,
             last_scope: NotificationCounter(0),
             last_lifetime: NotificationCounter(0),
             subscriptions: Vec::with_capacity(MAX_SUBSCRIPTIONS),
@@ -938,7 +1464,6 @@ impl NotificationSync {
         for mut sub in self.subscriptions.drain(..) {
             sub.cancel(out);
         }
-        self.popups.0.clear();
         self.active = false;
     }
 
@@ -1117,12 +1642,24 @@ impl NotificationSync {
         match &input {
             Activate { user_session } if *user_session > self.user => {
                 self.clear(&mut out);
+                if !std::mem::take(&mut self.page_hidden) {
+                    self.popups.0.clear();
+                }
                 self.user = *user_session;
                 self.active = true;
                 self.last_lifetime = NotificationCounter(0);
                 return out;
             }
-            Suspend { user_session, .. } if *user_session == self.user => {
+            Suspend {
+                user_session,
+                reason,
+            } if *user_session == self.user => {
+                if *reason == Suspension::PageHidden {
+                    self.page_hidden |= self.active;
+                } else {
+                    self.page_hidden = false;
+                    self.popups.0.clear();
+                }
                 self.clear(&mut out);
                 return out;
             }
@@ -1146,6 +1683,7 @@ impl NotificationSync {
             false
         };
         let mut removed = None;
+        let mut reply_claim = None;
         self.subscriptions.retain_mut(|sub| {
             let scope = sub.scope;
             if matches!(&input, Revoke {scope:s} if *s==scope) || now >= sub.deadline {
@@ -1174,6 +1712,7 @@ impl NotificationSync {
                             now,
                             &mut self.ids,
                             &mut self.popups,
+                            &mut reply_claim,
                             &mut out,
                         )
                 }
@@ -1197,11 +1736,6 @@ impl NotificationSync {
                     intent,
                     stream_permitted,
                 } if *s == scope && !sub.provider() && sub.epoch == Some(*epoch) => {
-                    if sub.phase != Phase::Active
-                        && !matches!(intent, NotificationIntent::Act { .. })
-                    {
-                        return true;
-                    }
                     sub.intent(
                         *item_id,
                         *revision,
@@ -1256,6 +1790,13 @@ impl NotificationSync {
                 }
             }
         }
+        if let Some(claim) = reply_claim {
+            for sub in &mut self.subscriptions {
+                if sub.provider() {
+                    sub.revoke_reply(claim, &mut out);
+                }
+            }
+        }
         if let Open { scope, access } = input {
             self.open(scope, access, &mut out);
         }
@@ -1303,18 +1844,21 @@ impl Subscription {
             out,
         );
     }
-    fn show(&self, card: &Card, now: u64, popup: bool, out: &mut Effects) {
-        let item = NotificationFeedItemDto {
+    fn feed_item(&self, card: &Card, now: u64) -> NotificationFeedItemDto {
+        NotificationFeedItemDto {
             origin_device_id: self.scope.peer,
             epoch: self.epoch.unwrap(),
             card: card.data.clone(),
             remaining_ms: (card.expires - now) as u32,
             action_remaining_ms: card.action_remaining(now),
-        };
+        }
+    }
+
+    fn show(&self, card: &Card, now: u64, popup: bool, out: &mut Effects) {
         self.host(
             NotificationHostCommand::Show {
                 user_session: self.scope.user_session,
-                item,
+                item: self.feed_item(card, now),
                 popup,
             },
             out,
@@ -1540,6 +2084,30 @@ impl Subscription {
         });
     }
 
+    fn revoke_reply(&mut self, claim: ReplyClaim, out: &mut Effects) {
+        let Some(card) = self
+            .cards
+            .iter_mut()
+            .find(|c| c.lifetime == claim.lifetime && c.data.revision == claim.revision)
+        else {
+            return;
+        };
+        if !card.revoke_reply() || self.phase != Phase::Active || card.due.is_some() {
+            return;
+        }
+        let item_id = card.data.item_id;
+        self.seq.0 += 1;
+        self.send(
+            WireFrame::RevokeReply {
+                epoch: self.epoch.unwrap(),
+                seq: self.seq,
+                item_id,
+                revision: claim.revision,
+            },
+            out,
+        );
+    }
+
     fn reconnect(
         &mut self,
         generation: NotificationCounter,
@@ -1578,6 +2146,7 @@ impl Subscription {
         now: u64,
         ids: &mut IdSource,
         popups: &mut Popups,
+        reply_claim: &mut Option<ReplyClaim>,
         out: &mut Effects,
     ) -> bool {
         use WireFrame::*;
@@ -1665,9 +2234,15 @@ impl Subscription {
                     self.deadline = sent.saturating_add(DISPLAY_LEASE_MS);
                     self.seq = *barrier;
                     self.retain_live(live, now);
-                    for card in &self.cards {
-                        self.show(card, now, false, out);
-                    }
+                    out.push(NotificationEffect::ReplaceScopeDrawer {
+                        scope: self.scope,
+                        epoch: current,
+                        items: self
+                            .cards
+                            .iter()
+                            .map(|card| self.feed_item(card, now))
+                            .collect(),
+                    });
                 }
                 // The old carrier's ordered tail is not a new delivery or action.
                 _ => return true,
@@ -1677,6 +2252,25 @@ impl Subscription {
                 self.deadline = now.saturating_add(DISPLAY_LEASE_MS);
             }
             return true;
+        }
+        let sequence = match frame {
+            Upsert { epoch, seq, .. }
+            | Withdraw { epoch, seq, .. }
+            | RevokeReply { epoch, seq, .. }
+                if !self.provider() && *epoch == current =>
+            {
+                Some(*seq)
+            }
+            _ => None,
+        };
+        if let Some(seq) = sequence {
+            if seq <= self.seq {
+                return true;
+            }
+            if self.seq.0.checked_add(1) != Some(seq.0) {
+                return false;
+            }
+            self.seq = seq;
         }
         match frame {
             LeaseChallenge { epoch, nonce } if self.provider() && *epoch == current => {
@@ -1705,13 +2299,6 @@ impl Subscription {
                 action_remaining_ms,
                 card,
             } if !self.provider() && *epoch == current => {
-                if *seq <= self.seq {
-                    return true;
-                }
-                if seq.0 != self.seq.0 + 1 {
-                    return false;
-                }
-                self.seq = *seq;
                 let old = self
                     .cards
                     .iter()
@@ -1776,17 +2363,10 @@ impl Subscription {
             }
             Withdraw {
                 epoch,
-                seq,
                 item_id,
                 revision,
+                ..
             } if !self.provider() && *epoch == current => {
-                if *seq <= self.seq {
-                    return true;
-                }
-                if seq.0 != self.seq.0 + 1 {
-                    return false;
-                }
-                self.seq = *seq;
                 if let Some(i) = self
                     .cards
                     .iter()
@@ -1797,6 +2377,21 @@ impl Subscription {
                     self.remember(*item_id);
                 }
             }
+            RevokeReply {
+                epoch,
+                item_id,
+                revision,
+                ..
+            } if !self.provider() && *epoch == current => {
+                if let Some(i) = self
+                    .cards
+                    .iter()
+                    .position(|c| c.data.item_id == *item_id && c.data.revision == *revision)
+                    && self.cards[i].revoke_reply()
+                {
+                    self.show(&self.cards[i], now, false, out);
+                }
+            }
             Act {
                 epoch,
                 item_id,
@@ -1805,7 +2400,7 @@ impl Subscription {
                 request_id,
                 action,
             } if self.provider() && *epoch == current => {
-                self.act(
+                *reply_claim = self.act(
                     *item_id,
                     *revision,
                     *action_id,
@@ -1839,17 +2434,21 @@ impl Subscription {
     ) {
         let user_session = self.scope.user_session;
         let epoch = self.epoch.unwrap();
-        let index = self
-            .cards
-            .iter()
-            .position(|c| c.data.item_id == item_id && c.data.revision == revision);
+        let index = self.cards.iter().position(|c| c.data.item_id == item_id);
         match intent {
             NotificationIntent::HideLocal => {
+                // Epoch and item ID identify the lifetime, even if a newer
+                // revision or a carrier change beat the UI event.
                 if let Some(i) = index {
                     self.retire(i, out);
                 }
             }
-            NotificationIntent::Click if index.is_some() => {
+            NotificationIntent::Click
+                if self.phase == Phase::Active
+                    && index.is_some_and(|i| self.cards[i].data.revision == revision) =>
+            {
+                // OpenDesktopStream here means NOTIFICATION_DESKTOP_INPUTS,
+                // never the ordinary interactive desktop opening path.
                 let target = NotificationClickTarget::resolve(self.scope.peer, stream_permitted);
                 self.host(
                     NotificationHostCommand::Navigate {
@@ -1885,19 +2484,26 @@ impl Subscription {
                     }
                     *text = sanitize_text(text, MAX_REPLY_BYTES);
                 }
-                if !valid_action(&action) || !self.reserve_record() {
+                if !valid_action(&action) {
                     self.result(request_id, NotificationActionOutcomeDto::Denied, out);
                     return;
                 }
-                let Some(i) = index else {
+                let Some(i) = index.filter(|&i| self.cards[i].data.revision == revision) else {
                     self.result(request_id, NotificationActionOutcomeDto::Stale, out);
                     return;
                 };
-                if !consume(&mut self.cards[i], *action_id, action.kind(), now) {
+                let Some(action_index) = self.cards[i].action_index(*action_id, action.kind(), now)
+                else {
                     self.result(request_id, NotificationActionOutcomeDto::Stale, out);
                     return;
+                };
+                if !self.reserve_record() {
+                    self.result(request_id, NotificationActionOutcomeDto::Denied, out);
+                    return;
                 }
-                self.show(&self.cards[i], now, false, out);
+                // Pending correlates feedback even for a rejected intent. Only
+                // this committed silent Show changes the available actions.
+                self.cards[i].data.actions.remove(action_index);
                 self.requests.push(Request {
                     id: request_id,
                     token: None,
@@ -1906,6 +2512,7 @@ impl Subscription {
                     deadline: now.saturating_add(ACTION_TTL_MS),
                     result: None,
                 });
+                self.show(&self.cards[i], now, false, out);
                 self.send(
                     WireFrame::Act {
                         epoch,
@@ -1930,17 +2537,17 @@ impl Subscription {
         action: &NotificationAction,
         now: u64,
         out: &mut Effects,
-    ) {
+    ) -> Option<ReplyClaim> {
         use NotificationActionOutcomeDto::*;
         if let Some(r) = self.requests.iter().find(|r| r.id == request_id) {
             if let Some(outcome) = r.result {
                 self.result(request_id, outcome, out);
             }
-            return;
+            return None;
         }
         if !self.reserve_record() {
             self.result(request_id, Denied, out);
-            return;
+            return None;
         }
         let kind = action.kind();
         let mut remaining_ms = 0;
@@ -1957,7 +2564,8 @@ impl Subscription {
             .iter_mut()
             .find(|c| c.data.item_id == item_id && c.data.revision == revision)
         {
-            if consume(card, action_id, kind, now) {
+            if let Some(i) = card.action_index(action_id, kind, now) {
+                card.data.actions.remove(i);
                 remaining_ms = (card.action_expires.min(card.expires) - now) as u32;
                 request.lifetime = card.lifetime;
                 request.token = Some(InvocationToken {
@@ -1977,6 +2585,7 @@ impl Subscription {
         self.requests.push(request);
         if let Some(outcome) = result {
             self.result(request_id, outcome, out);
+            None
         } else {
             self.host(
                 NotificationHostCommand::Invoke {
@@ -1993,6 +2602,7 @@ impl Subscription {
                 },
                 out,
             );
+            (kind == NotificationActionKind::Reply).then_some(ReplyClaim { lifetime, revision })
         }
     }
 
@@ -2066,22 +2676,6 @@ impl Subscription {
     }
 }
 
-fn consume(card: &mut Card, id: NotificationId, kind: NotificationActionKind, now: u64) -> bool {
-    if card.due.is_some() || now >= card.action_expires {
-        return false;
-    }
-    let Some(i) = card
-        .data
-        .actions
-        .iter()
-        .position(|a| a.action_id == id && a.kind == kind)
-    else {
-        return false;
-    };
-    card.data.actions.remove(i);
-    true
-}
-
 fn stricter(
     a: NotificationPreviewPolicy,
     b: NotificationPreviewPolicy,
@@ -2098,7 +2692,7 @@ fn stricter(
 mod tests {
     use super::*;
     use NotificationCounter as N;
-    use NotificationEffect::{Host, Send};
+    use NotificationEffect::{Host, ReplaceScopeDrawer, Send};
     use NotificationId as Id;
     use NotificationInput::*;
     use miocube_types::{DigestId, VerifyingKeyId};
@@ -2180,6 +2774,104 @@ mod tests {
             .unwrap();
         assert_eq!(WireFrame::decode(&frame.encode().unwrap()).unwrap(), frame);
         frame
+    }
+
+    fn routed(out: &[NotificationEffect], target: NotificationScope) -> WireFrame {
+        out.iter()
+            .find_map(|e| match e {
+                Send { scope, frame } if *scope == target => {
+                    Some(WireFrame::decode(&frame.encode().unwrap()).unwrap())
+                }
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn accept_receiver(
+        receiver: &mut NotificationSync,
+        peer: u8,
+        generation: u64,
+        epoch: NotificationId,
+        now: u64,
+    ) -> NotificationScope {
+        let scope = NotificationScope {
+            peer: node(peer),
+            direction: Direction::Receive,
+            user_session: receiver.user,
+            generation: N(generation),
+        };
+        let access = NotificationAccess {
+            network: network(),
+            local: receiver.local,
+            scope,
+            preferences: prefs(),
+        };
+        let WireFrame::Subscribe { nonce, .. } = sent(receiver.step(now, Open { scope, access }))
+        else {
+            panic!()
+        };
+        assert!(
+            receiver
+                .step(
+                    now,
+                    PeerFrame {
+                        scope,
+                        frame: WireFrame::Accepted {
+                            nonce,
+                            epoch,
+                            origin_device_id: scope.peer
+                        },
+                    }
+                )
+                .is_empty()
+        );
+        scope
+    }
+
+    fn new_remote_card(epoch: NotificationId, id: u8, seq: u64) -> WireFrame {
+        WireFrame::Upsert {
+            epoch,
+            seq: N(seq),
+            birth: N(seq),
+            remaining_ms: CARD_TTL_MS as u32,
+            action_remaining_ms: 0,
+            card: NotificationCardDto {
+                item_id: Id([id; 16]),
+                revision: N(1),
+                app_name: "Chat".into(),
+                title: None,
+                preview: None,
+                actions: vec![],
+            },
+        }
+    }
+
+    fn check_dispatch(
+        provider: &mut NotificationSync,
+        scope: NotificationScope,
+        effects: &[NotificationEffect],
+        now: u64,
+    ) -> NotificationInvocation {
+        let mut invocations = effects.iter().filter_map(|effect| match effect {
+            Host { command, .. } => match command.invocation_check() {
+                Some(NotificationHostEvent::CheckInvocation { invocation, .. }) => Some(invocation),
+                _ => None,
+            },
+            _ => None,
+        });
+        let invocation = invocations.next().unwrap();
+        assert!(invocations.next().is_none());
+        let access = NotificationAccess {
+            network: network(),
+            local: provider.local,
+            scope,
+            preferences: prefs(),
+        };
+        assert!(matches!(
+            provider.check_invocation(now, Some(access), invocation),
+            NotificationInvocationDecision::Allowed { .. }
+        ));
+        invocation
     }
 
     fn connect(
@@ -2281,6 +2973,911 @@ mod tests {
             .unwrap()
             .action_id;
         intent(b, r, NotificationIntent::Act { action_id, action })
+    }
+
+    #[test]
+    fn old_revision_hide_stays_local_and_survives_recovery() {
+        for hide_during_revalidation in [false, true] {
+            let (mut a, mut b, p, r) = pair();
+            let mut c = owner(3);
+            let (q, s) = connect(&mut a, &mut c, 2);
+            a.step(0, local(post(1)));
+            let offered = a.step(250, Tick);
+            b.step(
+                250,
+                PeerFrame {
+                    scope: r,
+                    frame: routed(&offered, p),
+                },
+            );
+            c.step(
+                250,
+                PeerFrame {
+                    scope: s,
+                    frame: routed(&offered, q),
+                },
+            );
+            let hide = intent(&b, r, NotificationIntent::HideLocal);
+            let stale = action(
+                &b,
+                r,
+                NotificationAction::Reply {
+                    text: "See you".into(),
+                },
+            );
+            a.step(
+                251,
+                local(NotificationPostDto {
+                    revision: N(2),
+                    ..post(1)
+                }),
+            );
+            let revised = a.step(501, Tick);
+            b.step(
+                501,
+                PeerFrame {
+                    scope: r,
+                    frame: routed(&revised, p),
+                },
+            );
+            let shown_elsewhere = c.step(
+                501,
+                PeerFrame {
+                    scope: s,
+                    frame: routed(&revised, q),
+                },
+            );
+            assert!(matches!(shown_elsewhere.as_slice(), [Host {
+                command: NotificationHostCommand::Show { item, popup: false, .. }, ..
+            }] if item.card.revision == N(2)));
+            assert!(matches!(
+                b.step(502, stale).as_slice(),
+                [
+                    Host {
+                        command: NotificationHostCommand::Pending { .. },
+                        ..
+                    },
+                    Host {
+                        command: NotificationHostCommand::Result {
+                            outcome: NotificationActionOutcomeDto::Stale,
+                            ..
+                        },
+                        ..
+                    }
+                ]
+            ));
+
+            let late_hide = if hide_during_revalidation {
+                Some(hide)
+            } else {
+                assert!(matches!(
+                    b.step(503, hide).as_slice(),
+                    [Host {
+                        command: NotificationHostCommand::Hide { .. },
+                        ..
+                    }]
+                ));
+                None
+            };
+            a.step(504, Interrupted { scope: p });
+            b.step(504, Interrupted { scope: r });
+            a.step(
+                505,
+                Reconnected {
+                    scope: p,
+                    generation: N(1),
+                },
+            );
+            let query = sent(b.step(
+                505,
+                Reconnected {
+                    scope: r,
+                    generation: N(1),
+                },
+            ));
+            if let Some(hide) = late_hide {
+                assert!(b.step(506, hide).is_empty());
+            }
+            let answer = sent(a.step(
+                507,
+                PeerFrame {
+                    scope: p,
+                    frame: query,
+                },
+            ));
+            assert!(matches!(
+                b.step(
+                    508,
+                    PeerFrame {
+                        scope: r,
+                        frame: answer
+                    }
+                ).as_slice(),
+                [ReplaceScopeDrawer { scope, items, .. }] if *scope == r && items.is_empty()
+            ));
+
+            for effect in a.step(
+                509,
+                LocalRemove {
+                    user_session: USER,
+                    lifetime: N(1),
+                },
+            ) {
+                if let Send { scope, frame } = effect
+                    && scope == p
+                {
+                    b.step(509, PeerFrame { scope: r, frame });
+                }
+            }
+            a.step(510, local(post(2)));
+            let next = routed(&a.step(760, Tick), p);
+            assert!(
+                matches!(b.step(760, PeerFrame { scope: r, frame: next }).as_slice(), [
+                Host { command: NotificationHostCommand::Show { item, .. }, .. }
+            ] if item.card.revision == N(1))
+            );
+        }
+    }
+
+    #[test]
+    fn preference_removal_returns_capacity_and_rejection_preserves_the_active_choice() {
+        use NotificationPreferenceUpdate::*;
+        let limit = MAX_SUBSCRIPTIONS * 2;
+        let mut choices = BTreeMap::from([(node(1), prefs())]);
+        let choices_before = |choices: &BTreeMap<_, _>, peer| {
+            notification_preference_update(
+                &prefs(),
+                choices.len(),
+                choices.contains_key(&peer),
+                limit,
+            )
+        };
+        for n in 2..=33 {
+            let peer = node(n);
+            assert_eq!(choices_before(&choices, peer), Store);
+            choices.insert(peer, prefs());
+            assert_eq!(
+                notification_preference_update(
+                    &NotificationPreferencesDto::default(),
+                    choices.len(),
+                    true,
+                    limit
+                ),
+                Remove
+            );
+            choices.remove(&peer);
+        }
+        assert_eq!(choices.len(), 1);
+        assert!(choices.contains_key(&node(1)));
+        for n in 2..=limit as u8 {
+            choices.insert(node(n), prefs());
+        }
+        assert_eq!(choices_before(&choices, node(33)), AtCapacity);
+        assert_eq!(choices_before(&choices, node(1)), Store);
+        let mut bad = prefs();
+        bad.app_blocklist.push("org.\u{200b}chat".into());
+        assert_eq!(
+            notification_preference_update(&bad, choices.len(), true, limit),
+            InvalidFilters(NotificationFilterError::InvalidBlockedApp(0))
+        );
+        choices.remove(&node(2));
+        assert_eq!(choices_before(&choices, node(33)), Store);
+    }
+
+    #[test]
+    fn app_filter_validation_checks_the_combined_candidate_without_rewriting() {
+        use NotificationFilterError::*;
+        let mut candidate = prefs();
+        candidate.app_blocklist = vec!["x".repeat(256); 31];
+        candidate.app_allowlist = Some(vec!["y".repeat(256)]);
+        assert_eq!(validate_notification_filters(&candidate), Ok(()));
+        candidate.hidden_app_names.push("Chat".into());
+        assert_eq!(validate_notification_filters(&candidate), Err(TooManyBytes));
+        candidate.app_allowlist = Some(vec!["org.\u{200b}chat".into()]);
+        assert_eq!(
+            validate_notification_filters(&candidate),
+            Err(InvalidAllowedApp(0))
+        );
+        candidate.app_allowlist = Some(vec![]);
+        candidate.hidden_app_names = vec!["\u{202e}Chat".into()];
+        assert_eq!(
+            validate_notification_filters(&candidate),
+            Err(InvalidHiddenAppName(0))
+        );
+        candidate.app_blocklist = vec!["org.chat".into()];
+        candidate.hidden_app_names.clear();
+        candidate.app_allowlist = None;
+        assert_eq!(validate_notification_filters(&candidate), Ok(()));
+        assert!(prepare_post(post(1), &candidate, true, true).is_none());
+    }
+
+    #[test]
+    fn lease_uses_monotonic_progress_after_wall_clock_correction_and_counts_sleep() {
+        let (mut viewer, mut clock) = (owner(2), NotificationLeaseClock::new(0, 0));
+        let epoch = Id([5; 16]);
+        let start = clock.sample(10_000, 130_000);
+        let r = accept_receiver(&mut viewer, 1, 1, epoch, start);
+        assert!(
+            viewer
+                .step(
+                    start,
+                    PeerFrame {
+                        scope: r,
+                        frame: new_remote_card(epoch, 7, 1),
+                    }
+                )
+                .iter()
+                .any(|e| matches!(
+                    e,
+                    Host {
+                        command: NotificationHostCommand::Show { .. },
+                        ..
+                    }
+                ))
+        );
+        assert!(viewer.step(clock.sample(11_000, 11_000), Tick).is_empty());
+        assert!(viewer.step(clock.sample(24_999, 24_999), Tick).is_empty());
+        assert!(matches!(
+            sent(viewer.step(clock.sample(25_000, 25_000), Tick)),
+            WireFrame::LeaseChallenge { .. }
+        ));
+        assert!(viewer.step(clock.sample(39_999, 39_999), Tick).is_empty());
+        let expired = viewer.step(clock.sample(40_000, 40_000), Tick);
+        assert_eq!(
+            expired,
+            vec![
+                NotificationEffect::CancelScope { scope: r },
+                NotificationEffect::ClearScope {
+                    scope: r,
+                    epoch: Some(epoch)
+                },
+            ]
+        );
+        assert_eq!(clock.sample(40_000, 100_000), 220_000);
+        assert_eq!(clock.sample(41_000, 41_000), 221_000);
+    }
+
+    #[test]
+    fn preview_rechecks_sanitized_fields_without_joining_otp_digits() {
+        let preview = prepare_preview(Some(" 12\u{200b}"), Some("34 "), false).unwrap();
+        assert_eq!(preview.title.as_deref(), Some("12"));
+        assert_eq!(preview.preview.as_deref(), Some("34"));
+        assert!(prepare_preview(Some("123"), Some("456"), false).is_some());
+        assert!(prepare_preview(Some("veri"), Some("fication"), false).is_none());
+        assert!(prepare_preview(Some("A1"), Some("123 456"), false).is_none());
+        assert!(prepare_preview(Some("12"), Some("34"), true).is_none());
+        // The raw digits are embedded in an identifier. Truncation strips
+        // its suffix, leaving a standalone number that must now be masked.
+        let title = format!("{} 4829A", "x".repeat(MAX_TITLE_BYTES - 5));
+        assert!(!is_sensitive(&title));
+        assert!(prepare_preview(Some(&title), Some("Hello"), false).is_none());
+    }
+
+    #[test]
+    fn locally_rejected_reply_does_not_consume_but_unknown_does_not_rearm() {
+        use NotificationActionOutcomeDto::{Denied, Stale, Unknown};
+        let (mut a, mut b, _, r) = pair();
+        deliver(&mut a, &mut b, r);
+        let bad = action(
+            &b,
+            r,
+            NotificationAction::Reply {
+                text: "confirm".into(),
+            },
+        );
+        assert!(matches!(
+            b.step(251, bad).as_slice(),
+            [
+                Host {
+                    command: NotificationHostCommand::Pending { .. },
+                    ..
+                },
+                Host {
+                    command: NotificationHostCommand::Result {
+                        outcome: Denied,
+                        ..
+                    },
+                    ..
+                }
+            ]
+        ));
+        let good = action(
+            &b,
+            r,
+            NotificationAction::Reply {
+                text: "See you".into(),
+            },
+        );
+        let repeated = action(
+            &b,
+            r,
+            NotificationAction::Reply {
+                text: "See you again".into(),
+            },
+        );
+        let accepted = b.step(252, good);
+        assert!(matches!(accepted.as_slice(), [
+            Host { command: NotificationHostCommand::Pending { request_id, .. }, .. },
+            Host { command: NotificationHostCommand::Show { item, popup: false, .. }, .. },
+            Send { frame: WireFrame::Act { request_id: sent_id, .. }, .. },
+        ] if request_id == sent_id && item.card.actions.iter().all(|a| a.kind != NotificationActionKind::Reply)));
+        let WireFrame::Act {
+            epoch, request_id, ..
+        } = sent(accepted)
+        else {
+            panic!()
+        };
+        b.step(
+            253,
+            PeerFrame {
+                scope: r,
+                frame: WireFrame::ActionResult {
+                    epoch,
+                    request_id,
+                    outcome: Unknown,
+                },
+            },
+        );
+        assert!(matches!(
+            b.step(254, repeated).as_slice(),
+            [
+                Host {
+                    command: NotificationHostCommand::Pending { .. },
+                    ..
+                },
+                Host {
+                    command: NotificationHostCommand::Result { outcome: Stale, .. },
+                    ..
+                }
+            ]
+        ));
+    }
+
+    #[test]
+    fn source_capacity_is_independent_of_watchers_and_loss_does_not_rebirth_keys() {
+        let mut source = NotificationSourceLifetimes::default();
+        assert_eq!(source.observe(0, false), Ok(None));
+        for key in 1..=MAX_CARDS {
+            assert!(source.observe(key, true).unwrap().is_some());
+        }
+        let extra = source.observe(MAX_CARDS + 1, true).unwrap().unwrap();
+        assert_eq!(
+            extra,
+            NotificationSourceRevision {
+                lifetime: N(65),
+                revision: N(1)
+            }
+        );
+        let update = source.observe(1, false).unwrap().unwrap();
+        assert_eq!(
+            update,
+            NotificationSourceRevision {
+                lifetime: N(1),
+                revision: N(2)
+            }
+        );
+        assert_eq!(source.remove(&1), Some(N(1)));
+        let reused = source.observe(1, true).unwrap().unwrap();
+        assert!(reused.lifetime > extra.lifetime);
+        assert_eq!(reused.revision, N(1));
+        for key in MAX_CARDS + 2..=MAX_SOURCE_LIFETIMES {
+            assert!(source.observe(key, true).unwrap().is_some());
+        }
+        assert_eq!(
+            source.observe(MAX_SOURCE_LIFETIMES + 1, true),
+            Err(NotificationSourceContinuityLost)
+        );
+        assert_eq!(
+            source.observe(1, true),
+            Err(NotificationSourceContinuityLost)
+        );
+    }
+
+    #[test]
+    fn fdo_initial_create_closes_only_the_matching_late_id_within_cleanup() {
+        let serial = NonZeroU32::new(7).unwrap();
+        let number = NonZeroU32::new(42).unwrap();
+        let created = FdoCreateReply::Created(number);
+        for stop in [700, 750] {
+            let mut create = FdoPendingCreate::new("card", ":1.9".into(), serial);
+            assert_eq!(create.begin_cleanup(stop), stop + FDO_CREATE_CLEANUP_MS);
+            assert_eq!(create.begin_cleanup(799), stop + FDO_CREATE_CLEANUP_MS);
+            assert_eq!(create.settle(800, ":1.10", serial, created), None);
+            assert_eq!(create.settle(800, ":1.9", number, created), None);
+            assert!(create.is_pending(800));
+            assert_eq!(
+                create.settle(800, ":1.9", serial, created),
+                Some(("card", number))
+            );
+            assert_eq!(create.settle(801, ":1.9", serial, created), None);
+        }
+        let mut rejected = FdoPendingCreate::new("card", ":1.9".into(), serial);
+        assert_eq!(
+            rejected.settle(100, ":1.9", serial, FdoCreateReply::Rejected),
+            None
+        );
+        assert!(!rejected.is_pending(100));
+        let mut unresolved = FdoPendingCreate::new("card", ":1.9".into(), serial);
+        let deadline = unresolved.begin_cleanup(750);
+        assert_eq!(unresolved.settle(deadline, ":1.9", serial, created), None);
+        assert!(!unresolved.is_pending(deadline));
+    }
+
+    #[test]
+    fn popup_budget_survives_page_hide_but_not_real_user_retirement() {
+        let mut b = owner(2);
+        let first = Id([1; 16]);
+        let r = accept_receiver(&mut b, 1, 1, first, 0);
+        let post = |scope, epoch, id, seq| PeerFrame {
+            scope,
+            frame: new_remote_card(epoch, id, seq),
+        };
+        let shown = |effects: Effects, expect_popup| {
+            assert!(matches!(effects.as_slice(), [Host {
+                command: NotificationHostCommand::Show { popup, .. }, ..
+            }] if *popup == expect_popup));
+        };
+        for n in 1..=3 {
+            shown(b.step(n * 1_000, post(r, first, n as u8, n)), true);
+        }
+        assert!(
+            b.step(
+                4_000,
+                Suspend {
+                    user_session: USER,
+                    reason: Suspension::PageHidden
+                }
+            )
+            .iter()
+            .any(|e| matches!(e, NotificationEffect::ClearScope { .. }))
+        );
+        b.step(5_000, Activate { user_session: N(2) });
+        let second = Id([2; 16]);
+        let same = accept_receiver(&mut b, 1, 2, second, 5_000);
+        let other = accept_receiver(&mut b, 3, 3, first, 5_000);
+        assert!(b.step(5_001, post(r, first, 98, 4)).is_empty());
+        shown(b.step(6_000, post(same, second, 4, 1)), false);
+        shown(b.step(6_000, post(other, first, 1, 1)), true);
+        shown(b.step(11_000, post(same, second, 5, 2)), true);
+        b.step(
+            11_001,
+            Suspend {
+                user_session: N(2),
+                reason: Suspension::PageHidden,
+            },
+        );
+        b.step(
+            11_002,
+            Suspend {
+                user_session: N(2),
+                reason: Suspension::UserChanged,
+            },
+        );
+        b.step(11_003, Activate { user_session: N(3) });
+        let r = accept_receiver(&mut b, 1, 4, first, 11_003);
+        shown(b.step(11_004, post(r, first, 6, 1)), true);
+    }
+
+    #[test]
+    fn notification_navigation_requests_view_only_or_device_details() {
+        let (mut a, mut b, _, r) = pair();
+        deliver(&mut a, &mut b, r);
+        for permitted in [true, false] {
+            let mut click = intent(&b, r, NotificationIntent::Click);
+            if let LocalIntent {
+                stream_permitted, ..
+            } = &mut click
+            {
+                *stream_permitted = permitted;
+            }
+            let expected = if permitted {
+                NotificationClickTarget::OpenDesktopStreamViewOnly {
+                    origin_device_id: node(1),
+                }
+            } else {
+                NotificationClickTarget::OpenDeviceDetail {
+                    origin_device_id: node(1),
+                }
+            };
+            assert_eq!(
+                b.step(251, click),
+                vec![Host {
+                    scope: r,
+                    command: NotificationHostCommand::Navigate {
+                        user_session: USER,
+                        target: expected
+                    },
+                }]
+            );
+        }
+        assert_eq!(
+            InputCapabilities::WINDOWS.intersection(NOTIFICATION_DESKTOP_INPUTS),
+            InputCapabilities::default()
+        );
+    }
+
+    #[test]
+    fn reply_is_claimed_once_at_the_source_and_retraction_is_silent() {
+        use NotificationActionKind::{Dismiss, Reply};
+        use NotificationActionOutcomeDto::{Dispatched, Stale};
+        let (mut a, mut b, p, r) = pair();
+        let mut c = owner(3);
+        let (q, s) = connect(&mut a, &mut c, 2);
+        a.step(0, local(post(1)));
+        let offers = a.step(250, Tick);
+        b.step(
+            250,
+            PeerFrame {
+                scope: r,
+                frame: routed(&offers, p),
+            },
+        );
+        let second = routed(&offers, q);
+        let WireFrame::Upsert { epoch, card, .. } = &second else {
+            panic!()
+        };
+        let racing = WireFrame::Act {
+            epoch: *epoch,
+            item_id: card.item_id,
+            revision: card.revision,
+            action_id: card
+                .actions
+                .iter()
+                .find(|action| action.kind == Reply)
+                .unwrap()
+                .action_id,
+            request_id: Id([99; 16]),
+            action: NotificationAction::Reply {
+                text: "See you too".into(),
+            },
+        };
+        c.step(
+            250,
+            PeerFrame {
+                scope: s,
+                frame: second,
+            },
+        );
+
+        let reply = action(
+            &b,
+            r,
+            NotificationAction::Reply {
+                text: "See you".into(),
+            },
+        );
+        let frame = sent(b.step(251, reply));
+        let claimed = a.step(252, PeerFrame { scope: p, frame });
+        let retract = routed(&claimed, q);
+        assert!(matches!(
+            retract,
+            WireFrame::RevokeReply { revision: N(1), .. }
+        ));
+        let denied = a.step(
+            252,
+            PeerFrame {
+                scope: q,
+                frame: racing,
+            },
+        );
+        assert!(matches!(
+            denied.as_slice(),
+            [Send {
+                frame: WireFrame::ActionResult { outcome: Stale, .. },
+                ..
+            }]
+        ));
+        let invocation = check_dispatch(&mut a, p, &claimed, 253);
+        let done = sent(a.step(
+            253,
+            ActionOutcome {
+                scope: p,
+                epoch: invocation.epoch,
+                request_id: invocation.request_id,
+                outcome: Dispatched,
+            },
+        ));
+        assert!(matches!(
+            done,
+            WireFrame::ActionResult {
+                outcome: Dispatched,
+                ..
+            }
+        ));
+        b.step(
+            253,
+            PeerFrame {
+                scope: r,
+                frame: done,
+            },
+        );
+
+        let shown = c.step(
+            254,
+            PeerFrame {
+                scope: s,
+                frame: retract.clone(),
+            },
+        );
+        assert!(matches!(shown.as_slice(), [Host {
+            command: NotificationHostCommand::Show { item, popup: false, .. }, ..
+        }] if item.card.revision == N(1)
+            && item.card.actions.len() == 1
+            && item.card.actions[0].kind == Dismiss));
+        assert!(
+            c.step(
+                255,
+                PeerFrame {
+                    scope: s,
+                    frame: retract
+                }
+            )
+            .is_empty()
+        );
+        a.step(
+            256,
+            local(NotificationPostDto {
+                revision: N(2),
+                ..post(1)
+            }),
+        );
+        let revised = a.step(506, Tick);
+        for (viewer, scope, provider_scope) in [(&mut b, r, p), (&mut c, s, q)] {
+            let shown = viewer.step(
+                506,
+                PeerFrame {
+                    scope,
+                    frame: routed(&revised, provider_scope),
+                },
+            );
+            assert!(matches!(shown.as_slice(), [Host {
+                command: NotificationHostCommand::Show { item, popup: false, .. }, ..
+            }] if item.card.revision == N(2) && item.card.actions.iter().any(|a| a.kind == Reply)));
+        }
+    }
+
+    #[test]
+    fn dismiss_dispatch_waits_for_matching_removal_or_original_deadline() {
+        use NotificationActionOutcomeDto::{ConfirmedRemoved, Dispatched, Unknown};
+        for timely in [true, false] {
+            let (mut a, mut b, p, r) = pair();
+            deliver(&mut a, &mut b, r);
+            let dismiss = action(&b, r, NotificationAction::Dismiss);
+            let frame = sent(b.step(300, dismiss));
+            let dispatched = a.step(300, PeerFrame { scope: p, frame });
+            let invocation = check_dispatch(&mut a, p, &dispatched, 301);
+            let outcome = |outcome| ActionOutcome {
+                scope: p,
+                epoch: invocation.epoch,
+                request_id: invocation.request_id,
+                outcome,
+            };
+            assert!(a.step(302, outcome(Dispatched)).is_empty());
+            assert!(
+                a.step(
+                    303,
+                    LocalRemove {
+                        user_session: USER,
+                        lifetime: N(2)
+                    }
+                )
+                .is_empty()
+            );
+            let removed_at = if timely {
+                400
+            } else {
+                for t in [15_000, 30_000, 45_000, 60_000] {
+                    let frame = sent(b.step(t, Tick));
+                    let frame = sent(a.step(t, PeerFrame { scope: p, frame }));
+                    b.step(t, PeerFrame { scope: r, frame });
+                }
+                assert!(matches!(
+                    sent(a.step(60_300, Tick)),
+                    WireFrame::ActionResult {
+                        outcome: Unknown,
+                        ..
+                    }
+                ));
+                60_301
+            };
+            let removed = a.step(
+                removed_at,
+                LocalRemove {
+                    user_session: USER,
+                    lifetime: N(1),
+                },
+            );
+            assert!(matches!(
+                removed.last(),
+                Some(Send {
+                    frame: WireFrame::Withdraw { .. },
+                    ..
+                })
+            ));
+            if timely {
+                assert!(matches!(
+                    removed.as_slice(),
+                    [
+                        Send {
+                            frame: WireFrame::ActionResult {
+                                outcome: ConfirmedRemoved,
+                                ..
+                            },
+                            ..
+                        },
+                        Send {
+                            frame: WireFrame::Withdraw { .. },
+                            ..
+                        },
+                    ]
+                ));
+            } else {
+                assert_eq!(removed.len(), 1);
+            }
+            assert!(a.step(removed_at + 1, outcome(ConfirmedRemoved)).is_empty());
+        }
+    }
+
+    #[test]
+    fn drawer_reader_gets_full_silent_recovery_whether_or_not_it_reads_the_clear() {
+        for total in [MAX_CARDS - 1, MAX_CARDS] {
+            for read_clear in [false, true] {
+                let (mut a, mut b, p, r) = pair();
+                let mut drawer = NotificationDrawer::new(USER);
+                let apply_shows =
+                    |drawer: &mut NotificationDrawer, now, out: Effects, silent: bool| {
+                        for effect in out {
+                            let Host {
+                                command: command @ NotificationHostCommand::Show { popup, .. },
+                                ..
+                            } = effect
+                            else {
+                                panic!()
+                            };
+                            assert!(!silent || !popup);
+                            assert!(drawer.observe(now, &command));
+                        }
+                    };
+                for (n, batch) in (1..=total)
+                    .collect::<Vec<_>>()
+                    .chunks(MAX_PENDING)
+                    .enumerate()
+                {
+                    let now = n as u64 * COALESCE_MS;
+                    for &key in batch {
+                        a.step(now, local(post(key as u64)));
+                    }
+                    for effect in a.step(now + COALESCE_MS, Tick) {
+                        let Send { frame, .. } = effect else { panic!() };
+                        let shown = b.step(now + COALESCE_MS, PeerFrame { scope: r, frame });
+                        apply_shows(&mut drawer, now + COALESCE_MS, shown, false);
+                    }
+                }
+                let old = drawer.snapshot(500);
+                assert_eq!(old.len(), total);
+                a.step(600, Interrupted { scope: p });
+                let clear = b.step(600, Interrupted { scope: r });
+                let [
+                    NotificationEffect::ClearScope {
+                        epoch: Some(epoch), ..
+                    },
+                ] = clear.as_slice()
+                else {
+                    panic!()
+                };
+                assert!(drawer.observe(
+                    600,
+                    &NotificationHostCommand::ClearScope {
+                        user_session: USER,
+                        origin_device_id: r.peer,
+                        epoch: *epoch,
+                    }
+                ));
+                if read_clear {
+                    assert!(drawer.snapshot(600).is_empty());
+                }
+                a.step(
+                    601,
+                    Reconnected {
+                        scope: p,
+                        generation: N(1),
+                    },
+                );
+                let query = sent(b.step(
+                    601,
+                    Reconnected {
+                        scope: r,
+                        generation: N(1),
+                    },
+                ));
+                let answer = sent(a.step(
+                    602,
+                    PeerFrame {
+                        scope: p,
+                        frame: query,
+                    },
+                ));
+                let recovered = b.step(
+                    603,
+                    PeerFrame {
+                        scope: r,
+                        frame: answer,
+                    },
+                );
+                let [
+                    ReplaceScopeDrawer {
+                        scope,
+                        epoch: recovered_epoch,
+                        items,
+                    },
+                ] = <[_; 1]>::try_from(recovered).expect("exactly one silent recovery batch")
+                else {
+                    panic!("expected drawer replacement");
+                };
+                assert_eq!((scope, recovered_epoch), (r, *epoch));
+                assert!(drawer.replace_scope(603, USER, r.peer, *epoch, items));
+                let restored = drawer.snapshot(603);
+                assert_eq!(restored.len(), total);
+                for (old, restored) in old.iter().zip(&restored) {
+                    assert_eq!(old.card.item_id, restored.card.item_id);
+                    assert!(old.remaining_ms > restored.remaining_ms);
+                    assert!(restored.card.actions.is_empty());
+                }
+                let first = restored[0].clone();
+                assert!(!drawer.replace_scope(
+                    603,
+                    USER,
+                    r.peer,
+                    *epoch,
+                    vec![first.clone(), first]
+                ));
+                assert_eq!(drawer.snapshot(603), restored);
+                let mut next_user = NotificationDrawer::new(N(2));
+                assert!(next_user.observe(
+                    604,
+                    &NotificationHostCommand::Show {
+                        user_session: USER,
+                        item: old[0].clone(),
+                        popup: false,
+                    }
+                ));
+                assert!(next_user.snapshot(604).is_empty());
+                let frame = sent(a.step(
+                    604,
+                    LocalRemove {
+                        user_session: USER,
+                        lifetime: N(1),
+                    },
+                ));
+                let retired = b.step(604, PeerFrame { scope: r, frame });
+                let [
+                    Host {
+                        command: command @ NotificationHostCommand::Hide { .. },
+                        ..
+                    },
+                ] = retired.as_slice()
+                else {
+                    panic!()
+                };
+                assert!(drawer.observe(604, command));
+                a.step(605, local(post(total as u64 + 1)));
+                let frame = sent(a.step(855, Tick));
+                apply_shows(
+                    &mut drawer,
+                    855,
+                    b.step(855, PeerFrame { scope: r, frame }),
+                    true,
+                );
+                let next = drawer.snapshot(855);
+                assert_eq!(next.len(), total);
+                assert_eq!(
+                    next.iter()
+                        .filter(|item| !item.card.actions.is_empty())
+                        .count(),
+                    1
+                );
+            }
+        }
     }
 
     #[test]
@@ -3019,7 +4616,7 @@ mod tests {
         a.step(302, local(post(2)));
         let reconnect = |scope| Reconnected {
             scope,
-            generation: N(1),
+            generation: N(2),
         };
         a.step(40_000, reconnect(p));
         assert!(
@@ -3050,20 +4647,30 @@ mod tests {
                 frame: query,
             },
         ));
-        let mut wrong = answer.clone();
-        if let WireFrame::LiveSet { nonce, .. } = &mut wrong {
-            *nonce = Id([0; 16]);
+        for stale_generation in [true, false] {
+            let mut wrong = answer.clone();
+            let WireFrame::LiveSet {
+                nonce, generation, ..
+            } = &mut wrong
+            else {
+                panic!("expected LiveSet");
+            };
+            if stale_generation {
+                *generation = N(1);
+            } else {
+                *nonce = Id([0; 16]);
+            }
+            assert!(
+                b.step(
+                    40_002,
+                    PeerFrame {
+                        scope: r,
+                        frame: wrong
+                    }
+                )
+                .is_empty()
+            );
         }
-        assert!(
-            b.step(
-                40_002,
-                PeerFrame {
-                    scope: r,
-                    frame: wrong
-                }
-            )
-            .is_empty()
-        );
         let out = b.step(
             40_003,
             PeerFrame {
@@ -3071,17 +4678,12 @@ mod tests {
                 frame: answer,
             },
         );
-        let [
-            Host {
-                command:
-                    NotificationHostCommand::Show {
-                        item, popup: false, ..
-                    },
-                ..
-            },
-        ] = out.as_slice()
-        else {
+        let [ReplaceScopeDrawer { scope, items, .. }] = out.as_slice() else {
             panic!()
+        };
+        assert_eq!(*scope, r);
+        let [item] = items.as_slice() else {
+            panic!("expected exactly the previously visible card")
         };
         assert_eq!(item.remaining_ms, 259997);
         assert!(item.card.actions.is_empty());

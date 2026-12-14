@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 nsh_platform_web::rust_app!(vec![nsh_base::registry()], crate::root());
 
-const SERVICES: [(&str, &str); 5] = [
+pub(crate) const SERVICES: [(&str, &str); 5] = [
     ("files", "文件"),
     ("terminal", "终端"),
     ("web", "内网 Web"),
@@ -136,7 +136,6 @@ impl Ui {
                                     self.message.set("请输入有效的入网或来宾邀请链接。".into());
                                     return;
                                 }
-                                link.set(String::new());
                                 self.send(Action::Join {
                                     invitation: value.into(),
                                     alias: alias.get_untracked(),
@@ -155,6 +154,10 @@ impl Ui {
                 )),
             Stage::Recovery => self.recovery(true, p),
             Stage::Starting => section("正在读取本地身份…", p),
+            Stage::RestoringAuthorization => section("正在核对换机授权", p).child(note(
+                "请保持页面打开。MioCube 会联系当前网络成员，核对并保存授权后即可继续。",
+                p,
+            )),
             Stage::AwaitingApproval => section("申请已送达，正在等待管理员审批", p)
                 .child(note(
                     "请让管理员核对设备 ID。重新打开页面可继续当前申请。",
@@ -570,7 +573,7 @@ impl Ui {
             body = body.child(if desktop["peer"] == id {
                 panel.child(note(string(&desktop["status"]), p)).child(
                     button_row()
-                        .child(self.command("继续观看", "desktopOpen", json!(id), p))
+                        .child(self.command("继续观看", "desktopResume", json!(id), p))
                         .child(self.command("断开串流", "desktopClose", json!(id), p)),
                 )
             } else if desktop["peer"].is_string() {

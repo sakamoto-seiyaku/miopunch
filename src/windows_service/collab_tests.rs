@@ -70,7 +70,7 @@ use crate::{
             write_control_with_timeout, write_json_frame_with_timeout,
         },
         leases::LeaseRegistry,
-        user_bridge::{UserBridgeHub, UserControlClient},
+        user_bridge::{ServiceLinkLog, UserBridgeHub, UserControlClient},
     },
 };
 
@@ -87,8 +87,7 @@ async fn conn4_checks_companion_and_lease_before_welcome_and_serves_file_rpc() {
             (CtrlAltDelOutcome::Unavailable, None)
         }))),
         leases.clone(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         shutdown.clone(),
     );
     let open_conn4 = |pid| {
@@ -231,8 +230,7 @@ async fn conn1_clipboard_enable_uses_the_conn3_host() -> Result<(), ClientError>
             (CtrlAltDelOutcome::Unavailable, None)
         }))),
         LeaseRegistry::new(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         shutdown.clone(),
     );
     let client = Arc::new(
@@ -422,8 +420,7 @@ async fn conn1_accepts_all_five_companion_sources_before_the_first_read() -> Res
             (CtrlAltDelOutcome::Unavailable, None)
         }))),
         leases.clone(),
-        None,
-        Arc::default(),
+        ServiceLinkLog::Inactive,
         shutdown.clone(),
     );
     let host = hub.service_node_host().unwrap();
@@ -519,8 +516,7 @@ async fn conn1_files_access_updates_policy_and_snapshot() -> Result<(), ClientEr
             (CtrlAltDelOutcome::Unavailable, None)
         }))),
         LeaseRegistry::new(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         shutdown.clone(),
     );
     let (relay, client, peer) = admitted_file_peers(temp.path()).await?;
@@ -630,8 +626,7 @@ async fn recovery_export_upgrade_rejects_legacy_on_live_conn1_and_exports_encryp
         config,
         agent,
         LeaseRegistry::new(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         shutdown.clone(),
     );
     let (control, server) = hub
@@ -2417,8 +2412,7 @@ async fn conn3_requires_matching_conn1_and_tears_down_within_2s_with_reattach() 
         config,
         agent_hub,
         LeaseRegistry::new(),
-        None,
-        Arc::new(Mutex::new(None)),
+        ServiceLinkLog::Inactive,
         shutdown.clone(),
     );
     let collab_hub = user_hub.collab_hub().clone();
@@ -3113,6 +3107,201 @@ async fn remote_virtual_file_waits_for_the_business_channel_result() {
         client.close("test_complete").await;
         server.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn conn3_recovers_only_a_core_accepted_drawer_after_clear() {
+    use super::collab_proto::{CAP_NOTIFICATIONS_V1, NotificationFrame, NotificationPayload};
+    use crate::native_notifications::{NotificationBridgeUpdate, tests::RecoveryBridgeFixture};
+    use miocube_core::notifications::{NotificationDrawer, WireFrame};
+    use miocube_types::notifications::{
+        NotificationCardDto, NotificationCounter, NotificationHostCommand, NotificationId,
+    };
+
+    let hub = Arc::new(CollabHub::new());
+    hub.register_handler(CountingSubsystem::new());
+    let cancel = CancellationToken::new();
+    let (client, _inbox, server) = connect_collab_with_caps(
+        hub.clone(),
+        cancel.clone(),
+        vec![CAP_NOTIFICATIONS_V1.into()],
+    )
+    .await;
+    let conn = hub.active().unwrap().conn;
+    let lane = conn.notification_lane().unwrap();
+    let remote = client.conn().notification_lane().unwrap();
+    let mut inbox = remote.take_receiver().unwrap();
+    let user_session = NotificationCounter(9);
+    let epoch = NotificationId([8; 16]);
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        assert!(lane.configure(1, false));
+        assert!(matches!(
+            inbox.recv().await,
+            Some((1, _, NotificationFrame::Configure { .. }))
+        ));
+
+        let mut last_origin = None;
+        for total in [63u8, 64, 0] {
+            let mut bridge = RecoveryBridgeFixture::new(user_session, epoch);
+            let origin_device_id = bridge.peer();
+            last_origin = Some(origin_device_id);
+            let mut drawer = NotificationDrawer::new(user_session);
+            let visible = if total == 0 { 1 } else { 64 };
+            for id in 0..visible {
+                let seq = NotificationCounter(u64::from(id) + 1);
+                bridge.receive(WireFrame::Upsert {
+                    epoch,
+                    seq,
+                    birth: seq,
+                    card: NotificationCardDto {
+                        item_id: NotificationId([id; 16]),
+                        revision: NotificationCounter(1),
+                        app_name: "a".repeat(96),
+                        title: Some("t".repeat(192)),
+                        preview: Some("p".repeat(512)),
+                        actions: Vec::new(),
+                    },
+                    remaining_ms: 60_000,
+                    action_remaining_ms: 0,
+                });
+                let NotificationBridgeUpdate::Command(
+                    command @ NotificationHostCommand::Show { .. },
+                ) = bridge.updates.try_recv().unwrap()
+                else {
+                    panic!("expected a live card before interruption");
+                };
+                assert!(drawer.observe(0, &command));
+            }
+            assert_eq!(drawer.snapshot(0).len(), usize::from(visible));
+
+            let generation = NotificationCounter(2);
+            let WireFrame::Revalidate {
+                nonce, mut known, ..
+            } = bridge.reconnect(generation)
+            else {
+                panic!("expected a revalidation challenge");
+            };
+            assert_eq!(known.len(), usize::from(visible));
+            assert!(lane.send(bridge.updates.try_recv().unwrap().into()));
+
+            let barrier = NotificationCounter(u64::from(visible));
+            for (rejected_generation, rejected_barrier) in [
+                (NotificationCounter(1), barrier),
+                (generation, NotificationCounter(0)),
+            ] {
+                bridge.receive(WireFrame::LiveSet {
+                    epoch,
+                    nonce,
+                    generation: rejected_generation,
+                    barrier: rejected_barrier,
+                    live: Vec::new(),
+                });
+                assert!(matches!(
+                    bridge.updates.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                ));
+                assert_eq!(bridge.status().active_subscriptions, 0);
+            }
+
+            known.truncate(usize::from(total));
+            bridge.receive(WireFrame::LiveSet {
+                epoch,
+                nonce,
+                generation,
+                barrier,
+                live: known,
+            });
+            let recovery = bridge.updates.try_recv().unwrap();
+            let NotificationBridgeUpdate::ReplaceScopeDrawer { items, .. } = &recovery else {
+                panic!("expected a single native recovery batch, not a Show");
+            };
+            assert_eq!(items.len(), usize::from(total));
+            let items = items.clone();
+            assert!(matches!(
+                bridge.updates.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            assert_eq!(bridge.status().active_subscriptions, 1);
+            assert_eq!(bridge.status().visible_cards, u16::from(total));
+            assert!(lane.send(recovery.into()));
+
+            let Some((1, _, NotificationFrame::Command(clear))) = inbox.recv().await else {
+                panic!("expected ClearScope before recovery");
+            };
+            assert!(matches!(
+                &clear,
+                NotificationHostCommand::ClearScope {
+                    user_session: session,
+                    origin_device_id: origin,
+                    epoch: scope_epoch,
+                } if (*session, *origin, *scope_epoch) == (user_session, origin_device_id, epoch)
+            ));
+            assert!(drawer.observe(0, &clear));
+            assert!(drawer.snapshot(0).is_empty());
+            let Some((
+                1,
+                _,
+                NotificationFrame::Recovery {
+                    user_session: session,
+                    origin_device_id: origin,
+                    epoch: scope_epoch,
+                    items: recovered,
+                },
+            )) = inbox.recv().await
+            else {
+                panic!("expected one complete recovery, including when empty");
+            };
+            assert_eq!(
+                (session, origin, scope_epoch),
+                (user_session, origin_device_id, epoch)
+            );
+            assert_eq!(recovered, items);
+            assert!(drawer.replace_scope(0, user_session, origin_device_id, epoch, recovered));
+            assert_eq!(drawer.snapshot(0), items);
+        }
+        let origin_device_id = last_origin.unwrap();
+        assert!(lane.configure(2, false));
+        assert!(matches!(
+            inbox.recv().await,
+            Some((2, _, NotificationFrame::Configure { .. }))
+        ));
+        // Use the same ordered writer queue for an old empty snapshot and a
+        // current Start, so Start proves the old snapshot has already passed.
+        for (bridge_generation, frame) in [
+            (
+                1,
+                NotificationFrame::RecoveryPart {
+                    user_session,
+                    origin_device_id,
+                    epoch,
+                    offset: 0,
+                    total: 0,
+                    items: Vec::new(),
+                },
+            ),
+            (2, NotificationFrame::Start { user_session }),
+        ] {
+            conn.send_control(CollabControl::Notification {
+                bridge_id: conn.bridge_id(),
+                bridge_generation,
+                payload: NotificationPayload(serde_json::to_string(&frame).unwrap()),
+            })
+            .await
+            .unwrap();
+        }
+        assert!(matches!(
+            inbox.recv().await,
+            Some((2, _, NotificationFrame::Start { user_session: received }))
+                if received == user_session
+        ));
+        assert!(!remote.stopped.is_cancelled());
+    })
+    .await
+    .expect("ordered Conn #3 notification recovery");
+
+    cancel.cancel();
+    server.await.unwrap();
 }
 
 #[tokio::test]

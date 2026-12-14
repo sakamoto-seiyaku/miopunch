@@ -177,7 +177,7 @@ impl NativeNetwork {
         self.sync_replica_until(connection, deadline, true).await
     }
 
-    /// A fresh foreground exchange keeps the caller's already running clock.
+    /// A fresh exchange keeps the caller's already running clock, capped at 20 seconds from here.
     pub async fn sync_replica_with_deadline(
         &mut self,
         connection: &(impl AuthenticatedControl + ?Sized),
@@ -193,10 +193,10 @@ impl NativeNetwork {
         deadline: Option<n0_future::time::Instant>,
         resume: bool,
     ) -> Result<ReplicaOutcome, ReplicaError> {
-        let remaining = deadline.map_or(TIMEOUT, |deadline| {
-            TIMEOUT.min(deadline.saturating_duration_since(n0_future::time::Instant::now()))
-        });
-        let result = tokio::time::timeout(remaining, async {
+        let now = n0_future::time::Instant::now();
+        let limit = now + TIMEOUT;
+        let deadline = deadline.map_or(limit, |deadline| limit.min(deadline));
+        let exchange = async {
             if !replica_allowed(&self.gate, connection) {
                 return Err(ReplicaError::Rejected);
             }
@@ -227,9 +227,22 @@ impl NativeNetwork {
                 receive_snapshot(&exchange, &mut store, scope, &mut progress).await
             }
             .map_err(ReplicaError::from)
-        })
-        .await
-        .unwrap_or(Err(ReplicaError::Transport));
+        };
+        let result = if now >= deadline {
+            Err(ReplicaError::Transport)
+        } else {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => Err(ReplicaError::Transport),
+                result = exchange => {
+                    if n0_future::time::Instant::now() >= deadline {
+                        Err(ReplicaError::Transport)
+                    } else {
+                        result
+                    }
+                }
+            }
+        };
         if result.is_err() {
             connection.close(0u32.into(), b"replica rejected");
         }

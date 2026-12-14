@@ -355,6 +355,7 @@ pub(crate) enum Publication {
         uri: String,
         display_name: String,
         relative_path: String,
+        mime_type: Option<String>,
     },
     PendingConfirmation {
         reason: String,
@@ -387,6 +388,7 @@ impl Publication {
                         uri: expected.to_owned(),
                         display_name,
                         relative_path,
+                        mime_type: value["mime_type"].as_str().map(str::to_owned),
                     },
                     _ => Self::PendingConfirmation { reason },
                 }
@@ -401,6 +403,7 @@ pub(crate) trait MediaStore {
     fn reserve(&mut self, id: &str, name: &str) -> Result<(String, String), PreparationError>;
     fn copy(&mut self, uri: &str, path: &Path, bytes: u64) -> Result<u64, PreparationError>;
     fn publish(&mut self, uri: &str) -> Publication;
+    fn notify_published(&mut self, uri: &str, display_name: &str, mime_type: Option<&str>);
     fn cleanup_pending(&mut self, uri: &str);
 }
 
@@ -1031,11 +1034,22 @@ impl<'a, F: Fn() -> u64 + ?Sized> ExportWorker<'a, F> {
                 uri,
                 display_name,
                 relative_path,
-            } => State::Published {
-                uri,
-                display_name,
-                relative_path,
-            },
+                mime_type,
+            } => {
+                if self.checkpoint(
+                    id,
+                    State::Published {
+                        uri: uri.clone(),
+                        display_name: display_name.clone(),
+                        relative_path,
+                    },
+                ) {
+                    // Best effort, after durable confirmation. A crash here
+                    // can lose the alert, but recovery must never replay it.
+                    store.notify_published(&uri, &display_name, mime_type.as_deref());
+                }
+                return;
+            }
             Publication::PendingConfirmation { reason } => State::Copied {
                 pending_uri: pending_uri.clone(),
                 bytes: *bytes,
@@ -1142,6 +1156,7 @@ pub(crate) mod tests {
         pub(crate) reservations: usize,
         pub(crate) copies: usize,
         pub(crate) probes: Vec<String>,
+        notifications: Vec<(String, String, Option<String>)>,
         pub(crate) cleanups: Vec<String>,
         pub(crate) kept: Vec<String>,
         pub(crate) public: BTreeMap<String, Vec<u8>>,
@@ -1206,10 +1221,20 @@ pub(crate) mod tests {
                 }
                 None => Ok(json!({
                     "ok": true, "outcome": "published", "uri": uri,
-                    "display_name": "name (2).txt", "relative_path": "Download/MioCube/"
+                    "display_name": "name (2).txt", "relative_path": "Download/MioCube/",
+                    "mime_type": "text/plain"
                 })),
             };
             Publication::from_reply(uri, reply)
+        }
+
+        fn notify_published(&mut self, uri: &str, display_name: &str, mime_type: Option<&str>) {
+            assert!(self.public.contains_key(uri));
+            self.notifications.push((
+                uri.into(),
+                display_name.into(),
+                mime_type.map(str::to_owned),
+            ));
         }
 
         fn cleanup_pending(&mut self, uri: &str) {
@@ -1363,6 +1388,59 @@ pub(crate) mod tests {
         assert_eq!((store.reservations, store.copies), (2, 2));
         assert!(store.cleanups.is_empty());
         assert_eq!(store.public.len(), 1);
+    }
+
+    #[test]
+    fn recovered_publication_only_notifies_after_durable_confirmation() {
+        let profile = Profile::new();
+        let tasks = [profile.task("a")];
+        let mut store = ScriptedStore::default();
+        store.replies.push_back(Readback::LostReply);
+        let views = ExportViews::default();
+        let shutdown = AtomicBool::new(false);
+        let time = std::cell::Cell::new(100);
+        let now = || time.get();
+        let worker =
+            || ExportWorker::new(&profile.0, Some(&profile.0), views.clone(), &shutdown, &now);
+        worker().poll(&mut store, &tasks);
+        assert_eq!(store.public[FIRST_URI], CONTENT);
+        assert!(store.notifications.is_empty());
+
+        // A successful MediaStore query is not enough if Published cannot be checkpointed.
+        let fault = profile.checkpoint("a").with_file_name("checkpoint.tmp");
+        fs::create_dir(&fault).unwrap();
+        time.set(102);
+        let mut active = worker();
+        active.poll(&mut store, &tasks);
+        assert!(matches!(
+            snapshot(&views, &tasks)["a"],
+            State::Copied { .. }
+        ));
+        assert!(store.notifications.is_empty());
+
+        fs::remove_dir(&fault).unwrap();
+        time.set(106);
+        active.poll(&mut store, &tasks);
+        assert!(matches!(
+            snapshot(&views, &tasks)["a"],
+            State::Published { .. }
+        ));
+        assert_eq!(
+            store.notifications,
+            [(
+                FIRST_URI.to_owned(),
+                "name (2).txt".to_owned(),
+                Some("text/plain".to_owned()),
+            )]
+        );
+        drop(active);
+
+        // Clearing the system alert changes neither the journal nor future reads.
+        store.notifications.clear();
+        worker().poll(&mut store, &tasks);
+        assert!(store.notifications.is_empty());
+        assert_eq!(store.probes, [FIRST_URI; 3]);
+        assert_eq!((store.reservations, store.copies), (1, 1));
     }
 
     #[test]

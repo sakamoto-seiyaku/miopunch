@@ -35,10 +35,18 @@ impl ScanCode {
     }
 }
 
-pub(super) fn key_send_encoding(key: PhysicalKey, down: bool) -> io::Result<(u16, u16, u32)> {
-    let scan = KEYS
-        .iter()
+fn send_scan(key: PhysicalKey) -> Option<u16> {
+    KEYS.iter()
         .find_map(|&(scan, page, usage)| (page == key.page && usage == key.usage).then_some(scan))
+}
+
+/// Desktop streams carry USB HID keyboard-page usages only.
+pub(crate) fn supports_stream_key(usage: u16) -> bool {
+    send_scan(PhysicalKey { page: 7, usage }).is_some()
+}
+
+pub(super) fn key_send_encoding(key: PhysicalKey, down: bool) -> io::Result<(u16, u16, u32)> {
+    let scan = send_scan(key)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsupported physical key"))?;
     let release = if down { 0 } else { KEYEVENTF_KEYUP };
     Ok(if scan == ScanCode::PAUSE.0 {
@@ -186,3 +194,15 @@ const KEYS: &[(u16, u16, u16)] = &[
     (0x12e, 0x0c, 0xea),
     (0x130, 0x0c, 0xe9),
 ];
+
+#[cfg(test)]
+#[test]
+fn stream_key_filter_and_send_input_use_the_same_mapping() {
+    for (usage, supported) in [(0xffff, false), (0x87, true), (4, true)] {
+        assert_eq!(supports_stream_key(usage), supported);
+        for down in [true, false] {
+            let key = PhysicalKey { page: 7, usage };
+            assert_eq!(key_send_encoding(key, down).is_ok(), supported);
+        }
+    }
+}

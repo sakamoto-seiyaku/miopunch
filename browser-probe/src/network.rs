@@ -732,6 +732,7 @@ impl SavedNode {
                 "network": anchor.map(|a| a.root.to_string()), "genesis": anchor.map(|a| a.genesis.to_string()),
                 "recovery_exported": self.recovery_exported,
                 "recovery_saved": self.creator_seed.is_none() || self.recovery_saved,
+                "has_alias": self.device_naming.has_alias(),
                 "admission_attempt": if pairing { None } else { self.admission_attempt().map(|attempt| attempt.public_json()) },
                 "admission_history": self.admission_history.as_ref().filter(|_| self.recovery.is_none()).map(|history| serde_json::json!({
                     "request_id":hex::encode(history.binding.request), "provider":hex::encode(history.binding.provider),
@@ -851,6 +852,7 @@ impl Default for Configuration {
 #[derive(Deserialize)]
 struct ConfigurationInput {
     host_device_name: Option<String>,
+    device_alias: Option<String>,
     member_data: Option<MemberDataConfiguration>,
     member_data_relay_disabled: Option<bool>,
     path_selection: Option<crate::path_selection::PathSelectionPolicy>,

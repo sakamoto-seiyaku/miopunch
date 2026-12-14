@@ -337,17 +337,17 @@ impl Snapshot {
     #[cfg(any(test, all(windows, feature = "host-runtime")))]
     pub(crate) fn set_log_status(&mut self, log: Option<LogAccess>, error: Option<String>) {
         self.log = log;
-        let next_error = if self.log.is_some() { None } else { error };
-        self.log_error = diagnostics::sync_error(self.log_error.as_ref(), next_error);
+        self.log_error = diagnostics::sync_error(self.log_error.as_ref(), error);
+    }
+
+    pub(crate) fn log_notice(&self) -> Option<String> {
+        self.log_error
+            .as_ref()
+            .map(|error| format!("日志未在记录 · {}", error.text))
     }
 
     #[cfg(feature = "host-runtime")]
-    pub(crate) fn refresh(
-        &mut self,
-        seq: u64,
-        current: Option<MemberLinks>,
-        log_error: Option<String>,
-    ) {
+    pub(crate) fn refresh(&mut self, seq: u64, current: Option<MemberLinks>) {
         if seq >= self.current_seq {
             self.current_seq = seq;
             let current = current.as_ref().map(MemberLinksDto::from);
@@ -360,9 +360,6 @@ impl Snapshot {
             }
             self.current = current;
             self.retain_current_probes();
-        }
-        if log_error.is_some() {
-            self.log_error = diagnostics::sync_error(self.log_error.as_ref(), log_error);
         }
     }
 
@@ -466,7 +463,6 @@ impl Snapshot {
         for link in &current.peers {
             let label = peer_label(devices, &link.peer.to_string());
             let ping = self.pings.get(&link.peer);
-            let mut own_ping_rtt: Option<Duration> = None;
             let ping_note = match ping {
                 Some(Ping {
                     last: Some(result),
@@ -491,9 +487,6 @@ impl Snapshot {
                         {
                             latest_error = Some(candidate);
                         }
-                    } else {
-                        let (total, response) = ping_times(result);
-                        own_ping_rtt = Some(response.unwrap_or(total));
                     }
                     format!(" · {}", ping_message(result, connection))
                 }
@@ -511,10 +504,7 @@ impl Snapshot {
                     || "未选中路径".to_owned(),
                     |path| path_label(path, devices, true),
                 );
-                let rtt = match selected.and_then(|path| path.rtt_us) {
-                    Some(us) => format_rtt_us(us),
-                    None => own_ping_rtt.map_or_else(|| "—".into(), milliseconds),
-                };
+                let rtt = path_rtt_label(selected.and_then(|path| path.rtt_us));
                 let lost_packets = format_lost_packets(selected.and_then(|path| path.lost_packets));
                 peers.push(PeerDiagnostic {
                     label,
@@ -531,7 +521,7 @@ impl Snapshot {
                     connected: false,
                     path_count: 0,
                     route: "当前无连接".to_owned(),
-                    rtt: own_ping_rtt.map_or_else(|| "—".into(), milliseconds),
+                    rtt: path_rtt_label(None),
                     lost_packets: "—".to_owned(),
                     ping_note,
                 });
@@ -682,13 +672,19 @@ impl Controller {
     pub(crate) fn start(base: &Path, state: &Mutex<node::Snapshot>) -> Self {
         let log = match open_log(base) {
             Ok((path, log)) => {
-                state.lock().expect("onboarding view state").links.log =
-                    Some(LogAccess::Local(path));
+                state
+                    .lock()
+                    .expect("onboarding view state")
+                    .links
+                    .set_log_status(Some(LogAccess::Local(path)), None);
                 Some(log)
             }
             Err(error) => {
-                state.lock().expect("onboarding view state").links.log_error =
-                    diagnostics::record_error(format!("无法创建本次日志 · {error}"));
+                state
+                    .lock()
+                    .expect("onboarding view state")
+                    .links
+                    .set_log_status(None, Some(format!("无法创建本次日志 · {error}")));
                 None
             }
         };
@@ -727,14 +723,19 @@ impl Controller {
 
     pub(crate) fn refresh(&mut self, view: &mut Snapshot, seq: u64, current: Option<MemberLinks>) {
         #[cfg(any(windows, test))]
-        let log_error = self.log.as_ref().and_then(LinkLog::error);
-        #[cfg(not(any(windows, test)))]
-        let log_error: Option<String> = None;
-        view.refresh(
-            seq,
-            current,
-            log_error.map(|error| format!("日志写入失败 · {error}")),
-        );
+        if let Some(log) = self.log.as_ref() {
+            let status = log.status();
+            let path = status.path();
+            let access = std::fs::File::open(path)
+                .and_then(|file| file.metadata())
+                .is_ok_and(|metadata| metadata.is_file())
+                .then(|| LogAccess::Local(path.to_owned()));
+            let error = status
+                .write_error()
+                .map(|error| format!("日志写入失败 · {error}"));
+            view.set_log_status(access, error);
+        }
+        view.refresh(seq, current);
         self.running.retain(|peer, (run_id, handle)| {
             let active = view
                 .pings
@@ -1018,15 +1019,7 @@ impl Panel {
     }
 
     pub(crate) fn render(self, ui: Ui) -> AnyElement {
-        let log_error = computed(move || {
-            ui.state.with(|state| {
-                state
-                    .links
-                    .log_error
-                    .as_ref()
-                    .map(|error| error.text.clone())
-            })
-        });
+        let log_notice = computed(move || ui.state.with(|state| state.links.log_notice()));
         let relay_availability = computed(move || {
             ui.state.with(|state| {
                 state
@@ -1117,8 +1110,8 @@ impl Panel {
                 })
             }))
             .child(when(
-                move || ui.developer_debug.get() && log_error.with(Option::is_some),
-                move || text(move || log_error.get().unwrap_or_default()),
+                move || log_notice.with(Option::is_some),
+                move || text(move || log_notice.get().unwrap_or_default()),
             ))
             .child(when(
                 move || relay_availability.get() == Some(false),
@@ -1469,7 +1462,7 @@ fn peer_path_line(
     };
     let selected = if path.selected { " · 已选中" } else { "" };
     let kind = path_label(path, &state.devices, debug);
-    let rtt = path.rtt_us.map_or_else(|| "—".into(), format_rtt_us);
+    let rtt = path_rtt_label(path.rtt_us);
     if !debug {
         return format!("{kind}{selected} · RTT {rtt}");
     }
@@ -1701,6 +1694,10 @@ fn path_label(path: &MemberLinkPathDto, devices: &[node::Device], debug: bool) -
     }
 }
 
+fn path_rtt_label(sample_us: Option<u64>) -> String {
+    sample_us.map_or_else(|| "—".into(), format_rtt_us)
+}
+
 fn format_rtt_us(us: u64) -> String {
     format!("{:.1} ms", us as f64 / 1000.0)
 }
@@ -1857,7 +1854,7 @@ pub(crate) mod tests {
         let network = test_network(1);
         let peer = test_peer(2);
         let mut snapshot = Snapshot::default();
-        snapshot.refresh(1, Some(make_links(network, peer, None)), None);
+        snapshot.refresh(1, Some(make_links(network, peer, None)));
         snapshot.pings.insert(
             node_id(peer),
             Ping {
@@ -1928,7 +1925,7 @@ pub(crate) mod tests {
             peer,
             Some(make_session(MemberPathKind::Direct, 5_000, 0)),
         );
-        snapshot.refresh(1, Some(initial_links), None);
+        snapshot.refresh(1, Some(initial_links));
         snapshot.pings.insert(
             node_id(peer),
             Ping {
@@ -1998,7 +1995,7 @@ pub(crate) mod tests {
         );
         current.peers.extend(make_links(network, other, None).peers);
         let mut view = Snapshot::default();
-        view.refresh(1, Some(current.clone()), None);
+        view.refresh(1, Some(current.clone()));
         view.set_test_ping_running(peer, 3);
         assert!(view.begin_throughput(network, other, 4, LinkThroughputMode::Channel1));
 
@@ -2008,7 +2005,7 @@ pub(crate) mod tests {
         assert_eq!(view.current, Some(MemberLinksDto::from(&current)));
         assert_eq!(view.current_seq, 1);
         assert_eq!(view.throughput_run_id(node_id(other)), Some(4));
-        view.refresh(4, Some(current.clone()), None);
+        view.refresh(4, Some(current.clone()));
         let completed = make_ping_ok(network, 1, 5);
         assert!(view.apply_ping_round(
             network,
@@ -2088,10 +2085,7 @@ pub(crate) mod tests {
         let view = Arc::new(Mutex::new(node::Snapshot::default()));
         let mut controller = Controller::default();
         let links = make_links(network, peer, None);
-        view.lock()
-            .unwrap()
-            .links
-            .refresh(1, Some(links.clone()), None);
+        view.lock().unwrap().links.refresh(1, Some(links.clone()));
 
         // No yield between admission, Stop, refresh, and the second click.
         controller.start_native_throughput(view.clone(), network, peer, mode, &client);
@@ -2166,7 +2160,7 @@ pub(crate) mod tests {
         view.lock()
             .unwrap()
             .links
-            .refresh(1, Some(make_links(network, peer, None)), None);
+            .refresh(1, Some(make_links(network, peer, None)));
         let mut controller = Controller::default();
         let ack = |request_id| Message::Response {
             request_id,
@@ -2267,7 +2261,7 @@ pub(crate) mod tests {
         let peer = test_peer(1);
         let mut controller = Controller::default();
         let mut view = Snapshot::default();
-        view.refresh(1, Some(make_links(network, peer, None)), None);
+        view.refresh(1, Some(make_links(network, peer, None)));
         assert!(view.begin_throughput(network, peer, 7, LinkThroughputMode::Channel1));
         let handle = controller.tasks.spawn(std::future::pending::<()>());
         controller.throughput_tasks.insert(
@@ -2310,7 +2304,7 @@ pub(crate) mod tests {
         view.lock()
             .unwrap()
             .links
-            .refresh(1, Some(make_links(network, peer, None)), None);
+            .refresh(1, Some(make_links(network, peer, None)));
 
         let round = Arc::new(AtomicUsize::new(0));
         let round_probe = round.clone();
@@ -2421,6 +2415,67 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn route_change_keeps_old_ping_only_as_a_business_probe() {
+        let network = test_network(0);
+        let peer = test_peer(1);
+        let id = node_id(peer);
+        let view = Mutex::new(node::Snapshot {
+            devices: vec![node::Device {
+                id: peer.to_string(),
+                display_name: Some("远端".into()),
+                own: false,
+                administrator: false,
+            }],
+            ..Default::default()
+        });
+        {
+            let mut state = view.lock().unwrap();
+            state.links.refresh(
+                1,
+                Some(make_links(
+                    network,
+                    peer,
+                    Some(make_session(MemberPathKind::Relay, 50_000, 0)),
+                )),
+            );
+            state.links.set_test_ping_running(peer, 1);
+            assert!(state.links.apply_ping_round(
+                network,
+                peer,
+                1,
+                make_ping_ok(network, 1, 45),
+                2,
+                None
+            ));
+        }
+        Controller::default().stop_ping(&view, network, peer);
+        let mut state = view.lock().unwrap();
+
+        for (seq, sample, expected_rtt) in [(3, None, "RTT —"), (4, Some(2_500), "RTT 2.5 ms")] {
+            let mut direct = make_session(MemberPathKind::Direct, 0, 0);
+            direct.paths[0].quality.rtt_us = sample;
+            state
+                .links
+                .refresh(seq, Some(make_links(network, peer, Some(direct))));
+            assert!(peer_path_line(&state, network.into(), id, "p1", false).contains(expected_rtt));
+            let summary = diagnostics::Summary::from_snapshot(&state);
+            assert!(summary.link_line().contains(expected_rtt));
+            let copied = summary.to_clipboard_text();
+            assert!(copied.contains(expected_rtt));
+            assert!(copied.contains("响应 45.0 ms"));
+            assert!(!copied.contains("RTT 45.0 ms"));
+            assert!(peer_ping_line(&state, id).contains("响应 45.0 ms"));
+        }
+        state
+            .links
+            .refresh(5, Some(make_links(network, peer, None)));
+        let diag = state.links.diagnostic(&state.devices);
+        assert!(diag.link_line.contains("当前无连接"));
+        assert!(diag.peer_lines[0].contains("响应 45.0 ms"));
+        assert!(!diag.peer_lines[0].contains("RTT"));
+    }
+
+    #[test]
     fn multi_peer_diagnostic_binds_route_rtt_and_selected_loss_per_peer() {
         let network = test_network(0);
         let peer_a = test_peer(1);
@@ -2488,7 +2543,6 @@ pub(crate) mod tests {
                 member_data_relay_enabled: true,
                 member_data_relay_available: true,
             }),
-            None,
         );
         snapshot.set_test_ping_running(peer_b, 1);
         assert!(snapshot.apply_ping_round(
@@ -2531,7 +2585,7 @@ pub(crate) mod tests {
             peer,
             Some(make_session(MemberPathKind::Direct, 2_500, 0)),
         );
-        node_state.links.refresh(1, Some(links.clone()), None);
+        node_state.links.refresh(1, Some(links.clone()));
         node_state.links.set_test_ping_running(peer, 1);
 
         // 1. Ping fails, then user stops Ping.

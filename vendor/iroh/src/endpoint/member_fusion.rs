@@ -1130,14 +1130,9 @@ impl MemberFusionEndpoint {
                         deadline,
                         cancel: attempt.cancel(),
                     };
-                    let result = tokio::select! { biased;
-                        _ = attempt.cancel().cancelled() => Err(io::ErrorKind::Interrupted.into()),
-                        _ = time::sleep_until(deadline) => Err(io::ErrorKind::TimedOut.into()),
-                        result = async {
-                            let _position = building.acquire(target.id).await;
-                            work.run(target, routes).await
-                        } => result,
-                    };
+                    let result = attempt
+                        .run_build(&building, target.id, deadline, work.run(target, routes))
+                        .await;
                     attempt.complete(result);
                 });
             },

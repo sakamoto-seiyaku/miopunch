@@ -807,8 +807,7 @@ mod tests {
             ServiceConfig::new(Some(name.clone()), None).unwrap(),
             AgentBridgeHub::new(host.clone()),
             LeaseRegistry::new(),
-            None,
-            Arc::new(Mutex::new(None)),
+            Default::default(),
             host.clone(),
             host.clone(),
         );

@@ -3,7 +3,7 @@ use std::{future::Future, io, pin::Pin, sync::Arc, time::Duration};
 
 use miocube_core::desktop_stream_wire::*;
 use miocube_native::desktop_stream::{
-    DesktopStreamHost, HostSession, VerifiedCapture, ViewerCapabilities,
+    DesktopStreamHost, HostSession, VerifiedCapture, ViewerCapabilities, ViewerInputIntent,
 };
 use tokio::sync::mpsc;
 
@@ -333,6 +333,92 @@ impl DesktopStreamHost for RecordingHost {
             }
         })
     }
+}
+
+#[tokio::test]
+async fn view_only_keeps_media_without_an_input_grant_across_media_epochs() {
+    let (_root, host, viewer, _, _) = setup_admitted_pair().await;
+    let settings = StreamSettings {
+        resolution_cap: H264_FALLBACK.resolution_cap,
+        target_fps: H264_FALLBACK.target_fps,
+        ..StreamSettings::with_codec(Codec::H264)
+    };
+    for intent in [ViewerInputIntent::ViewOnly, ViewerInputIntent::Interactive] {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        host.set_desktop_stream_host_enabled(true, Some(Arc::new(RecordingHost(tx))))
+            .await
+            .unwrap();
+        let mut live = viewer
+            .open_desktop_stream_with_input_intent_at(host.address(), settings, intent)
+            .await
+            .unwrap();
+        let view_only = intent == ViewerInputIntent::ViewOnly;
+        assert_eq!(
+            live.ready().inputs == InputCapabilities::default(),
+            view_only
+        );
+        let (video, input) = live.parts();
+        for epoch in 1..=2 {
+            let frame = tokio::time::timeout(Duration::from_secs(5), video.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.sequence, epoch);
+            input
+                .send(ViewerEvent::Presented {
+                    media_epoch: epoch,
+                    sequence: frame.sequence,
+                })
+                .await
+                .unwrap();
+            for down in [true, false] {
+                let key = ViewerEvent::Key { usage: 4, down };
+                input.send(key.clone()).await.unwrap();
+                if !view_only {
+                    assert_eq!(
+                        tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                            .await
+                            .unwrap(),
+                        Some(key)
+                    );
+                }
+            }
+            assert_eq!(input.input_stamp().is_none(), view_only);
+            if epoch == 1 {
+                input
+                    .request_keyframe(epoch, KeyframeReason::Explicit)
+                    .await
+                    .unwrap();
+                if !view_only {
+                    assert_eq!(
+                        tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                            .await
+                            .unwrap(),
+                        Some(ViewerEvent::ReleaseInput)
+                    );
+                }
+            }
+        }
+        if view_only {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(450), async {
+                    while let Some(event) = rx.recv().await {
+                        assert_eq!(
+                            event,
+                            ViewerEvent::ReleaseInput,
+                            "view-only input reached the host"
+                        );
+                    }
+                })
+                .await
+                .is_err(),
+                "mere presentation must not grant control or send a key"
+            );
+        }
+        drop(live);
+    }
+    viewer.close().await.unwrap();
+    host.close().await.unwrap();
 }
 
 #[tokio::test]

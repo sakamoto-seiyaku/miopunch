@@ -147,13 +147,13 @@ internal class NotificationCapture(
             val sbn = live[key]
             if (sbn == null) removed(key, old.posted)
             else if (old.clearable && !listener.visible(sbn)) post(key, sbn.postTime, false)
-            else if (old.clearable && !old.masked && masked(sbn.notification)) post(key, sbn.postTime, true)
+            else if (old.clearable && !old.masked && preview(sbn.notification) == null) post(key, sbn.postTime, true)
         }
     }
 
-    private fun masked(n: Notification): Boolean {
+    private fun preview(n: Notification): NotificationPreview? {
         val extras = n.extras
-        return maskedPreview(
+        return prepareNotificationPreview(
             extras.getCharSequence(Notification.EXTRA_TITLE), extras.getCharSequence(Notification.EXTRA_TEXT),
             extras.getBoolean("android.redacted") || extras.getBoolean("android.isSensitive") ||
                 extras.getBoolean("android.content.extra.IS_SENSITIVE") ||
@@ -175,21 +175,17 @@ internal class NotificationCapture(
         }.getOrDefault("App")
         val unsafeLabel = sensitiveText(label)
         val name = if (unsafeLabel || label == app) "App" else cleanNotificationText(label, 96).ifBlank { "App" }
-        val n = source?.notification
-        val hidden = n == null || unsafeLabel || masked(n)
-        val title = if (hidden) "" else cleanNotificationText(n?.extras?.getCharSequence(Notification.EXTRA_TITLE), 192)
-        val preview = if (hidden) "" else cleanNotificationText(n?.extras?.getCharSequence(Notification.EXTRA_TEXT), 512)
-        val sensitive = hidden || preview.isBlank() || sensitiveText(title + preview)
-        val reply = if (!sensitive && source != null) singleReply(source) else null
-        val entry = handles.post(key, posted, SystemClock.elapsedRealtime(), source != null, reply, sensitive) ?: return
+        val content = if (unsafeLabel) null else source?.notification?.let(::preview)
+        val reply = if (content != null && source != null) singleReply(source) else null
+        val entry = handles.post(key, posted, SystemClock.elapsedRealtime(), source != null, reply, content == null) ?: return
         val dto = JSONObject()
             .put("lifetime", entry.lifetime.toString()).put("revision", entry.revision.toString())
             .put("app_id", app).put("app_name", name)
             .put("source", if (source == null) "unknown" else "ordinary")
             .put("ongoing", false).put("foreground_service", false).put("clearable", entry.clearable)
-            .put("private_or_hidden", source == null).put("sensitive", sensitive)
+            .put("private_or_hidden", source == null).put("sensitive", entry.masked)
             .put("single_remote_input", reply != null)
-        if (!sensitive) dto.put("title", title).put("preview", preview)
+        if (content != null) dto.put("title", content.title).put("preview", content.body)
         if (permitted()) emit("post", JSONObject().put("post", dto))
     }
 
@@ -209,7 +205,7 @@ internal class NotificationCapture(
             if (latest.postTime != entry.posted) return "stale"
             if (!listener.visible(latest) || !latest.isClearable) return "denied"
             if (reply != null) {
-                if (masked(latest.notification)) return "denied"
+                if (preview(latest.notification) == null) return "denied"
                 val current = singleReply(latest) ?: return "stale"
                 if (current.intent != reply.intent || current.input.resultKey != reply.input.resultKey) return "stale"
             }
@@ -225,15 +221,18 @@ internal class NotificationCapture(
         if (!listener.visible(sbn) || !sbn.isClearable) return "denied"
         if (request.optString("action") == "dismiss") {
             authorize()?.let { return it }
-            listener.cancelNotification(entry.key)
-            // Do not infer success from cancelNotification returning. A delayed
-            // removal is confirmed by onNotificationRemoved, or times out in core.
-            if (active(entry.key) == null) removed(entry.key, entry.posted)
+            dispatchNotificationDismiss(
+                cancel = { listener.cancelNotification(entry.key) },
+                stillActive = {
+                    checkNotNull(listener.getActiveNotifications(arrayOf(entry.key))).any { it.key == entry.key }
+                },
+                confirmRemoved = { removed(entry.key, entry.posted) },
+            )
             return null
         }
         val text = request.getJSONObject("action").getJSONObject("reply").getString("text")
         if (text.isBlank() || text.toByteArray().size > 1024 || sensitiveText(text)) return "denied"
-        if (masked(sbn.notification)) return "denied"
+        if (preview(sbn.notification) == null) return "denied"
         val action = singleReply(sbn) ?: return "unsupported"
         val original = entry.reply ?: return "stale"
         if (action.intent != original.intent || action.input.resultKey != original.input.resultKey) return "stale"

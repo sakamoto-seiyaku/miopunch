@@ -3,7 +3,6 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 import ctypes
-import fcntl
 import hashlib
 import json
 import os
@@ -29,9 +28,7 @@ from cargo_cache import (
 )
 
 import frozen_build
-from pin_artifact import (
-    DEFAULT_KEEP_RUNS, create_artifact_directory, directory_is_active, pin_artifact, prune_runs,
-)
+from pin_artifact import create_artifact_directory, pin_artifact, web_app_publication
 
 WASM_BINDGEN_VERSION = "0.2.129"
 WASM_BINDGEN = ROOT / ".artifacts/tools/wasm-bindgen" / WASM_BINDGEN_VERSION / "wasm-bindgen"
@@ -473,29 +470,11 @@ def assemble_web_app(site, ui, player, sdk, stamp, profile):
 
 def pin_web_app(site, release, active):
     store = ROOT / ".artifacts"
-    runs = store / "runs"
-    bundle = runs / f"web-app-{time.time_ns()}-{os.getpid()}"
-    create_artifact_directory(bundle, active, store=store, keep_runs=None)
-    try:
-        # Publish only complete releases. Per-file global GC would evict other platforms.
-        staged = bundle / ".staged"
+    with web_app_publication(active, store=store) as (staged, published):
         for name in (*release["artifacts"], "release.json"):
             pin_artifact(site / name, staged / name, store=store, keep_runs=None)
         verify_manifest(file_manifest(staged), release["artifacts"] | {"release.json": sha(site / "release.json")})
-        staged.rename(bundle / "web-app")
-    except (OSError, RuntimeError, ValueError):
-        shutil.rmtree(bundle)
-        raise
-    with (store / ".pin.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        older = sorted((run for run in runs.glob("web-app-*")
-                        if re.fullmatch(r"web-app-\d+-\d+", run.name) and run != bundle
-                        and run.is_dir() and not run.is_symlink() and not directory_is_active(run)),
-                       key=lambda run: int(run.name.split("-")[2]), reverse=True)
-        for run in older[DEFAULT_KEEP_RUNS - 1:]:
-            shutil.rmtree(run)
-    prune_runs(store=store, keep_runs=-1)
-    return bundle / "web-app"
+    return published
 
 
 def build_web_app(args):

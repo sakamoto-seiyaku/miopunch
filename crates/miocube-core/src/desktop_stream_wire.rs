@@ -126,6 +126,24 @@ impl From<StreamSettings> for VideoProfile {
     }
 }
 
+/// The local entry point chooses this ceiling once for the viewer session.
+/// Presentation, focus changes and media resets do not negotiate new inputs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerInputIntent {
+    Interactive,
+    ViewOnly,
+}
+
+impl ViewerInputIntent {
+    pub fn offered(self, supported: InputCapabilities) -> InputCapabilities {
+        match self {
+            Self::Interactive => supported,
+            Self::ViewOnly => InputCapabilities::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ClientHello {
     pub version: u16,
@@ -137,6 +155,7 @@ pub struct ClientHello {
     pub profiles: Vec<VideoProfile>,
     pub strict_codec: bool,
     pub settings: StreamSettings,
+    /// Apply the local viewer intent before constructing this offer.
     pub inputs: InputCapabilities,
     pub opus_48k_stereo: bool,
     pub datagrams: bool,
@@ -1200,6 +1219,8 @@ fn valid_contacts(contacts: &[TouchContact]) -> bool {
 }
 
 /// Per-lease receiver state. Validate the entire batch before changing any watermark.
+/// Acceptance orders a physical key packet; the host adapter may have no native
+/// mapping for that usage. Skipping injection must not skip the sequence update.
 #[derive(Default, Debug)]
 pub struct InputSequence {
     last_applied: u64,
@@ -1408,6 +1429,55 @@ mod tests {
         assert!(inputs.apply(caps, Some(next)).is_err());
         inputs.apply(inputs.current(), Some(next)).unwrap();
         assert!(!inputs.allows(next, &pointer));
+    }
+
+    #[test]
+    fn opening_intent_caps_the_whole_viewer_session() {
+        let caps = InputCapabilities::WINDOWS;
+        let pointer = ViewerEvent::Pointer { x: 1, y: 1 };
+        let key = ViewerEvent::Key {
+            usage: 4,
+            down: true,
+        };
+        let mut view_only =
+            LiveInputs::new(caps.intersection(ViewerInputIntent::ViewOnly.offered(caps)));
+        let mut interactive =
+            LiveInputs::new(caps.intersection(ViewerInputIntent::Interactive.offered(caps)));
+        assert_eq!(view_only.current(), InputCapabilities::default());
+        for epoch in 1..=2 {
+            let stamp = InputStamp::new(1, epoch, epoch);
+            assert!(view_only.apply(caps, Some(stamp)).is_err());
+            assert!(!view_only.allows(stamp, &pointer));
+            assert!(!view_only.allows(stamp, &key));
+            interactive.apply(caps, Some(stamp)).unwrap();
+            assert!(interactive.allows(stamp, &pointer));
+            assert!(interactive.allows(stamp, &key));
+            interactive.release(stamp);
+        }
+    }
+
+    #[test]
+    fn reliable_key_chain_leaves_platform_mapping_to_the_input_adapter() {
+        let stamp = InputStamp::new(1, 1, 1);
+        let mut chain = InputSequence::default();
+        // IntlRo may not map on the host. Even when the adapter skips it,
+        // both edges occupy their place in the reliable chain before KeyA.
+        for (index, (usage, down)) in [(0x87, true), (0x87, false), (4, true), (4, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let packet = InputPacket {
+                stamp,
+                seq: index as u64 + 1,
+                barrier: index as u64,
+                event: ViewerEvent::Key { usage, down },
+            };
+            assert!(
+                chain
+                    .accept(stamp, InputCapabilities::WINDOWS, &packet, true)
+                    .unwrap()
+            );
+        }
     }
 
     #[test]

@@ -113,14 +113,51 @@ use super::collab_proto::{
     CAP_NOTIFICATIONS_V1, NOTIFICATION_FRAME_LIMIT, NOTIFICATION_QUEUE_CAP, NotificationFrame,
     NotificationPayload,
 };
-use crate::native_notifications::{NativeNotifications, NotificationBridgeHandle};
-use miocube_core::notifications::Suspension;
-use miocube_types::notifications::{
-    NotificationCapabilityState as Capability, NotificationHostEvent as Event,
+use crate::native_notifications::{
+    NativeNotifications, NotificationBridgeHandle, NotificationBridgeUpdate,
+};
+use miocube_core::notifications::{MAX_CARDS, Suspension};
+use miocube_types::{
+    NodeId,
+    notifications::{
+        NotificationCapabilityState as Capability, NotificationCounter, NotificationFeedItemDto,
+        NotificationHostEvent as Event, NotificationId,
+    },
 };
 use std::sync::Weak;
 
 type TimedNotification = (u64, std::time::Instant, NotificationFrame);
+
+impl From<NotificationBridgeUpdate> for NotificationFrame {
+    fn from(update: NotificationBridgeUpdate) -> Self {
+        match update {
+            NotificationBridgeUpdate::Command(command) => Self::Command(command),
+            NotificationBridgeUpdate::ReplaceScopeDrawer {
+                scope,
+                epoch,
+                items,
+            } => Self::Recovery {
+                user_session: scope.user_session,
+                origin_device_id: scope.peer,
+                epoch,
+                items,
+            },
+        }
+    }
+}
+
+// Two items fit in one 16 KiB frame even with maximum preview fields.
+const RECOVERY_ITEMS_PER_FRAME: usize = 2;
+
+struct IncomingRecovery {
+    generation: u64,
+    first_received: std::time::Instant,
+    user_session: NotificationCounter,
+    origin_device_id: NodeId,
+    epoch: NotificationId,
+    total: usize,
+    items: Vec<NotificationFeedItemDto>,
+}
 
 /// Independent inbox and outbox. The terminal edge replaces the entire
 /// outbox, so a saturated queue cannot prevent retirement or its receipt.
@@ -152,12 +189,28 @@ impl NotificationLane {
         }
     }
 
-    pub(crate) fn take_receiver(&self) -> Option<mpsc::Receiver<TimedNotification>> {
-        self.receiver.lock().unwrap().take()
+    pub(crate) fn take_receiver(self: &Arc<Self>) -> Option<NotificationInbox> {
+        Some(NotificationInbox {
+            lane: Arc::downgrade(self),
+            incoming: self.receiver.lock().unwrap().take()?,
+            recovering: None,
+        })
     }
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    pub(super) fn configure(&self, generation: u64, enabled: bool) -> bool {
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if self.stopped.is_cancelled() {
+                return false;
+            }
+            pending.clear();
+            self.generation.store(generation, Ordering::Release);
+        }
+        self.send_at(generation, NotificationFrame::Configure { enabled })
     }
 
     fn envelope(&self, frame: NotificationFrame) -> Option<CollabControl> {
@@ -167,6 +220,48 @@ impl NotificationLane {
             bridge_generation: self.generation(),
             payload: NotificationPayload(raw),
         })
+    }
+
+    fn append_recovery(
+        &self,
+        pending: &mut std::collections::VecDeque<CollabControl>,
+        frame: NotificationFrame,
+    ) -> bool {
+        let NotificationFrame::Recovery {
+            user_session,
+            origin_device_id,
+            epoch,
+            items,
+        } = frame
+        else {
+            unreachable!("only a complete recovery can be queued here");
+        };
+        let total = items.len();
+        if !self.server || total > MAX_CARDS {
+            return false;
+        }
+        let count = total.div_ceil(RECOVERY_ITEMS_PER_FRAME).max(1);
+        if count > NOTIFICATION_QUEUE_CAP - pending.len() {
+            return false;
+        }
+        let original_len = pending.len();
+        let mut items = items.into_iter();
+        for part in 0..count {
+            let frame = NotificationFrame::RecoveryPart {
+                user_session,
+                origin_device_id,
+                epoch,
+                offset: part * RECOVERY_ITEMS_PER_FRAME,
+                total,
+                items: items.by_ref().take(RECOVERY_ITEMS_PER_FRAME).collect(),
+            };
+            let Some(frame) = self.envelope(frame) else {
+                pending.truncate(original_len);
+                return false;
+            };
+            pending.push_back(frame);
+        }
+        true
     }
 
     pub(crate) fn send(&self, frame: NotificationFrame) -> bool {
@@ -183,10 +278,18 @@ impl NotificationLane {
         if matches!(frame, NotificationFrame::Event(Event::Lost { .. })) {
             pending.clear();
         }
-        if pending.len() < NOTIFICATION_QUEUE_CAP
-            && let Some(message) = self.envelope(frame)
-        {
-            pending.push_back(message);
+        let queued = match frame {
+            NotificationFrame::Recovery { .. } => self.append_recovery(&mut pending, frame),
+            NotificationFrame::RecoveryPart { .. } => false,
+            _ if pending.len() < NOTIFICATION_QUEUE_CAP => {
+                self.envelope(frame).is_some_and(|message| {
+                    pending.push_back(message);
+                    true
+                })
+            }
+            _ => false,
+        };
+        if queued {
             self.writable.notify_one();
             return true;
         }
@@ -252,7 +355,11 @@ impl NotificationLane {
             NotificationFrame::Stop => self.stop(),
             _ if self.stopped.is_cancelled() => (),
             _ if generation == 0 => self.stop(),
-            NotificationFrame::Command(_) | NotificationFrame::Start { .. } if self.server => {
+            NotificationFrame::Command(_)
+            | NotificationFrame::Start { .. }
+            | NotificationFrame::RecoveryPart { .. }
+                if self.server =>
+            {
                 self.stop()
             }
             NotificationFrame::Event(_) | NotificationFrame::Capabilities { .. }
@@ -283,6 +390,126 @@ impl NotificationLane {
             self.writable.notify_one();
         }
         next
+    }
+}
+
+/// Reassemble at the existing inbox's read boundary so every physical
+/// fragment still consumes a queue slot until it is read. Only one partial
+/// recovery can be retained; the caller receives no incremental card updates.
+pub(crate) struct NotificationInbox {
+    lane: Weak<NotificationLane>,
+    incoming: mpsc::Receiver<TimedNotification>,
+    recovering: Option<IncomingRecovery>,
+}
+
+impl NotificationInbox {
+    pub(crate) async fn recv(&mut self) -> Option<TimedNotification> {
+        while let Some(frame) = self.incoming.recv().await {
+            match self.assemble(frame) {
+                Ok(Some(frame)) => return Some(frame),
+                Ok(None) => {}
+                Err(()) => {
+                    if let Some(lane) = self.lane.upgrade() {
+                        lane.stop();
+                    }
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn try_recv(&mut self) -> Result<TimedNotification, mpsc::error::TryRecvError> {
+        loop {
+            let frame = self.incoming.try_recv()?;
+            match self.assemble(frame) {
+                Ok(Some(frame)) => return Ok(frame),
+                Ok(None) => {}
+                Err(()) => {
+                    if let Some(lane) = self.lane.upgrade() {
+                        lane.stop();
+                    }
+                    return Err(mpsc::error::TryRecvError::Disconnected);
+                }
+            }
+        }
+    }
+
+    fn assemble(
+        &mut self,
+        (generation, received, frame): TimedNotification,
+    ) -> Result<Option<TimedNotification>, ()> {
+        let lane = self.lane.upgrade().ok_or(())?;
+        let current = lane.generation();
+        let recovering = &mut self.recovering;
+        if recovering
+            .as_ref()
+            .is_some_and(|batch| batch.generation != current)
+        {
+            recovering.take();
+        }
+        if generation != current {
+            return Ok(None);
+        }
+        let NotificationFrame::RecoveryPart {
+            user_session,
+            origin_device_id,
+            epoch,
+            offset,
+            total,
+            items,
+        } = frame
+        else {
+            return if recovering.is_none() {
+                Ok(Some((generation, received, frame)))
+            } else {
+                Err(())
+            };
+        };
+
+        if total > MAX_CARDS
+            || offset > total
+            || (total > 0 && offset == total)
+            || items.len() != (total - offset).min(RECOVERY_ITEMS_PER_FRAME)
+        {
+            return Err(());
+        }
+        if offset == 0 && recovering.is_none() {
+            *recovering = Some(IncomingRecovery {
+                generation,
+                first_received: received,
+                user_session,
+                origin_device_id,
+                epoch,
+                total,
+                items: Vec::with_capacity(total),
+            });
+        }
+        let batch = recovering.as_mut().ok_or(())?;
+        if batch.user_session != user_session
+            || batch.origin_device_id != origin_device_id
+            || batch.epoch != epoch
+            || batch.total != total
+            || batch.items.len() != offset
+        {
+            return Err(());
+        }
+        batch.items.extend(items);
+        if batch.items.len() < total {
+            return Ok(None);
+        }
+        let batch = recovering.take().unwrap();
+        Ok(Some((
+            generation,
+            batch.first_received,
+            NotificationFrame::Recovery {
+                user_session,
+                origin_device_id,
+                epoch,
+                items: batch.items,
+            },
+        )))
     }
 }
 
@@ -356,7 +583,7 @@ impl NotificationService {
         let mut runtime: Option<Arc<NativeNotifications>> = None;
         let mut node = Weak::new();
         let mut enabled = false;
-        let mut handle: Option<NotificationBridgeHandle> = None;
+        let mut handle: Option<NotificationBridgeHandle<NotificationBridgeUpdate>> = None;
         let mut generation = attachment.companion_generation;
         let mut rebind = false;
         loop {
@@ -371,9 +598,9 @@ impl NotificationService {
                     if id != generation { continue; }
                     Some(message)
                 }
-                command = async { handle.as_mut().unwrap().commands.recv().await }, if handle.is_some() => {
-                    match command {
-                        Some(command) => Some(NotificationFrame::Command(command)),
+                update = async { handle.as_mut().unwrap().commands.recv().await }, if handle.is_some() => {
+                    match update {
+                        Some(update) => Some(NotificationFrame::from(update)),
                         None => {
                             // Migration closes the old handle before rebinding.
                             handle = None;
@@ -410,33 +637,15 @@ impl NotificationService {
                     break;
                 };
                 generation = next;
-                {
-                    let mut pending = lane.pending.lock().unwrap();
-                    if lane.stopped.is_cancelled() {
-                        break;
-                    }
-                    pending.clear();
-                    lane.generation.store(generation, Ordering::Release);
+                if !lane.configure(generation, enabled) {
+                    break;
                 }
-                lane.send(NotificationFrame::Configure { enabled });
                 continue;
             }
             let (Some(runtime), Some(frame)) = (&runtime, frame) else {
                 continue;
             };
-            // These private messages also carry a session, independent of
-            // the lane generation and the notification subscription epoch.
-            let session = match &frame {
-                NotificationFrame::Event(Event::CheckInvocation { user_session, .. })
-                | NotificationFrame::Command(
-                    miocube_types::notifications::NotificationHostCommand::InvocationChecked {
-                        user_session,
-                        ..
-                    },
-                ) => Some(*user_session),
-                _ => frame.session(),
-            };
-            if let Some(session) = session
+            if let Some(session) = frame.session()
                 && !handle.as_ref().is_some_and(|h| h.user_session == session)
             {
                 continue;
@@ -448,7 +657,7 @@ impl NotificationService {
                     }
                     runtime.set_capabilities(capture, Capability::Ready, popup);
                     if handle.is_none() {
-                        let bridge = runtime.attach_bridge();
+                        let bridge = runtime.attach_recovery_bridge();
                         let session = bridge.user_session;
                         *attached = Some(AttachedNotifications {
                             runtime: runtime.clone(),
@@ -487,7 +696,7 @@ impl NotificationService {
                         break;
                     }
                 }
-                NotificationFrame::Command(_) => {
+                NotificationFrame::Command(_) | NotificationFrame::Recovery { .. } => {
                     lane.send_at(generation, frame);
                 }
                 _ => break,
@@ -2537,6 +2746,170 @@ mod tests {
             shared: Arc::new(ConnSharedState::new(None)),
         });
         (conn, outbound_rx)
+    }
+
+    #[tokio::test]
+    async fn recovery_is_one_ordered_item_at_the_full_card_limit_and_when_empty() {
+        use miocube_core::notifications::NotificationDrawer;
+        use miocube_types::notifications::{NotificationCardDto, NotificationHostCommand};
+
+        let service = Arc::new(NotificationLane::new(1, true));
+        let companion = Arc::new(NotificationLane::new(1, false));
+        service.generation.store(1, Ordering::Release);
+        let mut inbox = companion.take_receiver().unwrap();
+        let relay = |message| {
+            let CollabControl::Notification {
+                bridge_id,
+                bridge_generation,
+                payload,
+            } = message
+            else {
+                panic!("unexpected control frame");
+            };
+            companion.accept(bridge_id, bridge_generation, payload);
+        };
+        assert!(service.send(NotificationFrame::Configure { enabled: false }));
+        relay(service.next().await.unwrap());
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok((1, _, NotificationFrame::Configure { .. }))
+        ));
+
+        let origin_device_id = NodeId::from_bytes([7; 32]);
+        let epoch = NotificationId([8; 16]);
+        let user_session = NotificationCounter(9);
+        let mut drawer = NotificationDrawer::new(user_session);
+        for total in [63, 64, 0] {
+            let items = (0..total)
+                .map(|id| NotificationFeedItemDto {
+                    origin_device_id,
+                    epoch,
+                    card: NotificationCardDto {
+                        item_id: NotificationId([id; 16]),
+                        revision: NotificationCounter(1),
+                        app_name: "a".repeat(96),
+                        title: Some("t".repeat(192)),
+                        preview: Some("p".repeat(512)),
+                        actions: Vec::new(),
+                    },
+                    remaining_ms: 60_000,
+                    action_remaining_ms: 0,
+                })
+                .collect::<Vec<_>>();
+            assert!(service.send(NotificationFrame::Command(
+                NotificationHostCommand::ClearScope {
+                    user_session,
+                    origin_device_id,
+                    epoch,
+                }
+            )));
+            assert!(service.send(NotificationFrame::Recovery {
+                user_session,
+                origin_device_id,
+                epoch,
+                items: items.clone(),
+            }));
+            relay(service.next().await.unwrap());
+            let part_count = items.len().div_ceil(RECOVERY_ITEMS_PER_FRAME).max(1);
+            for part in 0..part_count {
+                relay(service.next().await.unwrap());
+                if part == 0 {
+                    let (1, _, NotificationFrame::Command(clear)) = inbox.try_recv().unwrap()
+                    else {
+                        panic!("ClearScope must precede recovery");
+                    };
+                    assert!(drawer.observe(0, &clear));
+                }
+                if part + 1 < part_count {
+                    assert!(matches!(
+                        inbox.try_recv(),
+                        Err(mpsc::error::TryRecvError::Empty)
+                    ));
+                }
+            }
+            let (
+                1,
+                _,
+                NotificationFrame::Recovery {
+                    user_session,
+                    origin_device_id,
+                    epoch,
+                    items: recovered,
+                },
+            ) = inbox.try_recv().unwrap()
+            else {
+                panic!("expected exactly one reassembled recovery");
+            };
+            assert_eq!(recovered, items);
+            assert!(drawer.replace_scope(0, user_session, origin_device_id, epoch, recovered));
+            assert_eq!(drawer.snapshot(0), items);
+        }
+        assert!(!companion.stopped.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_recovery_never_delivers_a_partial_or_old_generation() {
+        use miocube_types::notifications::NotificationCardDto;
+
+        let service = Arc::new(NotificationLane::new(1, true));
+        let companion = Arc::new(NotificationLane::new(1, false));
+        service.generation.store(1, Ordering::Release);
+        let mut inbox = companion.take_receiver().unwrap();
+        let relay = |message| {
+            let CollabControl::Notification {
+                bridge_id,
+                bridge_generation,
+                payload,
+            } = message
+            else {
+                panic!("unexpected control frame");
+            };
+            companion.accept(bridge_id, bridge_generation, payload);
+        };
+        assert!(service.send(NotificationFrame::Configure { enabled: false }));
+        relay(service.next().await.unwrap());
+        inbox.try_recv().unwrap();
+        let origin_device_id = NodeId::from_bytes([2; 32]);
+        let epoch = NotificationId([3; 16]);
+        let item = |id| NotificationFeedItemDto {
+            origin_device_id,
+            epoch,
+            card: NotificationCardDto {
+                item_id: NotificationId([id; 16]),
+                revision: NotificationCounter(1),
+                app_name: "App".into(),
+                title: None,
+                preview: None,
+                actions: Vec::new(),
+            },
+            remaining_ms: 60_000,
+            action_remaining_ms: 0,
+        };
+        assert!(service.send(NotificationFrame::Recovery {
+            user_session: NotificationCounter(1),
+            origin_device_id,
+            epoch,
+            items: vec![item(1), item(2), item(3)],
+        }));
+        relay(service.next().await.unwrap());
+        assert!(matches!(
+            inbox.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let old_tail = service.next().await.unwrap();
+        service.generation.store(2, Ordering::Release);
+        assert!(service.send(NotificationFrame::Configure { enabled: false }));
+        relay(service.next().await.unwrap());
+        relay(old_tail);
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok((2, _, NotificationFrame::Configure { .. }))
+        ));
+        assert!(matches!(
+            inbox.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(!companion.stopped.is_cancelled());
     }
 
     #[test]

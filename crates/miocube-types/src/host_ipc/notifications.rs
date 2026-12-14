@@ -209,7 +209,20 @@ pub struct NotificationCardDto {
     pub app_name: String,
     pub title: Option<String>,
     pub preview: Option<String>,
+    /// Currently available actions, not a record of what was originally
+    /// offered. A silent update may remove an action at the same revision.
     pub actions: Vec<NotificationActionDto>,
+}
+
+impl NotificationCardDto {
+    /// Remove Reply without withdrawing the card or advancing its revision.
+    /// Returns true only if Reply was present.
+    pub fn revoke_reply(&mut self) -> bool {
+        let before = self.actions.len();
+        self.actions
+            .retain(|action| action.kind != NotificationActionKind::Reply);
+        self.actions.len() != before
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -225,16 +238,107 @@ pub struct NotificationFeedItemDto {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum NotificationClickTarget {
-    OpenDesktopStream { origin_device_id: NodeId },
+    OpenDesktopStreamViewOnly { origin_device_id: NodeId },
     OpenDeviceDetail { origin_device_id: NodeId },
 }
 
 impl NotificationClickTarget {
     pub fn resolve(origin_device_id: NodeId, stream_permitted: bool) -> Self {
         if stream_permitted {
-            Self::OpenDesktopStream { origin_device_id }
+            Self::OpenDesktopStreamViewOnly { origin_device_id }
         } else {
             Self::OpenDeviceDetail { origin_device_id }
+        }
+    }
+}
+
+/// One private, process-local drawer read. The visible set replaces the
+/// previous one, even when empty. Lifetimes are remaining at the time of this
+/// read. Transient events are drained separately from the visible-card budget.
+/// Never serialize or place this in a host status snapshot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NotificationDrawerSnapshot {
+    pub user_session: NotificationCounter,
+    pub items: Vec<NotificationFeedItemDto>,
+    pub events: Vec<NotificationDrawerEvent>,
+}
+
+/// One-shot effects from the same user session as the drawer read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NotificationDrawerEvent {
+    /// Retire pending actions and local drawer state for this scope. The
+    /// snapshot already reflects the current visible cards after the clear.
+    ClearScope {
+        origin_device_id: NodeId,
+        epoch: NotificationId,
+    },
+    Pending {
+        origin_device_id: NodeId,
+        epoch: NotificationId,
+        item_id: NotificationId,
+        revision: NotificationCounter,
+        request_id: NotificationId,
+    },
+    Result {
+        origin_device_id: NodeId,
+        epoch: NotificationId,
+        request_id: NotificationId,
+        outcome: NotificationActionOutcomeDto,
+    },
+    Navigate {
+        target: NotificationClickTarget,
+    },
+}
+
+impl NotificationDrawerEvent {
+    /// Project only one-shot drawer effects for the current attached session.
+    /// The host applies Show, Hide and ClearScope to its live set separately.
+    pub fn from_command(
+        session: NotificationCounter,
+        command: &NotificationHostCommand,
+    ) -> Option<Self> {
+        match *command {
+            NotificationHostCommand::ClearScope {
+                user_session,
+                origin_device_id,
+                epoch,
+            } if user_session == session => Some(Self::ClearScope {
+                origin_device_id,
+                epoch,
+            }),
+            NotificationHostCommand::Pending {
+                user_session,
+                origin_device_id,
+                epoch,
+                item_id,
+                revision,
+                request_id,
+            } if user_session == session => Some(Self::Pending {
+                origin_device_id,
+                epoch,
+                item_id,
+                revision,
+                request_id,
+            }),
+            NotificationHostCommand::Result {
+                user_session,
+                origin_device_id,
+                epoch,
+                request_id,
+                outcome,
+            } if user_session == session => Some(Self::Result {
+                origin_device_id,
+                epoch,
+                request_id,
+                outcome,
+            }),
+            NotificationHostCommand::Navigate {
+                user_session,
+                ref target,
+            } if user_session == session => Some(Self::Navigate {
+                target: target.clone(),
+            }),
+            _ => None,
         }
     }
 }
@@ -433,6 +537,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reply_revocation_preserves_the_card_revision_and_dismissal() {
+        let dismiss = NotificationActionDto {
+            action_id: NotificationId([2; 16]),
+            kind: NotificationActionKind::Dismiss,
+        };
+        let mut card = NotificationCardDto {
+            item_id: NotificationId([1; 16]),
+            revision: NotificationCounter(7),
+            app_name: "App".into(),
+            title: None,
+            preview: None,
+            actions: vec![
+                dismiss.clone(),
+                NotificationActionDto {
+                    action_id: NotificationId([3; 16]),
+                    kind: NotificationActionKind::Reply,
+                },
+            ],
+        };
+        assert!(card.revoke_reply());
+        assert!(!card.revoke_reply());
+        assert_eq!(card.item_id, NotificationId([1; 16]));
+        assert_eq!(card.revision, NotificationCounter(7));
+        assert_eq!(card.actions, [dismiss]);
+    }
+
+    #[test]
+    fn drawer_events_do_not_replay_across_user_sessions() {
+        let session = NotificationCounter(1);
+        let origin_device_id = NodeId::from_bytes([1; 32]);
+        let epoch = NotificationId([1; 16]);
+        let request_id = NotificationId([2; 16]);
+        let result = NotificationHostCommand::Result {
+            user_session: session,
+            origin_device_id,
+            epoch,
+            request_id,
+            outcome: NotificationActionOutcomeDto::Dispatched,
+        };
+        assert_eq!(
+            NotificationDrawerEvent::from_command(session, &result),
+            Some(NotificationDrawerEvent::Result {
+                origin_device_id,
+                epoch,
+                request_id,
+                outcome: NotificationActionOutcomeDto::Dispatched,
+            })
+        );
+        assert_eq!(
+            NotificationDrawerEvent::from_command(NotificationCounter(2), &result),
+            None
+        );
+        let hide = NotificationHostCommand::Hide {
+            user_session: session,
+            origin_device_id,
+            epoch,
+            item_id: NotificationId([3; 16]),
+        };
+        assert_eq!(NotificationDrawerEvent::from_command(session, &hide), None);
+    }
+
+    #[test]
     fn hiding_by_display_name_is_per_origin_and_covers_all_namesakes() {
         let mut first = NotificationPreferencesDto {
             enabled: true,
@@ -496,9 +662,14 @@ mod tests {
             cmd
         );
         let origin_device_id = NodeId::from_bytes([1; 32]);
+        let target = NotificationClickTarget::resolve(origin_device_id, true);
+        let wire = serde_json::json!({
+            "open_desktop_stream_view_only": { "origin_device_id": origin_device_id }
+        });
+        assert_eq!(serde_json::to_value(&target).unwrap(), wire);
         assert_eq!(
-            NotificationClickTarget::resolve(origin_device_id, true),
-            NotificationClickTarget::OpenDesktopStream { origin_device_id }
+            serde_json::from_value::<NotificationClickTarget>(wire).unwrap(),
+            NotificationClickTarget::OpenDesktopStreamViewOnly { origin_device_id }
         );
         assert_eq!(
             NotificationClickTarget::resolve(origin_device_id, false),

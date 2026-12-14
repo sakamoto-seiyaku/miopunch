@@ -34,8 +34,8 @@ use crate::{
     native_network::NativeNetwork,
     network_migration::{
         MigrationPhase, client_invitation, committed_switch, confirm_client_invitation,
-        mark_switched, mark_target_validated, recover_client_restart, restart_client_invitation,
-        target_directory, target_validated,
+        copy_member_relay_choice, mark_switched, mark_target_validated, recover_client_restart,
+        restart_client_invitation, target_directory, target_validated,
     },
     precode_policy::MigrationRedemption,
     recovery_card::RecoveryCard,
@@ -464,9 +464,10 @@ impl MigrationDriver {
         host: &RwLock<NativeHostCapabilities>,
     ) -> Result<(), ClientError> {
         {
-            let source = source.lock().await;
+            let mut source = source.lock().await;
             check_activation(&source.directory)?;
             source.gate.restrict_lifecycle(None);
+            source.resource_configuration_frozen = false;
         }
         let handles = self.completed_runtime().service_handles.clone();
         let startup = host.read().expect("native host capabilities").clone();
@@ -491,10 +492,19 @@ impl MigrationDriver {
         }
         let mut selected_progress = progress.clone();
         let directory = {
-            let source = source.lock().await;
+            let mut source = source.lock().await;
             check_activation(&source.directory)?;
             update_exit_progress(&source, &mut selected_progress)?;
             target.copy_local_device_name_from(&source)?;
+            copy_member_relay_choice(&source, &target)?;
+            #[cfg(target_os = "linux")]
+            crate::native_services::NativeServices::copy_linux_receive_folder(
+                &source.directory,
+                &target.directory,
+            )?;
+            // A relay edit already holding this node lock wins. An edit
+            // queued against the old runtime cannot save after this snapshot.
+            source.resource_configuration_frozen = true;
             source.directory.clone()
         };
         let startup = host.read().expect("native host capabilities").clone();
@@ -549,6 +559,8 @@ impl MigrationDriver {
             Err(SwitchFailure::RestoreSource(error)) => {
                 if runtime.transport_stopped() {
                     self.restore_source(source, host).await?;
+                } else {
+                    source.lock().await.resource_configuration_frozen = false;
                 }
                 return Err(error);
             }
@@ -1070,6 +1082,105 @@ fn classify_switch_commit(
 mod tests {
     use super::*;
     use crate::daily_management::ManagementAction;
+
+    #[tokio::test]
+    async fn switch_reads_current_relay_choice_and_guest_notes_follow_the_issuer() {
+        use crate::{
+            local_api::host_features,
+            native_pairing::test_delivery::issuer,
+            service_policy::{Service, ServiceRule},
+        };
+        use miocube_types::host_ipc::{UserControlRequest, UserControlResponse};
+
+        let directory = tempfile::tempdir().unwrap();
+        let profile = directory.path().join("source");
+        let mover = Arc::new(issuer(&profile).await.unwrap());
+        let destination = issuer(&directory.path().join("destination")).await.unwrap();
+        let invitation = destination.invitation().await.unwrap();
+        mover.begin_network_migration(&invitation).await.unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some((request, _)) = destination
+                    .requests_with_display_names()
+                    .await
+                    .unwrap()
+                    .pop()
+                {
+                    break request;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(mover.member_links().await.member_data_relay_enabled);
+        mover.set_member_data_relay_enabled(false).await.unwrap();
+        destination.approve(&request).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !mover
+                .migration_progress()
+                .is_some_and(|progress| progress.switched)
+            {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!mover.member_links().await.member_data_relay_enabled);
+        let target = target_directory(&profile);
+        assert_eq!(
+            crate::network_migration::migration_target_for_identity_purge(&profile).unwrap(),
+            Some(target.clone())
+        );
+
+        mover
+            .set_service_rule(
+                mover.status().await.node.node_id,
+                Service::Files,
+                None,
+                ServiceRule {
+                    guests: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let UserControlResponse::GuestInvitationCreated { guest_id, .. } = host_features::call(
+            mover.clone(),
+            &profile,
+            UserControlRequest::CreateGuestInvitation {
+                alias: Some("Visiting laptop".into()),
+                services: vec!["files".into()],
+                ttl_secs: 300,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected a guest invitation");
+        };
+        let name = format!("guest-alias-{guest_id}.txt");
+        assert!(!profile.join(&name).exists());
+        assert_eq!(
+            std::fs::read_to_string(target.join(name)).unwrap(),
+            "Visiting laptop"
+        );
+        Arc::into_inner(mover).unwrap().close().await.unwrap();
+
+        let reopened = NativeClient::open(&profile, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        assert!(!reopened.member_links().await.member_data_relay_enabled);
+        let guests = host_features::read_host_features(&reopened, false, false)
+            .await
+            .guests
+            .unwrap();
+        assert_eq!(guests.len(), 1);
+        assert_eq!(guests[0].alias.as_deref(), Some("Visiting laptop"));
+        reopened.set_member_data_relay_enabled(true).await.unwrap();
+        assert!(reopened.member_links().await.member_data_relay_enabled);
+        reopened.close().await.unwrap();
+        destination.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn reopening_after_renewal_rebinds_the_original_target_in_place() {

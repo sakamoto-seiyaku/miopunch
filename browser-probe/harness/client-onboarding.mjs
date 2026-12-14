@@ -5,7 +5,7 @@ import http from 'node:http';
 import readline from 'node:readline';
 import { readFile, readdir, mkdir } from 'node:fs/promises';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { checkWasmPackage } from './wasm-package.mjs';
 
 const [packagePath, executablePath, privateDirectory] = process.argv.slice(2);
@@ -17,6 +17,15 @@ const actors = new Map();
 const output = value => process.stdout.write(JSON.stringify(value, (_, item) => typeof item === 'bigint' ? Number(item) : item) + '\n');
 const server = http.createServer(async (request, response) => {
   try {
+    if (request.url === '/preview/docs') {
+      return response.writeHead(302, {Location: '/preview/docs/'}).end();
+    }
+    if (request.url === '/preview/docs/') {
+      return response.writeHead(200, {'Content-Type': 'text/html'}).end('<h1>Preview</h1>');
+    }
+    if (request.url === '/preview/bad-location') {
+      return response.writeHead(302).end();
+    }
     if (request.url === '/') {
       response.writeHead(200, { 'Content-Type': 'text/html' });
       response.end('<!doctype html><title>MioCube technical onboarding host</title>');
@@ -139,6 +148,9 @@ async function guestLifecycle(browser, configuration) {
     }, [config, cases.length]);
     await Promise.all(guests.map((page, i) => page.evaluate(async ([config, ticket, scenario]) => {
       const { BrowserNetwork } = window.api;
+      const preflight = JSON.parse(BrowserNetwork.preflight_guest(ticket));
+      if (preflight.service !== 'tcp_forward' || preflight.guest !== null)
+        throw new Error('TCP invitation did not preflight as an unbound browser operation');
       const node = await BrowserNetwork.join_guest(config, ticket);
       const pending = scenario === 'pending';
       const end = scenario === 'ended';
@@ -319,6 +331,66 @@ async function pageLifecycle({context, page}, configuration) {
   } finally { await other.close(); }
 }
 
+// Exercise the real standby worker, the Product Ping entry and the shared
+// endpoint hook. No remote needs to complete a handshake to occupy a seat.
+async function memberBuildBudget(browser, configuration) {
+  const peers = Array.from({length: 9}, () => {
+    const jwk = generateKeyPairSync('ed25519').publicKey.export({format: 'jwk'});
+    return Buffer.from(jwk.x, 'base64url').toString('hex');
+  });
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    await load({page});
+    await page.evaluate(async ([configuration, peers]) => {
+      const { BrowserNetwork } = window.api;
+      const node = window.node = await BrowserNetwork.create(JSON.stringify({
+        ...configuration, member_data_relay_disabled: true,
+        maintenance: { exploration_interval_ms: 250, contact_timeout_ms: 12_000 },
+      }));
+      if (!node.hold_member_dials) throw new Error('requires miocube-test-hooks WASM');
+      node.hold_member_dials(JSON.stringify(peers));
+      await node.export_paper_recovery_card(true);
+      await node.acknowledge_recovery_saved();
+      const session = window.management = node.begin_management_session();
+      for (const peer of peers.slice(0, 8)) await node.manage(session, 'add-member', peer);
+    }, [configuration, peers]);
+    await page.waitForFunction(() => Object.values(JSON.parse(node.member_dial_entries()))
+      .filter(Boolean).length === 8, undefined, {timeout: 6_000});
+    await page.evaluate(async ([first, ninth]) => {
+      await node.manage(management, 'add-member', ninth);
+      window.pings = [
+        node.ping(first).then(() => 'replied', () => 'refused'),
+        node.ping(ninth).then(() => 'replied', () => 'refused'),
+      ];
+    }, [peers[0], peers[8]]);
+    // Let Ping cross the storage check while all eight endpoint hooks remain held.
+    await page.evaluate(async ([first, ninth]) => {
+      const settled = await Promise.race([
+        ...pings,
+        new Promise(resolve => setTimeout(resolve, 200)),
+      ]);
+      const entries = JSON.parse(node.member_dial_entries());
+      if (settled || entries[first] !== 1 || entries[ninth] !== 0 ||
+          Object.values(entries).filter(Boolean).length !== 8)
+        throw new Error('foreground Ping bypassed the eight occupied seats or duplicated a dial');
+      node.reject_held_member_dial(first);
+    }, [peers[0], peers[8]]);
+    await page.waitForFunction(ninth => JSON.parse(node.member_dial_entries())[ninth] === 1,
+      peers[8], {timeout: 3_000});
+    await page.evaluate(async ninth => {
+      node.reject_held_member_dial(ninth);
+      if ((await Promise.all(pings)).some(result => result !== 'refused'))
+        throw new Error('the refused dial unexpectedly delivered a reply');
+      await node.close();
+      node.free();
+    }, peers[8]);
+    return {standbySeats: 8, foregroundQueued: true};
+  } finally {
+    await context.close();
+  }
+}
+
 async function dispatch(command) {
   const { actor: name, op, args = [] } = command;
   if (op === 'close' && name === 'runner') {
@@ -349,8 +421,44 @@ async function dispatch(command) {
   if (!actor) throw new Error('unknown actor');
   if (op === 'close') return closeOwner(actor.page);
   if (op === 'page_lifecycle') return pageLifecycle(actor, args[0]);
+  if (op === 'member_build_budget') return memberBuildBudget(actor.context.browser(), args[0]);
   // Allow this origin on the local provider, then pass its peer ID to each case.
   if (op === 'web_socket_close_target') return address;
+  if (op === 'web_preview_target') return address;
+  if (op === 'web_preview_response') {
+    return actor.page.evaluate(async ([peer, base]) => {
+      async function complete(path) {
+        const url = base + path;
+        const {id} = JSON.parse(await node.begin_web_response(peer, JSON.stringify({url})));
+        const decoder = new TextDecoder();
+        const until = performance.now() + 10_000;
+        let head, body = '';
+        try {
+          while (performance.now() < until) {
+            const event = await node.read_web_binary(id);
+            if (event === null) return {head, body: body + decoder.decode()};
+            if (typeof event === 'string') head = JSON.parse(event);
+            else if (event !== undefined) body += decoder.decode(event, {stream: true});
+            else await new Promise(resolve => setTimeout(resolve, 20));
+          }
+          throw new Error('preview did not finish');
+        } finally {
+          await node.cancel_web_request(id).catch(() => {});
+        }
+      }
+      const redirect = await complete('preview/docs');
+      if (redirect.head.status !== 302 || redirect.head.preview.kind !== 'redirect' ||
+          redirect.head.preview.location !== '/preview/docs/' || redirect.body !== '')
+        throw new Error('preview did not return a completed, unresolved redirect');
+      const page = await complete('preview/docs/');
+      if (page.head.status !== 200 || page.head.preview.kind !== 'body' || page.body !== '<h1>Preview</h1>')
+        throw new Error('the same provider did not return the redirect target body');
+      const invalid = await complete('preview/bad-location');
+      if (invalid.head.preview.kind !== 'invalid_redirect')
+        throw new Error('redirect without Location was accepted for preview');
+      return {redirect: redirect.head.status, target: page.head.status, invalidRejected: true};
+    }, [args[0], address]);
+  }
   // args: a second admitted member to stall, then the local Web provider.
   if (op === 'web_peer_isolation') {
     return actor.page.evaluate(async ([slow, healthy, url]) => {

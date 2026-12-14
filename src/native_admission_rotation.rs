@@ -12,7 +12,9 @@ use iroh::EndpointAddr;
 use tokio::sync::{Mutex, Notify};
 
 use crate::{
-    admission_rotation::{ROTATION_DELIVERY_ALPN, RotationError, RotationProgress, RotationStage},
+    admission_rotation::{
+        ROTATION_DELIVERY_ALPN, RotationError, RotationProgress, RotationStage, RotationStatus,
+    },
     admission_rotation_wire::ProbeOutcome,
     control_protocol::AuthenticatedControl,
     daily_management::{ManagementError, ManagementSession},
@@ -48,6 +50,46 @@ impl NativeClient {
     pub async fn rotation_progress(&self) -> Result<Option<RotationProgress>, RotationError> {
         let client_runtime = self.runtime();
         client_runtime.node.lock().await.rotation_progress().await
+    }
+
+    pub async fn rotation_status(&self) -> Result<Option<RotationStatus>, RotationError> {
+        let runtime = self.runtime();
+        let node = runtime.node.lock().await;
+        let pending = runtime.rotation_confirmation.pending.lock().await;
+        node.rotation_status_with_consent(
+            pending
+                .as_ref()
+                .and_then(|(_, session)| session.rotation.as_ref()),
+        )
+        .await
+    }
+
+    /// Confirm only the currently pending proposal originally issued by this
+    /// node, using its saved genesis credential.
+    pub async fn confirm_pending_admission_rotation(
+        &self,
+        id: [u8; 16],
+    ) -> Result<RotationProgress, ClientError> {
+        let _transition = self.migration.transition.lock().await;
+        let runtime = self.runtime();
+        runtime.require_ready()?;
+        let mut node = runtime.node.lock().await;
+        let credential = confirmed_credential(&node, None)?;
+        let mut pending = runtime.rotation_confirmation.pending.lock().await;
+        let progress =
+            if let Some((_, session)) = pending.as_mut().filter(|(current, _)| *current == id) {
+                node.confirm_pending_initiator_rotation(session, credential, id)
+                    .await?
+            } else {
+                let mut session = node.begin_management_session();
+                let progress = node
+                    .confirm_pending_initiator_rotation(&mut session, credential, id)
+                    .await?;
+                *pending = Some((id, session));
+                progress
+            };
+        runtime.rotation_confirmation.wake.notify_one();
+        Ok(progress)
     }
 
     /// Start a rotation explicitly confirmed for this network. With no recovery
@@ -425,8 +467,73 @@ fn rotation_ticks(resources: &ResourceEndpoint) -> tokio::time::Interval {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admission_rotation::RotationInitiatorConfirmation;
     use crate::daily_management::ManagementAction;
     use p2panda_core::SigningKey;
+
+    #[tokio::test]
+    async fn reopened_initiator_can_arm_only_its_original_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node");
+        let mut node = NativeNetwork::create(&path).await.unwrap();
+        let mut session = node.begin_management_session();
+        let credential = node.saved_genesis_credential().unwrap();
+        let started = node
+            .begin_admission_rotation(&mut session, credential)
+            .await
+            .unwrap();
+        assert_eq!(
+            node.rotation_status_with_consent(session.rotation.as_ref())
+                .await
+                .unwrap()
+                .unwrap()
+                .confirmation,
+            RotationInitiatorConfirmation::Confirmed(started.id)
+        );
+        node.close().await;
+
+        let mut node = NativeNetwork::open(&path).await.unwrap();
+        let status = node
+            .rotation_status_with_consent(None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.progress.id, started.id);
+        assert_eq!(status.progress.waiting_members().count(), 0);
+        assert_eq!(
+            status.confirmation,
+            RotationInitiatorConfirmation::Required(started.id)
+        );
+        assert!(!commit_pending(&mut node, &mut None).await);
+        let mut session = node.begin_management_session();
+        let mut wrong = started.id;
+        wrong[0] ^= 1;
+        let credential = node.saved_genesis_credential().unwrap();
+        assert!(matches!(
+            node.confirm_pending_initiator_rotation(&mut session, credential, wrong)
+                .await,
+            Err(RotationError::Rejected)
+        ));
+        let credential = node.saved_genesis_credential().unwrap();
+        let resumed = node
+            .confirm_pending_initiator_rotation(&mut session, credential, started.id)
+            .await
+            .unwrap();
+        assert_eq!(resumed, started);
+        assert!(!commit_pending(&mut node, &mut Some((started.id, session))).await);
+        let complete = node
+            .rotation_status_with_consent(None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(complete.progress.id, started.id);
+        assert_eq!(complete.progress.stage, RotationStage::Complete);
+        assert_eq!(
+            complete.confirmation,
+            RotationInitiatorConfirmation::NotApplicable
+        );
+        node.close().await;
+    }
 
     #[tokio::test]
     async fn failed_publication_and_final_clear_retry_without_new_consent() {
@@ -450,6 +557,16 @@ mod tests {
             .fetch_one(&node.store.pool)
             .await
             .unwrap();
+        let status = node
+            .rotation_status_with_consent(None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(status.activation_pending);
+        assert_eq!(
+            status.confirmation,
+            RotationInitiatorConfirmation::NotApplicable
+        );
         assert_eq!(
             node.rotation_progress().await.unwrap().unwrap().stage,
             RotationStage::Distributing

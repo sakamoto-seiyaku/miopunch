@@ -18,7 +18,7 @@ use miocube_native::{
         AgentBridgeHub, BinaryChannelKind, CAP_CLIPBOARD_V1, ClipboardChunkSubkind, CollabClient,
         CollabControl, CompanionRemoteClipboardBridge, IpcError, LeaseRegistry, ServiceConfig,
         ValidatedPipeClient,
-        user_bridge::{UserBridgeHub, UserControlClient},
+        user_bridge::{ServiceLinkLog, UserBridgeHub, UserControlClient},
     },
 };
 use miocube_types::host_ipc::{UserControlRequest, UserControlResponse};
@@ -859,8 +859,7 @@ impl ClipboardCompanion {
             ServiceConfig::new(None, Some(path)).unwrap(),
             AgentBridgeHub::new(Arc::new(NoSas)),
             LeaseRegistry::new(),
-            None,
-            Arc::new(std::sync::Mutex::new(None)),
+            ServiceLinkLog::Inactive,
             stop.clone(),
         );
         hub.service_node_host()

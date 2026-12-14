@@ -1,8 +1,8 @@
-//! Positive protected switching on normal file and terminal streams.
+//! Native MID1 first-dial and protected-switch acceptance.
 use super::*;
 use crate::{
     file_transfer::{FileState, FileTaskStatus},
-    resources::{LanDiscovery, ResourceConfig, ResourceTable},
+    resources::{LanDiscovery, Resource, ResourceConfig, ResourceTable, ResourceUse},
     terminal::{TerminalInput, TerminalProvider, TerminalRequest},
 };
 use futures_util::{FutureExt, StreamExt};
@@ -24,20 +24,214 @@ fn configuration() -> ResourceConfig {
     }
 }
 
-async fn join(c: &NativeClient, path: &Path) -> NativeClient {
+async fn join(c: &NativeClient, path: &Path, config: ResourceConfig) -> NativeClient {
     let invitation = c
         .issue_precode(crate::service_policy::now() + 300, Some(1))
         .await
         .unwrap();
-    let node =
-        NativeClient::join_with_resources(path, &invitation, Ipv4Addr::LOCALHOST, configuration())
-            .await
-            .unwrap();
+    let node = NativeClient::join_with_resources(path, &invitation, Ipv4Addr::LOCALHOST, config)
+        .await
+        .unwrap();
     assert_eq!(
         node.request_admission(&invitation).await.unwrap(),
         AdmissionStage::Complete
     );
     node
+}
+
+#[tokio::test]
+async fn real_mid1_find_waits_for_a_shared_first_dial_relay_lane() {
+    use crate::connection_coordinator::connection_diagnostic::next_id;
+    use iroh::{EndpointAddr, RelayUrl, TransportAddr, endpoint::MemberDialOptions};
+    use tokio::sync::{mpsc, oneshot};
+
+    #[derive(Debug)]
+    enum Event {
+        Start(TransportAddr, Instant, Instant),
+        End(TransportAddr),
+    }
+    struct ObservedRoute {
+        address: TransportAddr,
+        events: mpsc::UnboundedSender<Event>,
+    }
+    impl Drop for ObservedRoute {
+        fn drop(&mut self) {
+            let _ = self.events.send(Event::End(self.address.clone()));
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    // Two permitted public-relay routes with a TCP listener but no handshake
+    // reply. Keep them pending while C answers a real FIND.
+    let first = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let second = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let urls: Vec<RelayUrl> = [&first, &second]
+        .into_iter()
+        .map(|listener| {
+            format!("http://{}/", listener.local_addr().unwrap())
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    let mut config = configuration();
+    config.maintenance.standby_member_limit = Some(0);
+    let c = NativeClient::create_with_resources(
+        root.path().join("c"),
+        Ipv4Addr::LOCALHOST,
+        config.clone(),
+    )
+    .await
+    .unwrap();
+    c.export_recovery_card_to(root.path().join("card"), Some("test-passphrase"))
+        .await
+        .unwrap();
+    c.acknowledge_recovery_saved().await.unwrap();
+    let b = join(&c, &root.path().join("b"), config.clone()).await;
+    config.replacement = Some(
+        urls.iter()
+            .map(|url| Resource {
+                url: url.to_string(),
+                uses: [ResourceUse::DataRelay].into(),
+                limitation: "held first-dial test fixture".into(),
+            })
+            .collect(),
+    );
+    let a = join(&c, &root.path().join("a"), config).await;
+    for node in [&a, &b] {
+        node.ping(c.address()).await.unwrap();
+        node.sync_services(c.address()).await.unwrap();
+    }
+    let peer = b.address().id;
+    let via = c.address().id;
+    let runtime = a.runtime();
+    let owner = &runtime.resources.member_fusion.as_ref().unwrap().0;
+    let relay = &runtime.resources.member_relay.as_ref().unwrap().transport;
+    assert!(owner.selected_connection(peer).is_none());
+
+    for relay_count in [2, 1] {
+        let (find, release_find) = oneshot::channel();
+        let (found, found_route) = oneshot::channel();
+        let relay = relay.clone();
+        let candidates = futures_util::stream::once(async move {
+            release_find.await.unwrap();
+            let mut candidates = relay
+                .candidates(peer)
+                .unwrap()
+                .filter(|address| {
+                    std::future::ready(crate::shared_member_relay::relay_via(address) == Some(via))
+                })
+                .boxed();
+            let address = candidates
+                .next()
+                .await
+                .expect("member C returns an admitted MID1 route");
+            found.send(address.clone()).unwrap();
+            address
+        })
+        .boxed();
+        let (events, mut observed) = mpsc::unbounded_channel();
+        let attempt = next_id();
+        let options = MemberDialOptions::new(Vec::new(), Vec::new(), urls[..relay_count].to_vec())
+            .with_relay_candidates(candidates)
+            .with_route_diagnostics(move |address, deadline| {
+                let address = address.clone();
+                events
+                    .send(Event::Start(address.clone(), Instant::now(), deadline))
+                    .unwrap();
+                let route = ObservedRoute {
+                    address,
+                    events: events.clone(),
+                };
+                ((attempt, next_id()), move |_| drop(route))
+            });
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let connect =
+            owner.connect_with_routes_until(EndpointAddr::new(peer), options, deadline, &cancel);
+        let observe = async {
+            let Some(Event::Start(TransportAddr::Relay(url), first_at, until)) =
+                observed.recv().await
+            else {
+                panic!("expected first public relay")
+            };
+            assert_eq!(url, urls[0]);
+            assert_eq!(until, deadline);
+            if relay_count == 2 {
+                let Some(Event::Start(TransportAddr::Relay(url), second_at, until)) =
+                    observed.recv().await
+                else {
+                    panic!("expected second public relay")
+                };
+                assert_eq!(url, urls[1]);
+                assert_eq!(until, deadline);
+                assert!(
+                    second_at - first_at
+                        >= ((deadline - first_at) / 4).min(Duration::from_millis(250))
+                );
+            }
+            find.send(()).unwrap();
+            let member = TransportAddr::Custom(found_route.await.unwrap());
+            if relay_count == 2 {
+                assert!(
+                    timeout(Duration::from_millis(100), observed.recv())
+                        .await
+                        .is_err(),
+                    "the live FIND result must queue behind both in-flight relays"
+                );
+                cancel.cancel();
+                let mut ended = Vec::new();
+                for _ in 0..2 {
+                    let Some(Event::End(address)) = observed.recv().await else {
+                        panic!("cancel must release both public lanes")
+                    };
+                    ended.push(address);
+                }
+                assert!(
+                    urls.iter()
+                        .all(|url| ended.contains(&TransportAddr::Relay(url.clone())))
+                );
+            } else {
+                let Some(Event::Start(route, at, until)) = observed.recv().await else {
+                    panic!("expected MID1 in the second lane")
+                };
+                assert_eq!(route, member);
+                assert_eq!(until, deadline);
+                assert!(
+                    at - first_at >= ((deadline - first_at) / 4).min(Duration::from_millis(250))
+                );
+                let mut ended = Vec::new();
+                for _ in 0..2 {
+                    let Some(Event::End(address)) = observed.recv().await else {
+                        panic!("the MID1 winner must release the public lane")
+                    };
+                    ended.push(address);
+                }
+                assert!(ended.contains(&TransportAddr::Relay(urls[0].clone())));
+                assert!(ended.contains(&member));
+            }
+            member
+        };
+        let (result, member) = timeout(Duration::from_secs(5), async {
+            tokio::join!(connect, observe)
+        })
+        .await
+        .expect("mixed first dial stays within the caller's budget");
+        if relay_count == 2 {
+            assert!(result.is_err());
+            assert!(owner.selected_connection(peer).is_none());
+        } else {
+            let connection = result.unwrap();
+            assert_eq!(connection.remote_id(), peer);
+            assert_eq!(connection.initial_data_path(), &member);
+            assert_eq!(a.ping_member(peer).await.failure, None);
+        }
+    }
+    drop(runtime);
+    tokio::try_join!(a.close(), b.close(), c.close()).unwrap();
 }
 
 fn file(node: &NativeClient, id: &str) -> FileTaskStatus {
@@ -106,8 +300,8 @@ async fn member_relay_bulk_protected_switch_keeps_file_and_terminal_streams() {
         .await
         .unwrap();
     c.acknowledge_recovery_saved().await.unwrap();
-    let a = join(&c, &root.path().join("a")).await;
-    let b = join(&c, &root.path().join("b")).await;
+    let a = join(&c, &root.path().join("a"), configuration()).await;
+    let b = join(&c, &root.path().join("b"), configuration()).await;
     for node in [&a, &b] {
         node.ping(c.address()).await.unwrap();
         node.sync_services(c.address()).await.unwrap();

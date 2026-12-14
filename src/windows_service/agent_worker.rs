@@ -3,7 +3,7 @@
 //! Runs inside the interactive Session N Desktop Agent process (or over
 //! `tokio::io::duplex` in cross-platform Linux tests) and connects to the
 //! Session 0 Service's `AgentBridgeHub`:
-//! - Performs the MCIP v1 `Hello`/`Welcome` handshake and delivers startup
+//! - Performs the MCIP v2 `Hello`/`Welcome` handshake and delivers startup
 //!   recovery results (`StartupRecoveryReport`) plus initial display/cursor
 //!   snapshot (`DesktopInputSnapshot`).
 //! - Uses the 4-priority single-writer egress scheduler (`P0` control/release >
@@ -760,6 +760,13 @@ impl<B: AgentBackend> DesktopStreamSession<B> {
     }
 
     async fn viewer_event(&mut self, stream_id: u64, generation: u64, event: ViewerEvent) {
+        #[cfg(windows)]
+        if let ViewerEvent::Key { usage, .. } = &event
+            && !crate::windows_desktop_input::keymap::supports_stream_key(*usage)
+        {
+            return;
+        }
+
         if let Some(stream) = self.matching(stream_id)
             && generation == stream.input_generation
             && let StreamWorker::Active(handle) = &mut stream.worker

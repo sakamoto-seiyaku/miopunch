@@ -7,7 +7,7 @@ use tokio::{
 use zeroize::{Zeroize, Zeroizing};
 
 use super::*;
-use crate::windows_service::LeaseRegistry;
+use crate::local_frame::LeaseRegistry;
 
 // Each sample is the only file left in an otherwise empty data directory.
 pub(crate) const DAMAGED_FLAT_STATE: &[&str] = &[
@@ -81,7 +81,7 @@ async fn local_api_refuses_onboarding_over_damaged_flat_state() {
     for &marker in DAMAGED_FLAT_STATE {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path();
-        let server = LocalApiServer::new_unconfigured(
+        let server = LocalApiServer::unconfigured(
             data.to_owned(),
             LocalApiHostMode::WindowsService,
             None,
@@ -120,7 +120,7 @@ async fn local_api_refuses_onboarding_over_damaged_flat_state() {
 async fn local_api_reports_node_inspection_errors() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path();
-    let server = LocalApiServer::new_unconfigured(
+    let server = LocalApiServer::unconfigured(
         data.to_owned(),
         LocalApiHostMode::WindowsService,
         None,
@@ -192,6 +192,10 @@ impl LocalApiHostHooks for RecordingHost {
             let call = match request {
                 Request::Init { .. } => "init",
                 Request::PairStart { .. } => "pair",
+                Request::PairCurrent => {
+                    self.calls.lock().unwrap().push("pair_current");
+                    return Response::CurrentPairing { pairing_text: None };
+                }
                 Request::RecordRecoveryCardDelivery { .. } => "delivery",
                 Request::AcknowledgeRecoverySaved => "acknowledge",
                 Request::Join { .. } => "join",
@@ -241,7 +245,7 @@ async fn hosted_requests_delegate_after_authorization_and_use_the_live_host_stag
     let profile = tempfile::tempdir().unwrap();
     let host = Arc::new(RecordingHost::default());
     let server = Arc::new(
-        LocalApiServer::new_unconfigured(
+        LocalApiServer::unconfigured(
             profile.path().to_owned(),
             LocalApiHostMode::WindowsService,
             None,
@@ -266,6 +270,7 @@ async fn hosted_requests_delegate_after_authorization_and_use_the_live_host_stag
     };
     for request in [
         Request::PairStart { alias: None },
+        Request::PairCurrent,
         delivery.clone(),
         Request::AcknowledgeRecoverySaved,
     ] {
@@ -299,6 +304,15 @@ async fn hosted_requests_delegate_after_authorization_and_use_the_live_host_stag
         assert!(matches!(
             connect_and_call(&mut client, request).await.unwrap(),
             Response::Ok
+        ));
+    }
+    {
+        let _transition = Exclusive::begin(&server.transition).unwrap();
+        assert!(matches!(
+            connect_and_call(&mut client, Request::PairCurrent)
+                .await
+                .unwrap(),
+            Response::CurrentPairing { pairing_text: None }
         ));
     }
     let suspended = status(&mut client, Stage::Down).await;
@@ -340,6 +354,7 @@ async fn hosted_requests_delegate_after_authorization_and_use_the_live_host_stag
             "join",
             "leave",
             "down",
+            "pair_current",
             "up",
             "approve"
         ],
@@ -546,7 +561,7 @@ async fn pipe_classification_and_status_share_one_live_policy_per_request() {
         dir.path().into(),
         LocalApiHostMode::WindowsService,
         None,
-        local_frame::LeaseRegistry::new(),
+        LeaseRegistry::new(),
     );
     let policy = Arc::new(Policy(AtomicUsize::new(0)));
     server.identity = Some(policy.clone());
@@ -592,7 +607,7 @@ async fn windows_operator_changes_apply_live_and_admin_can_repair_invalid_record
         dir.path().into(),
         LocalApiHostMode::WindowsService,
         None,
-        LeaseRegistry::new(),
+        crate::windows_service::LeaseRegistry::new(),
     );
     let first = windows_operator_context();
     let second = LocalApiConnectionContext {
@@ -645,7 +660,7 @@ async fn windows_operator_changes_apply_live_and_admin_can_repair_invalid_record
 #[tokio::test]
 async fn per_request_authentication_and_privilege_boundaries() {
     let profile = tempfile::tempdir().unwrap();
-    let server = Arc::new(LocalApiServer::new_unconfigured(
+    let server = Arc::new(LocalApiServer::unconfigured(
         profile.path().to_owned(),
         LocalApiHostMode::Standalone,
         None,
@@ -697,6 +712,7 @@ async fn per_request_authentication_and_privilege_boundaries() {
         r#"{"op":"record_recovery_card_delivery","origin":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}"#,
         r#"{"op":"acknowledge_recovery_saved"}"#,
         r#"{"op":"pair_start","alias":""}"#,
+        r#"{"op":"pair_current"}"#,
         r#"{"op":"approve_subnet_route_by","offer":{"bare":"office"}}"#,
         r#"{"op":"set_config","edit":"set_operator","operator":"1001"}"#,
         r#"{"op":"set_config","edit":"clear_operator"}"#,
@@ -759,32 +775,48 @@ async fn per_request_authentication_and_privilege_boundaries() {
 #[tokio::test]
 async fn paused_source_requires_its_qualified_receipt_even_after_restart() -> Result<(), ClientError>
 {
-    use crate::native_pairing::test_delivery::{issuer, local_resources};
+    use crate::{
+        native_pairing::test_delivery::local_resources,
+        resources::{Resource, ResourceUse},
+    };
     use LocalApiAdminAction as Action;
     use LocalApiReplacementStatus as Status;
 
     let temp = tempfile::tempdir()?;
+    let mut relay_config = iroh_relay::server::ServerConfig::default();
+    relay_config.relay = Some(iroh_relay::server::RelayConfig::new((
+        Ipv4Addr::LOCALHOST,
+        0,
+    )));
+    let relay = iroh_relay::server::Server::spawn(relay_config).await?;
+    let mut resources = local_resources();
+    resources.replacement = Some(vec![Resource {
+        url: relay.http_url().unwrap().to_string(),
+        uses: [ResourceUse::DataRelay].into(),
+        limitation: "replacement qualification loopback relay".to_owned(),
+    }]);
     let profile = temp.path().join("source");
-    let source = issuer(&profile).await?;
+    let source =
+        NativeClient::create_with_resources(&profile, Ipv4Addr::LOCALHOST, resources.clone())
+            .await?;
+    source.mark_recovery_exported().await?;
+    source.acknowledge_recovery_saved().await?;
     let invitation = source
         .issue_precode(crate::service_policy::now() + 300, Some(1))
         .await?;
-    let peer = NativeClient::join_with_resources(
-        temp.path().join("peer"),
-        &invitation,
-        Ipv4Addr::LOCALHOST,
-        local_resources(),
-    )
-    .await?;
+    let peer_dir = temp.path().join("peer");
+    let peer =
+        NativeClient::join_with_resources(&peer_dir, &invitation, Ipv4Addr::LOCALHOST, resources)
+            .await?;
     assert_eq!(
         peer.request_admission(&invitation).await?,
         AdmissionStage::Complete
     );
+    peer.close().await?;
     let path = temp.path().join("backup");
     let passphrase = "test-passphrase";
     source.prepare_node_replacement(&path, passphrase).await?;
-    let stopped =
-        || LocalApiServer::new_down(profile.clone(), None, local_frame::LeaseRegistry::new());
+    let stopped = || LocalApiServer::new_down(profile.clone(), None, LeaseRegistry::new());
     let request = |action| Request::AdminAction { action };
     let inspect = async |server: &LocalApiServer| {
         let reply = server
@@ -841,24 +873,52 @@ async fn paused_source_requires_its_qualified_receipt_even_after_restart() -> Re
         )
         .await?,
     );
-    let restored = LocalApiServer::new_unconfigured(
+    let restored = Arc::new(LocalApiServer::with_client(
+        target.clone(),
         destination.clone(),
         LocalApiHostMode::Standalone,
         None,
         LeaseRegistry::new(),
-    );
-    // Supply the actual peer explicitly so the test controls when qualification occurs.
-    restored.state.write().await.node = Node::Running(restored.generation(target.clone()));
+    ));
+    let (mut owner, task) = connect(restored.clone(), |_| Ok(context(Admin)));
+    let pending = status(&mut owner, Stage::RestoringAuthorization).await;
+    assert!(pending.active_services.is_empty());
+    assert!(matches!(
+        connect_and_call(&mut owner, Request::InviteOneTime).await?,
+        Response::Error {
+            code: Code::Internal,
+            message,
+        } if message == "could not create the one-time invitation"
+    ));
     assert!(
         matches!(inspect(&restored).await, Status::TargetQualifying { package_id: id } if id == package_id)
     );
-    target.complete_node_replacement(peer.address()).await?;
+    // Let NativeClient discover the current peer and publish the receipt without
+    // a LocalAPI activation request or an explicit SDK contact.
+    let peer = NativeClient::open(&peer_dir, Ipv4Addr::LOCALHOST).await?;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut state = target.state_snapshot().await?;
+        while !state.status.replacement_ready {
+            state = target.observe_state(state.cursor).await?;
+        }
+        Ok::<(), ClientError>(())
+    })
+    .await??;
+    let running = status(&mut owner, Stage::Running).await;
+    assert_eq!(running.node_id, pending.node_id);
+    assert_eq!(running.run_id, pending.run_id);
+    assert!(matches!(
+        connect_and_call(&mut owner, Request::InviteOneTime).await?,
+        Response::Invitation { .. }
+    ));
     let Status::TargetReady { receipt, .. } = inspect(&restored).await else {
         panic!("no verified receipt")
     };
+    drop(owner);
+    finish(task).await;
     restored.shutdown().await;
     drop(target);
-    let reopened = LocalApiServer::new_with_client(
+    let reopened = LocalApiServer::with_client(
         Arc::new(NativeClient::open(&destination, Ipv4Addr::LOCALHOST).await?),
         destination,
         LocalApiHostMode::Standalone,
@@ -919,7 +979,7 @@ async fn archive_open_is_bounded_and_authorized_again_after_each_body() {
     ));
     let dir = tempfile::tempdir().unwrap();
     let server = |host| {
-        Arc::new(LocalApiServer::new_unconfigured(
+        Arc::new(LocalApiServer::unconfigured(
             dir.path().to_owned(),
             host,
             None,
@@ -1014,7 +1074,7 @@ async fn archive_open_is_bounded_and_authorized_again_after_each_body() {
 #[tokio::test]
 async fn request_payload_cannot_elevate_identity_or_open_a_stream() {
     let dir = tempfile::tempdir().unwrap();
-    let server = Arc::new(LocalApiServer::new_unconfigured(
+    let server = Arc::new(LocalApiServer::unconfigured(
         dir.path().to_owned(),
         LocalApiHostMode::Standalone,
         None,
@@ -1143,6 +1203,7 @@ pub(crate) async fn assert_pairing_resumed(
 async fn uds_pair_cancel_distinguishes_unpublished_and_saved_before_ack() -> Result<(), ClientError>
 {
     use crate::{
+        invitation_pairing::PairingInfo,
         native_pairing::test_delivery::{BlockedDelivery, LocalReceiver, issuer},
         unix_local_api::{UnixDaemonConfig, connect_unix_socket, run_unix_daemon},
     };
@@ -1167,6 +1228,11 @@ async fn uds_pair_cancel_distinguishes_unpublished_and_saved_before_ack() -> Res
     })
     .await?;
     let mut reader = connect_unix_socket(&config.socket_path).await?;
+    assert!(matches!(
+        connect_and_call(&mut reader, Request::PairCurrent).await?,
+        Response::CurrentPairing { pairing_text: None }
+    ));
+    status(&mut reader, Stage::Unconfigured).await;
     for saved in [false, true] {
         let Response::PairingStarted { pairing_text } =
             connect_and_call(&mut cli, Request::PairStart { alias: None }).await?
@@ -1178,10 +1244,28 @@ async fn uds_pair_cancel_distinguishes_unpublished_and_saved_before_ack() -> Res
         } else {
             None
         };
-        status(&mut reader, Stage::Pairing).await;
+        // A newly attached caller reads the existing listener, without starting one.
+        drop(reader);
+        reader = connect_unix_socket(&config.socket_path).await?;
+        let Response::CurrentPairing {
+            pairing_text: Some(current),
+        } = connect_and_call(&mut reader, Request::PairCurrent).await?
+        else {
+            panic!("expected the active pairing on the new connection");
+        };
+        assert_eq!(
+            PairingInfo::decode(current.as_bytes())?.session_id(),
+            PairingInfo::decode(pairing_text.as_bytes())?.session_id()
+        );
+        let public = status(&mut reader, Stage::Pairing).await;
+        assert!(!serde_json::to_string(&public)?.contains("pairing_text"));
         assert!(matches!(
             connect_and_call(&mut cli, Request::PairCancel).await?,
             Response::Ok
+        ));
+        assert!(matches!(
+            connect_and_call(&mut reader, Request::PairCurrent).await?,
+            Response::CurrentPairing { pairing_text: None }
         ));
         let Some(delivery) = delivery else {
             status(&mut reader, Stage::Unconfigured).await;
@@ -1219,7 +1303,7 @@ async fn pairing_retry_and_reapplication_stay_on_the_original_run() -> Result<()
     let issuer = Arc::new(issuer(&tmp.path().join("issuer")).await?);
     let node = tmp.path().join("node");
     let _receiver = LocalReceiver::new(node.clone());
-    let server = Arc::new(LocalApiServer::new_unconfigured(
+    let server = Arc::new(LocalApiServer::unconfigured(
         tmp.path().to_owned(),
         LocalApiHostMode::Standalone,
         None,
@@ -1314,7 +1398,7 @@ async fn delayed_receipt_cannot_take_a_successor_and_failed_open_stays_down()
     assert_eq!(old.close().await?, PairingProfile::Saved);
 
     let _receiver = LocalReceiver::new(tmp.path().join("node"));
-    let server = Arc::new(LocalApiServer::new_unconfigured(
+    let server = Arc::new(LocalApiServer::unconfigured(
         tmp.path().to_owned(),
         LocalApiHostMode::Standalone,
         None,
@@ -1377,7 +1461,7 @@ async fn delayed_receipt_cannot_take_a_successor_and_failed_open_stays_down()
 #[tokio::test]
 async fn cold_start_down_up_and_recovery_persistence() {
     let profile = tempfile::tempdir().unwrap();
-    let server = Arc::new(LocalApiServer::new_unconfigured(
+    let server = Arc::new(LocalApiServer::unconfigured(
         profile.path().to_owned(),
         LocalApiHostMode::Standalone,
         None,
@@ -1402,7 +1486,7 @@ async fn cold_start_down_up_and_recovery_persistence() {
         Response::Ok
     ));
     let running = status(&mut client, Stage::Running).await;
-    assert_eq!(running.alias.as_deref(), Some("Living room"));
+    assert_eq!(running.display_name.as_deref(), Some("Living room"));
     assert!(running.run_id.is_some());
     assert_eq!(
         status(&mut client, Stage::Running).await.run_id,
@@ -1549,7 +1633,7 @@ async fn config_edits_reopen_with_only_the_requested_change() {
     use serde_json::json;
 
     let profile = tempfile::tempdir().unwrap();
-    let server = Arc::new(LocalApiServer::new_unconfigured(
+    let server = Arc::new(LocalApiServer::unconfigured(
         profile.path().to_owned(),
         LocalApiHostMode::Standalone,
         None,
@@ -1603,7 +1687,7 @@ async fn config_edits_reopen_with_only_the_requested_change() {
             ));
         }
         let snapshot = status(client, Stage::Running).await;
-        assert_eq!(snapshot.alias.as_deref(), Some(alias));
+        assert_eq!(snapshot.display_name.as_deref(), Some(alias));
         assert_eq!(snapshot.operator.as_deref(), operator.flatten());
         assert_eq!(
             LocalApiServer::load_operator(profile).unwrap(),
@@ -1753,8 +1837,8 @@ async fn stream_row_distinguishes_eligible_session_saved_master_and_installed_ho
     use crate::{linux_desktop_session::SessionKind, linux_desktop_stream::LinuxDesktopStreamHost};
     use miocube_types::host_ipc::{AclService, AclServiceSummary};
 
-    async fn row(client: &NativeClient, dir: &Path, session: SessionKind) -> AclServiceSummary {
-        host_features::read_host_features(client, dir, true, session.can_host_desktop_stream())
+    async fn row(client: &NativeClient, session: SessionKind) -> AclServiceSummary {
+        host_features::read_host_features(client, true, session.can_host_desktop_stream())
             .await
             .local_acl
             .unwrap()
@@ -1772,7 +1856,7 @@ async fn stream_row_distinguishes_eligible_session_saved_master_and_installed_ho
         SessionKind::Wayland,
         SessionKind::Headless,
     ] {
-        let before = row(&client, &dir, session).await;
+        let before = row(&client, session).await;
         assert_eq!(before.supported, session == SessionKind::X11);
         assert!(!before.enabled);
         assert_eq!(before.active, Some(false));
@@ -1789,25 +1873,25 @@ async fn stream_row_distinguishes_eligible_session_saved_master_and_installed_ho
     Arc::into_inner(client).unwrap().close().await.unwrap();
 
     let client = NativeClient::open(&dir, BIND).await.unwrap();
-    let saved = row(&client, &dir, SessionKind::Headless).await;
+    let saved = row(&client, SessionKind::Headless).await;
     assert!(!saved.supported && saved.enabled);
     assert_eq!(saved.active, Some(false));
     assert_eq!(saved.peer_rules.get(&peer), Some(&true));
-    let eligible = row(&client, &dir, SessionKind::X11).await;
+    let eligible = row(&client, SessionKind::X11).await;
     assert!(eligible.supported && eligible.enabled);
     assert_eq!(eligible.active, Some(false));
     assert!(client.restore_desktop_stream_host(host()).await.unwrap());
-    let active = row(&client, &dir, SessionKind::Headless).await;
+    let active = row(&client, SessionKind::Headless).await;
     assert!(active.supported && active.enabled);
     assert_eq!(active.active, Some(true));
     client
         .set_desktop_stream_host_enabled(false, None)
         .await
         .unwrap();
-    let off = row(&client, &dir, SessionKind::X11).await;
+    let off = row(&client, SessionKind::X11).await;
     assert!(off.supported && !off.enabled);
     assert_eq!(off.active, Some(false));
-    let detached = row(&client, &dir, SessionKind::Headless).await;
+    let detached = row(&client, SessionKind::Headless).await;
     assert!(detached.supported && !detached.enabled);
     assert_eq!(detached.active, Some(false));
     assert_eq!(detached.peer_rules.get(&peer), Some(&true));
@@ -1818,7 +1902,7 @@ async fn stream_row_distinguishes_eligible_session_saved_master_and_installed_ho
 async fn serve_remote_target_lifecycle_and_diagnostics_over_duplex() {
     let profile = tempfile::tempdir().unwrap();
     let (native, peer) = native_fixture(profile.path()).await;
-    let server = Arc::new(LocalApiServer::new_with_client(
+    let server = Arc::new(LocalApiServer::with_client(
         native,
         profile.path().to_owned(),
         LocalApiHostMode::Standalone,
@@ -1924,7 +2008,7 @@ async fn concurrent_serve_edits_merge_with_protocol_replacement() -> Result<(), 
 
     let profile = tempfile::tempdir()?;
     let (native, peer) = native_fixture(profile.path()).await;
-    let server = LocalApiServer::new_with_client(
+    let server = LocalApiServer::with_client(
         native.clone(),
         profile.path().to_owned(),
         LocalApiHostMode::Standalone,
@@ -2028,7 +2112,7 @@ async fn serve_restart_keeps_only_committed_rules_and_master_switches() {
     let (native, peer) = native_fixture(profile.path()).await;
     let node_dir = profile.path().join("node");
     let admin = context(Admin);
-    let server = Arc::new(LocalApiServer::new_with_client(
+    let server = Arc::new(LocalApiServer::with_client(
         native.clone(),
         profile.path().to_owned(),
         LocalApiHostMode::Standalone,
@@ -2162,25 +2246,24 @@ async fn serve_restart_keeps_only_committed_rules_and_master_switches() {
         Response::Ok
     ));
     let resumed = server.active().await.unwrap().client;
-    assert_serve_configuration(&resumed, &node_dir, &expected, peer).await;
+    assert_serve_configuration(&resumed, &expected, peer).await;
     drop(resumed);
     drop(pipe);
     finish(task).await;
     server.shutdown().await;
 
     let restarted = NativeClient::open(&node_dir, BIND).await.unwrap();
-    assert_serve_configuration(&restarted, &node_dir, &expected, peer).await;
+    assert_serve_configuration(&restarted, &expected, peer).await;
     restarted.close().await.unwrap();
 }
 
 async fn assert_serve_configuration(
     native: &NativeClient,
-    node_dir: &Path,
     expected: &crate::forwarding::ServeWhitelist,
     peer: NodeId,
 ) {
     assert_eq!(&native.serve_whitelist(), expected);
-    let features = commands::read_host_features(native, node_dir, false, false).await;
+    let features = commands::read_host_features(native, false, false).await;
     let acl = features.local_acl.unwrap();
     for (service, enabled) in [
         (AclService::TcpForward, true),
@@ -2193,7 +2276,7 @@ async fn assert_serve_configuration(
             .unwrap();
         assert_eq!(row.enabled, enabled);
     }
-    let [tcp, disabled, udp] = features.serve_rules.as_slice() else {
+    let [tcp, disabled, udp] = features.serve_rules.as_deref().unwrap() else {
         panic!("expected all three Serve rules");
     };
     assert!(tcp.enabled && !disabled.enabled && udp.enabled);
@@ -2201,6 +2284,8 @@ async fn assert_serve_configuration(
     assert!(
         features
             .serve_rules
+            .as_deref()
+            .unwrap()
             .iter()
             .all(|rule| rule.allowed_peers == vec![peer])
     );
@@ -2259,7 +2344,7 @@ async fn acl_switches_and_host_activity_describe_the_same_providers() {
         .enable_web(vec!["http://127.0.0.1:8080".into()], vec![])
         .await
         .unwrap();
-    let server = LocalApiServer::new_with_client(
+    let server = LocalApiServer::with_client(
         native.clone(),
         profile.path().to_owned(),
         LocalApiHostMode::Standalone,
@@ -2284,7 +2369,7 @@ async fn acl_switches_and_host_activity_describe_the_same_providers() {
     else {
         panic!("expected configured service switches");
     };
-    let acl = host_features::read_host_features(&native, &profile.path().join("node"), true, true)
+    let acl = host_features::read_host_features(&native, true, true)
         .await
         .local_acl
         .unwrap();
@@ -2434,7 +2519,7 @@ async fn clipboard_peer_revoke_at_capacity_preserves_other_grants() {
         )
         .await
         .unwrap();
-    let server = LocalApiServer::new_with_client(
+    let server = LocalApiServer::with_client(
         client.clone(),
         profile.path().to_owned(),
         LocalApiHostMode::Standalone,
@@ -2475,7 +2560,7 @@ async fn notification_switch_and_peer_rules_require_operator_and_only_publish_ag
 
     let profile = tempfile::tempdir().unwrap();
     let (client, peer) = native_fixture(profile.path()).await;
-    let server = LocalApiServer::new_with_client(
+    let server = LocalApiServer::with_client(
         client.clone(),
         profile.path().to_owned(),
         LocalApiHostMode::Standalone,
@@ -2658,7 +2743,7 @@ async fn peer_and_acl_capabilities_wait_for_the_rejoined_provider() -> Result<()
     let id = provider.status().await.node.node_id;
 
     // Drive full exchanges explicitly, without the LocalAPI background sync worker.
-    let server = LocalApiServer::new_unconfigured(
+    let server = LocalApiServer::unconfigured(
         profile.path().to_owned(),
         LocalApiHostMode::Standalone,
         None,
@@ -2835,7 +2920,7 @@ async fn desktop_input_retains_its_master_switch_without_a_host() {
     )
     .unwrap();
     let client = open_ready_fixture(profile.path()).await;
-    let features = commands::read_host_features(&client, &dir, false, false).await;
+    let features = commands::read_host_features(&client, false, false).await;
     let acl = features.local_acl.unwrap();
     let row = acl
         .services
@@ -2861,7 +2946,7 @@ async fn desktop_input_retains_its_master_switch_without_a_host() {
 async fn unreadable_service_scope_does_not_turn_a_readable_acl_into_all_off() {
     let profile = tempfile::tempdir().unwrap();
     let (native, _) = native_fixture(profile.path()).await;
-    let server = LocalApiServer::new_with_client(
+    let server = LocalApiServer::with_client(
         native.clone(),
         profile.path().to_owned(),
         LocalApiHostMode::Standalone,
@@ -2891,8 +2976,7 @@ async fn unreadable_service_scope_does_not_turn_a_readable_acl_into_all_off() {
             ..
         }
     ));
-    let features =
-        host_features::read_host_features(&native, &profile.path().join("node"), true, true).await;
+    let features = host_features::read_host_features(&native, true, true).await;
     assert!(features.local_acl.is_none());
     assert!(
         features.remote_acl.is_some(),
@@ -2906,9 +2990,8 @@ async fn unreadable_service_scope_does_not_turn_a_readable_acl_into_all_off() {
 async fn web_switch_is_supported_only_while_configured() {
     let profile = tempfile::tempdir().unwrap();
     let (native, _) = native_fixture(profile.path()).await;
-    let node_dir = profile.path().join("node");
     let assert_switch = async |configured| {
-        let features = commands::read_host_features(&native, &node_dir, false, false).await;
+        let features = commands::read_host_features(&native, false, false).await;
         let acl = features.local_acl.unwrap();
         let web = acl
             .services
@@ -2948,7 +3031,7 @@ async fn foreground_listener_and_lease_end_when_the_cli_drops() {
     let profile = tempfile::tempdir().unwrap();
     let (native, peer) = native_fixture(profile.path()).await;
     let leases = LeaseRegistry::new();
-    let server = Arc::new(LocalApiServer::new_with_client(
+    let server = Arc::new(LocalApiServer::with_client(
         native,
         profile.path().to_owned(),
         LocalApiHostMode::Standalone,
@@ -2999,7 +3082,7 @@ async fn foreground_listener_and_lease_end_when_the_cli_drops() {
 async fn secret_frames_wipe_and_rejected_credentials_do_not_enter_diagnostics() {
     const SECRET: &str = "never print this passphrase";
     let profile = tempfile::tempdir().unwrap();
-    let server = Arc::new(LocalApiServer::new_unconfigured(
+    let server = Arc::new(LocalApiServer::unconfigured(
         profile.path().to_owned(),
         LocalApiHostMode::Standalone,
         None,
@@ -3090,7 +3173,7 @@ async fn closing_a_forward_listener_closes_the_foreground_ipc_stream() {
     let profile = tempfile::tempdir().unwrap();
     let (native, peer) = native_fixture(profile.path()).await;
     let leases = LeaseRegistry::new();
-    let server = Arc::new(LocalApiServer::new_with_client(
+    let server = Arc::new(LocalApiServer::with_client(
         native,
         profile.path().to_owned(),
         LocalApiHostMode::Standalone,
@@ -3137,7 +3220,7 @@ async fn closing_a_forward_listener_closes_the_foreground_ipc_stream() {
 async fn failed_background_forward_reply_rolls_back_the_listener() {
     let profile = tempfile::tempdir().unwrap();
     let (native, peer) = native_fixture(profile.path()).await;
-    let server = Arc::new(LocalApiServer::new_with_client(
+    let server = Arc::new(LocalApiServer::with_client(
         native.clone(),
         profile.path().to_owned(),
         LocalApiHostMode::Standalone,
@@ -3292,6 +3375,15 @@ fn receive_source_and_snapshot_have_separate_charges_and_distinct_errors() {
     ));
 
     let copy = snapshot(dir, &expected, CancellationToken::new()).unwrap();
+    #[cfg(unix)]
+    assert_eq!(
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>(),
+        vec![host.path.parent().unwrap().to_owned()],
+        "the live download copy must not leave a directory entry"
+    );
     assert!(matches!(
         HostFile::for_receive(dir, 1, &BUDGET),
         Err(Failure(Code::Busy, _))
@@ -3452,7 +3544,7 @@ async fn managed_upload_source_outlives_ipc_until_the_native_job_releases_it() {
         dir.to_owned(),
         LocalApiHostMode::WindowsService,
         None,
-        LeaseRegistry::new(),
+        crate::windows_service::LeaseRegistry::new(),
     )
     .with_host_hooks(Arc::new(FileHost {
         live: Active {
@@ -3507,10 +3599,7 @@ async fn managed_upload_source_outlives_ipc_until_the_native_job_releases_it() {
                 receiver.test_cut_file_after(name.to_owned(), 262144, true);
             }
             let (mut pipe, task) = connect(server.clone(), |_| Ok(windows_operator_context()));
-            let Response::StreamOpened {
-                stream_id,
-                meta: StreamOpenMeta::Upload,
-            } = connect_and_call(
+            let opened = connect_and_call(
                 &mut pipe,
                 Request::OpenStream {
                     stream: LocalApiStreamSpec::FileSend {
@@ -3522,9 +3611,13 @@ async fn managed_upload_source_outlives_ipc_until_the_native_job_releases_it() {
                 },
             )
             .await
-            .unwrap()
+            .unwrap();
+            let Response::StreamOpened {
+                stream_id,
+                meta: StreamOpenMeta::Upload,
+            } = opened
             else {
-                panic!("upload did not open")
+                panic!("upload did not open: {opened:?}");
             };
             for chunk in bytes.chunks(64 * 1024) {
                 let mut frame = vec![local_frame::BinaryChannelKind::LocalApiStream as u8];
@@ -3680,7 +3773,7 @@ async fn managed_downloads_require_a_verified_companion_receipt() {
         profile.path().to_owned(),
         LocalApiHostMode::WindowsService,
         None,
-        LeaseRegistry::new(),
+        crate::windows_service::LeaseRegistry::new(),
     )
     .with_host_hooks(host.clone());
     server.spool_budget = &BUDGET;
@@ -3703,15 +3796,19 @@ async fn managed_downloads_require_a_verified_companion_receipt() {
         },
     ] {
         let (mut pipe, task) = connect(server.clone(), |_| Ok(windows_operator_context()));
-        assert!(matches!(
-            connect_and_call(&mut pipe, Request::OpenStream { stream })
-                .await
-                .unwrap(),
-            Response::Error {
-                code: Code::InvalidArgument,
-                ..
-            }
-        ));
+        let response = connect_and_call(&mut pipe, Request::OpenStream { stream })
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                response,
+                Response::Error {
+                    code: Code::InvalidArgument,
+                    ..
+                }
+            ),
+            "unexpected oversized stream response: {response:?}"
+        );
         finish(task).await;
     }
     let id = "13".repeat(16);
@@ -3778,7 +3875,7 @@ async fn managed_downloads_require_a_verified_companion_receipt() {
 async fn shutdown_drains_disconnected_lifecycle_work_before_retiring_the_node() {
     let profile = tempfile::tempdir().unwrap();
     let (native, _) = native_fixture(profile.path()).await;
-    let server = Arc::new(LocalApiServer::new_with_client(
+    let server = Arc::new(LocalApiServer::with_client(
         native.clone(),
         profile.path().to_owned(),
         LocalApiHostMode::Standalone,
@@ -3818,7 +3915,7 @@ async fn shutdown_drains_disconnected_lifecycle_work_before_retiring_the_node() 
     shutting_down.await.unwrap();
     assert!(
         matches!(server.handle_request(&context(Admin), Request::Status).await,
-            Response::Status { snapshot } if snapshot.stage == Stage::Down && snapshot.alias.as_deref() == Some("saved during shutdown")
+            Response::Status { snapshot } if snapshot.stage == Stage::Down && snapshot.display_name.as_deref() == Some("saved during shutdown")
         )
     );
 }
@@ -3868,7 +3965,7 @@ async fn unencodable_invitations_leave_no_grants_after_reopen() -> Result<(), Cl
             .await?;
     }
     let serve = |client| {
-        LocalApiServer::new_with_client(
+        LocalApiServer::with_client(
             client,
             profile.path().to_owned(),
             LocalApiHostMode::Standalone,
@@ -3886,7 +3983,7 @@ async fn unencodable_invitations_leave_no_grants_after_reopen() -> Result<(), Cl
         ttl_secs: 300,
     };
     let server = serve(client.clone());
-    let initial = host_features::read_host_features(&client, &node_dir, false, false).await;
+    let initial = host_features::read_host_features(&client, false, false).await;
     async fn inventory_page(client: &NativeClient) -> ApiResult<PrecodePage> {
         let run_id = NodeRunId([1; 16]);
         let query = PrecodeQuery {
@@ -3926,7 +4023,7 @@ async fn unencodable_invitations_leave_no_grants_after_reopen() -> Result<(), Cl
     drop(client);
 
     let reopened = NativeClient::open(&node_dir, bind).await?;
-    let after = host_features::read_host_features(&reopened, &node_dir, false, false).await;
+    let after = host_features::read_host_features(&reopened, false, false).await;
     assert_eq!(inventory_page(&reopened).await?, before_page);
     assert_eq!(after.guests, initial.guests);
     config.defaults.resources.truncate(16);
@@ -3963,7 +4060,7 @@ async fn unencodable_invitations_leave_no_grants_after_reopen() -> Result<(), Cl
     let [Issued(single)] = outcomes.as_slice() else {
         panic!("unexpected results: {outcomes:?}")
     };
-    let pending = host_features::read_host_features(&client, &node_dir, false, false).await;
+    let pending = host_features::read_host_features(&client, false, false).await;
     let guests = pending.guests.unwrap();
     assert_eq!(guests.len(), 1);
     assert_eq!(guests[0].id.to_string(), single.guest_id);
@@ -4053,7 +4150,7 @@ async fn unencodable_invitations_leave_no_grants_after_reopen() -> Result<(), Cl
         guest.close().await?;
     }
 
-    let inventory = host_features::read_host_features(&client, &node_dir, false, false).await;
+    let inventory = host_features::read_host_features(&client, false, false).await;
     let precodes = inventory_page(&client).await?.entries;
     assert_eq!(precodes.len(), 1);
     let code = &precodes[0];
@@ -4100,24 +4197,24 @@ async fn guest_note_save_failure_revokes_the_new_grant() {
         )
         .await
         .unwrap();
-    // A regular file cannot hold inventory notes, even for a privileged test runner.
-    let blocked = profile.path().join("not-a-directory");
-    fs::write(&blocked, b"").unwrap();
-    let result = host_features::call(
-        client.clone(),
-        &blocked,
-        UserControlRequest::CreateGuestInvitation {
-            alias: Some("Visiting laptop".into()),
-            services: vec!["files".into()],
-            ttl_secs: 300,
-        },
-    )
-    .await;
-    assert!(matches!(result, Err(Failure(Code::Internal, message))
-        if message == "could not save the inventory note"));
-    let guests = host_features::list_host_guests(&client, &profile.path().join("node"))
+    let transition = client.migration.transition.lock().await;
+    let issued = client
+        .issue_service_guest(
+            client.address(),
+            Service::Files,
+            crate::service_policy::now() + 300,
+        )
         .await
         .unwrap();
+    let dir = client.runtime().node.lock().await.directory.clone();
+    let blocked = dir.join(format!("guest-alias-{}.txt", issued.id()));
+    fs::create_dir(&blocked).unwrap();
+    let result = commands::save_guest_note(&client, issued.id(), "Visiting laptop").await;
+    drop(transition);
+    assert!(matches!(result, Err(Failure(Code::Internal, message))
+        if message == "could not save the inventory note"));
+    fs::remove_dir(blocked).unwrap();
+    let guests = host_features::list_host_guests(&client).await.unwrap();
     assert_eq!(guests.len(), 1);
     assert!(guests[0].ended);
 }
@@ -4133,7 +4230,7 @@ async fn localapi_and_native_snapshots_follow_guest_grants_across_leave_expiry_a
 
     // Control redemption explicitly so the first status observes the pending grant.
     async fn serve(path: &Path, client: &Arc<NativeClient>) -> LocalApiServer {
-        let server = LocalApiServer::new_unconfigured(
+        let server = LocalApiServer::unconfigured(
             path.to_owned(),
             LocalApiHostMode::Standalone,
             None,
@@ -4348,6 +4445,33 @@ async fn localapi_and_native_snapshots_follow_guest_grants_across_leave_expiry_a
         assert_eq!(fresh.guest.unwrap().phase, terminal);
         check(&server, &reopened, Some(terminal)).await;
         server.shutdown().await;
+        if initial == GuestPhase::Active && terminal == GuestPhase::Expired {
+            // A replacement copy must still show the expired guest grant
+            // rather than waiting to restore authorization or retrying redemption.
+            drop(reopened);
+            let copy = dir.path().join("expired-replacement");
+            crate::native_network::NativeNetwork::open(&path)
+                .await
+                .unwrap()
+                .create_backup(&copy)
+                .await
+                .unwrap();
+            let replacement = Arc::new(
+                NativeClient::open(&copy, Ipv4Addr::LOCALHOST)
+                    .await
+                    .unwrap(),
+            );
+            let server = LocalApiServer::with_client(
+                replacement.clone(),
+                copy,
+                LocalApiHostMode::Standalone,
+                None,
+                LeaseRegistry::new(),
+            );
+            assert!(!replacement.status().await.replacement_ready);
+            check(&server, &replacement, Some(GuestPhase::Expired)).await;
+            server.shutdown().await;
+        }
     };
     {
         use GuestPhase::{Active, Ended, Expired, Pending};
@@ -4407,11 +4531,124 @@ async fn localapi_and_native_snapshots_follow_guest_grants_across_leave_expiry_a
 }
 
 #[tokio::test]
+async fn admin_can_reconfirm_only_the_saved_rotation_after_reopen() {
+    async fn rotation(pipe: &mut DuplexStream) -> LocalApiRotationProgressDto {
+        let Response::AdminAction {
+            result:
+                LocalApiAdminResult::RotationStatus {
+                    progress: Some(progress),
+                },
+        } = connect_and_call(
+            pipe,
+            Request::AdminAction {
+                action: LocalApiAdminAction::RotationStatus,
+            },
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected saved rotation progress");
+        };
+        progress
+    }
+
+    let profile = tempfile::tempdir().unwrap();
+    // The test member is retained but offline, so it cannot race the assertions
+    // by sending the last saved receipt. Native integration exercises delivery.
+    let (native, peer) = native_fixture(profile.path()).await;
+    let server = Arc::new(LocalApiServer::with_client(
+        native,
+        profile.path().to_owned(),
+        LocalApiHostMode::Standalone,
+        None,
+        LeaseRegistry::new(),
+    ));
+    let (mut owner, task) = connect(server.clone(), |_| Ok(context(Admin)));
+    let trigger = Request::AdminAction {
+        action: LocalApiAdminAction::RotationTrigger,
+    };
+    let confirm = |id| Request::AdminAction {
+        action: LocalApiAdminAction::RotationConfirm { id },
+    };
+    assert!(matches!(
+        connect_and_call(&mut owner, trigger.clone()).await.unwrap(),
+        Response::Ok
+    ));
+    let before = rotation(&mut owner).await;
+    assert_eq!(
+        before.pending_peers,
+        vec![VerifyingKeyId::from_bytes(*peer.as_bytes())]
+    );
+    assert_eq!(before.confirmation, LocalApiRotationConfirmation::Confirmed);
+    for cmd in [Request::Down, Request::Up] {
+        assert!(matches!(
+            connect_and_call(&mut owner, cmd).await.unwrap(),
+            Response::Ok
+        ));
+    }
+    let reopened = rotation(&mut owner).await;
+    assert_eq!(reopened.id, before.id);
+    assert_eq!(reopened.pending_peers, before.pending_peers);
+    assert_eq!(
+        reopened.confirmation,
+        LocalApiRotationConfirmation::Required
+    );
+
+    let (mut delegated, delegated_task) = connect(server.clone(), |_| Ok(context(Operator)));
+    assert!(matches!(
+        connect_and_call(&mut delegated, confirm(before.id))
+            .await
+            .unwrap(),
+        Response::Error {
+            code: Code::PermissionDenied,
+            ..
+        }
+    ));
+    let mut stale_id = before.id;
+    stale_id[0] ^= 0xff;
+    assert!(matches!(
+        connect_and_call(&mut owner, confirm(stale_id))
+            .await
+            .unwrap(),
+        Response::Error {
+            code: Code::Conflict,
+            ..
+        }
+    ));
+    assert!(matches!(
+        connect_and_call(&mut owner, trigger).await.unwrap(),
+        Response::Error { .. }
+    ));
+    assert_eq!(
+        rotation(&mut owner).await.confirmation,
+        LocalApiRotationConfirmation::Required
+    );
+    assert!(matches!(
+        connect_and_call(&mut owner, confirm(before.id))
+            .await
+            .unwrap(),
+        Response::Ok
+    ));
+    let confirmed = rotation(&mut owner).await;
+    assert_eq!(confirmed.id, before.id);
+    assert_eq!(confirmed.pending_peers, before.pending_peers);
+    assert_eq!(
+        confirmed.confirmation,
+        LocalApiRotationConfirmation::Confirmed
+    );
+
+    drop((owner, delegated));
+    finish(task).await;
+    finish(delegated_task).await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn host_features_share_serve_and_forward_state_with_local_api() -> ApiResult<()> {
     let profile = tempfile::tempdir().unwrap();
     let (native, peer) = native_fixture(profile.path()).await;
     let node_dir = profile.path().join("node");
-    let server = Arc::new(LocalApiServer::new_with_client(
+    let server = Arc::new(LocalApiServer::with_client(
         native.clone(),
         profile.path().to_owned(),
         LocalApiHostMode::Standalone,
@@ -4420,7 +4657,7 @@ async fn host_features_share_serve_and_forward_state_with_local_api() -> ApiResu
     ));
     let (mut pipe, task) = connect(server.clone(), |_| Ok(context(Operator)));
 
-    let acl = host_features::read_host_features(&native, &node_dir, true, false)
+    let acl = host_features::read_host_features(&native, true, false)
         .await
         .local_acl
         .unwrap();
@@ -4454,8 +4691,8 @@ async fn host_features_share_serve_and_forward_state_with_local_api() -> ApiResu
         .await?,
         UserControlResponse::Ok
     ));
-    let state = host_features::read_host_features(&native, &node_dir, true, false).await;
-    let [rule] = state.serve_rules.as_slice() else {
+    let state = host_features::read_host_features(&native, true, false).await;
+    let [rule] = state.serve_rules.as_deref().unwrap() else {
         panic!("expected exactly one serve rule");
     };
     assert!(rule.enabled);
@@ -4472,8 +4709,8 @@ async fn host_features_share_serve_and_forward_state_with_local_api() -> ApiResu
         .await?,
         UserControlResponse::Ok
     ));
-    let state = host_features::read_host_features(&native, &node_dir, true, false).await;
-    assert!(!state.serve_rules[0].enabled);
+    let state = host_features::read_host_features(&native, true, false).await;
+    assert!(!state.serve_rules.unwrap()[0].enabled);
     // The disabled row retains its independent protocol switch.
     assert!(matches!(
         connect_and_call(&mut pipe, Request::ServeList).await.unwrap(),

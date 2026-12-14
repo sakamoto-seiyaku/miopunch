@@ -256,6 +256,38 @@ fn plan_service(
     if machine.data != DataDirectory::Secured {
         steps.push(PrepareData);
     }
+    plan_registration_steps(desired, machine, true, steps);
+    if !matches!(machine.sas_policy, Some(1 | 3)) {
+        steps.push(SetSas {
+            from: machine.sas_policy,
+            to: Some(if machine.sas_policy == Some(2) { 3 } else { 1 }),
+        });
+    }
+}
+
+/// Restore registration without executing the old host or touching shared
+/// policy, autostart, or the data directory. The SCM adapter must first
+/// confirm stopped state and ownership on the exact service handle.
+#[cfg(any(windows, test))]
+pub(crate) fn plan_restore_registration(
+    desired: &InstallationSpec,
+    machine: &MachineInventory,
+) -> InstallPlan {
+    let mut steps = Vec::new();
+    plan_registration_steps(desired, machine, false, &mut steps);
+    InstallPlan {
+        desired: desired.clone(),
+        scope: InstallScope::Machine,
+        steps,
+    }
+}
+
+fn plan_registration_steps(
+    desired: &InstallationSpec,
+    machine: &MachineInventory,
+    repair_config: bool,
+    steps: &mut Vec<InstallStep>,
+) {
     let fresh = ServiceInventory::default();
     let service = match &machine.service {
         None => {
@@ -263,9 +295,10 @@ fn plan_service(
             &fresh
         }
         Some(existing) => {
-            if existing.command != desired.command()
-                || existing.display_name != desired.display_name
-                || !existing.auto_start_own_process_as_system
+            if repair_config
+                && (existing.command != desired.command()
+                    || existing.display_name != desired.display_name
+                    || !existing.auto_start_own_process_as_system)
             {
                 steps.push(UpdateService);
             }
@@ -280,12 +313,6 @@ fn plan_service(
     }
     if !service.recover_non_crash {
         steps.push(SetFailureFlag);
-    }
-    if !matches!(machine.sas_policy, Some(1 | 3)) {
-        steps.push(SetSas {
-            from: machine.sas_policy,
-            to: Some(if machine.sas_policy == Some(2) { 3 } else { 1 }),
-        });
     }
 }
 
@@ -445,6 +472,41 @@ mod tests {
             };
             machine
         }
+    }
+
+    #[test]
+    fn registration_rollback_replays_without_touching_shared_policy() {
+        let desired = spec();
+        let initial = MachineInventory {
+            data: DataDirectory::Secured,
+            sas_policy: Some(2),
+            tray_command: Some("existing startup entry".into()),
+            ..Default::default()
+        };
+        let mut machine = Fake::new(InstallInventory::Machine(initial));
+        let restore = plan_restore_registration(&desired, machine.machine());
+        assert_eq!(
+            restore.steps(),
+            &[
+                CreateService,
+                GrantQueryStatus,
+                SetFailureActions,
+                SetFailureFlag
+            ]
+        );
+        restore.execute(&mut machine).into_result().unwrap();
+        assert_eq!(machine.machine().sas_policy, Some(2));
+        assert_eq!(
+            machine.machine().tray_command.as_deref(),
+            Some("existing startup entry")
+        );
+        let replay = plan_restore_registration(&desired, machine.machine());
+        assert!(replay.steps().is_empty());
+        replay.execute(&mut machine).into_result().unwrap();
+        assert_eq!(
+            machine.machine().service.as_ref().unwrap().state,
+            ServiceState::Stopped
+        );
     }
 
     fn failure(step: InstallStep) -> &'static str {
@@ -1027,6 +1089,20 @@ pub mod release {
             })
         }
 
+        fn require_intact_host(&self, inventory: &[ReleaseFile]) -> Result<()> {
+            if self
+                .files
+                .iter()
+                .any(|entry| entry.path == HOST && inventory.contains(entry))
+            {
+                Ok(())
+            } else {
+                Err(Error::other(
+                    "installed service host failed integrity check",
+                ))
+            }
+        }
+
         fn owns(&self, name: &str, directory: bool, installed: bool) -> bool {
             if directory {
                 self.files
@@ -1199,6 +1275,33 @@ pub mod release {
             match self {
                 Self::Managed(manifest) => Some(&manifest.version),
                 Self::PreNsis => None,
+            }
+        }
+
+        /// Given a verified ownership inventory, require the previous host
+        /// to match its manifest whenever the transaction can execute it.
+        /// A stopped same-version repair restores its prior registration
+        /// directly through SCM, so its original damaged tree can be kept
+        /// stopped on rollback without executing that tree.
+        pub fn validate_host_for_transaction(
+            &self,
+            inventory: &[ReleaseFile],
+            incoming: Option<&ReleaseManifest>,
+            service: Option<super::ServiceState>,
+        ) -> Result<()> {
+            let Self::Managed(previous) = self else {
+                // Adoption already requires a complete pre-NSIS inventory.
+                return Ok(());
+            };
+            let Some(incoming) = incoming else {
+                return previous.require_intact_host(inventory);
+            };
+            match service {
+                None => Ok(()),
+                Some(super::ServiceState::Stopped) if incoming.version == previous.version => {
+                    Ok(())
+                }
+                Some(_) => previous.require_intact_host(inventory),
             }
         }
 
@@ -1478,6 +1581,217 @@ pub mod release {
         })
     }
 
+    /// The stopped profile's identity locations, recorded before uninstall
+    /// commits. The journal stores selectors, never paths that can be redirected
+    /// to another profile. Recovery replays this scope after keys are gone.
+    #[cfg(any(windows, test))]
+    #[derive(Debug, Copy, Clone, Serialize, Deserialize, Eq, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    pub struct NodePurgeScope {
+        root: Option<NodeRoot>,
+        migration_target: bool,
+    }
+
+    #[cfg(any(windows, test))]
+    impl NodePurgeScope {
+        /// Call after stopping the service and before committing an explicit
+        /// identity purge. A migration child must belong to this node.
+        #[cfg(windows)]
+        pub fn capture(data: &Path) -> Result<Self> {
+            if !present_directory(data)? {
+                return Ok(Self {
+                    root: None,
+                    migration_target: false,
+                });
+            }
+            let _guard = pin_machine_profile(data)?;
+            Self::capture_pinned(data)
+        }
+
+        fn capture_pinned(data: &Path) -> Result<Self> {
+            use crate::local_api::{NodeDirectory, resolve_node_directory};
+            let root = match resolve_node_directory(data)? {
+                NodeDirectory::Fresh { .. } => None,
+                NodeDirectory::Existing { node_dir } if node_dir == data => Some(NodeRoot::Flat),
+                NodeDirectory::Existing { .. } => Some(NodeRoot::Nested),
+            };
+            let mut scope = Self {
+                root,
+                migration_target: false,
+            };
+            if let Some(source) = scope.node_dir(data) {
+                scope.migration_target =
+                    crate::network_migration::migration_target_for_identity_purge(&source)
+                        .map_err(Error::other)?
+                        .is_some();
+            }
+            Ok(scope)
+        }
+
+        fn node_dir(self, data: &Path) -> Option<std::path::PathBuf> {
+            match self.root? {
+                NodeRoot::Flat => Some(data.to_owned()),
+                NodeRoot::Nested => Some(data.join("node")),
+            }
+        }
+
+        /// Replay only after the uninstall is committed and SCM is absent.
+        /// The recognized target is purged first; foreign children are kept.
+        #[cfg(windows)]
+        pub fn purge(self, data: &Path) -> Result<()> {
+            if !present_directory(data)? {
+                return Ok(());
+            }
+            {
+                let _guard = pin_machine_profile(data)?;
+                self.purge_pinned(data)?;
+            }
+            remove_empty(&data.join("logs"))?;
+            remove_empty(&data.join("cli-staging"))?;
+            remove_empty(data)
+        }
+
+        fn purge_pinned(self, data: &Path) -> Result<()> {
+            use crate::{
+                local_api::{NodeDirectory, resolve_node_directory},
+                network_migration::target_directory,
+            };
+            match self.node_dir(data) {
+                Some(source) if present_directory(&source)? => {
+                    let target = target_directory(&source);
+                    if present_directory(&target)? {
+                        if !self.migration_target {
+                            return Err(Error::other("migration target not recorded for purge"));
+                        }
+                        purge_node_records(&target)?;
+                        fs::remove_dir(&target).map_err(|error| {
+                            Error::new(
+                                error.kind(),
+                                format!(
+                                    "could not remove migration target '{}': {error}",
+                                    target.display()
+                                ),
+                            )
+                        })?;
+                    }
+                    purge_node_records(&source)?;
+                }
+                None if self.migration_target => {
+                    return Err(Error::other("invalid migration purge scope"));
+                }
+                _ => {}
+            }
+            let canonical_node = data.join("node");
+            remove_empty(&canonical_node)?;
+            // Fresh probes by marker, but publishing a new node also needs
+            // the canonical creation path to be absent.
+            if present_directory(&canonical_node)? {
+                return Err(Error::other(
+                    "unrecognized contents block creation of a new node",
+                ));
+            }
+            if !matches!(resolve_node_directory(data)?, NodeDirectory::Fresh { .. }) {
+                return Err(Error::other(
+                    "unrecognized node state remains after identity purge",
+                ));
+            }
+
+            for name in [
+                "node.host-lock",
+                "service-config.json",
+                "localapi-operator.json",
+                "desktop-stream-display-restore.json",
+                "audio_mute_restore.json",
+                "receive-dir.json",
+                super::super::WINTUN_OWNER,
+            ] {
+                remove_regular(&data.join(name))?;
+            }
+            let logs = data.join("logs");
+            if present_directory(&logs)? {
+                for entry in fs::read_dir(logs)? {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.ends_with(".log")
+                        && (name.starts_with("service-runtime-") || name.starts_with("link-"))
+                    {
+                        remove_regular(&entry.path())?;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn purge_node_records(root: &Path) -> Result<()> {
+        use crate::native_network::NodeFileKind;
+
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name == "service.paused"
+                || NodeFileKind::classify(&name).is_some_and(NodeFileKind::purge)
+            {
+                remove_regular(&entry.path())?;
+            }
+        }
+        let tasks = root.join("file-tasks-v1");
+        if present_directory(&tasks)? {
+            for entry in fs::read_dir(&tasks)? {
+                let path = entry?.path();
+                if matches!(
+                    path.extension().and_then(|v| v.to_str()),
+                    Some("json" | "sent")
+                ) && path
+                    .file_stem()
+                    .and_then(|v| v.to_str())
+                    .is_some_and(|id| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+                {
+                    remove_regular(&path)?;
+                }
+            }
+            remove_empty(&tasks)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(windows, test))]
+    fn present_directory(path: &Path) -> Result<bool> {
+        match reject_link(path) {
+            Ok(meta) if meta.is_dir() => Ok(true),
+            Ok(_) => Err(Error::other(format!(
+                "not an identity directory: {}",
+                path.display()
+            ))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn remove_regular(path: &Path) -> Result<()> {
+        match reject_link(path) {
+            Ok(meta) if meta.is_file() => fs::remove_file(path),
+            Ok(_) => Err(Error::other(format!(
+                "not an identity file: {}",
+                path.display()
+            ))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn remove_empty(path: &Path) -> Result<()> {
+        if present_directory(path)? && fs::read_dir(path)?.next().is_none() {
+            fs::remove_dir(path)?;
+        }
+        Ok(())
+    }
+
     /// Persistent service intent, separate from replacement/retirement state.
     /// The caller holds the node lease or has stopped and pinned the profile.
     pub fn node_paused(node_dir: &Path) -> Result<bool> {
@@ -1618,11 +1932,27 @@ pub mod release {
 
         #[test]
         fn unconfigured_is_not_a_healthy_upgrade() {
+            use miocube_types::host_ipc::{LocalApiAccessTier, LocalApiStatusDto};
+
             let id = miocube_types::NodeId::from_bytes([7; 32]).to_string();
-            let mut status = serde_json::json!({"status":"status","snapshot":{
-                "host_mode":"windows_service","stage":"unconfigured","node_id":null,
-                "access_tier":"admin","active_services":[],"pending_actions":[]
-            }});
+            let mut status = serde_json::to_value(LocalApiResponse::Status {
+                snapshot: LocalApiStatusDto {
+                    stage: LocalApiStage::Unconfigured,
+                    run_id: None,
+                    guest_phase: None,
+                    node_id: None,
+                    network_id: None,
+                    host_mode: LocalApiHostMode::WindowsService,
+                    access_tier: LocalApiAccessTier::Admin,
+                    operator: None,
+                    display_name: None,
+                    has_device_alias: false,
+                    active_services: vec![],
+                    notifications: Default::default(),
+                    pending_actions: vec![],
+                },
+            })
+            .unwrap();
             assert!(verify_status(3, &status, None));
             assert!(!verify_status(3, &status, Some(&id)));
             status["snapshot"]["stage"] = "down".into();
@@ -1725,6 +2055,93 @@ pub mod release {
             }
         }
 
+        #[tokio::test]
+        async fn migration_identity_purge_keeps_other_files_and_replays_the_saved_scope() {
+            use crate::{
+                local_api::{NodeDirectory, resolve_node_directory},
+                manual_admission::ManualInvitation,
+                native_network::NativeNetwork,
+                network_migration::{
+                    confirm_client_invitation, mark_switched, mark_target_validated,
+                    target_directory,
+                },
+            };
+
+            let temp = tempfile::tempdir().unwrap();
+            let issuer = crate::native_pairing::test_delivery::issuer(&temp.path().join("issuer"))
+                .await
+                .unwrap();
+            let invitation = issuer.invitation().await.unwrap();
+            let material = ManualInvitation::decode(&invitation.material_bytes().unwrap()).unwrap();
+            for nested in [false, true] {
+                let profile = temp.path().join(if nested { "nested" } else { "flat" });
+                if nested {
+                    fs::create_dir(&profile).unwrap();
+                }
+                let source = if nested {
+                    profile.join("node")
+                } else {
+                    profile.clone()
+                };
+                let original = NativeNetwork::create(&source).await.unwrap();
+                let node_id = original.status().node_id;
+                let target = target_directory(&source);
+                let migrated = NativeNetwork::join_migration(&target, material, &original.node_key)
+                    .await
+                    .unwrap();
+                assert_eq!(migrated.status().node_id, node_id);
+                migrated.close().await;
+                original.close().await;
+                confirm_client_invitation(&source, &invitation).unwrap();
+                mark_target_validated(&source).unwrap();
+                mark_switched(&source).unwrap();
+                assert_eq!(
+                    crate::native_migration::active_node_directory(&source).unwrap(),
+                    target
+                );
+
+                fs::create_dir(profile.join("received")).unwrap();
+                fs::write(profile.join("received/item"), b"keep received file").unwrap();
+                fs::write(profile.join("backup.miocube"), b"keep backup").unwrap();
+                let scope = NodePurgeScope::capture_pinned(&profile).unwrap();
+                assert_eq!(
+                    scope.root,
+                    Some(if nested {
+                        NodeRoot::Nested
+                    } else {
+                        NodeRoot::Flat
+                    })
+                );
+                assert!(scope.migration_target);
+                let journal = serde_json::to_string(&scope).unwrap();
+
+                // Interrupt after a target write. Its keys can no longer be
+                // used to reclassify the journal's ownership scope on recovery.
+                fs::remove_file(target.join("node.key")).unwrap();
+                let recovered: NodePurgeScope = serde_json::from_str(&journal).unwrap();
+                assert!(NodePurgeScope::capture_pinned(&profile).is_err());
+                recovered.purge_pinned(&profile).unwrap();
+                recovered.purge_pinned(&profile).unwrap();
+                assert!(!target.exists());
+                let NodeDirectory::Fresh { node_dir } = resolve_node_directory(&profile).unwrap()
+                else {
+                    panic!("migration still blocks onboarding");
+                };
+                assert_eq!(
+                    fs::read(profile.join("received/item")).unwrap(),
+                    b"keep received file"
+                );
+                assert_eq!(
+                    fs::read(profile.join("backup.miocube")).unwrap(),
+                    b"keep backup"
+                );
+                let fresh = NativeNetwork::create(node_dir).await.unwrap();
+                assert_ne!(fresh.status().node_id, node_id);
+                fresh.close().await;
+            }
+            issuer.close().await.unwrap();
+        }
+
         fn install_fixture(root: &Path) -> ReleaseManifest {
             fs::create_dir_all(root.join("media-runtime/licenses")).unwrap();
             let nested = "media-runtime/licenses/notice.txt";
@@ -1749,6 +2166,48 @@ pub mod release {
             fs::write(root.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
             manifest.verify(root, false).unwrap();
             manifest
+        }
+
+        #[test]
+        fn a_stopped_same_version_repair_does_not_require_an_executable_old_tree() {
+            use super::super::ServiceState;
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let incoming = install_fixture(root);
+            let mut upgrade = incoming.clone();
+            upgrade.version = "1.1.0".into();
+            let verify = |original_executes: bool| {
+                let (installed, inventory) = InstalledRelease::inspect(root, true).unwrap();
+                assert!(
+                    installed
+                        .validate_host_for_transaction(
+                            &inventory,
+                            Some(&incoming),
+                            Some(ServiceState::Stopped)
+                        )
+                        .is_ok()
+                );
+                for (payload, service) in [
+                    (None, Some(ServiceState::Stopped)),
+                    (Some(&incoming), Some(ServiceState::Active)),
+                    (Some(&incoming), Some(ServiceState::StopPending)),
+                    (Some(&upgrade), Some(ServiceState::Stopped)),
+                ] {
+                    assert_eq!(
+                        installed
+                            .validate_host_for_transaction(&inventory, payload, service)
+                            .is_ok(),
+                        original_executes
+                    );
+                }
+            };
+            verify(true);
+            fs::remove_file(root.join("media-runtime/licenses/notice.txt")).unwrap();
+            verify(true);
+            fs::remove_file(root.join(HOST)).unwrap();
+            verify(false);
+            fs::write(root.join(HOST), b"xyz").unwrap();
+            verify(false);
         }
 
         #[test]

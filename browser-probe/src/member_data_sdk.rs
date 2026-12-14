@@ -27,17 +27,23 @@ impl BrowserNetwork {
 
     /// Save the local preference and apply it to this running endpoint.
     pub async fn set_member_data_relay_enabled(&mut self, enabled: bool) -> Result<(), JsValue> {
-        self.gate.update_saved(|saved| {
-            let resources = saved.resources.as_mut().ok_or_else(rejected)?;
-            if enabled && !resources.resource_permissions.enabled(ResourceUse::DataRelay) {
-                return Err(error("data relay is disabled by the resource permission policy"));
-            }
-            resources.member_data_relay_disabled = !enabled;
-            Ok(())
-        }).await?;
-        self.member_relay.set_enabled(enabled);
+        self.gate
+            .update_saved(|saved| {
+                let resources = saved.resources.as_mut().ok_or_else(rejected)?;
+                if enabled
+                    && !resources
+                        .resource_permissions
+                        .enabled(ResourceUse::DataRelay)
+                {
+                    return Err(error(
+                        "data relay is disabled by the resource permission policy",
+                    ));
+                }
+                resources.member_data_relay_disabled = !enabled;
+                Ok(())
+            })
+            .await?;
         if !enabled {
-            self.gate.retire_member_data();
             if let Some(mut lease) = self.member_data_lease.take() {
                 let _ = lease.close().await;
             }
@@ -173,16 +179,17 @@ impl BrowserNetwork {
     /// Disable is durable and terminal for this generation; only MID1 retires.
     /// A later explicit enabled startup creates a fresh token, never revives it.
     pub async fn disable_member_data(&mut self) -> Result<String, JsValue> {
-        self.gate.update_saved(|saved| {
-            let entry = saved
-                .resources
-                .as_mut()
-                .and_then(|resources| resources.member_data.as_mut())
-                .ok_or_else(rejected)?;
-            entry.disabled = true;
-            Ok(())
-        })
-        .await?;
+        self.gate
+            .update_saved(|saved| {
+                let entry = saved
+                    .resources
+                    .as_mut()
+                    .and_then(|resources| resources.member_data.as_mut())
+                    .ok_or_else(rejected)?;
+                entry.disabled = true;
+                Ok(())
+            })
+            .await?;
         self.refresh_service_snapshot().await?;
         if let Some(mut lease) = self.member_data_lease.take() {
             let _ = lease.close().await;

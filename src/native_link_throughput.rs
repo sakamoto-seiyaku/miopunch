@@ -67,7 +67,8 @@ const DRAIN_STOP_GRACE: Duration = Duration::from_millis(120);
 const MAX_CONTROL_MSG: usize = 4096;
 const CHUNK: Bytes = Bytes::from_static(&[0; 256 * 1024]);
 const MAX_IPS: usize = 8;
-const OK: u8 = 0;
+const RAW_TCP_READY: u8 = 1;
+const RAW_TCP_COMMIT: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinkThroughputFailure {
@@ -578,9 +579,9 @@ impl Probes {
                 };
                 write_msg(send, &offer).await?;
                 let run_for_tcp = run.clone();
-                let streams = request.mode.streams();
+                let setup_deadline = Instant::now() + SETUP;
                 Some(tokio::spawn(async move {
-                    let _ = serve_tcp_continuous(listener, token, streams, run_for_tcp).await;
+                    let _ = serve_tcp_continuous(listener, run_for_tcp, setup_deadline).await;
                 }))
             } else {
                 write_msg(send, &ControlReply::ChannelReady { token }).await?;
@@ -1659,14 +1660,14 @@ async fn open_raw_tcp_streams(
     interfaces: Option<&iroh::address_scope::InterfaceState>,
 ) -> Result<Vec<TcpStream>, String> {
     let candidate_addrs = tcp_candidates(connection, port, local_direct_ips, interfaces);
-    connect_raw_tcp_candidates(&candidate_addrs, token, streams).await
+    connect_raw_tcp_candidates(&candidate_addrs, token, streams, Instant::now() + SETUP).await
 }
 
-async fn confirm_raw_tcp(
-    mut socket: TcpStream,
-    addr: SocketAddr,
-    token: [u8; 16],
-) -> Result<TcpStream, String> {
+/// A READY reply qualifies this address without claiming a receiver data slot.
+async fn probe_raw_tcp(addr: SocketAddr, token: [u8; 16]) -> Result<TcpStream, String> {
+    let mut socket = TcpStream::connect(addr)
+        .await
+        .map_err(|error| format!("{addr}: {error}"))?;
     let _ = socket.set_nodelay(true);
     socket
         .write_all(&token)
@@ -1676,7 +1677,7 @@ async fn confirm_raw_tcp(
         .read_u8()
         .await
         .map_err(|error| format!("{addr} 读取应答失败：{error}"))?
-        != OK
+        != RAW_TCP_READY
     {
         return Err(format!("{addr} 对端拒绝了裸 TCP 测速令牌"));
     }
@@ -1687,60 +1688,53 @@ async fn connect_raw_tcp_candidates(
     candidate_addrs: &[SocketAddr],
     token: [u8; 16],
     streams: u8,
+    deadline: Instant,
 ) -> Result<Vec<TcpStream>, String> {
     if candidate_addrs.is_empty() {
         return Err("当前会话无可用直连 IP（仅中继路径），无法建立裸 TCP 基线".into());
     }
-    let deadline = Instant::now() + SETUP;
     let connect = async {
         let mut errors = Vec::new();
         let mut winning = None;
         for (idx, &addr) in candidate_addrs.iter().enumerate() {
-            // Different addresses can lead to the same receiver, and once a
-            // receiver accepts a TCP socket its token authentication timeout
-            // starts ticking immediately. Dial and confirm one candidate at a
-            // time in priority order so an idle pre-connected socket is never
-            // left waiting behind a silent candidate and never wastes a stream
-            // slot.
+            // Dial one address at a time in priority order. A timed-out probe
+            // drops its socket without committing, even if it got as far as
+            // the same receiver's READY reply.
             let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
             let remaining = deadline.saturating_duration_since(now);
             let remaining_candidates =
                 u32::try_from(candidate_addrs.len() - idx).unwrap_or(u32::MAX);
             let probe_deadline = deadline.min(now + remaining / remaining_candidates);
-            let socket = match timeout_at(probe_deadline, TcpStream::connect(addr)).await {
-                Ok(Ok(socket)) => socket,
-                Ok(Err(error)) => {
-                    errors.push(format!("{addr}: {error}"));
-                    continue;
-                }
-                Err(_) => {
-                    errors.push(format!("{addr} 建连超时"));
-                    continue;
-                }
-            };
-            match timeout_at(probe_deadline, confirm_raw_tcp(socket, addr, token)).await {
-                Ok(Ok(socket)) => {
+            match timeout_at(probe_deadline, probe_raw_tcp(addr, token)).await {
+                Ok(Ok(socket)) if Instant::now() < probe_deadline => {
                     winning = Some((addr, socket));
                     break;
                 }
                 Ok(Err(error)) => errors.push(error),
-                Err(_) => errors.push(format!("{addr} 等待测速应答超时")),
+                Ok(Ok(_)) | Err(_) => errors.push(format!("{addr} 建连或等待测速应答超时")),
             }
         }
         let Some((addr, first)) = winning else {
             return Err(format!("直连裸 TCP 端口不可达（{}）", errors.join("; ")));
         };
-        let mut confirmed = vec![first];
-        confirmed.extend(
-            try_join_all((1..streams).map(|_| async {
-                let socket = TcpStream::connect(addr)
-                    .await
-                    .map_err(|error| format!("{addr}: {error}"))?;
-                confirm_raw_tcp(socket, addr, token).await
-            }))
-            .await?,
-        );
-        Ok(confirmed)
+        let mut selected = vec![first];
+        selected.extend(try_join_all((1..streams).map(|_| probe_raw_tcp(addr, token))).await?);
+        // Select the whole group before starting any data streams. There is
+        // no address fallback after a COMMIT may have reached the receiver.
+        try_join_all(selected.iter_mut().map(|socket| async move {
+            if Instant::now() >= deadline {
+                return Err(format!("{addr} 裸 TCP 建流超时"));
+            }
+            socket
+                .write_u8(RAW_TCP_COMMIT)
+                .await
+                .map_err(|error| format!("{addr} 提交测速流失败：{error}"))
+        }))
+        .await?;
+        Ok(selected)
     };
     timeout_at(deadline, connect).await.map_err(|_| {
         let tried: Vec<String> = candidate_addrs.iter().map(ToString::to_string).collect();
@@ -1867,10 +1861,11 @@ async fn authenticate(socket: &mut TcpStream, token: [u8; 16]) -> io::Result<()>
 
 async fn serve_tcp_continuous(
     listener: TcpListener,
-    token: [u8; 16],
-    streams: u8,
     run: Arc<ReceiverRun>,
+    setup_deadline: Instant,
 ) -> io::Result<()> {
+    let token = run.token;
+    let streams = run.streams;
     let mut handshakes = FuturesUnordered::new();
     let mut drains = FuturesUnordered::new();
     for _ in 0..streams {
@@ -1878,9 +1873,8 @@ async fn serve_tcp_continuous(
             tokio::select! {
                 biased;
                 _ = run.cancel.cancelled() => return Ok(()),
-                finished = drains.next(), if !drains.is_empty() => {
-                    let _ = finished;
-                }
+                _ = tokio::time::sleep_until(setup_deadline) => return Err(io::ErrorKind::TimedOut.into()),
+                _ = drains.next(), if !drains.is_empty() => {}
                 candidate = handshakes.next(), if !handshakes.is_empty() => {
                     if let Some(Ok(socket)) = candidate {
                         break socket;
@@ -1890,19 +1884,21 @@ async fn serve_tcp_continuous(
                     let (mut socket, _) = incoming?;
                     handshakes.push(async move {
                         authenticate(&mut socket, token).await?;
+                        socket.write_u8(RAW_TCP_READY).await?;
+                        if socket.read_u8().await? != RAW_TCP_COMMIT {
+                            return Err(io::ErrorKind::InvalidData.into());
+                        }
                         Ok::<_, io::Error>(socket)
                     });
                 }
             }
         };
-        let run_drain = run.clone();
+        let guard = run.enter_stream();
+        let run_drain = run.as_ref();
         drains.push(async move {
-            let _guard = run_drain.enter_stream();
+            let _guard = guard;
             let mut socket = socket;
-            if socket.write_u8(OK).await.is_err() {
-                return;
-            }
-            let _ = drain_into_run(&mut socket, &run_drain).await;
+            let _ = drain_into_run(&mut socket, run_drain).await;
         });
     }
     drop(listener);
@@ -2532,8 +2528,9 @@ pub(crate) mod tests {
         authorized.write_all(&token).await.unwrap();
         assert_eq!(
             timeout(SETUP, authorized.read_u8()).await.unwrap().unwrap(),
-            OK
+            RAW_TCP_READY
         );
+        authorized.write_u8(RAW_TCP_COMMIT).await.unwrap();
         authorized.write_all(b"payload").await.unwrap();
         drop(cancel);
         drop(control);
@@ -2648,52 +2645,92 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn raw_tcp_candidate_requires_token_ack() {
-        let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let ready = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let silent_addr = silent.local_addr().unwrap();
-        let ready_addr = ready.local_addr().unwrap();
-        let token = [7; 16];
-        let silent_server = async {
-            let (mut socket, _) = silent.accept().await.unwrap();
-            if authenticate(&mut socket, token).await.is_ok() {
-                let mut unused = [0; 1];
-                assert_eq!(socket.read(&mut unused).await.unwrap(), 0);
-            }
-            std::future::pending::<()>().await;
-        };
-        let ready_server = async {
-            for _ in 0..2 {
-                let (mut socket, _) = ready.accept().await.unwrap();
-                authenticate(&mut socket, token).await.unwrap();
-                socket.write_u8(OK).await.unwrap();
-            }
-        };
-        let connect = async {
-            let sockets = connect_raw_tcp_candidates(&[silent_addr, ready_addr], token, 2)
+    async fn late_ready_does_not_claim_a_raw_tcp_data_stream() {
+        for streams in [1, 4] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let ready_addr = listener.local_addr().unwrap();
+            let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let delayed_addr = proxy.local_addr().unwrap();
+            let token = [7; 16];
+            let run = ReceiverRun::new(token, streams);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let receiver = serve_tcp_continuous(listener, run.clone(), deadline);
+            let (measured, release_proxy) = tokio::sync::oneshot::channel();
+            let hold_first_reply = async {
+                let (mut front, _) = proxy.accept().await.unwrap();
+                let mut back = TcpStream::connect(ready_addr).await.unwrap();
+                let mut handshake = [0; 16];
+                front.read_exact(&mut handshake).await.unwrap();
+                back.write_all(&handshake).await.unwrap();
+                assert_eq!(back.read_u8().await.unwrap(), RAW_TCP_READY);
+                assert_eq!(front.read(&mut [0]).await.unwrap(), 0);
+                // Both addresses reach the same receive loop. Keep the first
+                // receiver-side candidate open while the winner submits data.
+                release_proxy.await.unwrap();
+                assert_closed_without_reply(&mut back).await;
+            };
+            let connect = async {
+                let mut sockets = connect_raw_tcp_candidates(
+                    &[delayed_addr, ready_addr],
+                    token,
+                    streams,
+                    deadline,
+                )
                 .await
                 .unwrap();
-            assert_eq!(sockets.len(), 2);
-            assert!(
-                sockets
-                    .iter()
-                    .all(|socket| socket.peer_addr().unwrap() == ready_addr)
+                assert_eq!(sockets.len(), usize::from(streams));
+                for socket in &mut sockets {
+                    assert_eq!(socket.peer_addr().unwrap(), ready_addr);
+                    socket.write_all(b"payload").await.unwrap();
+                    socket.shutdown().await.unwrap();
+                }
+                measured.send(()).unwrap();
+            };
+            let (result, (), ()) = timeout(SETUP, async {
+                tokio::join!(receiver, hold_first_reply, connect)
+            })
+            .await
+            .unwrap();
+            result.unwrap();
+            assert_eq!(
+                run.received_bytes.load(Ordering::Relaxed),
+                7 * u64::from(streams)
             );
-        };
-        timeout(SETUP + Duration::from_secs(1), async {
-            tokio::select! {
-                _ = silent_server => {}
-                _ = async { tokio::join!(ready_server, connect); } => {}
+            assert_eq!(run.open_streams.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn uncommitted_raw_tcp_candidate_is_closed_on_deadline_or_cancel() {
+        for cancel in [false, true] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let token = [7; 16];
+            let run = ReceiverRun::new(token, 1);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let probe = async {
+                let mut socket = probe_raw_tcp(addr, token).await.unwrap();
+                assert_eq!(run.open_streams.load(Ordering::Relaxed), 0);
+                if cancel {
+                    run.cancel.cancel();
+                }
+                assert_closed_without_reply(&mut socket).await;
+            };
+            let (result, ()) =
+                tokio::join!(serve_tcp_continuous(listener, run.clone(), deadline), probe);
+            if cancel {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
             }
-        })
-        .await
-        .unwrap();
+            assert_eq!(run.received_bytes.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[tokio::test]
     async fn raw_tcp_unreachable_port_returns_clear_diagnostic_detail() {
         // Case 1: relay-only session with no observed direct IP candidates.
-        let relay_only = connect_raw_tcp_candidates(&[], [7u8; 16], 1)
+        let relay_only = connect_raw_tcp_candidates(&[], [7u8; 16], 1, Instant::now() + SETUP)
             .await
             .expect_err("empty candidates must fail");
         assert!(relay_only.contains("仅中继路径"), "got: {relay_only}");
@@ -2702,9 +2739,10 @@ pub(crate) mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let closed_addr = listener.local_addr().unwrap();
         drop(listener);
-        let refused = connect_raw_tcp_candidates(&[closed_addr], [9u8; 16], 1)
-            .await
-            .expect_err("closed port must fail");
+        let refused =
+            connect_raw_tcp_candidates(&[closed_addr], [9u8; 16], 1, Instant::now() + SETUP)
+                .await
+                .expect_err("closed port must fail");
         assert!(refused.contains("不可达"), "got: {refused}");
         assert!(refused.contains(&closed_addr.to_string()), "got: {refused}");
     }

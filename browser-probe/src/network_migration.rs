@@ -924,6 +924,17 @@ impl Worker {
         target
             .device_naming
             .copy_local_from(active.identity(), &active.device_naming);
+        // The newly active network retains its grants and route settings;
+        // the device's latest explicit relay choice follows the device.
+        target
+            .resources
+            .as_mut()
+            .ok_or_else(rejected)?
+            .member_data_relay_disabled = active
+            .resources
+            .as_ref()
+            .ok_or_else(rejected)?
+            .member_data_relay_disabled;
         migration.inactive = Box::new(active);
         migration.verified = Some(VerifiedTarget {
             peer,

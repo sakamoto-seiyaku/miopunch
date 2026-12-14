@@ -25,6 +25,9 @@ internal data class StreamCaps(val bits: Int) {
         StreamMode.NativeMultiTouch -> contacts > 0
         else -> relative
     }
+
+    fun resolveMode(preferred: StreamMode): StreamMode =
+        preferred.takeIf(::supports) ?: StreamMode.entries.firstOrNull(::supports) ?: StreamMode.DirectTouch
 }
 
 internal data class StreamPoint(val x: Int, val y: Int)

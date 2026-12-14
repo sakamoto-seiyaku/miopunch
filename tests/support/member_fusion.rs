@@ -32,19 +32,19 @@ use tokio_util::sync::CancellationToken;
 
 use super::{admit, bind, relay, resource};
 
+#[path = "member_fusion_backup.rs"]
+mod backup;
+#[path = "member_fusion_capacity.rs"]
+mod capacity;
+#[path = "delayed_relay.rs"]
+mod delayed_relay;
 #[cfg(all(target_os = "linux", feature = "nat-lab-test-hooks"))]
 #[path = "member_path_commit.rs"]
 mod path_commit;
-#[path = "member_fusion_backup.rs"]
-mod backup;
-#[path = "delayed_relay.rs"]
-mod delayed_relay;
 #[path = "member_fusion_tcp.rs"]
 mod tcp;
 #[path = "member_fusion_udp.rs"]
 mod udp;
-#[path = "member_fusion_capacity.rs"]
-mod capacity;
 
 const SETUP: Duration = Duration::from_secs(5);
 const REQUEST: &[u8] = b"fusion ping 143";
@@ -102,8 +102,8 @@ async fn route_stagger_uses_remaining_time_and_releases_losing_relay_slots() {
     }
 
     struct RouteReport {
-        timeline: Arc<Mutex<Vec<(RelayUrl, Event)>>>,
-        url: RelayUrl,
+        timeline: Arc<Mutex<Vec<(TransportAddr, Event)>>>,
+        address: TransportAddr,
         finished: bool,
     }
 
@@ -113,7 +113,7 @@ async fn route_stagger_uses_remaining_time_and_releases_losing_relay_slots() {
                 self.timeline
                     .lock()
                     .unwrap()
-                    .push((self.url.clone(), Event::Cancelled));
+                    .push((self.address.clone(), Event::Cancelled));
             }
         }
     }
@@ -156,15 +156,12 @@ async fn route_stagger_uses_remaining_time_and_releases_losing_relay_slots() {
         let attempt_timeline = timeline.clone();
         let options = MemberDialOptions::new(Vec::new(), Vec::new(), candidates.clone())
             .with_route_diagnostics(move |route, deadline| {
-                let TransportAddr::Relay(url) = route else {
-                    panic!("expected a relay route");
-                };
                 let mut timeline = attempt_timeline.lock().unwrap();
-                timeline.push((url.clone(), Event::Started(Instant::now(), deadline)));
+                timeline.push((route.clone(), Event::Started(Instant::now(), deadline)));
                 let ids = (1, timeline.len());
                 let mut diagnostic = RouteReport {
                     timeline: attempt_timeline.clone(),
-                    url: url.clone(),
+                    address: route.clone(),
                     finished: false,
                 };
                 (ids, move |outcome| {
@@ -173,7 +170,7 @@ async fn route_stagger_uses_remaining_time_and_releases_losing_relay_slots() {
                         .timeline
                         .lock()
                         .unwrap()
-                        .push((diagnostic.url.clone(), Event::Finished(outcome)));
+                        .push((diagnostic.address.clone(), Event::Finished(outcome)));
                 })
             });
         let deadline = Instant::now() + budget;
@@ -213,23 +210,24 @@ async fn route_stagger_uses_remaining_time_and_releases_losing_relay_slots() {
             let timeline = timeline.lock().unwrap();
             let mut pending = 0;
             let mut starts = Vec::new();
-            for (url, event) in timeline.iter() {
+            let winner = TransportAddr::Relay(healthy.clone());
+            for (address, event) in timeline.iter() {
                 match event {
                     Event::Started(at, route_deadline) => {
                         pending += 1;
                         assert!(pending <= 2);
                         assert_eq!(*route_deadline, deadline);
-                        starts.push((url, *at));
+                        starts.push((address, *at));
                     }
                     Event::Finished(Ok(stable_id)) => {
                         pending -= 1;
                         assert_eq!(*stable_id, connection.stable_id());
-                        assert_eq!(*url, healthy);
+                        assert_eq!(address, &winner);
                     }
                     Event::Cancelled => pending -= 1,
                     Event::Finished(Err(error)) => {
                         pending -= 1;
-                        assert_ne!(*url, healthy);
+                        assert_ne!(address, &winner);
                         assert_eq!(*error, ErrorKind::TimedOut);
                     }
                 }
@@ -240,15 +238,18 @@ async fn route_stagger_uses_remaining_time_and_releases_losing_relay_slots() {
             );
             // A winner cancels the race before later candidates start. With
             // the healthy route last, the same assertion checks every route.
-            let mut expected_routes = vec![&silent_first];
+            let mut expected_routes = vec![TransportAddr::Relay(silent_first.clone())];
             for candidate in &candidates {
-                expected_routes.push(candidate);
+                expected_routes.push(TransportAddr::Relay(candidate.clone()));
                 if candidate == &healthy {
                     break;
                 }
             }
             assert_eq!(
-                starts.iter().map(|(route, _)| *route).collect::<Vec<_>>(),
+                starts
+                    .iter()
+                    .map(|(route, _)| (*route).clone())
+                    .collect::<Vec<_>>(),
                 expected_routes,
             );
             let actual = starts[1].1.duration_since(starts[0].1);
@@ -362,12 +363,7 @@ async fn worker(
     let (_, rel_mod) = module_path!().split_once("::").unwrap();
     let exact = format!("{rel_mod}::dialer_process");
     let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--ignored",
-            "--exact",
-            exact.as_str(),
-            "--nocapture",
-        ])
+        .args(["--ignored", "--exact", exact.as_str(), "--nocapture"])
         .env("MIOCUBE_FUSION_DIRECTORY", directory)
         .env("MIOCUBE_FUSION_PEER", peer.to_string())
         .env("MIOCUBE_FUSION_RELAY", relay.as_str())

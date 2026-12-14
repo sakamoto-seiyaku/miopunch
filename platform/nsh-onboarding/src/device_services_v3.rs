@@ -91,7 +91,7 @@ pub fn local_services_view(
     let peers = computed(move || state.with(member_peers));
     let live = computed(move || state.with(host_ready));
     let serve_rules = computed(move || {
-        state.with(|snapshot| features(snapshot).map(|features| features.serve_rules.clone()))
+        state.with(|snapshot| features(snapshot).and_then(|features| features.serve_rules.clone()))
     });
     let has_serve_inventory = computed(move || serve_rules.with(Option::is_some));
     view().label("本机服务与白名单")
@@ -740,7 +740,6 @@ fn serve_panel(
     dispatch: Rc<dyn Fn(Action)>,
     p: UiPalette,
 ) -> View {
-    let rules = computed(move || rules.get().unwrap_or_default());
     let open = signal(false);
     let list_dispatch = dispatch.clone();
 
@@ -772,7 +771,7 @@ fn serve_panel(
             row_list(p)
                 .label("对外服务白名单")
                 .child(when(
-                    move || rules.with(Vec::is_empty),
+                    move || rules.with(|rules| rules.as_ref().is_some_and(Vec::is_empty)),
                     move || {
                         message_row(
                             "暂无对外服务",
@@ -782,7 +781,7 @@ fn serve_panel(
                     },
                 ))
                 .child(each(
-                    rules,
+                    computed(move || rules.get().unwrap_or_default()),
                     |rule| rule.id.clone(),
                     move |rule, index| {
                         serve_rule_row(rule, index, peers, live, list_dispatch.clone(), p)

@@ -582,6 +582,69 @@ async fn mid_transfer_receive_folder_switch_keeps_inflight_in_original_and_route
     relay.shutdown().await.unwrap();
 }
 
+#[cfg(all(target_os = "linux", feature = "miocube-test-hooks"))]
+#[tokio::test]
+async fn failed_receive_folder_edit_keeps_new_receipts_in_the_previous_folder() {
+    let relay = spawn_relay().await;
+    let mut pair = FilePair::start(relay.http_url().unwrap(), 15_000).await;
+    let previous = pair.inbox.canonicalize().unwrap();
+    let rejected = pair.root.path().join("rejected");
+    std::fs::create_dir(&rejected).unwrap();
+    let expected = (
+        FileReceiveFolder::ChosenDirectory(pair.inbox.clone()),
+        previous.clone(),
+    );
+    pair.provider().test_fail_next_local_policy_replace().await;
+    assert!(
+        pair.provider()
+            .set_file_receive_folder(FileReceiveFolder::ChosenDirectory(rejected.clone()))
+            .await
+            .is_err()
+    );
+    assert_eq!(pair.provider().file_receive_folder().unwrap(), expected);
+
+    for (name, cycle) in [
+        ("still-active.txt", false),
+        ("after-reenable.txt", true),
+        ("after-reopen.txt", false),
+    ] {
+        if cycle {
+            pair.provider().disable_files().await.unwrap();
+            pair.provider().enable_preferred_files().await.unwrap();
+        }
+        if name == "after-reopen.txt" {
+            pair.restart_provider().await;
+        }
+        assert_eq!(pair.provider().file_receive_folder().unwrap(), expected);
+        pair.consumer()
+            .sync_services(pair.target.clone())
+            .await
+            .unwrap();
+        let path = pair.root.path().join(name);
+        std::fs::write(&path, name).unwrap();
+        let ids = submit_and_first_task(pair.consumer(), pair.target.id, vec![path]).await;
+        let id = &ids[0];
+        wait_for(
+            Duration::from_secs(20),
+            name,
+            || {
+                [pair.consumer(), pair.provider()].iter().all(|client| {
+                    task_for(client, id).is_some_and(|task| task.state == FileState::Complete)
+                })
+            },
+            || format!("receive task: {:?}", task_for(pair.provider(), id)),
+        )
+        .await;
+        let saved = pair.provider().saved_file_path(id).await.unwrap();
+        assert_eq!(saved, previous.join(name));
+        assert_eq!(std::fs::read(saved).unwrap(), name.as_bytes());
+        assert!(!rejected.join(name).exists());
+    }
+
+    pair.close().await;
+    relay.shutdown().await.unwrap();
+}
+
 // Like a SAF selection, the readable object owns the temporary file. Only the
 // test observes its path; the sender receives no path it could reopen.
 struct StagedSource {

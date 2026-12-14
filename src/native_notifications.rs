@@ -15,17 +15,20 @@ use crate::{
 };
 use iroh::{EndpointAddr, EndpointId};
 use miocube_core::notifications::{
-    Direction, MAX_APP_BYTES, MAX_SUBSCRIPTIONS, NotificationAccess, NotificationEffect,
-    NotificationInput as Input, NotificationScope as Scope, NotificationSync, NotificationsOpen,
-    WireFrame, frame_length,
+    Direction, MAX_SUBSCRIPTIONS, NotificationAccess, NotificationEffect,
+    NotificationInput as Input, NotificationLeaseClock, NotificationPreferenceUpdate,
+    NotificationScope as Scope, NotificationSync, NotificationsOpen, WireFrame, frame_length,
+    notification_preference_update,
 };
+pub use miocube_core::notifications::{NotificationFilterError, validate_notification_filters};
 pub use miocube_core::notifications::{NotificationReceipts, Suspension};
 use miocube_types::{
     NetworkId, NodeId,
     notifications::{
-        NotificationCapabilityState as Capability, NotificationCounter, NotificationHostCommand,
-        NotificationHostEvent, NotificationHostStatus, NotificationId, NotificationInvocation,
-        NotificationInvocationDecision as Decision, NotificationPreferencesDto,
+        NotificationCapabilityState as Capability, NotificationCounter, NotificationFeedItemDto,
+        NotificationHostCommand, NotificationHostEvent, NotificationHostStatus, NotificationId,
+        NotificationInvocation, NotificationInvocationDecision as Decision,
+        NotificationPreferencesDto,
     },
 };
 use p2panda_core::VerifyingKey;
@@ -36,7 +39,7 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Notify, mpsc};
 use tokio_util::{bytes::Bytes, sync::CancellationToken, task::TaskTracker};
@@ -83,10 +86,19 @@ pub(crate) fn desktop_post(
     })
 }
 
-pub struct NotificationBridgeHandle {
+pub struct NotificationBridgeHandle<T = NotificationHostCommand> {
     pub user_session: NotificationCounter,
     pub events: mpsc::Sender<NotificationHostEvent>,
-    pub commands: mpsc::Receiver<NotificationHostCommand>,
+    pub commands: mpsc::Receiver<T>,
+}
+
+pub(crate) enum NotificationBridgeUpdate {
+    Command(NotificationHostCommand),
+    ReplaceScopeDrawer {
+        scope: Scope,
+        epoch: NotificationId,
+        items: Vec<NotificationFeedItemDto>,
+    },
 }
 
 /// Stable host entry point. Migration replaces the node, never its leases.
@@ -139,6 +151,19 @@ impl NativeNotifications {
     }
 
     pub fn attach_bridge(&self) -> NotificationBridgeHandle {
+        self.attach_bridge_with(BridgeOutput::Commands)
+    }
+
+    pub(crate) fn attach_recovery_bridge(
+        &self,
+    ) -> NotificationBridgeHandle<NotificationBridgeUpdate> {
+        self.attach_bridge_with(BridgeOutput::Batches)
+    }
+
+    fn attach_bridge_with<T>(
+        &self,
+        output: impl FnOnce(mpsc::Sender<T>) -> BridgeOutput,
+    ) -> NotificationBridgeHandle<T> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let (events, incoming) = mpsc::channel(BRIDGE_CAPACITY);
         let (outgoing, commands) = mpsc::channel(BRIDGE_CAPACITY);
@@ -148,19 +173,8 @@ impl NativeNotifications {
             NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .expect("notification session exhausted"),
         );
-        if let Some(gate) = gate.as_mut()
-            && !gate.closed
-            && !gate.tray_exit
-        {
-            gate.suspend(Suspension::UserChanged);
-            gate.bridge = Some(Bridge {
-                user_session,
-                incoming,
-                outgoing,
-            });
-            gate.suspended = false;
-            gate.step(Input::Activate { user_session });
-            gate.sync.notify_one();
+        if let Some(gate) = gate.as_mut() {
+            gate.attach_bridge(user_session, incoming, output(outgoing));
         }
         NotificationBridgeHandle {
             user_session,
@@ -221,7 +235,71 @@ impl NativeNotifications {
 struct Bridge {
     user_session: NotificationCounter,
     incoming: mpsc::Receiver<NotificationHostEvent>,
-    outgoing: mpsc::Sender<NotificationHostCommand>,
+    outgoing: BridgeOutput,
+}
+
+enum BridgeOutput {
+    Commands(mpsc::Sender<NotificationHostCommand>),
+    // Keep clears, replacements and subsequent live updates on one FIFO.
+    Batches(mpsc::Sender<NotificationBridgeUpdate>),
+}
+
+impl BridgeOutput {
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Commands(tx) => tx.capacity(),
+            Self::Batches(tx) => tx.capacity(),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Commands(tx) => tx.is_closed(),
+            Self::Batches(tx) => tx.is_closed(),
+        }
+    }
+
+    fn try_send(&self, command: NotificationHostCommand) -> bool {
+        match self {
+            Self::Commands(tx) => tx.try_send(command).is_ok(),
+            Self::Batches(tx) => tx
+                .try_send(NotificationBridgeUpdate::Command(command))
+                .is_ok(),
+        }
+    }
+
+    fn try_replace_drawer(
+        &self,
+        scope: Scope,
+        epoch: NotificationId,
+        items: Vec<NotificationFeedItemDto>,
+    ) -> bool {
+        let available = self.capacity().saturating_sub(MAX_SUBSCRIPTIONS);
+        match self {
+            Self::Commands(tx) => {
+                // Command-only hosts already cleared the scope on interruption.
+                items.len() <= available
+                    && items.into_iter().all(|item| {
+                        tx.try_send(NotificationHostCommand::Show {
+                            user_session: scope.user_session,
+                            item,
+                            popup: false,
+                        })
+                        .is_ok()
+                    })
+            }
+            Self::Batches(tx) => {
+                available > 0
+                    && tx
+                        .try_send(NotificationBridgeUpdate::ReplaceScopeDrawer {
+                            scope,
+                            epoch,
+                            items,
+                        })
+                        .is_ok()
+            }
+        }
+    }
 }
 
 type Replacement = (ServiceTransport, BoundChannel, u64);
@@ -229,7 +307,6 @@ type Replacement = (ServiceTransport, BoundChannel, u64);
 struct Subscription {
     scope: Scope,
     epoch: Option<NotificationId>,
-    revalidate: Option<(NotificationId, NotificationCounter)>,
     active: bool,
     visible: BTreeSet<NotificationId>,
     slot: Option<ReplacementSlot<Replacement>>,
@@ -254,19 +331,7 @@ impl Drop for Subscription {
     }
 }
 
-// Enforce retention limits even when no signed policy is available yet.
-// The core validates the actual choices before granting access.
-pub(crate) fn bounded_preferences(value: &NotificationPreferencesDto) -> bool {
-    let allow = value.app_allowlist.as_deref().unwrap_or_default();
-    let hidden = &value.hidden_app_names;
-    let sources = value.app_blocklist.iter().chain(allow);
-    value.app_blocklist.len() + allow.len() + hidden.len() <= 128
-        && hidden
-            .iter()
-            .all(|s| !s.is_empty() && s.len() <= MAX_APP_BYTES)
-        && sources.clone().all(|s| !s.is_empty() && s.len() <= 256)
-        && sources.chain(hidden).map(String::len).sum::<usize>() <= 8192
-}
+pub(crate) const MAX_NOTIFICATION_PREFERENCES: usize = MAX_SUBSCRIPTIONS * 2;
 
 struct Preference {
     peer: NodeId,
@@ -291,23 +356,29 @@ struct Gate {
     clock: Clock,
 }
 
-// Instant can stop during system sleep. Count a longer elapsed interval
-// conservatively; a wall-clock correction must never extend a lease.
 struct Clock {
-    instant: Instant,
-    wall: SystemTime,
-    elapsed: Duration,
+    started: Instant,
+    lease: NotificationLeaseClock,
 }
 
 impl Clock {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            lease: NotificationLeaseClock::new(0, Self::wall_ms()),
+        }
+    }
+
+    fn wall_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+
     fn now_ms(&mut self) -> u64 {
-        let instant = Instant::now();
-        let wall = SystemTime::now();
-        let delta = instant.duration_since(self.instant);
-        self.elapsed += delta.max(wall.duration_since(self.wall).unwrap_or_default());
-        self.instant = instant;
-        self.wall = wall;
-        self.elapsed.as_millis() as u64
+        self.lease
+            .sample(self.started.elapsed().as_millis() as u64, Self::wall_ms())
     }
 }
 
@@ -344,11 +415,7 @@ impl NotificationRuntime {
                 tray_exit: false,
                 suspended: false,
                 closed: false,
-                clock: Clock {
-                    instant: Instant::now(),
-                    wall: SystemTime::now(),
-                    elapsed: Duration::ZERO,
-                },
+                clock: Clock::new(),
             })),
             budget,
             tasks: TaskTracker::new(),
@@ -432,12 +499,7 @@ impl NotificationRuntime {
         gate.switch_intent += 1;
         if !enabled {
             gate.status.enabled = false;
-            gate.revoke_all();
-            // A receive preference queued before this fence must not reopen
-            // the just-cancelled channel on the next tick.
-            gate.drain_events();
-            gate.preferences
-                .retain(|p| p.direction == Direction::Provide);
+            gate.revoke_providers();
         }
         gate.switch_intent
     }
@@ -506,6 +568,26 @@ impl Gate {
         self.bridge.as_ref().map(|b| b.user_session)
     }
 
+    fn attach_bridge(
+        &mut self,
+        user_session: NotificationCounter,
+        incoming: mpsc::Receiver<NotificationHostEvent>,
+        outgoing: BridgeOutput,
+    ) {
+        if self.closed || self.tray_exit {
+            return;
+        }
+        self.suspend(Suspension::UserChanged);
+        self.bridge = Some(Bridge {
+            user_session,
+            incoming,
+            outgoing,
+        });
+        self.suspended = false;
+        self.step(Input::Activate { user_session });
+        self.sync.notify_one();
+    }
+
     fn suspend(&mut self, reason: Suspension) {
         self.tray_exit |= reason == Suspension::SuspendDesktopAppsForTrayExit;
         self.suspended = !matches!(reason, Suspension::Detached | Suspension::UserChanged);
@@ -520,8 +602,13 @@ impl Gate {
         }
     }
 
-    fn revoke_all(&mut self) {
-        while let Some(scope) = self.subscriptions.last().map(|s| s.scope) {
+    fn revoke_providers(&mut self) {
+        while let Some(scope) = self
+            .subscriptions
+            .iter()
+            .map(|s| s.scope)
+            .find(|scope| scope.direction == Direction::Provide)
+        {
             self.step(Input::Revoke { scope });
         }
     }
@@ -602,7 +689,6 @@ impl Gate {
         self.subscriptions.push(Subscription {
             scope,
             epoch: None,
-            revalidate: None,
             active: false,
             visible: BTreeSet::new(),
             slot,
@@ -645,9 +731,6 @@ impl Gate {
                                 sub.epoch = Some(epoch);
                                 sub.active = true;
                             }
-                            WireFrame::Revalidate {
-                                nonce, generation, ..
-                            } => sub.revalidate = Some((nonce, generation)),
                             WireFrame::LiveSet { .. } => sub.active = true,
                             _ => {}
                         }
@@ -675,7 +758,23 @@ impl Gate {
                     // Always leave room for every active receiver's ClearScope.
                     if let Some(bridge) = &self.bridge
                         && (bridge.outgoing.capacity() <= MAX_SUBSCRIPTIONS
-                            || bridge.outgoing.try_send(command).is_err())
+                            || !bridge.outgoing.try_send(command))
+                    {
+                        failed.push(scope);
+                    }
+                }
+                NotificationEffect::ReplaceScopeDrawer {
+                    scope,
+                    epoch,
+                    items,
+                } => {
+                    let Some(sub) = self.find(scope) else {
+                        continue;
+                    };
+                    sub.active = true;
+                    sub.visible = items.iter().map(|item| item.card.item_id).collect();
+                    if let Some(bridge) = &self.bridge
+                        && !bridge.outgoing.try_replace_drawer(scope, epoch, items)
                     {
                         failed.push(scope);
                     }
@@ -695,20 +794,19 @@ impl Gate {
                         sub.visible.clear();
                         sub.pending.clear();
                         sub.active = false;
-                        sub.revalidate = None;
                     }
                     if scope.direction == Direction::Receive
                         && let Some(epoch) = epoch
                         && let Some(bridge) = &self.bridge
                     {
-                        bridge_lost |= bridge
-                            .outgoing
-                            .try_send(NotificationHostCommand::ClearScope {
-                                user_session: scope.user_session,
-                                origin_device_id: scope.peer,
-                                epoch,
-                            })
-                            .is_err();
+                        bridge_lost |=
+                            !bridge
+                                .outgoing
+                                .try_send(NotificationHostCommand::ClearScope {
+                                    user_session: scope.user_session,
+                                    origin_device_id: scope.peer,
+                                    epoch,
+                                });
                     }
                 }
             }
@@ -817,7 +915,7 @@ impl Gate {
                     };
                     if let Some(bridge) = &self.bridge
                         && (bridge.outgoing.capacity() <= MAX_SUBSCRIPTIONS
-                            || bridge.outgoing.try_send(command).is_err())
+                            || !bridge.outgoing.try_send(command))
                     {
                         self.suspend(Suspension::Detached);
                         return;
@@ -858,10 +956,20 @@ impl Gate {
             .preferences
             .iter()
             .position(|p| p.peer == peer && p.direction == direction);
+        use NotificationPreferenceUpdate::*;
+        let update = notification_preference_update(
+            &value,
+            self.preferences.len(),
+            existing.is_some(),
+            MAX_NOTIFICATION_PREFERENCES,
+        );
+        if matches!(update, InvalidFilters(_) | AtCapacity)
+            || existing.is_some_and(|i| self.preferences[i].value == value)
+        {
+            return;
+        }
+        let session = self.session();
         if let Some(index) = existing {
-            if self.preferences[index].value == value {
-                return;
-            }
             self.preferences.swap_remove(index);
         }
         if let Some(scope) = self
@@ -872,21 +980,15 @@ impl Gate {
         {
             self.step(Input::Revoke { scope });
         }
-        // Reject oversize private lists before retaining them, never truncate
-        // a deny list or silently revert to unrestricted sharing.
-        if !value.enabled || !bounded_preferences(&value) {
-            return;
+        // Revocation may have retired the entire bridge if its private lane failed.
+        if update == Store && session.is_some() && self.session() == session {
+            self.preferences.push(Preference {
+                peer,
+                direction,
+                value,
+                retry_at: Instant::now(),
+            });
         }
-        if self.preferences.len() >= MAX_SUBSCRIPTIONS * 2 {
-            self.suspend(Suspension::Detached);
-            return;
-        }
-        self.preferences.push(Preference {
-            peer,
-            direction,
-            value,
-            retry_at: Instant::now(),
-        });
     }
 
     fn stream_permitted(&self, origin: NodeId) -> bool {
@@ -911,21 +1013,11 @@ impl Gate {
     fn peer_frame(&mut self, scope: Scope, frame: WireFrame) {
         self.drain_events();
         let Some(sub) = self.find(scope) else { return };
-        match &frame {
-            WireFrame::Accepted { epoch, .. } if sub.epoch.is_none() => {
-                sub.epoch = Some(*epoch);
-                sub.active = true;
-            }
-            WireFrame::LiveSet {
-                nonce,
-                epoch,
-                generation,
-                ..
-            } if sub.revalidate == Some((*nonce, *generation)) && sub.epoch == Some(*epoch) => {
-                sub.revalidate = None;
-                sub.active = true;
-            }
-            _ => {}
+        if let WireFrame::Accepted { epoch, .. } = &frame
+            && sub.epoch.is_none()
+        {
+            sub.epoch = Some(*epoch);
+            sub.active = true;
         }
         self.step(Input::PeerFrame { scope, frame });
     }
@@ -1274,5 +1366,232 @@ impl NativeNotifications {
             .as_ref()?
             .abort(crate::channel_stream::REPLACE_CARRIER, b"");
         Some(release)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::{
+        native_client::NativeClient,
+        resources::{ResourceConfig, ResourceTable},
+    };
+
+    // The test supplies member frames at the negotiated carrier boundary.
+    // Core acceptance, native dispatch and the host queue are production code.
+    pub(crate) struct RecoveryBridgeFixture {
+        runtime: Arc<NotificationRuntime>,
+        scope: Scope,
+        _events: mpsc::Sender<NotificationHostEvent>,
+        pub(crate) updates: mpsc::Receiver<NotificationBridgeUpdate>,
+    }
+
+    impl RecoveryBridgeFixture {
+        pub(crate) fn new(user_session: NotificationCounter, epoch: NotificationId) -> Self {
+            use miocube_core::{
+                management_action::ManagementAction,
+                management_auth::{ManagementAuth, ManagementRecord},
+                service_policy::{ServiceAction, ServiceLedger, ServiceRule},
+            };
+            use miocube_types::notifications::NotificationPreviewPolicy;
+            use p2panda_core::SigningKey;
+
+            let signer = SigningKey::generate();
+            let provider = signer.verifying_key();
+            let local = SigningKey::generate().verifying_key();
+            let (anchor, create) =
+                ManagementRecord::create(&SigningKey::generate(), provider).unwrap();
+            let mut auth = ManagementAuth::new(anchor);
+            auth.accept(create.header()).unwrap();
+            let add =
+                ManagementRecord::author(&auth, &signer, ManagementAction::AddMember(local), None)
+                    .unwrap();
+            auth.accept(add.header()).unwrap();
+            let mut ledger = ServiceLedger::default();
+            let service = Service::Notifications;
+            let mut rule = ServiceRule::default();
+            rule.set_peer_allowed(local, true);
+            for action in [
+                ServiceAction::Declare {
+                    provider,
+                    service,
+                    previous: None,
+                    capable: true,
+                    enabled: true,
+                },
+                ServiceAction::SetRule {
+                    provider,
+                    service,
+                    previous: None,
+                    rule,
+                },
+            ] {
+                let record = ledger.author(anchor, &auth, &signer, action).unwrap();
+                ledger = ledger.merge(anchor, &auth, &[record]).unwrap();
+            }
+            let runtime = NotificationRuntime::new(
+                anchor.into(),
+                Arc::new(ServiceAccess {
+                    local,
+                    auth,
+                    ledger,
+                }),
+                false,
+                ChannelContext::new(Default::default()).unwrap(),
+                Arc::default(),
+            );
+            let (events, incoming) = mpsc::channel(BRIDGE_CAPACITY);
+            let (outgoing, updates) = mpsc::channel(BRIDGE_CAPACITY);
+            let peer = NodeId::from_bytes(*provider.as_bytes());
+            let scope = {
+                let mut gate = runtime.gate.lock().unwrap();
+                gate.status.receive = Capability::Ready;
+                gate.status.popup = Capability::Ready;
+                gate.attach_bridge(user_session, incoming, BridgeOutput::Batches(outgoing));
+                gate.set_preferences(
+                    peer,
+                    Direction::Receive,
+                    NotificationPreferencesDto {
+                        enabled: true,
+                        preview: NotificationPreviewPolicy::Always,
+                        ..Default::default()
+                    },
+                );
+                let scope = gate.open(peer, Direction::Receive, None).unwrap().scope;
+                let (_, bytes) = gate.find(scope).unwrap().pending.pop_front().unwrap();
+                let WireFrame::Subscribe { nonce, .. } = WireFrame::decode(&bytes).unwrap() else {
+                    panic!("expected Subscribe");
+                };
+                gate.peer_frame(
+                    scope,
+                    WireFrame::Accepted {
+                        nonce,
+                        epoch,
+                        origin_device_id: peer,
+                    },
+                );
+                scope
+            };
+            Self {
+                runtime,
+                scope,
+                _events: events,
+                updates,
+            }
+        }
+
+        pub(crate) fn peer(&self) -> NodeId {
+            self.scope.peer
+        }
+
+        pub(crate) fn receive(&self, frame: WireFrame) {
+            self.runtime
+                .gate
+                .lock()
+                .unwrap()
+                .peer_frame(self.scope, frame);
+        }
+
+        pub(crate) fn reconnect(&self, generation: NotificationCounter) -> WireFrame {
+            let mut gate = self.runtime.gate.lock().unwrap();
+            let scope = self.scope;
+            gate.step(Input::Interrupted { scope });
+            gate.step(Input::Reconnected { scope, generation });
+            let (_, bytes) = gate.find(scope).unwrap().pending.pop_front().unwrap();
+            WireFrame::decode(&bytes).unwrap()
+        }
+
+        pub(crate) fn status(&self) -> NotificationHostStatus {
+            self.runtime.status()
+        }
+    }
+
+    #[tokio::test]
+    async fn preference_rejections_keep_existing_choices_and_provider_off_fences_only_provide() {
+        let temp = tempfile::tempdir().unwrap();
+        let client = NativeClient::create_with_resources(
+            temp.path().join("node"),
+            std::net::Ipv4Addr::LOCALHOST,
+            ResourceConfig::with_defaults(ResourceTable {
+                revision: 2,
+                resources: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        let bridge = client.notifications().attach_bridge();
+        let client_runtime = client.runtime();
+        let runtime = &client_runtime.notifications;
+        let peer = |n: u8| NodeId::from_bytes([n; 32]);
+        let enabled = NotificationPreferencesDto {
+            enabled: true,
+            ..Default::default()
+        };
+        let queue = |n, preferences| {
+            bridge
+                .events
+                .try_send(NotificationHostEvent::Preferences {
+                    user_session: bridge.user_session,
+                    peer: peer(n),
+                    direction: Direction::Receive,
+                    preferences,
+                })
+                .unwrap()
+        };
+        queue(1, enabled.clone());
+        for n in 2..=32 {
+            queue(n, enabled.clone());
+            queue(n, NotificationPreferencesDto::default());
+        }
+        queue(33, enabled.clone());
+        {
+            let mut gate = runtime.gate.lock().unwrap();
+            gate.drain_events();
+            assert_eq!(gate.preferences.len(), 2);
+            assert!(gate.preferences.iter().any(|p| p.peer == peer(1)));
+            assert!(gate.preferences.iter().any(|p| p.peer == peer(33)));
+        }
+
+        for n in 2..=31 {
+            queue(n, enabled.clone());
+        }
+        queue(34, enabled.clone()); // Full: leave the current bridge unchanged.
+        queue(
+            1,
+            NotificationPreferencesDto {
+                app_blocklist: vec!["org.\u{200b}chat".into()],
+                ..enabled.clone()
+            },
+        );
+        let older_enable = runtime.begin_switch(true);
+        assert!(runtime.begin_switch(false) > older_enable);
+        runtime.begin_switch(false);
+        assert!(runtime.prepare_switch(older_enable, true, false).is_err());
+        {
+            let mut gate = runtime.gate.lock().unwrap();
+            gate.drain_events();
+            assert_eq!(gate.session(), Some(bridge.user_session));
+            assert_eq!(gate.preferences.len(), MAX_NOTIFICATION_PREFERENCES);
+            assert_eq!(
+                gate.preferences
+                    .iter()
+                    .find(|p| p.peer == peer(1))
+                    .unwrap()
+                    .value,
+                enabled
+            );
+            assert!(!gate.preferences.iter().any(|p| p.peer == peer(34)));
+        }
+        queue(33, NotificationPreferencesDto::default());
+        queue(34, enabled);
+        {
+            let mut gate = runtime.gate.lock().unwrap();
+            gate.drain_events();
+            assert_eq!(gate.preferences.len(), MAX_NOTIFICATION_PREFERENCES);
+            assert!(gate.preferences.iter().any(|p| p.peer == peer(34)));
+        }
+        // Client shutdown consumes its runtime; release the fixture's owner first.
+        drop(client_runtime);
+        client.close().await.unwrap();
     }
 }

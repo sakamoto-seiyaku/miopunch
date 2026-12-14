@@ -4,9 +4,28 @@ case "$1" in
     purge)
         # Purge package registration only. Identity, delegation, account and
         # lease are retained until a separate administrator decommission.
-        if command -v deb-systemd-helper >/dev/null; then
-            deb-systemd-helper purge miocube.service >/dev/null || :
-            deb-systemd-helper unmask miocube.service >/dev/null || :
+        # The helper removes links by the recorded link name, even if an
+        # administrator has repointed the link since Debian registered it.
+        unit=miocube.service
+        fragment=/usr/lib/systemd/system/$unit
+        link=/etc/systemd/system/multi-user.target.wants/$unit
+        owns_links=yes
+        if [ -L "$link" ]; then
+            target=$(readlink -m "$link")
+            deb_fragment=$(readlink -m "${fragment%/*}")/$unit
+            [ "$target" = "$deb_fragment" ] || owns_links=no
+        fi
+        if [ "$owns_links" = yes ] && command -v deb-systemd-helper >/dev/null; then
+            # Do not let the helper follow Also= from a same-name replacement.
+            if [ -e "$fragment" ] || [ -L "$fragment" ]; then
+                echo "MioCube: preserving the replacement at $fragment; inspect it before retrying purge." >&2
+                exit 1
+            fi
+            deb-systemd-helper purge "$fragment" >/dev/null || :
+            deb-systemd-helper unmask "$unit" >/dev/null || :
+        elif [ "$owns_links" = no ]; then
+            echo "MioCube: preserving the replaced enablement link $link and its Debian registration; inspect the link before retrying purge." >&2
+            exit 1
         fi ;;
     remove|disappear)
         if [ -d /run/systemd/system ]; then systemctl daemon-reload || :; fi ;;

@@ -23,14 +23,36 @@ internal fun captureAllowed(
 ): Boolean = source.isNotBlank() && source != own && !op.isNullOrBlank() && op != own && !marked && !mirrorId &&
     sameProfile && !ongoing && clearable && !excluded
 
-// Check both complete fields before applying byte limits.
-internal fun maskedPreview(
+internal data class NotificationPreview(val title: String, val body: String)
+
+internal fun prepareNotificationPreview(
     title: CharSequence?, body: CharSequence?, redacted: Boolean, systemText: String?,
-): Boolean {
+): NotificationPreview? {
+    // Check both complete fields before applying byte limits.
     if (redacted || body == null || body.length > 8192 || (title?.length ?: 0) > 8192 ||
         body.isBlank() || (systemText != null && systemText.contentEquals(body))
-    ) return true
-    return sensitivePair(title?.toString().orEmpty(), body.toString())
+    ) return null
+    val rawTitle = title?.toString().orEmpty()
+    val rawBody = body.toString()
+    if (sensitivePair(rawTitle, rawBody)) return null
+    val cleanTitle = cleanNotificationText(rawTitle, 192)
+    val cleanBody = cleanNotificationText(rawBody, 512)
+    if (cleanBody.isBlank() || sensitivePair(cleanTitle, cleanBody)) return null
+    return NotificationPreview(cleanTitle, cleanBody)
+}
+
+// Only the cancellation call can fail the dispatch. An unavailable readback
+// is not evidence of absence; the removal callback may still confirm it.
+internal fun dispatchNotificationDismiss(
+    cancel: () -> Unit, stillActive: () -> Boolean, confirmRemoved: () -> Unit,
+) {
+    cancel()
+    val active = try {
+        stillActive()
+    } catch (_: Exception) {
+        return
+    }
+    if (!active) confirmRemoved()
 }
 
 private val sensitiveTerms = listOf(

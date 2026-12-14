@@ -86,7 +86,8 @@ where
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemberPathQuality {
-    /// RTT is measured after the path has an ACK sample.
+    /// ACK-derived RTT for this path. No sample means unknown, even if a
+    /// recent product Ping to the same member succeeded.
     pub rtt_us: Option<u64>,
     /// Cumulative QUIC packet loss on this path.
     pub lost_packets: Option<u64>,
@@ -122,6 +123,7 @@ pub struct MemberPing {
     pub session_id: Option<String>,
     pub acquisition: Option<MemberAcquisition>,
     pub total_time: Duration,
+    /// Time from sending PING to receiving PONG on the product stream, not path RTT.
     pub response_time: Option<Duration>,
     pub failure: Option<MemberPingFailure>,
 }
@@ -762,6 +764,53 @@ pub(crate) fn path_stats_detail(stats: PathStats) -> Value {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    #[tokio::test]
+    async fn relay_choice_handoff_persists_only_the_latest_local_choice() {
+        use crate::{
+            member_relay_provider::MemberRelayProvider, native_network::NativeNetwork,
+            network_migration::copy_member_relay_choice, resources::ResourceUse,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = NativeNetwork::create(dir.path().join("source"))
+            .await
+            .unwrap();
+        let target_path = dir.path().join("target");
+        let target = NativeNetwork::create(&target_path).await.unwrap();
+        let mut prepared = target.resource_configuration().unwrap();
+        prepared.replacement = Some(Vec::new());
+        target.save_resource_configuration(&prepared).unwrap();
+
+        let mut active = source.resource_configuration().unwrap();
+        active.member_data_relay_disabled = true;
+        source.save_resource_configuration(&active).unwrap();
+        copy_member_relay_choice(&source, &target).unwrap();
+        target.close().await;
+
+        let target = NativeNetwork::open(&target_path).await.unwrap();
+        let saved = target.resource_configuration().unwrap();
+        let mut expected = prepared.clone();
+        expected.member_data_relay_disabled = true;
+        assert_eq!(saved, expected);
+        let relay = MemberRelayProvider::new(target.admission_gate().clone(), &saved);
+        assert!(relay.resource_allowed());
+        assert!(!relay.transport.enabled());
+
+        prepared.disabled_uses.insert(ResourceUse::DataRelay);
+        target.save_resource_configuration(&prepared).unwrap();
+        active.member_data_relay_disabled = false;
+        source.save_resource_configuration(&active).unwrap();
+        copy_member_relay_choice(&source, &target).unwrap();
+        let saved = target.resource_configuration().unwrap();
+        assert_eq!(saved, prepared);
+        // The target still disallows DataRelay; the saved local choice alone
+        // cannot turn it back on.
+        let relay = MemberRelayProvider::new(target.admission_gate().clone(), &saved);
+        assert!(!relay.resource_allowed());
+        assert!(!relay.transport.enabled());
+        tokio::join!(target.close(), source.close());
+    }
 
     #[test]
     fn path_transport_detail_emits_unified_three_tier_address_scope() {

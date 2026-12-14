@@ -164,6 +164,8 @@ fn command_tree_accepts_all_commands_and_global_json() {
         "admin custody",
         "admin rotate",
         "admin rotate --trigger",
+        "admin rotate --confirm 000102030405060708090a0b0c0d0e0f",
+        "pair --current",
         "admin replace-export replacement --passphrase-file -",
         "admin replace-import replacement --passphrase-file pw",
         "admin replace-status",
@@ -341,6 +343,11 @@ fn malformed_or_incomplete_arguments_are_usage_errors() {
         "acl vnet-set --rule allow:alice:tcp:22 --rule deny:bob:any",
         "join --precode",
         "pair --cancel --alias name",
+        "pair --current --cancel",
+        "pair --current --alias name",
+        "admin rotate --confirm 0011",
+        "admin rotate --confirm +00102030405060708090a0b0c0d0e0f",
+        "admin rotate --trigger --confirm 000102030405060708090a0b0c0d0e0f",
         "forward",
         "forward office local",
         "forward rm",
@@ -1680,7 +1687,7 @@ async fn manual_stop_keeps_its_exit_code_and_identifies_the_receiver_evidence() 
 #[tokio::test]
 async fn status_dispatch_uses_the_real_local_api_server() {
     let dir = Scratch::new();
-    let server = LocalApiServer::new_unconfigured(
+    let server = LocalApiServer::unconfigured(
         dir.path().to_owned(),
         LocalApiHostMode::Standalone,
         None,
@@ -1992,7 +1999,7 @@ async fn set_reports_permission_denied_before_applying_an_edit() {
     use LocalApiAccessTier::{Operator, ReadOnly};
 
     let dir = Scratch::new();
-    let server = LocalApiServer::new_unconfigured(
+    let server = LocalApiServer::unconfigured(
         dir.path().to_owned(),
         LocalApiHostMode::Standalone,
         None,
@@ -2080,7 +2087,7 @@ async fn cli_leave_and_status_track_guest_delivery_expiry_and_membership() {
     }
 
     async fn check(path: &Path, client: &Arc<NativeClient>, expected: MembershipStage) {
-        let server = LocalApiServer::new_unconfigured(
+        let server = LocalApiServer::unconfigured(
             path.to_owned(),
             LocalApiHostMode::Standalone,
             None,
@@ -2156,7 +2163,7 @@ async fn cli_leave_and_status_track_guest_delivery_expiry_and_membership() {
         } else {
             LocalApiHostMode::UnixDaemon
         };
-        LocalApiServer::new_with_client(
+        LocalApiServer::with_client(
             client.clone(),
             path.to_owned(),
             mode,
@@ -2488,7 +2495,7 @@ async fn recovery_card_publication_and_admin_confirmation_survive_reopen() {
 
     for encrypted in [true, false] {
         let dir = Scratch::new();
-        let server = LocalApiServer::new_unconfigured(
+        let server = LocalApiServer::unconfigured(
             dir.path().to_owned(),
             LocalApiHostMode::Standalone,
             None,
@@ -2797,7 +2804,7 @@ miocube_native::with_native_test_hooks! {
         client
             .install_test_virtual_network_tun(Arc::new(closed), false)
             .await;
-        let server = LocalApiServer::new_with_client(
+        let server = LocalApiServer::with_client(
             client.clone(),
             dir.path().to_owned(),
             LocalApiHostMode::UnixDaemon,
@@ -2872,7 +2879,7 @@ async fn portable_invitation_and_reapply_use_one_host_run() {
     assert!(text.starts_with("miocube://invite/"));
     let applicant = dir.path().join("applicant");
     fs::create_dir(&applicant).unwrap();
-    let host = LocalApiServer::new_unconfigured(
+    let host = LocalApiServer::unconfigured(
         applicant,
         LocalApiHostMode::Standalone,
         None,
@@ -3017,7 +3024,7 @@ mod archives {
         let client = NativeClient::open(&source, Ipv4Addr::LOCALHOST)
             .await
             .unwrap();
-        let server = LocalApiServer::new_with_client(
+        let server = LocalApiServer::with_client(
             Arc::new(client),
             source.clone(),
             if cfg!(windows) {
@@ -3554,7 +3561,7 @@ mod migration {
     }
 
     fn host(path: &Path, client: Arc<NativeClient>) -> LocalApiServer {
-        LocalApiServer::new_with_client(
+        LocalApiServer::with_client(
             client,
             path.to_owned(),
             LocalApiHostMode::Standalone,
@@ -3752,6 +3759,146 @@ mod migration {
     }
 }
 
+#[tokio::test]
+async fn pair_current_reads_the_same_listener_and_does_not_open_another() {
+    use miocube_native::invitation_pairing::PairingInfo;
+
+    let dir = Scratch::new();
+    let server = LocalApiServer::unconfigured(
+        dir.path().to_owned(),
+        LocalApiHostMode::Standalone,
+        None,
+        Default::default(),
+    );
+    let absent = (0, "No active pairing.\n".to_owned());
+    assert_eq!(run_local_cli(&server, "pair --current").await, absent);
+    let (exit, code) = run_local_cli(&server, "pair").await;
+    assert_eq!(exit, 0);
+    let original = PairingInfo::decode(code.trim().as_bytes()).unwrap();
+    let (exit, code) = run_local_cli(&server, "pair --current").await;
+    assert_eq!(exit, 0);
+    let current = PairingInfo::decode(code.trim().as_bytes()).unwrap();
+    assert_eq!(original.session_id(), current.session_id());
+    assert_eq!(run_local_cli(&server, "pair --cancel").await.0, 0);
+    assert_eq!(run_local_cli(&server, "pair --current").await, absent);
+    server.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rotation_status_and_explicit_reconfirmation_use_the_same_round() {
+    use miocube_types::host_ipc::{
+        LocalApiAdminAction as Action, LocalApiAdminResult as AdminResult,
+        LocalApiRotationConfirmation as Confirmation, LocalApiRotationPhase as Phase,
+        LocalApiRotationProgressDto,
+    };
+
+    let dir = Scratch::new();
+    let socket = dir.path().join("control.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let id = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let id_hex = "000102030405060708090a0b0c0d0e0f";
+    let initiator = VerifyingKeyId::from_bytes([7; 32]);
+    let serve = async {
+        for step in 0..5 {
+            let (mut pipe, _) = listener.accept().await.unwrap();
+            let envelope = read_envelope(&mut pipe).await;
+            let LocalApiRequest::AdminAction { action } = envelope.request else {
+                panic!("expected rotation action");
+            };
+            let result = match (step, action) {
+                (0 | 1 | 4, Action::RotationStatus) => LocalApiResponse::AdminAction {
+                    result: AdminResult::RotationStatus {
+                        progress: Some(LocalApiRotationProgressDto {
+                            id,
+                            initiator,
+                            pending_peers: vec![],
+                            phase: if step == 4 {
+                                Phase::Complete
+                            } else {
+                                Phase::Distributing
+                            },
+                            confirmation: if step == 4 {
+                                Confirmation::NotApplicable
+                            } else {
+                                Confirmation::Required
+                            },
+                        }),
+                    },
+                },
+                (2, Action::RotationTrigger) => LocalApiResponse::Error {
+                    code: LocalApiErrorCode::Conflict,
+                    message: "rotation in progress".into(),
+                },
+                (3, Action::RotationConfirm { id: actual }) => {
+                    assert_eq!(actual, id);
+                    LocalApiResponse::Ok
+                }
+                (_, action) => panic!("unexpected rotation action: {action:?}"),
+            };
+            message(
+                &mut pipe,
+                LocalApiServerMessage::Response {
+                    request_id: envelope.request_id,
+                    result,
+                },
+            )
+            .await;
+        }
+    };
+    let commands = async {
+        for (step, line) in [
+            "admin rotate",
+            "admin rotate --json",
+            "admin rotate --trigger",
+            &format!("admin rotate --confirm {id_hex}"),
+            "admin rotate",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut cli = parse(line).unwrap();
+            cli.endpoint.socket = Some(socket.clone());
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let result =
+                super::dispatch(cli, &mut Output::new(step == 1, &mut stdout, &mut stderr)).await;
+            let text = String::from_utf8(stdout).unwrap();
+            match step {
+                0 => {
+                    assert_eq!(result.unwrap(), 0);
+                    assert!(text.contains("Peers pending: 0"));
+                    assert!(text.contains(&format!("--confirm {id_hex}")));
+                }
+                1 => {
+                    assert_eq!(result.unwrap(), 0);
+                    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(value["result"]["progress"]["id"], serde_json::json!(id));
+                    assert_eq!(value["result"]["progress"]["confirmation"], "required");
+                }
+                2 => assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("rotation in progress")
+                ),
+                3 => assert_eq!(result.unwrap(), 0),
+                4 => {
+                    assert_eq!(result.unwrap(), 0);
+                    assert!(text.contains("Rotation: complete"));
+                    assert!(!text.contains("--confirm"));
+                }
+                _ => unreachable!(),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(serve, commands)
+    })
+    .await
+    .unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn guest_cli_reports_each_scope_and_preserves_partial_success() {
@@ -3798,7 +3945,7 @@ async fn guest_cli_reports_each_scope_and_preserves_partial_success() {
             .await
             .unwrap();
     }
-    let server = LocalApiServer::new_with_client(
+    let server = LocalApiServer::with_client(
         client.clone(),
         dir.path().to_owned(),
         LocalApiHostMode::Standalone,
@@ -3822,7 +3969,7 @@ async fn guest_cli_reports_each_scope_and_preserves_partial_success() {
     assert!((before + 300..=now() + 300).contains(&details.expires));
     assert!(header.contains(&single.id().to_string()));
     assert!(header.contains(&(details.expires * 1000).to_string()));
-    let guests = read_host_features(&client, &node_dir, false, false)
+    let guests = read_host_features(&client, false, false)
         .await
         .guests
         .unwrap();
@@ -3898,7 +4045,7 @@ async fn guest_cli_reports_each_scope_and_preserves_partial_success() {
             "{service}: rejected (permission_denied): guest sharing disabled by effective rule"
         )));
     }
-    let guests = read_host_features(&client, &node_dir, false, false)
+    let guests = read_host_features(&client, false, false)
         .await
         .guests
         .unwrap();
@@ -3943,7 +4090,7 @@ async fn file_pair(dir: &Scratch) -> FilePair {
             .await
             .unwrap(),
     );
-    let download_server = LocalApiServer::new_with_client(
+    let download_server = LocalApiServer::with_client(
         provider.clone(),
         provider_path,
         LocalApiHostMode::Standalone,
@@ -4003,7 +4150,7 @@ async fn file_pair(dir: &Scratch) -> FilePair {
     provider.enable_preferred_files().await.unwrap();
     sender.sync_services(provider.address()).await.unwrap();
     let peer = NodeId::from_bytes(*provider_id.as_bytes()).to_string();
-    let upload_server = LocalApiServer::new_with_client(
+    let upload_server = LocalApiServer::with_client(
         sender.clone(),
         sender_path,
         LocalApiHostMode::Standalone,
@@ -4017,6 +4164,24 @@ async fn file_pair(dir: &Scratch) -> FilePair {
         upload_server,
         peer,
     }
+}
+
+#[tokio::test]
+async fn cli_invite_without_options_still_issues_a_one_time_code() {
+    use miocube_native::{native_client::ClientInvitation, precode::Precode};
+
+    let dir = Scratch::new();
+    let pair = file_pair(&dir).await;
+    let (exit, text) = run_local_cli(&pair.download_server, "invite").await;
+    assert_eq!(exit, 0);
+    let invitation = ClientInvitation::decode(text.trim().as_bytes()).unwrap();
+    let code = invitation
+        .precode_bytes()
+        .unwrap()
+        .expect("missing one-time code");
+    Precode::decode(&code).expect("invalid one-time code");
+    pair.download_server.shutdown().await;
+    pair.upload_server.shutdown().await;
 }
 
 #[tokio::test]
@@ -4687,7 +4852,7 @@ mod upload_batch {
                         .unwrap(),
                 );
                 sender.sync_services(provider.address()).await.unwrap();
-                upload_server = LocalApiServer::new_with_client(
+                upload_server = LocalApiServer::with_client(
                     sender.clone(),
                     profile,
                     LocalApiHostMode::Standalone,
@@ -4819,6 +4984,111 @@ mod upload_batch {
     }
 
     #[tokio::test]
+    async fn file_send_rejects_rewrites_before_open_and_withholds_the_last_batch() {
+        use miocube_types::host_ipc::{LocalApiPeerDto, MemberRoleDto};
+        for (original, changed, after_open) in [
+            (b"one".as_slice(), b"longer".as_slice(), false),
+            (b"one".as_slice(), b"two".as_slice(), false),
+            (b"".as_slice(), b"o".as_slice(), false),
+            (b"one".as_slice(), b"longer".as_slice(), true),
+            (b"one".as_slice(), b"two".as_slice(), true),
+        ] {
+            let dir = Scratch::new();
+            let source = dir.path().join("selected.txt");
+            fs::write(&source, original).unwrap();
+            // The same-length rewrite must differ even on a filesystem with
+            // coarse mtime resolution, without relying on a timing sleep.
+            let file = fs::OpenOptions::new().write(true).open(&source).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(60))
+                .unwrap();
+            drop(file);
+            let socket = dir.path().join("control.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let endpoint = Endpoint {
+                socket: Some(socket),
+                ..Default::default()
+            };
+            let paths = [source.clone()];
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut out = Output::new(true, &mut stdout, &mut stderr);
+            let send = crate::send_files(
+                crate::transport::Session::new(&endpoint),
+                UploadTarget::Peer("office"),
+                &paths,
+                &mut out,
+                std::future::pending(),
+            );
+            let serve = async {
+                let (mut pipe, _) = listener.accept().await.unwrap();
+                let peers = read_envelope(&mut pipe).await;
+                assert!(matches!(peers.request, LocalApiRequest::Peers));
+                if !after_open {
+                    fs::write(&source, changed).unwrap();
+                }
+                let node_id = NodeId::from_bytes([2; 32]);
+                message(
+                    &mut pipe,
+                    LocalApiServerMessage::Response {
+                        request_id: peers.request_id,
+                        result: LocalApiResponse::Peers {
+                            peers: vec![LocalApiPeerDto {
+                                node_id,
+                                alias: Some("office".into()),
+                                online: true,
+                                role: MemberRoleDto::Member,
+                                active_services: vec![],
+                            }],
+                        },
+                    },
+                )
+                .await;
+                if after_open {
+                    let stream = read_envelope(&mut pipe).await;
+                    assert!(matches!(
+                        stream.request,
+                        LocalApiRequest::OpenStream {
+                            stream: LocalApiStreamSpec::FileSend { total_bytes: 3, .. },
+                        }
+                    ));
+                    fs::write(&source, changed).unwrap();
+                    message(
+                        &mut pipe,
+                        LocalApiServerMessage::Response {
+                            request_id: stream.request_id,
+                            result: LocalApiResponse::StreamOpened {
+                                stream_id: 17,
+                                meta: StreamOpenMeta::Upload,
+                            },
+                        },
+                    )
+                    .await;
+                }
+                assert_eq!(
+                    pipe.read(&mut [0]).await.unwrap(),
+                    0,
+                    "no FileSend before validation, and no last-batch data after an in-stream rewrite"
+                );
+            };
+            let (exit, ()) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(send, serve) })
+                    .await
+                    .unwrap();
+            assert_eq!(exit.unwrap(), Exit::Failed as i32);
+            let report: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(
+                report["outcomes"][0]["status"],
+                if after_open { "unconfirmed" } else { "failed" }
+            );
+            assert!(
+                stdout
+                    .windows(b"file changed after selection".len())
+                    .any(|text| text == b"file changed after selection")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn validation_identifies_the_bad_path_before_any_connect() {
         let dir = Scratch::new();
         let paths = ["a", "missing", "c"].map(|name| dir.path().join(name));
@@ -4860,6 +5130,7 @@ mod upload_batch {
             "interrupt",
             "node_changed",
             "network_changed",
+            "source_changed",
         ] {
             let dir = Scratch::new();
             let paths = ["a", "b", "c"].map(|name| dir.path().join(name));
@@ -4903,6 +5174,7 @@ mod upload_batch {
                     }
                 },
             );
+            let second_source = paths[1].clone();
             let serve = async move {
                 for name in ["a", "b"] {
                     use miocube_types::host_ipc::{
@@ -4911,6 +5183,10 @@ mod upload_batch {
                     let (mut pipe, _) = listener.accept().await.unwrap();
                     let status = read_envelope(&mut pipe).await;
                     assert!(matches!(status.request, LocalApiRequest::Status));
+                    let changed_source = name == "b" && fault == "source_changed";
+                    if changed_source {
+                        fs::write(&second_source, b"rewritten after reopen").unwrap();
+                    }
                     let changed_node = name == "b" && fault == "node_changed";
                     let changed_network = name == "b" && fault == "network_changed";
                     message(
@@ -4934,7 +5210,8 @@ mod upload_batch {
                                     host_mode: LocalApiHostMode::UnixDaemon,
                                     access_tier: LocalApiAccessTier::Admin,
                                     operator: None,
-                                    alias: None,
+                                    display_name: None,
+                                    has_device_alias: false,
                                     active_services: vec![],
                                     notifications: Default::default(),
                                     pending_actions: vec![],
@@ -4943,7 +5220,7 @@ mod upload_batch {
                         },
                     )
                     .await;
-                    if changed_node || changed_network {
+                    if changed_node || changed_network || changed_source {
                         assert_eq!(
                             tokio::io::AsyncReadExt::read(&mut pipe, &mut [0])
                                 .await
@@ -5102,7 +5379,7 @@ mod upload_batch {
                 let result: Value = serde_json::from_slice(&stdout).unwrap();
                 let items = &result["outcomes"];
                 assert_eq!(items[0]["receipt"]["sha256"], EMPTY_SHA256);
-                if matches!(fault, "node_changed" | "network_changed") {
+                if matches!(fault, "node_changed" | "network_changed" | "source_changed") {
                     assert_eq!(items[1]["status"], "failed");
                     assert_eq!(items[2]["status"], "not_attempted");
                     continue;

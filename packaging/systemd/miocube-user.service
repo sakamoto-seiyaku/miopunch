@@ -3,7 +3,8 @@ Description=MioCube local daemon
 After=network.target
 
 [Service]
-ExecStart=%h/.local/bin/miocube daemon --data-dir %S/miocube --socket %t/miocube/localapi.sock
+# Use the CLI's default per-user profile, just like foreground `miocube daemon`.
+ExecStart=%h/.local/bin/miocube daemon --socket %t/miocube/localapi.sock
 # %t is private to this UID. A cross-UID operator needs a separately configured socket directory.
 RuntimeDirectory=miocube
 RuntimeDirectoryMode=0700

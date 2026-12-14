@@ -5,7 +5,10 @@ use nsh_base::button;
 #[cfg(any(test, all(windows, feature = "host-runtime")))]
 use crate::diagnostics::sync_error;
 #[cfg(any(test, all(windows, feature = "host-runtime")))]
-use miocube_types::desktop_stream::StreamIssue;
+use miocube_types::{
+    NodeId,
+    desktop_stream::{StreamIssue, ViewerInputIntent},
+};
 use miocube_types::{
     desktop_stream::{
         AUDIO_VOLUME_STEPS, AudioHostState, Codec, CtrlAltDelOutcome, EncodeResolutionCap,
@@ -145,6 +148,8 @@ pub enum Action {
     HostEnabled(bool),
     Access(String, bool),
     Open(String),
+    #[cfg(any(test, all(windows, feature = "host-runtime")))]
+    OpenViewOnly(NodeId),
     UpdatePrefs(ViewerPrefsPatch),
     EditPrefs(PreferenceEdit),
     SendCtrlAltDel,
@@ -1173,6 +1178,19 @@ impl Panel {
     }
 }
 
+#[cfg(any(test, all(windows, feature = "host-runtime")))]
+pub(super) fn should_open_viewer(
+    running: bool,
+    intent: ViewerInputIntent,
+) -> Result<bool, &'static str> {
+    match (running, intent) {
+        (false, _) => Ok(true),
+        (true, ViewerInputIntent::Interactive) => Ok(false),
+        // Leave the notification's device detail visible; never raise another session.
+        (true, ViewerInputIntent::ViewOnly) => Err("请先关闭当前的远程桌面窗口。"),
+    }
+}
+
 #[cfg(all(windows, feature = "host-runtime"))]
 mod windows {
     use std::{
@@ -1219,6 +1237,7 @@ mod windows {
 
     struct Running {
         peer: String,
+        intent: ViewerInputIntent,
         stop: watch::Sender<bool>,
         commands: mpsc::UnboundedSender<ViewerCommand>,
         task: JoinHandle<()>,
@@ -1332,8 +1351,13 @@ mod windows {
             client.set_desktop_stream_host_enabled(enabled, host).await
         }
 
-        pub(crate) fn open(&mut self, route: ViewerRoute, peer: String) -> Result<(), ClientError> {
-            if self.running.is_some() {
+        pub(crate) fn open(
+            &mut self,
+            route: ViewerRoute,
+            peer: String,
+            intent: ViewerInputIntent,
+        ) -> Result<(), ClientError> {
+            if !should_open_viewer(self.running.is_some(), intent)? {
                 return Ok(());
             }
             let member = peer.parse()?;
@@ -1347,19 +1371,21 @@ mod windows {
                 // Keep the deep viewer futures out of the spawned task's layout.
                 let viewer: Pin<Box<dyn Future<Output = Result<(), ClientError>> + Send + '_>> =
                     match &route {
-                        ViewerRoute::Native(client) => Box::pin(media.run_viewer_with_commands(
+                        ViewerRoute::Native(client) => Box::pin(media.run_viewer_with_intent(
                             client,
                             member,
+                            intent,
                             prefs_store,
                             stop_rx,
                             playback,
                             commands_rx,
                         )),
                         ViewerRoute::Pipe { pipe_name, control } => {
-                            Box::pin(media.run_viewer_via_service_pipe_with_commands(
+                            Box::pin(media.run_viewer_via_service_pipe_with_intent(
                                 pipe_name,
                                 control,
                                 member,
+                                intent,
                                 prefs_store,
                                 stop_rx,
                                 playback,
@@ -1376,6 +1402,7 @@ mod windows {
             });
             self.running = Some(Running {
                 peer,
+                intent,
                 stop,
                 commands,
                 task,
@@ -1384,7 +1411,9 @@ mod windows {
         }
 
         pub(crate) fn send_ctrl_alt_del(&self) {
-            if let Some(running) = &self.running {
+            if let Some(running) = &self.running
+                && running.intent == ViewerInputIntent::Interactive
+            {
                 let _ = running.commands.send(ViewerCommand::SendCtrlAltDel);
             }
         }

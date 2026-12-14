@@ -64,6 +64,15 @@ pub enum AdmissionWork {
     Contact([u8; 16]),
 }
 
+/// Work that a host can resume before ordinary services are enabled.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReplacementWork {
+    /// Only other current members; an empty list means no known candidate yet.
+    CheckMembers(Vec<VerifyingKey>),
+    /// Use the restored guest invitation's issuer and the existing redemption path.
+    RedeemGuest,
+}
+
 impl MembershipStage {
     pub fn admission_work(
         self,
@@ -145,6 +154,31 @@ impl MembershipStage {
 }
 
 impl StageFacts {
+    /// Use the same verified snapshot as the stage projection. These are
+    /// contact candidates, not proof of current authorization: the exchange
+    /// still has to verify and save a receipt before enabling services.
+    pub fn replacement_work(
+        self,
+        local: VerifyingKey,
+        members: &[(VerifyingKey, Access)],
+    ) -> Option<ReplacementWork> {
+        if self.stage() != MembershipStage::RestoringAuthorization {
+            return None;
+        }
+        if self.guest.is_some() {
+            return Some(ReplacementWork::RedeemGuest);
+        }
+        if !members.iter().any(|(id, _)| *id == local) {
+            return None;
+        }
+        Some(ReplacementWork::CheckMembers(
+            members
+                .iter()
+                .filter_map(|(id, _)| (*id != local).then_some(*id))
+                .collect(),
+        ))
+    }
+
     pub fn stage(self) -> MembershipStage {
         use MembershipStage::*;
         if let Some(guest @ (GuestPhase::Ended | GuestPhase::Expired)) = self.guest {
@@ -339,6 +373,61 @@ mod tests {
         manual_rejected: false,
         replacement_pending: false,
     };
+
+    #[test]
+    fn restored_members_schedule_qualification_without_an_admission_attempt() {
+        let local = SigningKey::generate().verifying_key();
+        let peer = SigningKey::generate().verifying_key();
+        let members = [(local, Access::manage()), (peer, Access::read())];
+        let restored = StageFacts {
+            replacement_pending: true,
+            ..READY
+        };
+        assert_eq!(
+            restored.replacement_work(local, &members),
+            Some(ReplacementWork::CheckMembers(vec![peer]))
+        );
+        assert_eq!(
+            restored.replacement_work(local, &members[..1]),
+            Some(ReplacementWork::CheckMembers(Vec::new()))
+        );
+        assert_eq!(restored.replacement_work(local, &members[1..]), None);
+        assert_eq!(
+            restored.stage().admission_work(None, Some([1; 16])),
+            AdmissionWork::Stop
+        );
+        assert!(!restored.stage().is_ready());
+        assert_eq!(READY.replacement_work(local, &members), None);
+        for terminal in [
+            StageFacts {
+                membership_ended: true,
+                ..restored
+            },
+            StageFacts {
+                manual_rejected: true,
+                ..restored
+            },
+            StageFacts {
+                guest: Some(GuestPhase::Expired),
+                ..restored
+            },
+            StageFacts {
+                guest: Some(GuestPhase::Ended),
+                ..restored
+            },
+        ] {
+            assert_eq!(terminal.replacement_work(local, &members), None);
+            assert!(!terminal.stage().is_ready());
+        }
+        assert_eq!(
+            StageFacts {
+                guest: Some(GuestPhase::Pending),
+                ..restored
+            }
+            .replacement_work(local, &members[1..]),
+            Some(ReplacementWork::RedeemGuest)
+        );
+    }
 
     #[test]
     fn only_a_new_committed_attempt_restarts_contact() {

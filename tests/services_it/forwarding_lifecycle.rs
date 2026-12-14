@@ -121,6 +121,7 @@ async fn configured_guest_resources_preserve_local_allow_list_after_reopen() {
             return Err("whitelisted guest did not receive the target reply".into());
         }
         check_bounded_delivery(reopened.as_ref().unwrap(), &provider, &target).await?;
+        check_guest_stream_idle(reopened.as_ref().unwrap(), &provider, &target).await?;
         eprintln!("configured-guest saved_exact_resource_policy=true reopened_same_deadline=true no_public_relay_hint={only_local_relays}");
         Ok::<_, ClientError>(())
     }.await;
@@ -144,6 +145,111 @@ async fn configured_guest_resources_preserve_local_allow_list_after_reopen() {
         result.is_ok() && cleanup_errors.is_empty(),
         "configured guest business={result:?}; cleanup={cleanup_errors:?}"
     );
+}
+
+async fn check_guest_stream_idle(
+    guest: &NativeClient,
+    provider: &NativeClient,
+    listener: &TcpListener,
+) -> Result<(), ClientError> {
+    use tokio::time::{Instant, sleep, timeout};
+
+    async fn relay_byte(
+        from: &mut TcpStream,
+        to: &mut TcpStream,
+        byte: u8,
+    ) -> Result<(), ClientError> {
+        timeout(Duration::from_secs(5), async {
+            from.write_all(&[byte]).await?;
+            let mut observed = [0];
+            to.read_exact(&mut observed).await?;
+            assert_eq!(observed, [byte]);
+            Ok::<_, ClientError>(())
+        })
+        .await?
+    }
+
+    async fn one_way_then_reverse(
+        from: &mut TcpStream,
+        to: &mut TcpStream,
+    ) -> Result<(), ClientError> {
+        let started = Instant::now();
+        let mut sequence = 0u8;
+        loop {
+            relay_byte(from, to, sequence).await?;
+            if started.elapsed() > Duration::from_secs(62) {
+                break;
+            }
+            sequence = sequence.wrapping_add(1);
+            sleep(Duration::from_secs(1)).await;
+        }
+        relay_byte(to, from, b'R').await
+    }
+
+    let serving = guest
+        .start_forwarding(
+            provider.address(),
+            Protocol::Tcp,
+            listener.local_addr()?,
+            (Ipv4Addr::LOCALHOST, 0).into(),
+        )
+        .await?;
+    let address = serving["listen"].as_str().ok_or("guest listener address")?;
+    let mut peers = Vec::new();
+    for _ in 0..3 {
+        let started = Instant::now();
+        let app = TcpStream::connect(address).await?;
+        let (target, _) = timeout(Duration::from_secs(10), listener.accept()).await??;
+        peers.push((app, target, started));
+    }
+    let (mut idle_app, mut idle_target, idle_since) = peers.pop().unwrap();
+    let (mut incoming_app, mut incoming_target, _) = peers.pop().unwrap();
+    let (mut outgoing_app, mut outgoing_target, _) = peers.pop().unwrap();
+    timeout(Duration::from_secs(75), async {
+        tokio::try_join!(
+            one_way_then_reverse(&mut incoming_target, &mut incoming_app),
+            one_way_then_reverse(&mut outgoing_app, &mut outgoing_target),
+            async {
+                // A quiet stream must still expire without stopping the listener.
+                let mut to_app = Vec::new();
+                let mut to_target = Vec::new();
+                tokio::try_join!(
+                    idle_app.read_to_end(&mut to_app),
+                    idle_target.read_to_end(&mut to_target),
+                )?;
+                assert!(to_app.is_empty() && to_target.is_empty());
+                assert!(idle_since.elapsed() >= Duration::from_secs(60));
+                Ok::<_, ClientError>(())
+            },
+        )
+    })
+    .await??;
+
+    // FIN one leg of a live stream, then deliver data on the other leg.
+    outgoing_app.shutdown().await?;
+    let mut tail = Vec::new();
+    timeout(
+        Duration::from_secs(5),
+        outgoing_target.read_to_end(&mut tail),
+    )
+    .await??;
+    assert!(tail.is_empty());
+    relay_byte(&mut outgoing_target, &mut outgoing_app, b'F').await?;
+
+    let id = serving["id"].as_str().ok_or("guest listener ID")?;
+    guest.stop_forwarding(id).await?;
+    let mut to_app = Vec::new();
+    let mut to_target = Vec::new();
+    timeout(Duration::from_secs(5), async {
+        tokio::try_join!(
+            incoming_app.read_to_end(&mut to_app),
+            incoming_target.read_to_end(&mut to_target),
+        )
+    })
+    .await??;
+    assert!(to_app.is_empty() && to_target.is_empty());
+    assert!(TcpStream::connect(address).await.is_err());
+    Ok(())
 }
 
 async fn check_bounded_delivery(

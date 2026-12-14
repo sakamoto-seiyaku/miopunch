@@ -136,6 +136,7 @@ static VIEWER_HANDLE: AtomicI64 = AtomicI64::new(0);
 
 pub(crate) fn open_stream_viewer(
     session_handle: i64,
+    peer_id: &str,
     peer_label: &str,
     codec: i32,
     width: i32,
@@ -149,13 +150,15 @@ pub(crate) fn open_stream_viewer(
         }
     }
     let opened = with_bridge(|env, class| {
+        let id = env.new_string(peer_id)?;
         let label = env.new_string(peer_label)?;
         env.call_static_method(
             class,
             "openStreamViewer",
-            "(JLjava/lang/String;III)Z",
+            "(JLjava/lang/String;Ljava/lang/String;III)Z",
             &[
                 JValue::Long(session_handle),
+                JValue::Object(id.as_ref()),
                 JValue::Object(label.as_ref()),
                 JValue::Int(codec),
                 JValue::Int(width),
@@ -694,7 +697,7 @@ mod host {
     use crate::android_stream_viewer::SESSIONS;
     use miocube_native::{
         client_host::HostLease,
-        file_transfer::{FileError, FileFuture, FileSource, is_basename},
+        file_transfer::{FileError, FileFuture, FileSource},
         native_client::NativeClient,
     };
     use std::{
@@ -919,6 +922,13 @@ mod host {
 
         fn publish(&mut self, uri: &str) -> Publication {
             Publication::from_reply(uri, downloads_call("publish", json!({"pending_uri": uri})))
+        }
+
+        fn notify_published(&mut self, uri: &str, display_name: &str, mime_type: Option<&str>) {
+            let _ = downloads_call(
+                "notify_published",
+                json!({"uri": uri, "display_name": display_name, "mime_type": mime_type}),
+            );
         }
 
         fn cleanup_pending(&mut self, uri: &str) {
@@ -1368,9 +1378,6 @@ mod host {
         match intent {
             FilePick::Send(peer) => {
                 let name = source.picked.display_name.clone();
-                if !is_basename(&name) {
-                    return Err("所选文件的名称不受支持。".into());
-                }
                 client
                     .start_file(peer, name, size, source)
                     .await

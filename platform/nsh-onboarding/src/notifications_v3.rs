@@ -7,8 +7,13 @@ use crate::{
     recovery_v3::{button_row, text_field},
     ui_kit::{self, ButtonVariant, UiPalette, action_button_sm, action_button_xs},
 };
+#[cfg(feature = "host-runtime")]
+use miocube_native::native_notifications::{
+    NotificationFilterError, validate_notification_filters,
+};
 use miocube_types::{
     NodeId,
+    desktop_stream::ViewerInputIntent,
     host_ipc::AclService,
     notifications::{
         NotificationAction as CardAction, NotificationActionKind as Kind,
@@ -97,7 +102,8 @@ fn now_ms() -> u64 {
 pub(crate) struct Feed {
     pub session: Counter,
     pub commands: Vec<Command>,
-    // Android and Web expose the live set; desktop delivers deltas.
+    // Windows companion, Android and Web expose the live set. Standalone
+    // Windows and the Linux mailbox may still deliver deltas.
     pub items: Option<Vec<Item>>,
 }
 
@@ -112,6 +118,7 @@ pub(crate) fn event_session(event: &Event) -> Counter {
 }
 
 pub(super) type Key = (NodeId, Id, Id, Counter);
+type Lifetime = (NodeId, Id, Id);
 
 fn key(item: &Item) -> Key {
     (
@@ -122,13 +129,24 @@ fn key(item: &Item) -> Key {
     )
 }
 
+fn lifetime(item: &Item) -> Lifetime {
+    (item.origin_device_id, item.epoch, item.card.item_id)
+}
+
+#[derive(Clone, PartialEq)]
+struct Submission {
+    action_id: Id,
+    request_id: Option<Id>,
+    denied: bool,
+}
+
 #[derive(Clone, PartialEq)]
 struct Card {
     item: Item,
     received: u64,
     expires: u64,
     actions_until: u64,
-    consumed: Vec<Id>,
+    submitting: Vec<Submission>,
 }
 
 impl Card {
@@ -137,7 +155,7 @@ impl Card {
             .card
             .actions
             .iter()
-            .find(|a| a.kind == kind && !self.consumed.contains(&a.action_id))
+            .find(|a| a.kind == kind && !self.submitting.iter().any(|s| s.action_id == a.action_id))
             .map(|a| a.action_id)
     }
 }
@@ -147,7 +165,7 @@ pub(super) struct Drawer {
     session: Option<Counter>,
     cards: Vec<Card>,
     // Hide immediately, even when a live-set read races the host's withdrawal.
-    hidden: BTreeMap<(NodeId, Id, Id), u64>,
+    hidden: BTreeMap<Lifetime, u64>,
     pending: BTreeMap<(NodeId, Id, Id), (Key, u64)>,
     pub feedback: Option<&'static str>,
 }
@@ -174,11 +192,12 @@ impl Drawer {
         let mut expires = now.saturating_add(item.remaining_ms.into());
         let mut actions_until = now.saturating_add(item.action_remaining_ms.into());
         let mut received = now;
-        let mut consumed = Vec::new();
-        if let Some(old) = self.cards.iter_mut().find(|c| {
-            let k = key(&c.item);
-            (k.0, k.1, k.2) == (peer, epoch, id)
-        }) {
+        let mut submitting = Vec::new();
+        if let Some(old) = self
+            .cards
+            .iter_mut()
+            .find(|c| lifetime(&c.item) == (peer, epoch, id))
+        {
             if old.item.card.revision > revision {
                 return;
             }
@@ -186,7 +205,7 @@ impl Drawer {
             received = old.received;
             if old.item.card.revision == revision {
                 actions_until = actions_until.min(old.actions_until);
-                consumed = std::mem::take(&mut old.consumed);
+                submitting = std::mem::take(&mut old.submitting);
             }
             // Normalize ticking remainders so they do not remount editors.
             item.remaining_ms = old.item.remaining_ms;
@@ -196,7 +215,7 @@ impl Drawer {
                 received,
                 expires,
                 actions_until,
-                consumed,
+                submitting,
             };
         } else {
             self.cards.insert(
@@ -206,10 +225,48 @@ impl Drawer {
                     received,
                     expires,
                     actions_until,
-                    consumed,
+                    submitting,
                 },
             );
         }
+    }
+
+    pub(super) fn apply_feed(
+        &mut self,
+        feed: Feed,
+        command: Option<Command>,
+        now: u64,
+    ) -> Option<Target> {
+        if self.session != Some(feed.session) {
+            return None;
+        }
+        let mut target = None;
+        for cmd in feed.commands.into_iter().chain(command) {
+            if let Some(next) = self.apply(cmd, now) {
+                target = Some(next);
+            }
+        }
+        if let Some(items) = feed.items {
+            let visible: BTreeSet<_> = items.iter().map(lifetime).collect();
+            self.cards.retain(|c| visible.contains(&lifetime(&c.item)));
+            for item in items {
+                self.show(item, now);
+            }
+        }
+        for card in &mut self.cards {
+            // A denial can arrive before the snapshot in this same read. Only
+            // lift the lock if the final authoritative actions still offer it.
+            card.submitting.retain_mut(|submission| {
+                !std::mem::take(&mut submission.denied)
+                    || !card
+                        .item
+                        .card
+                        .actions
+                        .iter()
+                        .any(|token| token.action_id == submission.action_id)
+            });
+        }
+        target
     }
 
     fn expire(&mut self, now: u64) {
@@ -248,10 +305,8 @@ impl Drawer {
                 item_id,
                 ..
             } => {
-                self.cards.retain(|c| {
-                    let k = key(&c.item);
-                    (k.0, k.1, k.2) != (origin_device_id, epoch, item_id)
-                });
+                self.cards
+                    .retain(|c| lifetime(&c.item) != (origin_device_id, epoch, item_id));
             }
             Command::ClearScope {
                 origin_device_id,
@@ -278,13 +333,17 @@ impl Drawer {
                 request_id,
                 ..
             } => {
+                let id = (origin_device_id, epoch, item_id, revision);
                 if let std::collections::btree_map::Entry::Vacant(slot) =
                     self.pending.entry((origin_device_id, epoch, request_id))
                 {
-                    slot.insert((
-                        (origin_device_id, epoch, item_id, revision),
-                        now.saturating_add(60_000),
-                    ));
+                    slot.insert((id, now.saturating_add(60_000)));
+                    if let Some(card) = self.cards.iter_mut().find(|c| key(&c.item) == id)
+                        && let Some(submission) =
+                            card.submitting.iter_mut().find(|s| s.request_id.is_none())
+                    {
+                        submission.request_id = Some(request_id);
+                    }
                     self.feedback = Some("正在等待来源设备确认…");
                 }
             }
@@ -295,11 +354,16 @@ impl Drawer {
                 outcome,
                 ..
             } => {
-                if self
-                    .pending
-                    .remove(&(origin_device_id, epoch, request_id))
-                    .is_some()
-                {
+                if let Some((id, _)) = self.pending.remove(&(origin_device_id, epoch, request_id)) {
+                    if outcome == Outcome::Denied
+                        && let Some(card) = self.cards.iter_mut().find(|c| key(&c.item) == id)
+                        && let Some(submission) = card
+                            .submitting
+                            .iter_mut()
+                            .find(|s| s.request_id == Some(request_id))
+                    {
+                        submission.denied = true;
+                    }
                     self.feedback = Some(outcome_text(outcome));
                 }
             }
@@ -309,40 +373,80 @@ impl Drawer {
         None
     }
 
-    pub(super) fn intent(&mut self, id: Key, intent: Intent, now: u64) -> Option<Event> {
+    fn prepare_intent(&self, id: Key, intent: Intent, now: u64) -> Option<(usize, Event)> {
         let user_session = self.session?;
-        let i = self
-            .cards
-            .iter()
-            .position(|c| key(&c.item) == id && now < c.expires)?;
-        let card = &mut self.cards[i];
-        match &intent {
-            Intent::HideLocal => {
-                self.hidden.insert((id.0, id.1, id.2), card.expires);
-                self.cards.remove(i);
+        let i = self.cards.iter().position(|c| {
+            now < c.expires
+                && if matches!(intent, Intent::HideLocal) {
+                    lifetime(&c.item) == (id.0, id.1, id.2)
+                } else {
+                    key(&c.item) == id
+                }
+        })?;
+        let card = &self.cards[i];
+        if let Intent::Act { action_id, action } = &intent {
+            if now >= card.actions_until || card.token(action.kind()) != Some(*action_id) {
+                return None;
             }
-            Intent::Click => {}
-            Intent::Act { action_id, action } => {
-                if now >= card.actions_until || card.token(action.kind()) != Some(*action_id) {
-                    return None;
-                }
-                if let CardAction::Reply { text } = action
-                    && (text.trim().is_empty() || text.len() > 1024)
-                {
-                    return None;
-                }
-                card.consumed.push(*action_id);
-                self.feedback = Some(SUBMITTED);
+            if let CardAction::Reply { text } = action
+                && (text.trim().is_empty() || text.len() > 1024)
+            {
+                return None;
             }
         }
-        Some(Event::Intent {
-            user_session,
-            origin_device_id: id.0,
-            epoch: id.1,
-            item_id: id.2,
-            revision: id.3,
-            intent,
-        })
+        Some((
+            i,
+            Event::Intent {
+                user_session,
+                origin_device_id: id.0,
+                epoch: id.1,
+                item_id: id.2,
+                revision: id.3,
+                intent,
+            },
+        ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn intent(&mut self, id: Key, intent: Intent, now: u64) -> Option<Event> {
+        let mut submitted = None;
+        self.submit_intent(id, intent, now, |event| {
+            submitted = Some(event);
+            true
+        });
+        submitted
+    }
+
+    pub(super) fn submit_intent(
+        &mut self,
+        id: Key,
+        intent: Intent,
+        now: u64,
+        send: impl FnOnce(Event) -> bool,
+    ) {
+        // A failed enqueue never changes the visible card or reserves an action.
+        let hiding = matches!(&intent, Intent::HideLocal);
+        let action_id = match &intent {
+            Intent::Act { action_id, .. } => Some(*action_id),
+            _ => None,
+        };
+        let Some((index, event)) = self.prepare_intent(id, intent, now) else {
+            self.feedback = Some(outcome_text(Outcome::Stale));
+            return;
+        };
+        if !send(event) {
+            self.feedback = Some("操作未提交，请检查连接后重新操作。");
+        } else if hiding {
+            let card = self.cards.remove(index);
+            self.hidden.insert(lifetime(&card.item), card.expires);
+        } else if let Some(action_id) = action_id {
+            self.cards[index].submitting.push(Submission {
+                action_id,
+                request_id: None,
+                denied: false,
+            });
+            self.feedback = Some(SUBMITTED);
+        }
     }
 }
 
@@ -371,16 +475,50 @@ struct Choices {
 }
 
 impl Choices {
+    fn provide_preferences(&self, base: &Preferences) -> Preferences {
+        Preferences {
+            app_blocklist: self.blocked.iter().cloned().collect(),
+            ..base.clone()
+        }
+    }
+
+    #[cfg(feature = "host-runtime")]
+    fn add_blocked_app(&mut self, app: String) -> Result<(), NotificationFilterError> {
+        let mut candidate = self.provide_preferences(&Preferences::default());
+        match candidate.app_blocklist.binary_search(&app) {
+            Ok(_) => return Ok(()),
+            Err(index) => candidate.app_blocklist.insert(index, app.clone()),
+        }
+        validate_notification_filters(&candidate)?;
+        self.blocked.insert(app);
+        Ok(())
+    }
+
     fn hide_name(&mut self, peer: NodeId, name: String) -> bool {
-        let names = self.muted.iter().filter(|(id, _)| *id == peer);
-        if name.is_empty()
-            || name.len() > 96
-            || names.clone().count() >= 128
-            || names.map(|(_, n)| n.len()).sum::<usize>() + name.len() > 8192
-        {
+        let selection = (peer, name);
+        if self.muted.contains(&selection) {
+            return true;
+        }
+        let mut candidate = self.receive_preferences(peer, &Preferences::default());
+        candidate.hidden_app_names.push(selection.1.clone());
+        #[cfg(feature = "host-runtime")]
+        let legal = validate_notification_filters(&candidate).is_ok();
+        // Web names come from already sanitized cards; the WASM gate
+        // validates the whole submitted preference again.
+        #[cfg(not(feature = "host-runtime"))]
+        let legal = candidate.hidden_app_names.len() <= 128
+            && candidate
+                .hidden_app_names
+                .iter()
+                .map(String::len)
+                .sum::<usize>()
+                <= 8192
+            && !selection.1.is_empty()
+            && selection.1.len() <= 96;
+        if !legal {
             return false;
         }
-        self.muted.insert((peer, name));
+        self.muted.insert(selection);
         true
     }
 
@@ -420,13 +558,7 @@ impl Choices {
         {
             for (&peer, &allowed) in &row.peer_rules {
                 if allowed && member(s, peer).is_some() {
-                    desired.insert(
-                        (peer, true),
-                        Preferences {
-                            app_blocklist: self.blocked.iter().cloned().collect(),
-                            ..base.clone()
-                        },
-                    );
+                    desired.insert((peer, true), self.provide_preferences(&base));
                 }
             }
         }
@@ -612,13 +744,6 @@ impl Ui {
         #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
         {
             let status = ui.state.with_untracked(|s| s.notifications.clone());
-            if n.status
-                .with_untracked(|old| old.enabled && !status.enabled)
-            {
-                // A native master-off fence also retires receive preferences.
-                n.sent
-                    .update(|sent| sent.retain(|(_, provide), _| *provide));
-            }
             let suspended = status.receive == Capability::Suspended;
             if n.status.get_untracked() != status {
                 n.status.set(status);
@@ -651,20 +776,7 @@ impl Ui {
             n.notice.set(None);
         }
         let desired = ui.sync_preferences(feed.session);
-        let mut target = None;
-        for cmd in feed.commands.into_iter().chain(command) {
-            if let Some(next) = drawer.apply(cmd, now) {
-                target = Some(next);
-            }
-        }
-        if let Some(items) = feed.items {
-            drawer
-                .cards
-                .retain(|c| items.iter().any(|i| key(i) == key(&c.item)));
-            for item in items {
-                drawer.show(item, now);
-            }
-        }
+        let target = drawer.apply_feed(feed, command, now);
         drawer.expire(now);
         let prefs = n.prefs.get_untracked();
         let mut muted = Vec::new();
@@ -688,9 +800,8 @@ impl Ui {
             true
         });
         for id in muted {
-            if let Some(event) = drawer.intent(id, Intent::HideLocal, now) {
-                ui.submit_private(event);
-            }
+            drawer.submit_intent(id, Intent::HideLocal, now, |event| ui.submit_private(event));
+            drawer.cards.retain(|c| key(&c.item) != id);
         }
         if n.drawer.with_untracked(|old| *old != drawer) {
             n.drawer.set(drawer);
@@ -707,6 +818,14 @@ impl Ui {
             .state
             .with_untracked(|s| prefs.subscriptions(s, user_session, n.preview.get_untracked()));
         let previous = n.sent.get_untracked();
+        #[cfg(feature = "host-runtime")]
+        if let Some(error) = desired
+            .values()
+            .find_map(|value| validate_notification_filters(value).err())
+        {
+            n.notice.set(Some(filter_error_text(error)));
+            return previous;
+        }
         if previous == desired {
             return desired;
         }
@@ -759,18 +878,7 @@ impl Ui {
             return;
         }
         let mut drawer = n.drawer.get_untracked();
-        let hiding = matches!(intent, Intent::HideLocal);
-        let Some(event) = drawer.intent(id, intent, now_ms()) else {
-            n.drawer
-                .update(|d| d.feedback = Some(outcome_text(Outcome::Stale)));
-            return;
-        };
-        if !self.submit_private(event) {
-            if hiding {
-                drawer = n.drawer.get_untracked();
-            }
-            drawer.feedback = Some("操作未提交，请检查连接后重新操作。");
-        }
+        drawer.submit_intent(id, intent, now_ms(), |event| self.submit_private(event));
         n.drawer.set(drawer);
     }
 
@@ -793,39 +901,62 @@ impl Ui {
     }
 
     pub(super) fn follow_notification(self, target: Target) {
-        let Some((id, stream)) = self.state.with_untracked(|s| destination(s, target)) else {
+        let Some((device, input_intent)) = self.state.with_untracked(|s| {
+            destination(s, target).map(|(device, intent)| (device.clone(), intent))
+        }) else {
             return;
         };
         // Keep the detail behind the viewer, including when opening fails.
-        self.open_detail(id.clone(), DeviceDetailTab::Overview);
-        if !stream {
+        self.open_detail(device.id.clone(), DeviceDetailTab::Overview);
+        if input_intent != Some(ViewerInputIntent::ViewOnly) {
             return;
         }
         #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
-        self.send(Action::Web("desktopOpen", serde_json::json!(id)));
-        #[cfg(all(feature = "host-runtime", target_os = "android"))]
-        {
-            let name = self
-                .state
-                .with_untracked(|s| crate::peer_label(&s.devices, &id));
-            crate::device_services_v3::android_watch_desktop(id, name, self.message);
+        self.send(Action::Web(
+            "desktopOpenViewOnly",
+            serde_json::json!(device.id),
+        ));
+        #[cfg(all(windows, feature = "host-runtime"))]
+        if let Ok(peer) = device.id.parse() {
+            self.send(Action::DesktopStream(
+                crate::desktop_stream::Action::OpenViewOnly(peer),
+            ));
         }
-        #[cfg(any(
-            windows,
-            all(test, not(any(target_os = "android", target_arch = "wasm32")))
-        ))]
+        #[cfg(all(target_os = "android", feature = "host-runtime"))]
         {
-            self.desktop_stream.select_peer(id.clone());
-            self.send(Action::DesktopStream(crate::desktop_stream::Action::Open(
-                id,
-            )));
+            let label = devices_v3::device_name(&device);
+            let task = crate::android_bridge::runtime().spawn(
+                node::backend::open_android_notification_viewer(device.id, label),
+            );
+            let message = self.message;
+            spawn(async move {
+                match task.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        let _ = message.try_set(error);
+                    }
+                    Err(_) => {
+                        let _ = message.try_set("仅观看会话已中断。".into());
+                    }
+                }
+            });
         }
     }
 }
 
-pub(super) fn destination(s: &Snapshot, target: Target) -> Option<(String, bool)> {
+#[cfg(any(windows, target_os = "android", test))]
+pub(super) fn native_view_only_available(s: &Snapshot, peer: NodeId) -> bool {
+    member(s, peer).is_some_and(|device| {
+        devices_v3::remote_action_available(s, device, AclService::DesktopStream)
+    })
+}
+
+pub(super) fn destination(
+    s: &Snapshot,
+    target: Target,
+) -> Option<(&node::Device, Option<ViewerInputIntent>)> {
     let (peer, requested) = match target {
-        Target::OpenDesktopStream { origin_device_id } => (origin_device_id, true),
+        Target::OpenDesktopStreamViewOnly { origin_device_id } => (origin_device_id, true),
         Target::OpenDeviceDetail { origin_device_id } => (origin_device_id, false),
     };
     let device = member(s, peer)?;
@@ -835,10 +966,24 @@ pub(super) fn destination(s: &Snapshot, target: Target) -> Option<(String, bool)
         && s.web["desktop"]["peer"]
             .as_str()
             .is_none_or(|id| id == device.id);
-    #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
-    let allowed = cfg!(any(windows, target_os = "android", test))
-        && devices_v3::remote_action_available(s, device, AclService::DesktopStream);
-    Some((device.id.clone(), requested && allowed))
+    #[cfg(all(
+        not(all(target_arch = "wasm32", feature = "web-host")),
+        any(
+            test,
+            all(feature = "host-runtime", any(windows, target_os = "android"))
+        )
+    ))]
+    let allowed = native_view_only_available(s, peer);
+    #[cfg(not(any(
+        all(target_arch = "wasm32", feature = "web-host"),
+        test,
+        all(feature = "host-runtime", any(windows, target_os = "android"))
+    )))]
+    let allowed = false;
+    Some((
+        device,
+        (requested && allowed).then_some(ViewerInputIntent::ViewOnly),
+    ))
 }
 
 fn caption(label: impl Into<String>, p: UiPalette) -> Text {
@@ -1413,21 +1558,14 @@ impl Ui {
                 ButtonVariant::Secondary,
                 p,
                 move || {
-                    let app = entry.get_untracked().trim().to_owned();
-                    if app.is_empty()
-                        || app.len() > 256
-                        || n.prefs.with_untracked(|v| {
-                            v.blocked.len() >= 128
-                                || v.blocked.iter().map(String::len).sum::<usize>() + app.len()
-                                    > 8192
-                        })
-                    {
-                        n.notice.set(Some("请检查 App 标识和列表长度。"));
+                    let mut choices = n.prefs.get_untracked();
+                    if let Err(error) = choices.add_blocked_app(entry.get_untracked()) {
+                        n.notice.set(Some(filter_error_text(error)));
                         return;
                     }
-                    self.change_notifications(|v| {
-                        v.blocked.insert(app);
-                    });
+                    n.notice.set(None);
+                    n.prefs.set(choices);
+                    self.refresh_notifications(None);
                     entry.set(String::new());
                 },
             ))
@@ -1447,6 +1585,20 @@ impl Ui {
                 }
                 row
             }))
+    }
+}
+
+#[cfg(feature = "host-runtime")]
+fn filter_error_text(error: NotificationFilterError) -> &'static str {
+    match error {
+        NotificationFilterError::TooManyEntries | NotificationFilterError::TooManyBytes => {
+            "App 筛选清单已达上限，请先移除一项。"
+        }
+        NotificationFilterError::InvalidBlockedApp(_)
+        | NotificationFilterError::InvalidAllowedApp(_) => {
+            "App 标识无效，请检查空格、不可见字符和长度。"
+        }
+        NotificationFilterError::InvalidHiddenAppName(_) => "App 显示名称无效，未更新隐藏清单。",
     }
 }
 
@@ -1509,6 +1661,38 @@ mod tests {
         assert!(outgoing.hidden_app_names.is_empty());
         assert!(!current.contains_key(&(second, true)));
         assert!(choices.subscriptions(&s, Counter(2), Preview::Never) == initial);
+        let mut off = s;
+        off.notifications.enabled = false;
+        assert!(choices.subscriptions(&off, Counter(1), Preview::Never) == initial);
+    }
+
+    #[cfg(feature = "host-runtime")]
+    #[test]
+    fn app_filter_does_not_store_invalid_input_or_a_partially_valid_candidate() {
+        let mut choices = Choices::default();
+        choices.add_blocked_app("org.example.mail".into()).unwrap();
+        for invalid in ["org.\u{200b}chat", " org.example.chat", ""] {
+            assert!(matches!(
+                choices.add_blocked_app(invalid.into()),
+                Err(NotificationFilterError::InvalidBlockedApp(_))
+            ));
+        }
+        assert_eq!(
+            choices.blocked,
+            BTreeSet::from(["org.example.mail".to_owned()])
+        );
+        choices.blocked.clear();
+        for i in 0..32 {
+            choices
+                .add_blocked_app(format!("{i:02}.{}", "x".repeat(253)))
+                .unwrap();
+        }
+        let previous = choices.blocked.clone();
+        assert_eq!(
+            choices.add_blocked_app("org.example.chat".into()),
+            Err(NotificationFilterError::TooManyBytes)
+        );
+        assert_eq!(choices.blocked, previous);
     }
 
     #[test]

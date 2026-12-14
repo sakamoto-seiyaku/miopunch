@@ -69,7 +69,8 @@ mod runtime {
         business_channel::ChannelFailure,
         notifications::{
             MAX_SUBSCRIPTIONS, NotificationEffect as Effect, NotificationInput as Input,
-            NotificationSync, Suspension, WireFrame,
+            NotificationLeaseClock, NotificationPreferenceUpdate, NotificationSync, Suspension,
+            WireFrame, notification_preference_update,
         },
         service_policy::{Service, ServiceAccess, now},
     };
@@ -133,7 +134,6 @@ mod runtime {
         cancel: CancellationToken,
         outgoing: mpsc::Sender<(NotificationCounter, Vec<u8>)>,
         epoch: Option<NotificationId>,
-        challenge: Option<(NotificationId, NotificationCounter)>,
         accepted: bool,
     }
 
@@ -160,10 +160,11 @@ mod runtime {
         routes: RefCell<BTreeMap<NodeId, Route>>,
         #[cfg(target_arch = "wasm32")]
         started: Instant,
-        #[cfg(target_arch = "wasm32")]
-        wall_start: u64,
+        lease_clock: RefCell<NotificationLeaseClock>,
         #[cfg(not(target_arch = "wasm32"))]
         clock: Cell<u64>,
+        #[cfg(not(target_arch = "wasm32"))]
+        wall: Cell<u64>,
     }
 
     impl Runtime {
@@ -188,7 +189,10 @@ mod runtime {
                 preferences: RefCell::default(),
                 routes: RefCell::default(),
                 started: Instant::now(),
-                wall_start: js_sys::Date::now() as u64,
+                lease_clock: RefCell::new(NotificationLeaseClock::new(
+                    0,
+                    js_sys::Date::now() as u64,
+                )),
             }))
         }
 
@@ -207,30 +211,27 @@ mod runtime {
         // All callers run on the page executor. No await or external UI
         // listener inside a step. A blocked data sink never blocks revocation.
         fn step(&self, input: Input) {
-            let elapsed = self.monotonic_ms();
-            // Some browser monotonic clocks stop during OS sleep. The core
-            // clamps regressions and checks expiry before applying any input.
             #[cfg(target_arch = "wasm32")]
-            let elapsed = elapsed.max((js_sys::Date::now() as u64).saturating_sub(self.wall_start));
+            let wall = js_sys::Date::now() as u64;
+            #[cfg(not(target_arch = "wasm32"))]
+            let wall = self.wall.get();
+            let elapsed = self
+                .lease_clock
+                .borrow_mut()
+                .sample(self.monotonic_ms(), wall);
             let effects = self.sync.borrow_mut().step(elapsed, input);
             let mut failed = Vec::new();
-            for effect in effects {
+            'effects: for effect in effects {
                 match effect {
                     Effect::Send { scope, frame } => {
                         let Some(carrier) = self.sync.borrow().write_carrier(scope) else {
                             continue;
                         };
-                        let mut routes = self.routes.borrow_mut();
-                        let Some(route) = routes.get_mut(&scope.peer).filter(|r| r.scope == scope)
+                        let routes = self.routes.borrow();
+                        let Some(route) = routes.get(&scope.peer).filter(|r| r.scope == scope)
                         else {
                             continue;
                         };
-                        if let WireFrame::Revalidate {
-                            nonce, generation, ..
-                        } = &frame
-                        {
-                            route.challenge = Some((*nonce, *generation));
-                        }
                         if route.cancel.is_cancelled()
                             || !frame.encode().is_ok_and(|bytes| {
                                 route.outgoing.try_send((carrier, bytes)).is_ok()
@@ -245,17 +246,31 @@ mod runtime {
                             command,
                             NotificationHostCommand::Show { .. }
                                 | NotificationHostCommand::Navigate { .. }
-                        ) && !self
-                            .routes
-                            .borrow()
-                            .get(&scope.peer)
-                            .is_some_and(|r| r.scope == scope && !r.cancel.is_cancelled())
+                        ) && !self.route_is_live(scope)
                         {
                             continue;
                         }
                         if !self.emit(&command) {
                             failed.push(scope);
                         }
+                    }
+                    Effect::ReplaceScopeDrawer { scope, items, .. } => {
+                        // The page already received ClearScope at interruption.
+                        // Keep its command callback contract and restore silently.
+                        for item in items {
+                            if !self.route_is_live(scope) {
+                                continue 'effects;
+                            }
+                            if !self.emit(&NotificationHostCommand::Show {
+                                user_session: scope.user_session,
+                                item,
+                                popup: false,
+                            }) {
+                                failed.push(scope);
+                                continue 'effects;
+                            }
+                        }
+                        self.mark_accepted(scope);
                     }
                     Effect::CancelScope { scope } => {
                         let mut routes = self.routes.borrow_mut();
@@ -284,6 +299,32 @@ mod runtime {
             for scope in failed {
                 self.revoke(scope);
             }
+        }
+
+        fn route_is_live(&self, scope: NotificationScope) -> bool {
+            self.routes
+                .borrow()
+                .get(&scope.peer)
+                .is_some_and(|route| route.scope == scope && !route.cancel.is_cancelled())
+        }
+
+        fn mark_accepted(&self, scope: NotificationScope) {
+            {
+                let mut routes = self.routes.borrow_mut();
+                let Some(route) = routes
+                    .get_mut(&scope.peer)
+                    .filter(|r| r.scope == scope && !r.cancel.is_cancelled())
+                else {
+                    return;
+                };
+                route.accepted = true;
+            }
+            if let Some(pref) = self.preferences.borrow_mut().get_mut(&scope.peer)
+                && pref.scope == scope
+            {
+                pref.delay_ms = FIRST_RETRY_MS;
+            }
+            self.changed();
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -397,7 +438,6 @@ mod runtime {
                     cancel: cancel.clone(),
                     outgoing: sender,
                     epoch: None,
-                    challenge: None,
                     accepted: false,
                 },
             );
@@ -478,11 +518,13 @@ mod runtime {
                     pref.retry_at = None;
                     pref.delay_ms = FIRST_RETRY_MS;
                 }
-                self.step(Input::Suspend {
-                    user_session: NotificationCounter(self.counters.session.get()),
-                    reason,
-                });
             }
+            // A real retirement must also discard a visibility pause's
+            // retained budget when there is no longer an active generation.
+            self.step(Input::Suspend {
+                user_session: NotificationCounter(self.counters.session.get()),
+                reason,
+            });
         }
 
         pub(crate) fn detach(&self) {
@@ -590,6 +632,13 @@ mod runtime {
             self.0.suspend(Suspension::Locked);
         }
 
+        /// Same authorized page becoming hidden. Keep only the reducer's
+        /// popup quota across the next activate; locked or retired pages
+        /// must use suspend or dispose of the feed instead.
+        pub fn suspend_page_hidden(&self) {
+            self.0.suspend(Suspension::PageHidden);
+        }
+
         pub fn status(&self) -> Result<String, JsValue> {
             use NotificationCapabilityState as Capability;
             self.0.tick();
@@ -619,6 +668,22 @@ mod runtime {
             let peer = peer.parse::<NodeId>().map_err(|_| denied())?;
             let prefs = receive_preferences(json).ok_or_else(denied)?;
             let runtime = &self.0;
+            let update = {
+                let choices = runtime.preferences.borrow();
+                notification_preference_update(
+                    &prefs,
+                    choices.len(),
+                    choices.contains_key(&peer),
+                    MAX_SUBSCRIPTIONS,
+                )
+            };
+            if matches!(
+                update,
+                NotificationPreferenceUpdate::InvalidFilters(_)
+                    | NotificationPreferenceUpdate::AtCapacity
+            ) {
+                return Err(denied());
+            }
             runtime.enforce_access();
             if runtime
                 .preferences
@@ -632,10 +697,7 @@ mod runtime {
             if let Some(old) = old {
                 runtime.revoke(old.scope);
             }
-            if prefs.enabled {
-                if runtime.preferences.borrow().len() >= MAX_SUBSCRIPTIONS {
-                    return Err(denied());
-                }
+            if update == NotificationPreferenceUpdate::Store {
                 runtime.open(peer, prefs)?;
             }
             runtime.changed();
@@ -716,7 +778,6 @@ mod runtime {
                     .filter(|route| route.scope == self.scope)
                 {
                     route.accepted = false;
-                    route.challenge = None;
                 }
                 self.runtime.step(Input::Interrupted { scope: self.scope });
             }
@@ -748,8 +809,7 @@ mod runtime {
             if !self.permitted() {
                 return false;
             }
-            // Track only acknowledged carriers for status. A stale tail
-            // ignored by the reducer must not increment the count.
+            // Recovery updates status only from the reducer's drawer batch.
             let accepted = {
                 let mut routes = self.runtime.routes.borrow_mut();
                 let Some(route) = routes
@@ -763,17 +823,6 @@ mod runtime {
                         route.epoch = Some(*epoch);
                         true
                     }
-                    WireFrame::LiveSet {
-                        epoch,
-                        nonce,
-                        generation,
-                        ..
-                    } if route.epoch == Some(*epoch)
-                        && route.challenge == Some((*nonce, *generation)) =>
-                    {
-                        route.challenge = None;
-                        true
-                    }
                     _ => false,
                 }
             };
@@ -785,18 +834,7 @@ mod runtime {
                 return false;
             }
             if accepted {
-                if let Some(route) = self.runtime.routes.borrow_mut().get_mut(&self.scope.peer) {
-                    route.accepted = true;
-                }
-                if let Some(pref) = self
-                    .runtime
-                    .preferences
-                    .borrow_mut()
-                    .get_mut(&self.scope.peer)
-                {
-                    pref.delay_ms = FIRST_RETRY_MS;
-                }
-                self.runtime.changed();
+                self.runtime.mark_accepted(self.scope);
             }
             true
         }
@@ -892,6 +930,10 @@ mod runtime {
 
         impl Page {
             fn new() -> Self {
+                Self::new_at(0, 0)
+            }
+
+            fn new_at(monotonic_ms: u64, wall_ms: u64) -> Self {
                 let signer = SigningKey::generate();
                 let provider = signer.verifying_key();
                 let local = SigningKey::generate().verifying_key();
@@ -967,7 +1009,9 @@ mod runtime {
                         Ok(())
                     }),
                     commands: RefCell::default(),
-                    clock: Cell::new(0),
+                    clock: Cell::new(monotonic_ms),
+                    wall: Cell::new(wall_ms),
+                    lease_clock: RefCell::new(NotificationLeaseClock::new(0, 0)),
                     counters: Default::default(),
                     active: Cell::new(false),
                     ticking: Cell::new(false),
@@ -1101,17 +1145,114 @@ mod runtime {
         #[test]
         fn lease_expiry_schedules_once_even_before_the_link_task_exits() {
             use miocube_core::notifications::DISPLAY_LEASE_MS;
-            let mut page = Page::new();
-            let expired = page.accept(NotificationId([8; 16]));
-            assert!(page.tick(DISPLAY_LEASE_MS));
+            let mut page = Page::new_at(10_000, 130_000);
+            let epoch = NotificationId([8; 16]);
+            let mut expired = page.accept(epoch);
+            assert!(expired.link.receive_frame(post(epoch, None)));
+            page.feed.0.wall.set(11_000);
+            assert!(page.tick(11_000));
+            assert!(page.tick(10_000 + DISPLAY_LEASE_MS / 2 - 1));
+            assert!(expired.outgoing.try_recv().is_err());
+            assert!(page.tick(10_000 + DISPLAY_LEASE_MS / 2));
+            let (_, bytes) = expired.outgoing.try_recv().unwrap();
+            let challenge = WireFrame::decode(&bytes).unwrap();
+            assert!(
+                matches!(challenge, WireFrame::LeaseChallenge { epoch: challenged, .. } if challenged == epoch),
+                "expected a lease challenge for the current epoch, got {challenge:?}"
+            );
+            assert!(page.tick(10_000 + DISPLAY_LEASE_MS - 1));
+            assert!(expired.link.permitted());
+            assert!(page.tick(10_000 + DISPLAY_LEASE_MS));
             assert!(expired.link.cancel.is_cancelled());
+            assert!(page.feed.0.commands.borrow().iter().any(|command| matches!(command,
+                NotificationHostCommand::ClearScope { epoch: cleared, .. } if *cleared == epoch
+            )));
             assert!(page.starts.try_recv().is_err());
-            assert!(page.tick(DISPLAY_LEASE_MS + FIRST_RETRY_MS));
+            assert!(page.tick(10_000 + DISPLAY_LEASE_MS + FIRST_RETRY_MS));
             let fresh = page.accept(NotificationId([9; 16]));
             expired.link.ended();
-            assert!(page.tick(DISPLAY_LEASE_MS + 2 * FIRST_RETRY_MS));
+            assert!(page.tick(10_000 + DISPLAY_LEASE_MS + 2 * FIRST_RETRY_MS));
             assert!(fresh.link.permitted());
             assert!(page.starts.try_recv().is_err());
+        }
+
+        #[test]
+        fn hiding_keeps_the_popup_window_until_real_retirement() {
+            let mut page = Page::new();
+            let mut epoch = NotificationId([4; 16]);
+            let mut sub = page.accept(epoch);
+            let card = |epoch, number: u8| {
+                let mut frame = post(epoch, None);
+                if let WireFrame::Upsert {
+                    seq, birth, card, ..
+                } = &mut frame
+                {
+                    *seq = NotificationCounter(number.into());
+                    *birth = *seq;
+                    card.item_id = NotificationId([number; 16]);
+                }
+                frame
+            };
+            let runtime = page.feed.0.clone();
+            let popups = || {
+                runtime
+                    .commands
+                    .take()
+                    .into_iter()
+                    .filter_map(|command| match command {
+                        NotificationHostCommand::Show { popup, .. } => Some(popup),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            // Drive the same adapter across three activations. Each new
+            // subscription restarts its wire sequence, not the popup budget.
+            for number in 1..=3 {
+                assert!(page.tick(u64::from(number) * 1000));
+                assert!(sub.link.receive_frame(card(epoch, number)));
+            }
+            assert_eq!(popups(), [true, true, true]);
+            page.feed.suspend_page_hidden();
+            assert!(sub.link.cancel.is_cancelled());
+            assert_eq!(page.feed.activate().unwrap(), "2");
+            epoch = NotificationId([5; 16]);
+            sub = page.accept(epoch);
+            assert!(page.tick(6_000));
+            assert!(sub.link.receive_frame(card(epoch, 1)));
+            assert_eq!(popups(), [false]);
+            assert!(page.tick(11_001));
+            assert!(sub.link.receive_frame(card(epoch, 2)));
+            assert_eq!(popups(), [true]);
+
+            page.feed.suspend_page_hidden();
+            page.feed.suspend();
+            assert_eq!(page.feed.activate().unwrap(), "3");
+            epoch = NotificationId([6; 16]);
+            sub = page.accept(epoch);
+            for number in 1..=3 {
+                assert!(sub.link.receive_frame(card(epoch, number)));
+            }
+            assert_eq!(popups(), [true, true, true]);
+        }
+
+        #[test]
+        fn disabled_choices_do_not_displace_an_active_source() {
+            let mut page = Page::new();
+            let epoch = NotificationId([2; 16]);
+            let sub = page.accept(epoch);
+            for n in 1..=32 {
+                let disabled = NodeId::from_bytes(
+                    *SigningKey::from_bytes(&[n; 32]).verifying_key().as_bytes(),
+                );
+                page.feed
+                    .set_preferences(&disabled.to_string(), "{}")
+                    .unwrap();
+            }
+            assert_eq!(page.feed.0.preferences.borrow().len(), 1);
+            assert!(sub.link.receive_frame(post(epoch, None)));
+            assert!(matches!(page.feed.0.commands.take().as_slice(),
+                [NotificationHostCommand::Show { item, .. }] if item.epoch == epoch
+            ));
         }
 
         #[test]
@@ -1147,7 +1288,7 @@ mod runtime {
             let old = page.accept(NotificationId([6; 16]));
             old.link.ended();
             assert_eq!(page.feed.user_session().as_deref(), Some("1"));
-            page.feed.suspend();
+            page.feed.suspend_page_hidden();
             assert_eq!(page.feed.user_session(), None);
             assert!(!page.tick(60_000));
             assert!(page.starts.try_recv().is_err());

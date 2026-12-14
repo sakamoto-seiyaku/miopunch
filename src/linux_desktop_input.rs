@@ -78,6 +78,23 @@ pub fn hid_to_x11(usage: u16) -> Option<u8> {
     (code != 0).then_some(code + 8)
 }
 
+fn dispatch_stream_key(
+    usage: u16,
+    down: bool,
+    inject: impl FnOnce(Input, u8) -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(code) = hid_to_x11(usage) else {
+        return Ok(());
+    };
+    inject(
+        Input::Key {
+            key: PhysicalKey { page: 7, usage },
+            down,
+        },
+        code,
+    )
+}
+
 fn physical(code: u32) -> Option<PhysicalKey> {
     let evdev = u8::try_from(code.checked_sub(8)?).ok()?;
     if evdev == 0 {
@@ -100,6 +117,7 @@ const BUTTONS: [(u32, Button); 5] = [
     (8, Button::Back),
     (9, Button::Forward),
 ];
+pub(crate) const X11_WHEEL_BATCH_TICKS: i32 = 32;
 
 fn discrete(kind: i32, code: u32) -> Option<Input> {
     match kind {
@@ -745,34 +763,31 @@ impl X11 {
     }
 
     pub(crate) fn inject(&mut self, input: Input) -> io::Result<()> {
-        let mut seat = Cleanup::lock();
-        seat.ready()?;
         if let Input::Wheel { horizontal, delta } = input {
             if delta == 0 {
-                return Ok(());
+                return Cleanup::lock().ready();
             }
-            let code = match (horizontal, delta > 0) {
-                (false, true) => 4,
-                (false, false) => 5,
-                (true, false) => 6,
-                (true, true) => 7,
-            };
-            let result = (|| {
-                for _ in 0..(delta.unsigned_abs() / 120).clamp(1, 32) {
-                    self.wheel_button(code, true)?;
-                    if let Err(error) = self.wheel_button(code, false) {
-                        seat.failed(Release::Wheel(code));
-                        return Err(error);
-                    }
-                }
-                Ok(())
-            })();
-            // The admission lock fences cleanup until all queued clicks (or
-            // the successful prefix on failure) reach this server barrier.
-            self.sync();
-            return result;
+            let ticks = (i32::from(delta.unsigned_abs()) / 120).clamp(1, X11_WHEEL_BATCH_TICKS);
+            return self.inject_wheel_batch(horizontal, ticks * i32::from(delta.signum()));
         }
-        if let Err(error) = self.send(input) {
+        self.inject_control(input, |x| x.send(input))
+    }
+
+    /// A viewer offers the HID keyboard page, not the host's XKB key table.
+    pub(crate) fn inject_stream_key(&mut self, usage: u16, down: bool) -> io::Result<()> {
+        dispatch_stream_key(usage, down, |input, code| {
+            self.inject_control(input, |x| x.send_keycode(code, down))
+        })
+    }
+
+    fn inject_control(
+        &mut self,
+        input: Input,
+        send: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut seat = Cleanup::lock();
+        seat.ready()?;
+        if let Err(error) = send(self) {
             if self.owns_release(input) {
                 seat.failed(Release::Input(input));
                 record(&mut self.pressed, input);
@@ -781,6 +796,32 @@ impl X11 {
         }
         record(&mut self.pressed, input);
         Ok(())
+    }
+
+    pub(crate) fn inject_wheel_batch(&self, horizontal: bool, ticks: i32) -> io::Result<()> {
+        debug_assert!(ticks != 0 && ticks.unsigned_abs() <= X11_WHEEL_BATCH_TICKS as u32);
+        let mut seat = Cleanup::lock();
+        seat.ready()?;
+        let code = match (horizontal, ticks > 0) {
+            (false, true) => 4,
+            (false, false) => 5,
+            (true, false) => 6,
+            (true, true) => 7,
+        };
+        let result = (|| {
+            for _ in 0..ticks.unsigned_abs() {
+                self.wheel_button(code, true)?;
+                if let Err(error) = self.wheel_button(code, false) {
+                    seat.failed(Release::Wheel(code));
+                    return Err(error);
+                }
+            }
+            Ok(())
+        })();
+        // Keep cleanup fenced until the clicks (including a successful
+        // prefix on failure) have reached the server.
+        self.sync();
+        result
     }
 
     fn owns_release(&self, input: Input) -> bool {
@@ -809,7 +850,7 @@ impl X11 {
                 let code = hid_to_x11(key.usage)
                     .filter(|_| key.page == 7)
                     .ok_or_else(|| io::Error::other("不支持此 HID 物理键"))?;
-                unsafe { (self.key)(d, code.into(), down as i32, 0) }
+                return self.send_keycode(code, down);
             }
             Input::Button { button, down } => {
                 let code = BUTTONS
@@ -821,7 +862,16 @@ impl X11 {
             }
             Input::Wheel { .. } => unreachable!("wheel clicks track their own release"),
         };
-        if ok == 0 {
+        self.finish_send(ok)
+    }
+
+    fn send_keycode(&self, code: u8, down: bool) -> io::Result<()> {
+        let ok = unsafe { (self.key)(self.screen.d, code.into(), down as i32, 0) };
+        self.finish_send(ok)
+    }
+
+    fn finish_send(&self, queued: c_int) -> io::Result<()> {
+        if queued == 0 {
             return Err(io::Error::other("XTEST 输入注入失败"));
         }
         self.sync();
@@ -1489,6 +1539,30 @@ mod tests {
             assert_eq!(physical(code.into()).unwrap().usage, usage);
         }
         assert_eq!(hid_to_x11(0xffff), None);
+    }
+
+    #[test]
+    fn stream_skips_both_unmapped_edges_and_delivers_the_next_key() -> io::Result<()> {
+        let mut delivered = Vec::new();
+        for (usage, down) in [(0x87, true), (0x87, false), (4, true), (4, false)] {
+            dispatch_stream_key(usage, down, |input, code| {
+                delivered.push((input, code));
+                Ok(())
+            })?;
+        }
+        let key = PhysicalKey { page: 7, usage: 4 };
+        assert_eq!(
+            delivered,
+            [
+                (Input::Key { key, down: true }, 38),
+                (Input::Key { key, down: false }, 38),
+            ]
+        );
+        let error =
+            dispatch_stream_key(4, true, |_, _| Err(io::Error::other("XTEST 输入注入失败")))
+                .unwrap_err();
+        assert_eq!(error.to_string(), "XTEST 输入注入失败");
+        Ok(())
     }
 
     #[test]

@@ -301,7 +301,9 @@ object NativeAndroidBridge {
     )
 
     @JvmStatic
-    fun openStreamViewer(sessionHandle: Long, peerLabel: String, codec: Int, width: Int, height: Int): Boolean =
+    fun openStreamViewer(
+        sessionHandle: Long, peerId: String, peerLabel: String, codec: Int, width: Int, height: Int,
+    ): Boolean =
         onMain(false) {
             if (StreamHostActivity.busy()) return@onMain false
             val activity = resumedActivity() as? MioCubeAppActivity ?: return@onMain false
@@ -310,6 +312,7 @@ object NativeAndroidBridge {
                 activity.startActivity(
                     Intent(activity, StreamViewerActivity::class.java)
                         .putExtra(StreamViewerActivity.EXTRA_HANDLE, sessionHandle)
+                        .putExtra(StreamViewerActivity.EXTRA_PEER_ID, peerId)
                         .putExtra(StreamViewerActivity.EXTRA_PEER, peerLabel)
                         .putExtra(StreamViewerActivity.EXTRA_CODEC, codec)
                         .putExtra(StreamViewerActivity.EXTRA_WIDTH, width)
@@ -355,6 +358,13 @@ object NativeAndroidBridge {
                     request.getLong("expected_bytes"),
                 )
                 "publish" -> AndroidFileBridge.publishDownload(context, request.getString("pending_uri"))
+                "notify_published" -> {
+                    AndroidFileBridge.notifyPublishedDownload(
+                        context, request.getString("uri"), request.getString("display_name"),
+                        if (request.isNull("mime_type")) null else request.getString("mime_type"),
+                    )
+                    JSONObject().put("ok", true).toString()
+                }
                 "cleanup" -> AndroidFileBridge.cleanupPendingDownload(context, request.getString("pending_uri"))
                 "reconcile" -> AndroidFileBridge.reconcilePendingDownloads(
                     context, request.getJSONArray("kept_pending_uris"),

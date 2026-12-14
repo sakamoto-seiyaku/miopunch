@@ -290,9 +290,14 @@ object. Subsequent identical outputs reuse that object. It never hardlinks to
 the mutable Cargo inode, overwrites an existing pin, or silently falls back to a
 full copy on another filesystem. It rejects a changed source, corrupt object,
 insufficient free space (10 GiB reserve), or growth past the default 6 GiB budget
-for the whole `.artifacts/` tree. Hardlinked data counts once. Pinning into
-`.artifacts/runs/<run>/` rotates non-empty run directories, skipping active runs
-and leaving `.artifacts/tools/` untouched. It also garbage-collects unreferenced
+for the whole `.artifacts/` tree. Hardlinked data counts once. Under
+`.artifacts/runs/`, shared runs and complete Web App releases
+(`web-app-<time_ns>-<pid>/web-app/`) each keep their own latest three.
+A shared run reserves a slot when created or pinned; a Web App reserves a
+slot only after its verified files are published together. Publishing in
+one group does not rotate the other. Explicit `cargo_cache.py prune` applies
+`--keep-versions` to each group separately. Both paths skip active runs and
+leave `.artifacts/tools/` untouched. They garbage-collect unreferenced
 `.artifacts/sha256/` blobs (`st_nlink == 1`). Review retention before changing the
 budget; do not create per-ticket stores to bypass it.
 Include this helper in the build driver's frozen inputs.

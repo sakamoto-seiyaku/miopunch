@@ -124,7 +124,8 @@ pub struct SpoolFile {
 }
 
 impl SpoolFile {
-    /// Atomically creates a new, empty spool in an existing directory.
+    /// Atomically creates a named spool in an existing directory, for callers
+    /// that need a path or will publish it with `commit`.
     pub fn create_in(root: &Path) -> io::Result<Self> {
         #[cfg(windows)]
         return Self::create_windows_in(root, Lifetime::Named);
@@ -186,18 +187,33 @@ impl SpoolFile {
         }
     }
 
+    /// Staging for readback only (uploads, reselected sources, and download
+    /// snapshots). The OS reclaims the bytes with the last open handle, even
+    /// if the process exits without running Drop. This spool cannot be renamed.
     pub(crate) fn create_in_with_budget(
         root: &Path,
         budget: &'static SpoolBudget,
     ) -> io::Result<Self> {
-        let mut spool = Self::create_in(root)?;
+        #[cfg(windows)]
+        let mut spool = Self::create_windows_in(root, Lifetime::DeleteOnClose)?;
+        #[cfg(not(windows))]
+        let mut spool = {
+            let mut spool = Self::create_in(root)?;
+            // Unlink while the file is still empty: no request bytes can
+            // reach a named spool, even if the process dies during creation.
+            fs::remove_file(spool.path().expect("new named spool"))?;
+            spool.path = None;
+            spool
+        };
         spool.reservation.budget = budget;
         Ok(spool)
     }
 
     #[cfg(test)]
     pub(crate) fn create_for_test(root: &Path, budget: &'static SpoolBudget) -> io::Result<Self> {
-        Self::create_in_with_budget(root, budget)
+        let mut spool = Self::create_in(root)?;
+        spool.reservation.budget = budget;
+        Ok(spool)
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -337,18 +353,8 @@ pub(crate) struct SealedUpload {
 
 impl UploadSpool {
     pub(crate) fn create(root: &Path, budget: &'static SpoolBudget) -> io::Result<Self> {
-        #[cfg(windows)]
-        let mut spool = SpoolFile::create_windows_in(root, Lifetime::DeleteOnClose)?;
-        #[cfg(not(windows))]
-        let mut spool = {
-            let mut file = SpoolFile::create_in(root)?;
-            fs::remove_file(file.path().expect("named private spool"))?;
-            file.path = None;
-            file
-        };
-        spool.reservation.budget = budget;
         Ok(Self {
-            spool,
+            spool: SpoolFile::create_in_with_budget(root, budget)?,
             digest: Default::default(),
         })
     }
@@ -494,6 +500,42 @@ pub(crate) fn is_spool_name(name: &std::ffi::OsStr) -> bool {
 mod tests {
     use super::*;
     use std::{collections::HashSet, sync::Barrier, thread};
+
+    #[test]
+    fn readback_spool_cannot_be_published_and_uses_handle_lifetime() {
+        static BUDGET: SpoolBudget = SpoolBudget::new(4, 4);
+        let dir = tempfile::tempdir().unwrap();
+        let mut spool = SpoolFile::create_in_with_budget(dir.path(), &BUDGET).unwrap();
+        #[cfg(windows)]
+        let temporary = spool.path().unwrap().to_owned();
+
+        spool.append(b"body").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = spool.file_mut().metadata().unwrap();
+            assert_eq!(metadata.nlink(), 0);
+            assert_eq!(metadata.mode() & 0o777, 0o600);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+        #[cfg(windows)]
+        account_private::assert_private(spool.file_mut());
+        assert!(matches!(BUDGET.reserve_file(1), Err(SpoolLimit::Process)));
+        let mut bytes = [0; 4];
+        spool.read_exact_at(0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"body");
+
+        let destination = dir.path().join("published");
+        fs::write(&destination, b"keep").unwrap();
+        assert_eq!(
+            spool.commit(&destination).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(fs::read(destination).unwrap(), b"keep");
+        assert_eq!(BUDGET.active.load(Ordering::Relaxed), 0);
+        #[cfg(windows)]
+        assert!(!temporary.try_exists().unwrap());
+    }
 
     #[test]
     fn sealed_readback_keeps_one_charge_and_checks_the_declaration() {

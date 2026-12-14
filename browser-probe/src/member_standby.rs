@@ -103,6 +103,8 @@ async fn maintain(
 ) {
     let mut changes = gate.subscribe();
     let mut scope = None;
+    // Bound background fan-out, not node-wide ownership. acquire_member joins
+    // foreground requests and takes a construction seat only in Fusion.
     let mut schedule = Schedule::new(
         policy.standby_member_limit,
         MEMBER_BUILD_LIMIT,

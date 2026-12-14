@@ -16,9 +16,9 @@ use super::AttemptRole;
 #[cfg(not(target_arch = "wasm32"))]
 mod link_log {
     use std::{
-        fs::{File, OpenOptions},
+        fs::OpenOptions,
         io::{self, Write},
-        path::Path,
+        path::{Path, PathBuf},
         sync::{
             Arc, Mutex, OnceLock,
             atomic::{AtomicUsize, Ordering},
@@ -48,13 +48,42 @@ mod link_log {
     /// Receives this process's member diagnostics for the lifetime of the host.
     pub struct LinkLog {
         worker: Option<JoinHandle<io::Result<()>>>,
-        error: Arc<Mutex<Option<String>>>,
+        status: LinkLogStatus,
         dropped: Arc<AtomicUsize>,
+    }
+
+    /// The current run's file and a live view of its writer failure. A write
+    /// failure does not invalidate the file or prevent exporting old records.
+    #[derive(Clone)]
+    pub struct LinkLogStatus(Arc<LogRun>);
+
+    struct LogRun {
+        path: PathBuf,
+        write_error: Mutex<Option<String>>,
+    }
+
+    impl LinkLogStatus {
+        pub fn path(&self) -> &Path {
+            &self.0.path
+        }
+
+        pub fn write_error(&self) -> Option<String> {
+            self.0.write_error.lock().expect("link log error").clone()
+        }
     }
 
     impl LinkLog {
         /// Open a new file and enable logging before starting the node.
         pub fn start(path: impl AsRef<Path>) -> io::Result<Self> {
+            Self::start_with(path.as_ref(), |path| {
+                OpenOptions::new().create_new(true).write(true).open(path)
+            })
+        }
+
+        fn start_with<W: Write + Send + 'static>(
+            path: &Path,
+            open: impl FnOnce(&Path) -> io::Result<W>,
+        ) -> io::Result<Self> {
             let mut active = SENDER.lock().expect("link log sender");
             if active.is_some() {
                 return Err(io::Error::new(
@@ -62,12 +91,15 @@ mod link_log {
                     "link logging is active",
                 ));
             }
-            let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
+            let mut file = open(path)?;
             write_record(&mut file, timestamp(json!({"event": "link-log-started"})))?;
             let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
-            let error = Arc::new(Mutex::new(None));
+            let status = LinkLogStatus(Arc::new(LogRun {
+                path: path.to_owned(),
+                write_error: Mutex::new(None),
+            }));
             let dropped = Arc::new(AtomicUsize::new(0));
-            let status = error.clone();
+            let writer_status = status.clone();
             let worker = thread::Builder::new()
                 .name("miocube-link-log".into())
                 .spawn(move || {
@@ -75,7 +107,8 @@ mod link_log {
                         .into_iter()
                         .try_for_each(|row| write_record(&mut file, row));
                     if let Err(error) = &result {
-                        *status.lock().expect("link log error") = Some(error.to_string());
+                        *writer_status.0.write_error.lock().expect("link log error") =
+                            Some(error.to_string());
                     }
                     result
                 })?;
@@ -85,14 +118,19 @@ mod link_log {
             });
             Ok(Self {
                 worker: Some(worker),
-                error,
+                status,
                 dropped,
             })
         }
 
         /// The write error, if the writer has stopped.
         pub fn error(&self) -> Option<String> {
-            self.error.lock().expect("link log error").clone()
+            self.status.write_error()
+        }
+
+        /// Share this run's status without sharing ownership of the writer.
+        pub fn status(&self) -> LinkLogStatus {
+            self.status.clone()
         }
 
         /// Records omitted because the writer could not accept them.
@@ -169,7 +207,7 @@ mod link_log {
         report
     }
 
-    fn write_record(file: &mut File, report: Value) -> io::Result<()> {
+    fn write_record(file: &mut impl Write, report: Value) -> io::Result<()> {
         let mut line = serde_json::to_vec(&report)?;
         line.push(b'\n');
         file.write_all(&line)
@@ -188,11 +226,78 @@ mod link_log {
             assert_eq!(dropped.load(Ordering::Relaxed), 1);
             assert_eq!(receiver.try_recv().unwrap(), 1);
         }
+
+        #[test]
+        fn readable_file_keeps_its_live_writer_failure_and_next_run_starts_clean() {
+            struct FailsAfterStart {
+                file: std::fs::File,
+                can_write: bool,
+                closed: mpsc::Sender<()>,
+            }
+
+            impl Write for FailsAfterStart {
+                fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                    if !self.can_write {
+                        return Err(io::Error::other("test log write failed"));
+                    }
+                    self.file.write_all(data)?;
+                    self.can_write = false;
+                    Ok(data.len())
+                }
+
+                fn flush(&mut self) -> io::Result<()> {
+                    self.file.flush()
+                }
+            }
+
+            impl Drop for FailsAfterStart {
+                fn drop(&mut self) {
+                    let _ = self.closed.send(());
+                }
+            }
+
+            let path = std::env::temp_dir().join(format!(
+                "miocube-link-log-{}",
+                hex::encode(rand::random::<[u8; 16]>())
+            ));
+            let (closed, stopped) = mpsc::channel();
+            let log = LinkLog::start_with(&path, |path| {
+                let file = std::fs::File::create_new(path)?;
+                Ok(FailsAfterStart {
+                    file,
+                    can_write: true,
+                    closed,
+                })
+            })
+            .unwrap();
+            let status = log.status();
+            assert_eq!(status.path(), path.as_path());
+            assert_eq!(status.write_error(), None);
+            emit(&json!({"event": "first-ping"}));
+            stopped
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            assert_eq!(
+                status.write_error().as_deref(),
+                Some("test log write failed")
+            );
+            assert_eq!(log.error(), status.write_error());
+            let contents = std::fs::read_to_string(status.path()).unwrap();
+            assert_eq!(contents.lines().count(), 1);
+            assert!(contents.contains("link-log-started"));
+            assert!(log.finish().is_err());
+            std::fs::remove_file(&path).unwrap();
+            let next = LinkLog::start(&path).unwrap();
+            assert_eq!(next.status().write_error(), None);
+            assert!(status.write_error().is_some());
+            next.finish().unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use link_log::LinkLog;
+pub use link_log::{LinkLog, LinkLogStatus};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn link_log_enabled() -> bool {

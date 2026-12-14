@@ -39,6 +39,8 @@
   - `src/portmapper.rs`（`+22 / -2`）：增加 `PortmapperConfig::NatPmp` 仅 UDP NAT-PMP 模式、`Client: Clone` 及受限关闭等待 `Client::deactivate_and_wait`。
   - `src/tls.rs`（`+28 / -2`）、`src/tls/misc.rs`（`+1 / -1`）：提供 `make_{client,server}_config_with_early_data`（受限端点禁用 0-RTT/early-data）、服务端优先 ChaCha20 套件协商，以及 `RustlsTokenKey` 显式筛选 32 字节 AEAD 密钥长度的 TLS 1.3 套件。
 - **Endpoint、Connection、Hooks、QUIC 与路由注册（5 个原文件）**：
+  - **IC29-01**：原生与浏览器在共享成员首拨中按不同对端共用八席；健康会话直接复用，同一对端的加入者不占新席。队列沿用原截止时间，最后一名等待者离开或本轮结束即释放。原生物理探测池仍独立限制实际出口。回归：`member_fusion::session::tests`、浏览器 `shared_browser_dials_wait_for_a_different_member_to_leave`。
+  - **IC29-03**：原生首拨把获准的公共 relay、静态成员中继及 FIND 得到的成员中继放进同一两路拨号调度。FIND 并行，只交付候选；第二路从首次实际起拨错峰，赢家或原截止时间取消剩余拨号。备用信令窗口以首路起拨时已知候选为准，不因后续 FIND 延长。回归：`found_member_relays_share_the_public_relay_timeline`；纯公共 relay 的守护测试沿用 `route_stagger_uses_remaining_time_and_releases_losing_relay_slots`。
   - **R19-03**：原生与浏览器共享端点在 [`member_fusion/session.rs`](iroh/src/endpoint/member_fusion/session.rs) 按成员合并尚未交付的选择，仅弱引用最新连接。128 是清理失效项的阈值，不限制存活成员数；独立端点仍按有界队列背压。回归：`member_fusion::session::tests::shared_accept`、`scripts/verify.py` 的浏览器双向 Ping。
   - **R11-W3**：[`member_fusion/session.rs`](iroh/src/endpoint/member_fusion/session.rs) 统一管理共享首拨、加入与取消、候选计数、完成清槽和唤醒。入站候选未决时，原生端立即返回 `PermissionDenied`，浏览器等待入站结果或调用期限。回归：`member_fusion::session::tests`、`transport_it::member_building`、`signaling_it::member_standby`。
   - **R8-W2**：[`src/endpoint/restricted.rs`](iroh/src/endpoint/restricted.rs) 在准入前记录 `ControlConnection::initial_carrier`，不拿后续选路替代初始联系载体。`ControlHandle::qualify_permitted_data_path` 在端点内选择获准路径并绑定地址确认；仅原连接存活且已观察的路径消失时报告退役。成员准入复核原资格后才能在同一截止时间内重选并取得新 ACK。地址改变、许可拒绝和连接关闭不触发重选；控制专用分支不交付业务句柄。

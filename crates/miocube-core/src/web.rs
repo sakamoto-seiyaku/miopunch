@@ -72,6 +72,39 @@ pub struct ResponseHead {
     pub headers: Vec<(String, String)>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreviewDisposition<'a> {
+    Body,
+    /// An unresolved HTTP Location, never permission to navigate directly.
+    Redirect {
+        location: &'a str,
+    },
+}
+
+impl ResponseHead {
+    /// Classify a completed static-preview response before rendering its body.
+    /// The client must resolve Location against this response's URL, check
+    /// same origin and redirect history, then ask before using the same provider.
+    /// Do not use a redirect head as evidence of a complete response body.
+    pub fn preview_disposition(&self) -> io::Result<PreviewDisposition<'_>> {
+        if !matches!(self.status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(PreviewDisposition::Body);
+        }
+        let mut locations = self.headers.iter().filter_map(|(name, value)| {
+            name.eq_ignore_ascii_case("location")
+                .then(|| value.trim_matches([' ', '\t']))
+        });
+        let location = locations
+            .next()
+            .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
+            .ok_or_else(|| invalid("missing or invalid Web redirect Location"))?;
+        if locations.next().is_some() {
+            return Err(invalid("ambiguous Web redirect Location"));
+        }
+        Ok(PreviewDisposition::Redirect { location })
+    }
+}
+
 /// One bounded response queue, shared by installed and browser adapters.
 /// A slow content reader retains at most four wire chunks in this queue.
 pub struct ResponseSlot {
@@ -546,6 +579,37 @@ mod body_base64 {
 mod socket_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn preview_recognizes_redirects_without_treating_location_as_navigation() {
+        let mut head = ResponseHead {
+            url: "http://intranet/docs".into(),
+            status: 302,
+            headers: vec![("LoCaTiOn".into(), " /docs/\t".into())],
+        };
+        for status in [301, 302, 303, 307, 308] {
+            head.status = status;
+            assert_eq!(
+                head.preview_disposition().unwrap(),
+                PreviewDisposition::Redirect { location: "/docs/" }
+            );
+        }
+        for status in [200, 304, 404] {
+            head.status = status;
+            assert_eq!(
+                head.preview_disposition().unwrap(),
+                PreviewDisposition::Body
+            );
+        }
+        head.status = 302;
+        head.headers.push(("location".into(), "/another/".into()));
+        assert!(head.preview_disposition().is_err());
+        head.headers.pop();
+        head.headers[0].1 = "/docs/\r\n".into();
+        assert!(head.preview_disposition().is_err());
+        head.headers.clear();
+        assert!(head.preview_disposition().is_err());
+    }
 
     #[tokio::test]
     async fn binary_preview_moves_the_queued_chunk_without_json() {

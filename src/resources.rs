@@ -663,6 +663,7 @@ pub(crate) struct ContactAttempt {
     states: ContactStates,
     id: iroh::EndpointId,
     class: ContactClass,
+    deadline: n0_future::time::Instant,
 }
 impl ContactAttempt {
     fn begin(
@@ -701,7 +702,12 @@ impl ContactAttempt {
             states: states.clone(),
             id,
             class,
+            deadline,
         })
+    }
+
+    pub(crate) fn deadline(&self) -> n0_future::time::Instant {
+        self.deadline
     }
 
     pub(crate) fn succeeded(&self) {
@@ -1666,6 +1672,8 @@ impl ResourceEndpoint {
             .and_then(|relay| relay.transport.candidates(peer))
         {
             use futures_util::StreamExt;
+            // FIND only supplies addresses. Fusion schedules them alongside
+            // the public relays under this same dial's deadline and lane cap.
             routes.with_relay_candidates(candidates.boxed())
         } else {
             routes

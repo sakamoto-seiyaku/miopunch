@@ -2038,6 +2038,146 @@ async fn stale_saved_contact_yields_to_a_new_hint_and_recovers_an_unknown_member
 }
 
 #[tokio::test]
+async fn expired_first_replica_does_not_publish_a_successful_maintenance_contact() {
+    use miocube_native::{
+        admission_gate::ProtocolScope, network_maintenance::MaintenanceStatus,
+        offline_replica::REPLICA_ALPN,
+    };
+    use tokio::{
+        sync::{mpsc, oneshot},
+        time::timeout,
+    };
+
+    struct HeldFirstReplica {
+        node: Arc<NativeNetwork>,
+        accepted: mpsc::UnboundedSender<(usize, oneshot::Sender<()>)>,
+    }
+
+    impl std::fmt::Debug for HeldFirstReplica {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("HeldFirstReplica")
+        }
+    }
+
+    impl iroh::protocol::ProtocolHandler for HeldFirstReplica {
+        async fn accept(&self, connection: Connection) -> Result<(), iroh::protocol::AcceptError> {
+            let (release, held) = oneshot::channel();
+            if self
+                .accepted
+                .send((connection.stable_id(), release))
+                .is_err()
+                || held.await.is_err()
+            {
+                return Ok(());
+            }
+            // This still executes the real Replica exchange. For the expired
+            // attempt it cannot make a late acknowledgement count as success.
+            while self.node.serve_replica(&connection).await.is_ok() {}
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut admin = NativeNetwork::create(dir.path().join("admin"))
+        .await
+        .unwrap();
+    let mut receiver = join(&mut admin, &dir.path().join("receiver")).await;
+    let provider = join(&mut admin, &dir.path().join("provider")).await;
+    for record in admin.management_history().await.unwrap() {
+        receiver
+            .ingest_management_record(record.header(), record.body())
+            .await
+            .unwrap();
+    }
+    admin.close().await;
+    for node in [&receiver, &provider] {
+        let mut config = node.resource_configuration().unwrap();
+        config.replacement = Some(Vec::new());
+        config.maintenance.exploration_interval_ms = 250;
+        config.maintenance.contact_timeout_ms = 1000;
+        config.maintenance.standby_member_limit = Some(0);
+        node.save_resource_configuration(&config).unwrap();
+        node.admission_gate()
+            .register_protocol(REPLICA_ALPN, ProtocolScope::Member);
+    }
+    let resources = provider
+        .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    let (accepted, mut attempts) = mpsc::unbounded_channel();
+    let router = iroh::protocol::RestrictedRouter::builder(resources.endpoint().clone())
+        .accept(
+            REPLICA_ALPN,
+            HeldFirstReplica {
+                node: Arc::new(provider),
+                accepted,
+            },
+        )
+        .spawn();
+    let receiver = receiver
+        .maintain_network(Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    let mut status = receiver.watch_maintenance();
+    receiver.offer_contact(resources.addr()).await.unwrap();
+    let (first, release_expired) = timeout(Duration::from_secs(3), attempts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let failed_attempts = {
+        let failed = timeout(
+            Duration::from_secs(2),
+            status.wait_for(|status: &MaintenanceStatus| {
+                status.cause.as_deref() == Some("replica transport failed or timed out")
+            }),
+        )
+        .await
+        .expect("Replica must respect the one-second contact deadline")
+        .unwrap();
+        assert!(failed.neighbors.is_empty());
+        assert!(failed.last_sync.is_none());
+        failed.contact_attempts
+    };
+    // If the router has already retired the handler, delivering the late
+    // release is impossible, which also satisfies the original deadline.
+    let _ = release_expired.send(());
+
+    let (second, release_timely) = timeout(Duration::from_secs(5), attempts.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(first, second);
+    assert!(receiver.maintenance_status().neighbors.is_empty());
+    assert!(receiver.maintenance_status().last_sync.is_none());
+    release_timely.send(()).unwrap();
+    {
+        let ready = timeout(
+            Duration::from_secs(2),
+            status.wait_for(|status| {
+                status.neighbors.len() == 1
+                    && status
+                        .last_sync
+                        .as_ref()
+                        .is_some_and(|sync| sync.complete())
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(ready.neighbors[0].id, resources.endpoint().id());
+        assert_eq!(
+            ready.last_sync.as_ref().unwrap().source,
+            resources.endpoint().id()
+        );
+        assert!(ready.contact_attempts > failed_attempts);
+    }
+
+    receiver.close().await;
+    router.shutdown().await.unwrap();
+    resources.close().await;
+}
+
+#[tokio::test]
 async fn starting_business_does_not_abort_an_already_admitted_sync_exchange() {
     use miocube_native::{admission_gate::ProtocolScope, offline_replica::REPLICA_ALPN};
     struct HeldReplica {

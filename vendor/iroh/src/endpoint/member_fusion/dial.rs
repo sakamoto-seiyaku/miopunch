@@ -1,15 +1,15 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     io,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
 use futures_util::{
-    StreamExt,
+    Stream, StreamExt,
     stream::{BoxStream, FuturesUnordered},
 };
 use tokio::sync::{oneshot, watch};
@@ -125,7 +125,8 @@ impl MemberDialOptions {
     }
 
     /// Discover additional permitted relay routes inside this shared dial.
-    /// Discovery races ordinary fallback and never extends the dial deadline.
+    /// Discovery races ordinary fallback. Its results enter the same two
+    /// staggered data-relay lanes and never extend the dial deadline.
     pub fn with_relay_candidates(
         mut self,
         candidates: BoxStream<'static, iroh_base::CustomAddr>,
@@ -205,9 +206,45 @@ struct RouteProgress<'a> {
 struct RelayStart {
     at: Instant,
     stagger: Duration,
+    candidates: usize,
 }
 
-type RelayClock = watch::Sender<Option<RelayStart>>;
+#[derive(Default)]
+struct RelayPacing {
+    first: watch::Sender<Option<RelayStart>>,
+    candidates: AtomicUsize,
+    // Let cold routes and restricted contact advance even if more FINDs are pending.
+    static_drained: CancellationToken,
+    idle: CancellationToken,
+}
+
+impl RelayPacing {
+    fn started(&self, at: Instant, deadline: Instant) {
+        self.first.send_if_modified(|first| {
+            if first.is_some() {
+                return false;
+            }
+            *first = Some(RelayStart {
+                at,
+                stagger: (deadline.saturating_duration_since(at) / 4)
+                    .min(Duration::from_millis(250)),
+                candidates: self.candidates.load(Ordering::Relaxed),
+            });
+            true
+        });
+    }
+
+    async fn contact_ready(&self) {
+        let mut clock = self.first.subscribe();
+        tokio::select! {
+            _ = self.idle.cancelled() => {},
+            _ = async {
+                let first = first_relay(&mut clock).await;
+                time::sleep_until(first.at + first.stagger * (first.candidates as u32 + 1)).await;
+            } => {},
+        }
+    }
+}
 
 struct ReleaseRelay(Arc<RelayBootstrap>);
 
@@ -300,14 +337,7 @@ impl Dial<'_> {
                 relays.push(relay);
             }
         }
-        let relay_policy = &endpoint.static_config.relay_resource_policy;
-        relays.retain(|route| match route {
-            TransportAddr::Relay(url) => relay_policy.allows(url, RelayResourceUse::DataRelay),
-            TransportAddr::Custom(address) => {
-                relay_policy.allows_custom(address) && endpoint.has_custom_bootstrap(address)
-            }
-            _ => false,
-        });
+        relays.retain(|route| self.relay_available(route));
         let mut seen = BTreeSet::new();
         let restricted = options
             .restricted
@@ -326,7 +356,12 @@ impl Dial<'_> {
             authenticated: AtomicBool::new(false),
         };
         let id = target.id;
-        let mut discovered = options.relay_candidates;
+        let discovered = options.relay_candidates.map(|contacts| {
+            contacts.filter_map(|address| {
+                let route = TransportAddr::Custom(address);
+                std::future::ready(self.relay_available(&route).then_some(route))
+            })
+        });
         let routes = async {
             let mut first = None;
             let has_race =
@@ -343,30 +378,39 @@ impl Dial<'_> {
                     result => return result,
                 }
             }
-            // Keep the existing multi-route future off the shared dial's
-            // polling stack when it runs alongside dynamic candidates.
+            let next_stage = split_deadline(self.deadline, 1 + u32::from(has_cold));
+            let end = if combined { self.deadline } else { next_stage };
+            let direct_only = relays.is_empty() && restricted.is_empty();
+            let pacing = RelayPacing::default();
+            let relay_race = schedule_relays(
+                relays,
+                discovered,
+                end,
+                self.deadline,
+                &pacing,
+                |route, until| self.data_relay(id, route, until, &progress, &pacing, combined),
+            );
             let ordinary = Box::pin(async {
                 if has_race {
-                    let next_stage = split_deadline(self.deadline, 1 + u32::from(has_cold));
-                    let end = if combined { self.deadline } else { next_stage };
-                    let direct_only = relays.is_empty() && restricted.is_empty();
                     let alternative = async {
-                        if relays.is_empty() {
+                        let static_drained = async {
+                            pacing.static_drained.cancelled().await;
+                            Err(io::ErrorKind::NotConnected.into())
+                        };
+                        if restricted.is_empty() {
+                            return static_drained.await;
+                        }
+                        race(static_drained, async {
+                            if combined {
+                                pacing.contact_ready().await;
+                                if progress.authenticated.load(Ordering::Acquire) {
+                                    return Err(io::ErrorKind::NotConnected.into());
+                                }
+                            }
                             self.contact(id, restricted, end, &progress, contact_budget)
                                 .await
-                        } else if combined {
-                            self.relays_with_contact(
-                                id,
-                                relays,
-                                restricted,
-                                &progress,
-                                contact_budget,
-                            )
-                            .await
-                        } else {
-                            let (clock, _) = watch::channel(None);
-                            self.relays(id, relays, end, &progress, &clock, false).await
-                        }
+                        })
+                        .await
                     };
                     let primary = async {
                         if recent_direct.is_empty() {
@@ -407,11 +451,7 @@ impl Dial<'_> {
                 }
                 self.cold(id, cold, &progress, first).await
             });
-            if let Some(discovered) = discovered.as_mut() {
-                race(ordinary, self.discover_relays(id, discovered, &progress)).await
-            } else {
-                ordinary.await
-            }
+            race(relay_race, ordinary).await
         };
         match lookup {
             Some(lookup) => {
@@ -425,68 +465,40 @@ impl Dial<'_> {
         }
     }
 
-    async fn discover_relays(
-        &self,
-        id: EndpointId,
-        contacts: &mut BoxStream<'static, iroh_base::CustomAddr>,
-        progress: &RouteProgress<'_>,
-    ) -> io::Result<()> {
+    fn relay_available(&self, route: &TransportAddr) -> bool {
         let endpoint = &self.endpoint.inner.inner;
-        let mut routes = FuturesUnordered::new();
-        let mut finished = false;
-        let mut failure = None;
-        while !finished || !routes.is_empty() {
-            tokio::select! {
-                contact = contacts.next(), if !finished => {
-                    let Some(contact) = contact else { finished = true; continue; };
-                    if endpoint.permits_custom_bootstrap(&contact) {
-                        routes.push(self.route(id, TransportAddr::Custom(contact), self.deadline, progress, None, None));
-                    }
-                }
-                Some(result) = routes.next() => match result {
-                    Err(error) if !stops_dial(&error) => failure = Some(prefer_error(failure, error)),
-                    result => return result,
-                },
+        let policy = &endpoint.static_config.relay_resource_policy;
+        match route {
+            TransportAddr::Relay(url) => policy.allows(url, RelayResourceUse::DataRelay),
+            TransportAddr::Custom(address) => {
+                policy.allows_custom(address) && endpoint.has_custom_bootstrap(address)
             }
+            _ => false,
         }
-        Err(failure.unwrap_or_else(|| io::ErrorKind::NotConnected.into()))
     }
 
-    async fn relays_with_contact(
+    async fn data_relay(
         &self,
         id: EndpointId,
-        relays: Vec<TransportAddr>,
-        restricted: Vec<iroh_base::CustomAddr>,
+        route: TransportAddr,
+        end: Instant,
         progress: &RouteProgress<'_>,
-        budget: Option<&ContactBudget>,
+        pacing: &RelayPacing,
+        track_failures: bool,
     ) -> io::Result<()> {
-        let count = relays.len();
-        let (clock, mut started) = watch::channel(None);
-        let relay = self.relays(id, relays, self.deadline, progress, &clock, true);
-        let contact = self.contact(id, restricted, self.deadline, progress, budget);
-        let window = async {
-            let first = first_relay(&mut started).await;
-            time::sleep_until(first.at + first.stagger * (count as u32 + 1)).await;
-        };
-        tokio::pin!(relay);
-        let authenticated = || progress.authenticated.load(Ordering::Acquire);
-        tokio::select! { biased;
-            result = &mut relay => {
-                match &result {
-                    Err(error) if !stops_dial(error) && !authenticated() => {
-                        race(std::future::ready(result), contact).await
-                    }
-                    _ => result,
-                }
-            }
-            _ = window => {
-                if authenticated() {
-                    relay.await
-                } else {
-                    race(relay, contact).await
-                }
-            }
+        // A queued candidate can lose permission or its custom sender.
+        if !self.relay_available(&route) {
+            return Err(io::ErrorKind::NotConnected.into());
         }
+        self.route(
+            id,
+            route,
+            end,
+            progress,
+            Some((pacing, track_failures)),
+            None,
+        )
+        .await
     }
 
     async fn cold(
@@ -607,7 +619,7 @@ impl Dial<'_> {
         route: TransportAddr,
         end: Instant,
         progress: &RouteProgress<'_>,
-        relay: Option<(&RelayClock, bool)>,
+        relay: Option<(&RelayPacing, bool)>,
         silent_until: Option<Instant>,
     ) -> io::Result<()> {
         if self.cancel.is_cancelled() {
@@ -657,17 +669,8 @@ impl Dial<'_> {
                 .await
                 .map_err(ConnectError::from)
                 .map_err(dial_error)?;
-            if let Some((clock, _)) = relay {
-                clock.send_if_modified(|current| {
-                    if current.is_some() {
-                        return false;
-                    }
-                    let at = Instant::now();
-                    let stagger = (self.deadline.saturating_duration_since(at) / 4)
-                        .min(Duration::from_millis(250));
-                    *current = Some(RelayStart { at, stagger });
-                    true
-                });
+            if let Some((pacing, _)) = relay {
+                pacing.started(Instant::now(), self.deadline);
             }
             let connection = pending
                 .with_authenticated_identity(|peer, stable_id| {
@@ -776,56 +779,82 @@ impl Dial<'_> {
         }
         Err(failure.unwrap_or_else(|| io::ErrorKind::NotConnected.into()))
     }
+}
 
-    async fn relays(
-        &self,
-        id: EndpointId,
-        routes: Vec<TransportAddr>,
-        end: Instant,
-        progress: &RouteProgress<'_>,
-        clock: &RelayClock,
-        track_failures: bool,
-    ) -> io::Result<()> {
-        let mut routes = routes.into_iter();
-        let mut flying = FuturesUnordered::new();
-        let mut failure = None;
-        let mut start = clock.subscribe();
-        let second = async {
-            let first = first_relay(&mut start).await;
-            time::sleep_until(first.at + first.stagger).await;
-        };
-        tokio::pin!(second);
-        let mut slots = 1;
-
-        // The first slot can expire before the second starts. Wait out the
-        // stagger in that case as well. After it, pull in global route order.
-        while !flying.is_empty() || routes.len() != 0 {
-            while flying.len() < slots {
-                let Some(route) = routes.next() else { break };
-                let share = split_deadline(end, (routes.len() + 1).div_ceil(2) as u32);
-                flying.push(self.route(
-                    id,
-                    route,
-                    share,
-                    progress,
-                    Some((clock, track_failures)),
-                    None,
-                ));
-            }
-            tokio::select! { biased;
-                Some(result) = flying.next(), if !flying.is_empty() => match result {
-                    Err(error) if !stops_dial(&error) => {
-                        failure = Some(prefer_error(failure, error));
-                        if slots == 1 && clock.borrow().is_some() {
-                            slots = 0;
-                        }
-                    },
-                    result => return result,
-                },
-                _ = &mut second, if slots < 2 => slots = 2,
+/// One queue and one in-flight set for all first-dial data relays.
+async fn schedule_relays<F: Future<Output = io::Result<()>>>(
+    initial: Vec<TransportAddr>,
+    mut discovery: Option<impl Stream<Item = TransportAddr> + Unpin>,
+    static_end: Instant,
+    deadline: Instant,
+    pacing: &RelayPacing,
+    mut dial: impl FnMut(TransportAddr, Instant) -> F,
+) -> io::Result<()> {
+    let mut seen: BTreeSet<_> = initial.iter().cloned().collect();
+    pacing.candidates.store(seen.len(), Ordering::Relaxed);
+    let mut static_pending = initial.len();
+    let mut initial = initial.into_iter();
+    let mut discovered = VecDeque::new();
+    let mut flying = FuturesUnordered::new();
+    let mut failure = None;
+    let mut clock = pacing.first.subscribe();
+    let second = async {
+        let first = first_relay(&mut clock).await;
+        time::sleep_until(first.at + first.stagger).await;
+    };
+    let expire = time::sleep_until(deadline);
+    tokio::pin!(second, expire);
+    let mut slots = 1;
+    loop {
+        while flying.len() < slots {
+            let (route, until, is_static) = if let Some(route) = initial.next() {
+                let share = split_deadline(static_end, (initial.len() + 1).div_ceil(2) as u32);
+                (route, share, true)
+            } else if let Some(route) = discovered.pop_front() {
+                (route, deadline, false)
+            } else {
+                break;
+            };
+            let dial = dial(route, until);
+            flying.push(async move { (is_static, dial.await) });
+        }
+        if static_pending == 0 {
+            pacing.static_drained.cancel();
+        }
+        if flying.is_empty() && initial.len() == 0 && discovered.is_empty() {
+            pacing.idle.cancel();
+            if discovery.is_none() {
+                return Err(failure.unwrap_or_else(|| io::ErrorKind::NotConnected.into()));
             }
         }
-        Err(failure.unwrap_or_else(|| io::ErrorKind::NotConnected.into()))
+        tokio::select! { biased;
+            _ = &mut expire => return Err(io::ErrorKind::TimedOut.into()),
+            Some((is_static, result)) = flying.next(), if !flying.is_empty() => match result {
+                Err(error) if !stops_dial(&error) => {
+                    if is_static {
+                        static_pending -= 1;
+                    }
+                    failure = Some(prefer_error(failure, error));
+                    // A route that actually started owns the head start even
+                    // if it fails before the stagger expires.
+                    if slots == 1 && pacing.first.borrow().is_some() {
+                        slots = 0;
+                    }
+                },
+                result => return result,
+            },
+            _ = &mut second, if slots < 2 => slots = 2,
+            route = async { discovery.as_mut().expect("discovery is open").next().await }, if discovery.is_some() => {
+                match route {
+                    Some(route) if seen.insert(route.clone()) => {
+                        pacing.candidates.fetch_add(1, Ordering::Relaxed);
+                        discovered.push_back(route);
+                    }
+                    None => discovery = None,
+                    _ => {},
+                }
+            },
+        }
     }
 }
 
@@ -858,6 +887,10 @@ async fn race(
         },
     };
     match other {
+        // An empty lane (e.g. no cold routes) shouldn't hide a real failure.
+        Err(error) if error.kind() == io::ErrorKind::NotConnected && error.get_ref().is_none() => {
+            Err(failure)
+        }
         Err(error) if !stops_dial(&error) => Err(prefer_error(Some(failure), error)),
         result => result,
     }
@@ -945,4 +978,134 @@ fn dial_error(error: ConnectError) -> io::Error {
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn found_member_relays_share_the_public_relay_timeline() {
+        let public =
+            |host| TransportAddr::Relay(format!("https://{host}.example.net").parse().unwrap());
+        let first = public("first");
+        let second = public("second");
+        let member = TransportAddr::Custom(iroh_base::CustomAddr::from_parts(42, b"mid1"));
+        let tail = TransportAddr::Custom(iroh_base::CustomAddr::from_parts(42, b"tail"));
+        let ms = Duration::from_millis;
+
+        for (arrives, budget, public_count) in [(50, 4000, 1), (300, 4000, 2), (50, 120, 2)] {
+            let now = Instant::now();
+            let deadline = now + ms(budget);
+            let starts = RefCell::new(Vec::new());
+            let active = Cell::new(0);
+            struct Active<'a>(&'a Cell<usize>);
+            impl Drop for Active<'_> {
+                fn drop(&mut self) {
+                    self.0.set(self.0.get() - 1);
+                }
+            }
+            let pacing = RelayPacing::default();
+            let discovery = futures_util::stream::once(time::sleep_until(now + ms(arrives)))
+                .flat_map(|()| {
+                    futures_util::stream::iter([member.clone(), member.clone(), tail.clone()])
+                })
+                .boxed();
+            let mut race = std::pin::pin!(schedule_relays(
+                [first.clone(), second.clone()]
+                    .into_iter()
+                    .take(public_count)
+                    .collect(),
+                Some(discovery),
+                deadline,
+                deadline,
+                &pacing,
+                |route, until| {
+                    let starts = &starts;
+                    let active = &active;
+                    let pacing = &pacing;
+                    let first = &first;
+                    let member = &member;
+                    async move {
+                        assert!(Instant::now() < until);
+                        active.set(active.get() + 1);
+                        let _active = Active(active);
+                        assert!(active.get() <= 2);
+                        starts
+                            .borrow_mut()
+                            .push((route.clone(), Instant::now() - now));
+                        pacing.started(Instant::now(), deadline);
+                        if &route == first && arrives == 300 {
+                            time::sleep_until(now + ms(350)).await;
+                            return Err(io::ErrorKind::ConnectionRefused.into());
+                        }
+                        if &route == member {
+                            assert_eq!(until, deadline);
+                            time::sleep_until(now + ms(if arrives == 300 { 360 } else { 260 }))
+                                .await;
+                            return Ok(());
+                        }
+                        std::future::pending().await
+                    }
+                },
+            ));
+
+            assert!(futures_util::poll!(race.as_mut()).is_pending());
+            assert_eq!(*starts.borrow(), [(first.clone(), ms(0))]);
+            match (arrives, budget) {
+                (50, 4000) => {
+                    time::advance(ms(50)).await;
+                    assert!(futures_util::poll!(race.as_mut()).is_pending());
+                    assert_eq!(starts.borrow().len(), 1);
+                    time::advance(ms(199)).await;
+                    assert!(futures_util::poll!(race.as_mut()).is_pending());
+                    assert_eq!(starts.borrow().len(), 1);
+                    time::advance(ms(2)).await;
+                    assert!(futures_util::poll!(race.as_mut()).is_pending());
+                    assert_eq!(starts.borrow()[1], (member.clone(), ms(251)));
+                    time::advance(ms(10)).await;
+                    race.await.unwrap();
+                    assert_eq!(starts.borrow().len(), 2);
+                }
+                (300, 4000) => {
+                    time::advance(ms(249)).await;
+                    assert!(futures_util::poll!(race.as_mut()).is_pending());
+                    assert_eq!(starts.borrow().len(), 1);
+                    time::advance(ms(2)).await;
+                    assert!(futures_util::poll!(race.as_mut()).is_pending());
+                    assert_eq!(starts.borrow()[1], (second.clone(), ms(251)));
+                    time::advance(ms(49)).await;
+                    assert!(futures_util::poll!(race.as_mut()).is_pending());
+                    assert_eq!(starts.borrow().len(), 2);
+                    time::advance(ms(51)).await;
+                    assert!(futures_util::poll!(race.as_mut()).is_pending());
+                    assert_eq!(starts.borrow()[2], (member.clone(), ms(351)));
+                    time::advance(ms(10)).await;
+                    race.await.unwrap();
+                    assert_eq!(starts.borrow().len(), 3);
+                }
+                (50, 120) => {
+                    time::advance(ms(29)).await;
+                    assert!(futures_util::poll!(race.as_mut()).is_pending());
+                    assert_eq!(starts.borrow().len(), 1);
+                    time::advance(ms(2)).await;
+                    assert!(futures_util::poll!(race.as_mut()).is_pending());
+                    assert_eq!(starts.borrow()[1], (second.clone(), ms(31)));
+                    time::advance(ms(19)).await;
+                    assert!(futures_util::poll!(race.as_mut()).is_pending());
+                    time::advance(ms(70)).await;
+                    assert_eq!(race.await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+                    assert_eq!(starts.borrow().len(), 2);
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                active.get(),
+                0,
+                "winner or deadline must drop the losing lanes"
+            );
+        }
+    }
 }

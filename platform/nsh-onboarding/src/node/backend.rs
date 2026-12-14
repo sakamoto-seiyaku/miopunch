@@ -83,6 +83,22 @@ mod standalone_api;
 mod android_stream_host;
 
 #[cfg(target_os = "android")]
+pub(crate) async fn open_android_notification_viewer(
+    peer_id: String,
+    label: String,
+) -> Result<(), String> {
+    let peer = peer_id
+        .parse::<EndpointId>()
+        .map_err(|_| "设备 ID 无效。")?;
+    crate::android_stream_viewer::open_remote_desktop_stream_with_intent(
+        peer,
+        label,
+        miocube_types::desktop_stream::ViewerInputIntent::ViewOnly,
+    )
+    .await
+}
+
+#[cfg(target_os = "android")]
 fn android_stream_provider() -> Arc<dyn miocube_native::desktop_stream::DesktopStreamHost> {
     Arc::new(crate::android_stream_host::AndroidDesktopStreamHost)
 }
@@ -3622,6 +3638,16 @@ impl Controller {
         action: crate::desktop_stream::Action,
     ) -> Result<(), ClientError> {
         use crate::desktop_stream::{Action, ViewerRoute};
+        use miocube_types::desktop_stream::ViewerInputIntent;
+
+        if let Action::OpenViewOnly(peer) = &action
+            && !crate::notifications_v3::native_view_only_available(
+                &self.state.lock().unwrap(),
+                *peer,
+            )
+        {
+            return Err("此设备当前不允许观看桌面。".into());
+        }
 
         let host = self.backend.command_target(self.client.as_deref())?;
         let Some(stream) = self.desktop_stream.as_mut() else {
@@ -3649,7 +3675,14 @@ impl Controller {
                         .set_desktop_stream_member_allowed(peer.parse()?, allowed)
                         .await?;
                 }
-                Action::Open(peer) => {
+                action @ (Action::Open(_) | Action::OpenViewOnly(_)) => {
+                    let (peer, intent) = match action {
+                        Action::Open(peer) => (peer, ViewerInputIntent::Interactive),
+                        Action::OpenViewOnly(peer) => {
+                            (peer.to_string(), ViewerInputIntent::ViewOnly)
+                        }
+                        _ => unreachable!(),
+                    };
                     let route = match &self.backend {
                         ClientBackend::Standalone => {
                             ViewerRoute::Native(self.client.as_ref().expect("checked node").clone())
@@ -3659,7 +3692,7 @@ impl Controller {
                             control: Arc::clone(self.backend.require_control()?),
                         },
                     };
-                    stream.open(route, peer)?;
+                    stream.open(route, peer, intent)?;
                 }
                 Action::UpdatePrefs(patch) => stream.persist_prefs(patch).await?,
                 Action::EditPrefs(edit) => stream.persist_edit(edit).await?,
@@ -4064,7 +4097,9 @@ impl Controller {
         }
         let Some(client) = &self.client else { return };
         let status = client.status().await;
-        if status.membership_ended || status.manual_rejected {
+        // A restored identity is qualified by its live NativeClient runtime,
+        // not by an ordinary invitation or the standalone guest retry below.
+        if status.membership_ended || status.manual_rejected || !status.replacement_ready {
             return;
         }
         #[cfg(windows)]
@@ -4234,13 +4269,8 @@ impl Controller {
         self.refresh_precodes(stage == Stage::Ready && !guest_mode);
         let host_features = if stage == Stage::Ready {
             Some(
-                host_features::read_host_features(
-                    &client,
-                    &self.path,
-                    true,
-                    standalone_stream_supported(),
-                )
-                .await,
+                host_features::read_host_features(&client, true, standalone_stream_supported())
+                    .await,
             )
         } else {
             None
@@ -4601,13 +4631,19 @@ impl Controller {
         }
         #[cfg(any(windows, test))]
         {
-            let log = snapshot
-                .runtime
-                .active_log_path
+            use miocube_types::host_ipc::LinkLogWriterState;
+            let status = snapshot.runtime.link_log;
+            let access = status
+                .readable_path
                 .as_deref()
                 .and_then(links::log_basename)
                 .map(links::LogAccess::Redacted);
-            state.links.set_log_status(log, snapshot.runtime.log_error);
+            let error = match status.writer {
+                LinkLogWriterState::Failed { error } => Some(error),
+                LinkLogWriterState::Stopped => Some("写入已结束。".into()),
+                LinkLogWriterState::Recording | LinkLogWriterState::Inactive => None,
+            };
+            state.links.set_log_status(access, error);
             self.links
                 .refresh(&mut state.links, sample.unwrap_or_default(), links);
         }
@@ -4997,7 +5033,9 @@ mod tests {
                 AgentBridgeHub,
                 config::ServiceConfig,
                 leases::LeaseRegistry,
-                user_bridge::{UserBridgeCancellationToken as CancellationToken, UserBridgeHub},
+                user_bridge::{
+                    ServiceLinkLog, UserBridgeCancellationToken as CancellationToken, UserBridgeHub,
+                },
             },
         };
 
@@ -5072,8 +5110,7 @@ mod tests {
                 ServiceConfig::new(Some(name.into()), Some(base.clone())).unwrap(),
                 AgentBridgeHub::new(Arc::new(NoopSas)),
                 LeaseRegistry::new(),
-                None,
-                Arc::new(Mutex::new(None)),
+                ServiceLinkLog::Inactive,
                 node_work,
             )
         };
@@ -5576,8 +5613,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standalone_guest_keeps_the_local_note_and_rolls_back_a_failed_save()
-    -> Result<(), ClientError> {
+    async fn standalone_guest_reads_the_note_from_the_issuing_node() -> Result<(), ClientError> {
         use miocube_native::{
             resources::ResourceConfig,
             service_policy::{GuestInvitation, now},
@@ -5626,15 +5662,18 @@ mod tests {
         }
 
         let mut node = unopened_controller();
-        node.path = path.clone();
+        // The controller leases a profile; it does not own the active
+        // signing node's note directory (e.g. after network migration).
+        node.path = base.join("host-profile");
+        fs::create_dir(&node.path)?;
         node.attach_client(Arc::new(client));
-        let create = || Action::CreateGuest {
+        let create = Action::CreateGuest {
             alias: Some(NOTE.into()),
             service: AclService::Files,
             ttl_secs: 300,
         };
         let before = now();
-        node.perform_action(create()).await?;
+        node.perform_action(create).await?;
         let receipt = node.state.lock().unwrap().one_shot_secret.clone().unwrap();
         assert_eq!(receipt.kind, OneShotSecretKind::Guest);
         let link = receipt.take().unwrap();
@@ -5651,16 +5690,9 @@ mod tests {
                 .any(|w| w == NOTE.as_bytes())
         );
 
-        // Only block note publication. The live node can still commit the grant
-        // and its compensating revocation in its real profile.
-        node.path = base.join("not-a-directory");
-        fs::write(&node.path, b"occupied")?;
-        let error = node.perform_action(create()).await.unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<LocalApiError>().unwrap().code(),
-            Code::Internal
-        );
-        assert!(node.state.lock().unwrap().one_shot_secret.is_none());
+        let note_name = format!("guest-alias-{}.txt", invitation.id());
+        assert_eq!(fs::read_to_string(path.join(&note_name))?, NOTE);
+        assert!(!node.path.join(&note_name).exists());
         node.retire_waiters().cancel_and_join().await;
         Arc::into_inner(node.take_standalone_client().unwrap())
             .expect("sole client owner")
@@ -5668,17 +5700,15 @@ mod tests {
             .await?;
 
         let reopened = NativeClient::open(&path, Ipv4Addr::LOCALHOST).await?;
-        let guests = host_features::read_host_features(&reopened, &path, false, false)
+        let guests = host_features::read_host_features(&reopened, false, false)
             .await
             .guests
             .unwrap();
-        assert_eq!(guests.len(), 2);
+        assert_eq!(guests.len(), 1);
         let saved = guests.iter().find(|row| row.id == receipt.id).unwrap();
         assert!(!saved.ended);
         assert_eq!(saved.alias.as_deref(), Some(NOTE));
         assert_eq!(saved.expires_at_unix_ms, details.expires * 1000);
-        let revoked = guests.iter().find(|row| row.id != receipt.id).unwrap();
-        assert!(revoked.ended && !revoked.active && revoked.alias.is_none());
         reopened.close().await?;
         fs::remove_dir_all(base)?;
         Ok(())
@@ -5691,8 +5721,10 @@ mod tests {
             recovery_card::PlaintextPaperConfirmation,
             resources::ResourceConfig,
             windows_service::{
-                AgentBridgeHub, config::ServiceConfig, leases::LeaseRegistry,
-                user_bridge::UserBridgeHub,
+                AgentBridgeHub,
+                config::ServiceConfig,
+                leases::LeaseRegistry,
+                user_bridge::{ServiceLinkLog, UserBridgeHub},
             },
         };
 
@@ -5746,8 +5778,7 @@ mod tests {
             ServiceConfig::new(Some("MioCubeVerifyTest".into()), Some(base.clone())).unwrap(),
             AgentBridgeHub::new(Arc::new(NoopSas)),
             LeaseRegistry::new(),
-            None,
-            Arc::new(Mutex::new(None)),
+            ServiceLinkLog::Inactive,
             StopToken::new(),
         );
         let host = hub.service_node_host().unwrap();
@@ -6110,6 +6141,65 @@ fn unlocked_console() -> bool {
 }
 
 #[cfg(windows)]
+fn service_notification_feed(
+    snapshot: miocube_types::notifications::NotificationDrawerSnapshot,
+) -> crate::notifications_v3::Feed {
+    use miocube_types::notifications::{
+        NotificationDrawerEvent as Event, NotificationHostCommand as Command,
+    };
+    let user_session = snapshot.user_session;
+    let commands = snapshot
+        .events
+        .into_iter()
+        .map(|event| match event {
+            Event::ClearScope {
+                origin_device_id,
+                epoch,
+            } => Command::ClearScope {
+                user_session,
+                origin_device_id,
+                epoch,
+            },
+            Event::Pending {
+                origin_device_id,
+                epoch,
+                item_id,
+                revision,
+                request_id,
+            } => Command::Pending {
+                user_session,
+                origin_device_id,
+                epoch,
+                item_id,
+                revision,
+                request_id,
+            },
+            Event::Result {
+                origin_device_id,
+                epoch,
+                request_id,
+                outcome,
+            } => Command::Result {
+                user_session,
+                origin_device_id,
+                epoch,
+                request_id,
+                outcome,
+            },
+            Event::Navigate { target } => Command::Navigate {
+                user_session,
+                target,
+            },
+        })
+        .collect();
+    crate::notifications_v3::Feed {
+        session: user_session,
+        commands,
+        items: Some(snapshot.items),
+    }
+}
+
+#[cfg(windows)]
 impl Worker {
     pub(crate) fn notification_feed(&self, service: bool) -> Option<crate::notifications_v3::Feed> {
         use crate::notifications_v3::Feed;
@@ -6122,11 +6212,9 @@ impl Worker {
                 return None;
             }
             let session = windows_notifications::drawer_session()?;
-            return Some(Feed {
-                session,
-                commands: windows_notifications::drain_drawer(session)?,
-                items: None,
-            });
+            return Some(service_notification_feed(
+                windows_notifications::drain_drawer(session)?,
+            ));
         }
         let client = active.client.upgrade()?;
         let native = client.notifications();

@@ -1,9 +1,34 @@
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
     NetworkId, NodeId,
     links::{LinkThroughputMode, MemberPathKind},
 };
+
+/// Diagnostic log from this host service run. An export can remain available
+/// after the writer fails.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LinkLogStatusDto {
+    /// Source file available for redacted export at the time of this read.
+    pub readable_path: Option<PathBuf>,
+    pub writer: LinkLogWriterState,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LinkLogWriterState {
+    /// There is no writer for this run.
+    #[default]
+    Inactive,
+    Recording,
+    /// A writer finished without an error.
+    Stopped,
+    Failed {
+        error: String,
+    },
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct MemberLinksDto {

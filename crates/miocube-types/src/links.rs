@@ -10,6 +10,8 @@ pub enum LinkThroughputMode {
 }
 
 impl LinkThroughputMode {
+    /// Number of committed data streams. A provisional raw TCP candidate
+    /// (including an authenticated probe) does not count towards this total.
     pub fn streams(self) -> u8 {
         match self {
             Self::Channel1 | Self::RawTcp1 => 1,

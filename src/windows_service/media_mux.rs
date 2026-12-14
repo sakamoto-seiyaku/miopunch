@@ -1,8 +1,8 @@
-//! Conn #2 media queues and MCIP v1 binary payloads.
+//! Conn #2 media queues and MCIP v2 binary payloads.
 //!
 //! The Agent wire carries the logical session ID; audio epochs are delimited
 //! by ordered reset controls. The dedicated viewer pipe already identifies its
-//! session, and MCIP v1 puts the track epoch in the first eight payload bytes.
+//! session, and MCIP v2 puts the track epoch in the first eight payload bytes.
 //! Only this wire adapter interprets that legacy header slot.
 
 use std::{
@@ -1509,7 +1509,7 @@ mod tests {
     }
 
     #[test]
-    fn both_mcip_v1_payload_variants_round_trip_at_their_existing_offsets() {
+    fn both_media_payload_variants_round_trip_at_their_existing_offsets() {
         for (wire, video_id, video_wire_epoch, audio_id) in [
             (MediaWire::Agent, SESSION.stream_id, 3u64, SESSION.stream_id),
             (MediaWire::ViewerProxy, 3u64, 0u64, 2u64),

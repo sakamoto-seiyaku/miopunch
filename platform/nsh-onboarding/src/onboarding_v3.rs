@@ -396,7 +396,17 @@ fn recovery_required(state: Signal<Snapshot>, send: Dispatch, p: UiPalette) -> A
 }
 
 fn pairing(state: Signal<Snapshot>, send: Dispatch, qr: QrCallbacks, p: UiPalette) -> AnyElement {
-    let code = computed(move || state.with(|s| s.code.clone()));
+    let code = computed(move || {
+        state.with(|s| {
+            if s.service_access_tier
+                .is_some_and(|tier| tier != miocube_types::host_ipc::LocalApiAccessTier::Admin)
+            {
+                None
+            } else {
+                Some(s.code.clone())
+            }
+        })
+    });
     gallery_header(
         UiIcon::Qr,
         "配对新设备",
@@ -404,13 +414,10 @@ fn pairing(state: Signal<Snapshot>, send: Dispatch, qr: QrCallbacks, p: UiPalett
         p,
     )
     .child(steps(0, p))
-    .child(dynamic(move || {
-        let code = code.get();
-        if code.is_empty() {
-            inline_note("正在准备配对信息…", Tone::Blue, p)
-        } else {
-            invitation_code(&code, "复制配对码", qr, p)
-        }
+    .child(dynamic(move || match code.get() {
+        None => inline_note("配对信息仅本机管理员可查看。", Tone::Blue, p),
+        Some(code) if code.is_empty() => inline_note("正在准备配对信息…", Tone::Blue, p),
+        Some(code) => invitation_code(&code, "复制配对码", qr, p),
     }))
     .child(
         action_button(

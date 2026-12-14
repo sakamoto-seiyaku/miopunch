@@ -34,6 +34,15 @@ pub enum RotationStage {
     Complete,
 }
 
+/// Local confirmation for the current round, independent of receipt progress.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RotationInitiatorConfirmation {
+    NotApplicable,
+    Unavailable,
+    Required([u8; 16]),
+    Confirmed([u8; 16]),
+}
+
 /// Local durable progress, not a claim of global propagation or convergence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RotationProgress {
@@ -46,6 +55,13 @@ pub struct RotationProgress {
 }
 
 impl RotationProgress {
+    pub fn waiting_members(&self) -> impl Iterator<Item = VerifyingKey> + '_ {
+        self.retained
+            .iter()
+            .copied()
+            .filter(|peer| !self.acknowledged.contains(peer))
+    }
+
     pub fn forwarding_pending(&self, local: VerifyingKey) -> bool {
         self.stage == RotationStage::Distributing
             && self.acknowledged.len() != self.retained.len()
@@ -128,8 +144,7 @@ impl RotationProgress {
             "initiator":self.initiator.to_string(), "stage":format!("{:?}",self.stage),
             "retained":self.retained.iter().map(ToString::to_string).collect::<Vec<_>>(),
             "acknowledged":self.acknowledged.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            "waiting":self.retained.iter().filter(|peer| !self.acknowledged.contains(peer))
-                .map(ToString::to_string).collect::<Vec<_>>()})
+            "waiting":self.waiting_members().map(|peer| peer.to_string()).collect::<Vec<_>>()})
     }
 }
 
@@ -244,6 +259,40 @@ impl SavedRotation {
             RotationStage::Complete
         } else {
             RotationStage::Distributing
+        }
+    }
+
+    /// Project the original initiator's same-round action from a single
+    /// runtime snapshot. Pass the current sorted retained members and whether
+    /// the matching staged secret is available. A durable completion is not
+    /// confirmable, even while local activation is still pending.
+    pub fn initiator_confirmation(
+        &self,
+        local: VerifyingKey,
+        active_generation: u64,
+        retained: &[[u8; 32]],
+        staged: bool,
+        consent: Option<&CommitConsent>,
+    ) -> RotationInitiatorConfirmation {
+        use RotationInitiatorConfirmation::*;
+        if self.completion.is_some() || self.proposal.initiator != *local.as_bytes() {
+            return NotApplicable;
+        }
+        if self.proposal.previous_generation != active_generation
+            || retained.binary_search(local.as_bytes()).is_err()
+            || !self.proposal.can_resume(local.as_bytes(), retained, staged)
+        {
+            return Unavailable;
+        }
+        match consent.filter(|consent| consent.matches(self)) {
+            Some(consent) => match &consent.state {
+                ConsentState::Signed {
+                    retained: signed_for,
+                    ..
+                } if signed_for.as_slice() != retained => Unavailable,
+                _ => Confirmed(self.proposal.id),
+            },
+            None => Required(self.proposal.id),
         }
     }
 
@@ -1175,6 +1224,104 @@ mod tests {
             progress
                 .material_recipients(&other, local, |_| true, |_| false)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_reopened_initiator_needs_fresh_consent_for_the_same_round() {
+        use RotationInitiatorConfirmation::*;
+        let root = SigningKey::generate();
+        let members = [
+            SigningKey::generate(),
+            SigningKey::generate(),
+            SigningKey::generate(),
+        ];
+        let [local, peer, _] = members.each_ref().map(SigningKey::verifying_key);
+        let (round, consent) = pending_round(&root, &members, 1);
+        let (wrong_round, _) = pending_round(&root, &members, 2);
+        let id = round.proposal.id;
+        let generation = round.proposal.previous_generation;
+        let retained = &round.proposal.retained;
+        assert_eq!(
+            round
+                .progress(retained, [*local.as_bytes(), *peer.as_bytes()])
+                .unwrap()
+                .waiting_members()
+                .count(),
+            1
+        );
+        assert_eq!(
+            round.initiator_confirmation(local, generation, retained, true, Some(&consent)),
+            Confirmed(id)
+        );
+
+        let offered = decode::<Signed>(&encode(&round.signed).unwrap()).unwrap();
+        let anchor = NetworkAnchor {
+            root: root.verifying_key(),
+            genesis: Hash::from_bytes(round.proposal.genesis),
+        };
+        let verified = verify_proposal(anchor, &offered).unwrap();
+        let mut round = SavedRotation::new(offered, verified, None).unwrap();
+        let receipts = members
+            .each_ref()
+            .map(|member| round.sign_ack(member).unwrap());
+        let progress = round.progress(retained, retained.iter().copied()).unwrap();
+        assert_eq!(progress.id, id);
+        assert_eq!(progress.stage, RotationStage::Distributing);
+        assert_eq!(progress.waiting_members().count(), 0);
+        assert_eq!(
+            round.initiator_confirmation(local, generation, retained, true, None),
+            Required(id)
+        );
+        assert_eq!(
+            wrong_round.initiator_confirmation(local, generation, retained, true, Some(&consent)),
+            Required(wrong_round.proposal.id)
+        );
+        assert_eq!(
+            round.initiator_confirmation(peer, generation, retained, true, None),
+            NotApplicable
+        );
+        assert_eq!(
+            round.initiator_confirmation(local, generation, retained, false, None),
+            Unavailable
+        );
+        assert_eq!(
+            round.initiator_confirmation(local, generation + 1, retained, true, None),
+            Unavailable
+        );
+        let mut expanded = retained.clone();
+        expanded.push(*SigningKey::generate().verifying_key().as_bytes());
+        expanded.sort();
+        assert_eq!(
+            round.initiator_confirmation(local, generation, &expanded, true, None),
+            Unavailable
+        );
+
+        let mut fresh_consent = CommitConsent::new(anchor, round.proposal_hash, root).unwrap();
+        assert_eq!(
+            round.initiator_confirmation(local, generation, retained, true, Some(&fresh_consent)),
+            Confirmed(id)
+        );
+        let CommitDecision::Ready(signed) = fresh_consent
+            .decide(&round, retained.clone(), &receipts)
+            .unwrap()
+        else {
+            panic!("the exact round has consent and all durable receipts");
+        };
+        assert_eq!(
+            round.initiator_confirmation(
+                local,
+                generation,
+                &[*local.as_bytes()],
+                true,
+                Some(&fresh_consent)
+            ),
+            Unavailable
+        );
+        round.completion = Some(signed);
+        assert_eq!(
+            round.initiator_confirmation(local, generation, retained, true, None),
+            NotApplicable
         );
     }
 

@@ -131,6 +131,7 @@ pub enum NodeFileKind {
     Sidecar,
     WriteTemporary,
     LocalPreference,
+    MigrationState,
     ReplacementState,
     RetirementProof,
 }
@@ -171,8 +172,17 @@ impl NodeFileKind {
             | "member.contacts.json"
             | "serve.json"
             | "desktop-input.json" => Self::LocalPreference,
+            _ if name.strip_suffix(".txt").is_some_and(|stem| {
+                stem.strip_prefix("guest-alias-")
+                    .or_else(|| stem.strip_prefix("precode-note-"))
+                    .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            }) =>
+            {
+                Self::LocalPreference
+            }
             RESTORED | CODES_STOPPED | "backup.version" => Self::ReplacementState,
             SOURCE | RETIRED => Self::RetirementProof,
+            _ if crate::network_migration::is_migration_marker(name) => Self::MigrationState,
             _ if generated("rotation.material.", 16) => Self::RotationMaterial,
             _ if generated(".mio-", 32) || generated(".rotation-material-", 32) => {
                 Self::WriteTemporary
@@ -182,7 +192,10 @@ impl NodeFileKind {
     }
 
     pub(crate) fn retire(self) -> bool {
-        !matches!(self, Self::RetirementProof | Self::LocalPreference)
+        !matches!(
+            self,
+            Self::RetirementProof | Self::LocalPreference | Self::MigrationState
+        )
     }
 
     /// Explicit purge also removes both halves of a retirement proof.
@@ -196,6 +209,7 @@ impl NodeFileKind {
             | Self::Sidecar
             | Self::WriteTemporary
             | Self::LocalPreference
+            | Self::MigrationState
             | Self::ReplacementState
             | Self::RetirementProof => true,
         }
@@ -219,6 +233,7 @@ impl NodeFileKind {
             Self::Sidecar
             | Self::WriteTemporary
             | Self::LocalPreference
+            | Self::MigrationState
             | Self::ReplacementState
             | Self::RetirementProof => Ok(()),
         }
@@ -386,6 +401,7 @@ pub struct NativeNetwork {
     pub(crate) naming_listener: std::sync::Weak<crate::virtual_network::NativeVirtualNetwork>,
     pub(crate) operations: std::sync::Mutex<crate::native_device_management::OperationProjection>,
     pub(crate) replacement_ready: bool,
+    pub(crate) resource_configuration_frozen: bool,
     udp: Arc<NatConnector>,
     control_udp_rounds: Arc<OnceLock<RoundState>>,
     #[cfg(feature = "miocube-test-hooks")]
@@ -395,6 +411,13 @@ pub struct NativeNetwork {
 impl NativeNetwork {
     fn saved_anchor(directory: &Path) -> Result<NetworkAnchor, NodeError> {
         SavedAnchor(read_array::<64>(&directory.join(ANCHOR))?).decode()
+    }
+
+    pub(crate) fn saved_identity_binding(
+        directory: &Path,
+    ) -> Result<(VerifyingKey, NetworkAnchor), NodeError> {
+        let key = SigningKey::from_bytes(&*CredentialFile::NodeKey.read(directory)?);
+        Ok((key.verifying_key(), Self::saved_anchor(directory)?))
     }
 
     pub(crate) async fn join_from_pairing(
@@ -570,7 +593,7 @@ impl NativeNetwork {
                 }
                 Initialization::Migration(invitation, key) => {
                     let anchor = Self::prepare_join(staging, invitation, &key)?;
-                    write_private(&staging.join("migration.managed"), b"1")?;
+                    write_private(&staging.join(crate::network_migration::MANAGED), b"1")?;
                     anchor
                 }
                 Initialization::Pairing(invitation, key, config) => {
@@ -592,7 +615,7 @@ impl NativeNetwork {
             if let Some(alias) = alias.as_ref() {
                 let key = SigningKey::from_bytes(&*CredentialFile::NodeKey.read(staging)?);
                 let mut naming = DeviceNaming::default();
-                naming.set_alias(&key, alias)?;
+                naming.initialize_local(&key, None, Some(alias))?;
                 write_private(
                     &staging.join(DEVICE_NAMES),
                     &naming
@@ -733,7 +756,9 @@ impl NativeNetwork {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, NodeError> {
         let path = path.as_ref();
         Self::check_replacement_open(path)?;
-        if path.join("migration.invitation").exists() || path.join("migration.managed").exists() {
+        if path.join("migration.invitation").exists()
+            || path.join(crate::network_migration::MANAGED).exists()
+        {
             return Err(NodeError::MigrationManaged);
         }
         let mut node = Self::open_migration_context(path).await?;
@@ -944,6 +969,7 @@ impl NativeNetwork {
                 naming_listener: Default::default(),
                 operations: Default::default(),
                 replacement_ready: true,
+                resource_configuration_frozen: false,
                 udp: Arc::new(udp),
                 control_udp_rounds: Arc::default(),
                 #[cfg(feature = "miocube-test-hooks")]
@@ -1017,12 +1043,14 @@ impl NativeNetwork {
         self.save_device_naming(naming)
     }
 
+    #[cfg(test)]
     pub(crate) fn set_device_alias(&mut self, alias: &DeviceAlias) -> std::io::Result<()> {
         let mut naming = self.device_naming.clone();
         naming.set_alias(&self.node_key, alias)?;
         self.save_device_naming(naming)
     }
 
+    #[cfg(test)]
     pub(crate) fn use_system_device_name(&mut self, name: &str) -> std::io::Result<()> {
         let mut naming = self.device_naming.clone();
         naming.set_system_name(&self.node_key, name)?;
@@ -1030,12 +1058,9 @@ impl NativeNetwork {
     }
 
     pub(crate) fn refresh_system_device_name(&mut self, name: Option<&str>) -> std::io::Result<()> {
-        if !self.device_naming.has_alias()
-            && let Some(name) = name.filter(|name| crate::device_name::valid_name(name.trim()))
-        {
-            self.use_system_device_name(name)?;
-        }
-        Ok(())
+        let mut naming = self.device_naming.clone();
+        naming.refresh_system_name(&self.node_key, name)?;
+        self.save_device_naming(naming)
     }
 
     pub(crate) fn copy_local_device_name_from(&mut self, source: &Self) -> std::io::Result<()> {
@@ -1326,6 +1351,13 @@ impl NativeNetwork {
         &self,
         config: &crate::resources::ResourceConfig,
     ) -> Result<(), NodeError> {
+        if self.resource_configuration_frozen {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "source resource configuration is closed for network migration",
+            )
+            .into());
+        }
         crate::native_files::write_private_atomic(
             &self.directory.join(RESOURCE_CONFIGURATION),
             &serde_json::to_vec(config).map_err(std::io::Error::other)?,

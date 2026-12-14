@@ -60,13 +60,9 @@ impl BrowserNetwork {
         self.require_device_ready()?;
         let record = self
             .gate
-            .update_saved(|saved| {
+            .update_saved_owned(move |saved| {
                 let auth = saved.verify()?.ok_or_else(rejected)?;
-                let header =
-                    saved.author_action(&auth, &SigningKey::from_bytes(&saved.key), action)?;
-                let id = Hash::digest(&header);
-                *saved = saved.merge_records(vec![(header, None)])?;
-                Ok(id)
+                saved.commit_daily_action(&auth, action)
             })
             .await?;
         Ok(record.to_string())
@@ -90,6 +86,31 @@ impl BrowserNetwork {
 }
 
 impl SavedNode {
+    fn commit_daily_action(
+        &mut self,
+        auth: &ManagementAuth,
+        action: ManagementAction,
+    ) -> Result<Hash, JsValue> {
+        let key = SigningKey::from_bytes(&self.key);
+        if action == ManagementAction::RemoveMember(self.identity()) {
+            if self.active_stage() != Some(MembershipStage::Ready) {
+                return Err(rejected());
+            }
+            let mut next = self.clone();
+            let approval = next
+                .operations
+                .record_daily_departure(auth, &key, self.records.to_vec())
+                .map_err(error)?;
+            let id = approval.record_id();
+            *self = next.merge_records(vec![(approval.record, None)])?;
+            return Ok(id);
+        }
+        let header = self.author_action(auth, &key, action)?;
+        let id = Hash::digest(&header);
+        *self = self.merge_records(vec![(header, None)])?;
+        Ok(id)
+    }
+
     pub(super) fn author_action(
         &self,
         auth: &ManagementAuth,
@@ -143,5 +164,83 @@ mod tests {
         assert_eq!(auth.tips(), vec![anchor.genesis]);
         let privileged = ManagementAction::AppointAdministrator(member);
         assert!(next.author_action(&applied, &root, privileged).is_err());
+    }
+
+    #[test]
+    fn self_remove_persists_leave_delivery_but_peer_remove_does_not() {
+        let admin = SigningKey::generate();
+        let member = SigningKey::generate();
+        let mut network = SavedNode::fresh(*admin.as_bytes());
+        network.create().unwrap();
+        network.recovery_exported = true;
+        network.recovery_saved = true;
+        let auth = network.verify().unwrap().unwrap();
+        let grant = network
+            .commit_daily_action(&auth, ManagementAction::AddMember(member.verifying_key()))
+            .unwrap();
+        let auth = network.verify().unwrap().unwrap();
+        assert!(
+            network
+                .commit_daily_action(&auth, ManagementAction::RemoveMember(admin.verifying_key()),)
+                .is_err()
+        );
+
+        let mut local = SavedNode::fresh(*member.as_bytes());
+        local.invitation = network.invitation.clone();
+        local.authorization = Some(grant);
+        local.secret = network.secret;
+        local.records = network.records.clone();
+        let before_leave = local.clone();
+        assert_eq!(local.stage(), "Complete");
+        let removed = local
+            .commit_daily_action(
+                &auth,
+                ManagementAction::RemoveMember(member.verifying_key()),
+            )
+            .unwrap();
+        let mut reopened: SavedNode =
+            serde_json::from_str(&serde_json::to_string(&local).unwrap()).unwrap();
+        let auth_after = reopened.verify().unwrap().unwrap();
+        assert_eq!(reopened.stage(), "Removed");
+        let pending = reopened
+            .operations
+            .pending_departure(reopened.identity(), &auth_after)
+            .unwrap();
+        let approval = pending.approval.as_ref().unwrap();
+        assert_eq!(approval.record_id(), removed);
+        let operation = approval.operation.id;
+        reopened
+            .operations
+            .confirm_departure_delivery(
+                member.verifying_key(),
+                operation,
+                removed,
+                admin.verifying_key(),
+            )
+            .unwrap();
+        assert!(
+            reopened
+                .operations
+                .pending_departure(reopened.identity(), &auth_after)
+                .is_none()
+        );
+
+        network
+            .commit_daily_action(
+                &auth,
+                ManagementAction::RemoveMember(member.verifying_key()),
+            )
+            .unwrap();
+        let passive = before_leave
+            .merge_records(network.records.to_vec())
+            .unwrap();
+        let passively_removed = passive.verify().unwrap().unwrap();
+        assert!(
+            passive
+                .operations
+                .pending_departure(member.verifying_key(), &passively_removed)
+                .is_none()
+        );
+        assert_eq!(passive.stage(), "Removed");
     }
 }

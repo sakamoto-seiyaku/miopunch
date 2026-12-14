@@ -3,10 +3,10 @@ use std::{
     io::{Error, Result},
     path::PathBuf,
 };
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 use std::{
     io::{ErrorKind, Read},
-    process::{Child, Command, ExitStatus, Output, Stdio},
+    process::{Command, Output},
     sync::mpsc,
     thread::{self, sleep},
     time::{Duration, Instant},
@@ -85,25 +85,6 @@ fn execute(action: Action, data: Option<PathBuf>, failure: &mut i32) -> Result<i
 }
 
 #[cfg(any(windows, test))]
-fn identity_record(name: &str, profile: bool, node: bool) -> bool {
-    use miocube_native::{native_network::NodeFileKind, windows_service::config::WINTUN_OWNER};
-    (profile
-        && matches!(
-            name,
-            "node.host-lock"
-                | "service-config.json"
-                | "localapi-operator.json"
-                | "desktop-stream-display-restore.json"
-                | "audio_mute_restore.json"
-                | "receive-dir.json"
-                | WINTUN_OWNER
-        ))
-        || (node
-            && (name == "service.paused"
-                || NodeFileKind::classify(name).is_some_and(NodeFileKind::purge)))
-}
-
-#[cfg(any(windows, test))]
 fn machine_path(raw: &str, target: &str, owned: bool, remove: bool) -> (String, bool) {
     let mut parts: Vec<_> = raw.split(';').collect();
     let matches = |s: &&str| {
@@ -129,6 +110,32 @@ fn machine_path(raw: &str, target: &str, owned: bool, remove: bool) -> (String, 
 }
 
 #[cfg(any(windows, test))]
+#[derive(Debug)]
+struct UnsettledCommand(String);
+
+#[cfg(any(windows, test))]
+impl std::fmt::Display for UnsettledCommand {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.0)
+    }
+}
+
+#[cfg(any(windows, test))]
+impl std::error::Error for UnsettledCommand {}
+
+#[cfg(any(windows, test))]
+fn unsettled(detail: impl Into<String>) -> Error {
+    Error::other(UnsettledCommand(detail.into()))
+}
+
+#[cfg(any(windows, test))]
+fn needs_command_recovery(error: &Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<UnsettledCommand>())
+}
+
+#[cfg(any(windows, test))]
 fn apply_steps(
     phase: &mut Phase,
     mut perform: impl FnMut(Step, Phase) -> Result<()>,
@@ -136,97 +143,51 @@ fn apply_steps(
     use Step::*;
     for step in [Stage, Stop, Switch, Register, Health, Integrate, Commit] {
         let next = phase.next(step)?;
-        perform(step, next).map_err(|e| Error::other(format!("{step:?}: {e}")))?;
+        perform(step, next).map_err(|e| {
+            let detail = format!("{step:?}: {e}");
+            if needs_command_recovery(&e) {
+                unsettled(detail)
+            } else {
+                Error::other(detail)
+            }
+        })?;
         *phase = next;
     }
     Ok(())
 }
 
-#[cfg(any(windows, test))]
-fn wait_for_child(child: &mut Child, name: &str, deadline: Instant) -> Result<ExitStatus> {
-    fn poll(child: &mut Child, until: Instant) -> Result<Option<ExitStatus>> {
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return Ok(Some(status));
-            }
-            let remaining = until.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(None);
-            }
-            sleep(remaining.min(Duration::from_millis(50)));
-        }
-    }
-
-    let error = match poll(child, deadline) {
-        Ok(Some(status)) => return Ok(status),
-        Ok(None) => Error::new(ErrorKind::TimedOut, format!("{name} timed out")),
-        Err(error) => error,
-    };
-    // Termination is asynchronous on Windows. Bound the reap too, even if
-    // termination fails or the process exits between try_wait and kill.
-    let kill = child.kill();
-    let outcome = match poll(child, Instant::now() + Duration::from_secs(2)) {
-        Ok(Some(_)) => return Err(error),
-        Ok(None) => match kill {
-            Ok(()) => "child termination not confirmed".to_owned(),
-            Err(error) => format!("could not terminate child: {error}"),
-        },
-        Err(error) => format!("could not confirm child termination: {error}"),
-    };
-    Err(Error::new(error.kind(), format!("{error}; {outcome}")))
+#[cfg(windows)]
+fn drain(mut pipe: impl Read + Send + 'static) -> Result<mpsc::Receiver<Result<Vec<u8>>>> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+        drop(pipe);
+        let _ = tx.send(result);
+    })?;
+    Ok(rx)
 }
 
-#[cfg(any(windows, test))]
-fn timed_output(command: &mut Command, name: &str, timeout: Duration) -> Result<Output> {
-    // Drain both streams while polling. Never wait indefinitely for EOF:
-    // a descendant can inherit the pipe even after the host has exited.
-    fn drain(mut pipe: impl Read + Send + 'static) -> Result<mpsc::Receiver<Result<Vec<u8>>>> {
-        let (tx, rx) = mpsc::channel();
-        thread::Builder::new().spawn(move || {
-            let mut bytes = Vec::new();
-            let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
-            let _ = tx.send(result);
-        })?;
-        Ok(rx)
-    }
-
-    let deadline = Instant::now() + timeout;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stdout = drain(child.stdout.take().unwrap());
-    let stderr = drain(child.stderr.take().unwrap());
-    let (stdout, stderr) = match (stdout, stderr) {
-        (Ok(out), Ok(err)) => (out, err),
-        (Err(error), _) | (_, Err(error)) => {
-            let _ = wait_for_child(&mut child, name, Instant::now());
-            return Err(error);
-        }
-    };
-    let status = wait_for_child(&mut child, name, deadline)?;
-    let collect = |rx: mpsc::Receiver<Result<Vec<u8>>>| {
-        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .map_err(|error| match error {
-                mpsc::RecvTimeoutError::Timeout => Error::new(
-                    ErrorKind::TimedOut,
-                    format!("{name} timed out reading child output"),
-                ),
-                mpsc::RecvTimeoutError::Disconnected => Error::other("child output reader failed"),
-            })?
-    };
-    Ok(Output {
-        status,
-        stdout: collect(stdout)?,
-        stderr: collect(stderr)?,
-    })
+#[cfg(windows)]
+fn collect_pipe(
+    rx: &mpsc::Receiver<Result<Vec<u8>>>,
+    name: &str,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => Error::new(
+                ErrorKind::TimedOut,
+                format!("{name} timed out reading child output"),
+            ),
+            mpsc::RecvTimeoutError::Disconnected => Error::other("child output reader failed"),
+        })?
 }
 
 #[cfg(any(windows, test))]
 #[derive(Debug, PartialEq, Eq)]
 enum ServiceRollback<'a> {
-    RepairManaged,
+    RestoreManaged,
     ReuseRegistration { start: &'a str },
     RecreateRegistration,
 }
@@ -237,7 +198,7 @@ fn service_rollback<'a>(
     current: Option<&'a Service>,
 ) -> Result<ServiceRollback<'a>> {
     match (previous, current) {
-        (Some(InstalledRelease::Managed(_)), _) => Ok(ServiceRollback::RepairManaged),
+        (Some(InstalledRelease::Managed(_)), _) => Ok(ServiceRollback::RestoreManaged),
         (Some(InstalledRelease::PreNsis), Some(service)) => {
             Ok(ServiceRollback::ReuseRegistration {
                 start: &service.start,
@@ -380,17 +341,22 @@ function Read-Raw($key, $value, [type]$expected = [string]) {
 #[cfg(windows)]
 mod machine {
     use super::*;
+    use miocube_native::windows_notifications::{
+        TOAST_AUMID, TOAST_SHORTCUT_NAME, toast_activator_clsid,
+    };
     use miocube_native::windows_service::{
         DEFAULT_SERVICE_NAME, ServiceConfig,
-        config::win32_wide_path,
-        scm::{ServiceProcessStatus, try_query_service_process_status},
+        config::{install_plan::ServiceState, win32_wide_path},
+        scm::{
+            ServiceProcessStatus, restore_service_registration, try_query_service_process_status,
+        },
     };
     use serde_json::json;
     use std::{
         ffi::OsString,
         fs::{self, File},
         io::Write,
-        os::windows::{ffi::OsStringExt, io::FromRawHandle, process::CommandExt},
+        os::windows::{ffi::OsStringExt, io::FromRawHandle},
         path::Path,
         ptr::{null, null_mut},
     };
@@ -539,7 +505,7 @@ $exe = Join-Path $target 'MioCube-Onboarding.exe'
 $link = $env:MIO_LINK
 $task = $env:MIO_TASK
 $helper = Join-Path $env:MIO_WORK 'recover.exe'
-$toastClass = 'SOFTWARE\Classes\CLSID\{742484b1-611b-4db4-b0cf-0ecb8e3fba79}'
+$toastClass = "SOFTWARE\Classes\CLSID\$env:MIO_TOAST_CLSID"
 $toastServer = "$toastClass\LocalServer32"
 function Load-LinkProperties {
     # System.AppUserModel.ID (5), System.AppUserModel.ToastActivatorCLSID (26).
@@ -643,8 +609,492 @@ function Set-ProgramAcl($p) {
 }
 "#;
 
+    // The job is named by the durable transaction ID so recovery can fence
+    // a prior process tree before querying or compensating machine writes.
+    mod commands {
+        use super::*;
+        use std::{
+            collections::BTreeMap,
+            ffi::OsStr,
+            os::windows::{
+                ffi::OsStrExt,
+                io::{AsRawHandle, OwnedHandle},
+                process::ExitStatusExt,
+            },
+            process::ExitStatus,
+        };
+        use windows_sys::{
+            Win32::{
+                Foundation::{HANDLE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT},
+                Security::{
+                    Authorization::{
+                        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+                    },
+                    SECURITY_ATTRIBUTES,
+                },
+                System::{
+                    Pipes::CreatePipe,
+                    Threading::{
+                        CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+                        EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
+                        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+                        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                        STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+                        WaitForSingleObject,
+                    },
+                },
+            },
+            core::{BOOL, PCWSTR},
+        };
+
+        // Job API declarations not enabled in the CLI's windows-sys features.
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(attributes: *const SECURITY_ATTRIBUTES, name: PCWSTR) -> HANDLE;
+            fn SetInformationJobObject(job: HANDLE, class: i32, info: *const u8, len: u32) -> BOOL;
+            fn QueryInformationJobObject(
+                job: HANDLE,
+                class: i32,
+                info: *mut u8,
+                len: u32,
+                used: *mut u32,
+            ) -> BOOL;
+            fn TerminateJobObject(job: HANDLE, exit: u32) -> BOOL;
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct BasicLimits {
+            process_time: i64,
+            job_time: i64,
+            flags: u32,
+            min_working_set: usize,
+            max_working_set: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority: u32,
+            scheduling: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct ExtendedLimits {
+            basic: BasicLimits,
+            io: [u64; 6],
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory: usize,
+            peak_job_memory: usize,
+        }
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct BasicAccounting {
+            times: [i64; 4],
+            page_faults: u32,
+            total: u32,
+            active: u32,
+            terminated: u32,
+        }
+
+        const BASIC_ACCOUNTING: i32 = 1;
+        const EXTENDED_LIMITS: i32 = 9;
+        const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+        const REAP_WINDOW: Duration = Duration::from_secs(2);
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        pub(super) enum Effect {
+            Read,
+            Write,
+        }
+
+        pub(super) struct Commands(Vec<u16>);
+
+        impl Commands {
+            pub(super) fn new(transaction_id: &str) -> Self {
+                Self(
+                    format!("Global\\MioCube.Install.Command.{transaction_id}\0")
+                        .encode_utf16()
+                        .collect(),
+                )
+            }
+
+            pub(super) fn output(
+                &self,
+                command: &Command,
+                name: &str,
+                deadline: Instant,
+                effect: Effect,
+            ) -> Result<Output> {
+                let job = self.open_job().map_err(|error| {
+                    unsettled(format!(
+                        "{name}: cannot confirm the transaction command job is ready: {error}"
+                    ))
+                })?;
+
+                let (stdin, input) = pipe()?;
+                let (output, stdout) = pipe()?;
+                let (diagnostics, stderr) = pipe()?;
+                drop(input);
+                let out = drain(output)?;
+                let err = drain(diagnostics)?;
+                let started = spawn(command, &job, [&stdin, &stdout, &stderr], deadline)
+                    .map_err(|error| Error::new(error.kind(), format!("start {name}: {error}")));
+                // Only the child and its descendants should still hold the
+                // output writers when we wait for EOF.
+                drop((stdin, stdout, stderr));
+                let child = started?;
+
+                let result: Result<Output> = (|| {
+                    let status = exit_status(&child, name, deadline)?;
+                    drop(child);
+                    wait_empty(&job, deadline)?;
+                    Ok(Output {
+                        status,
+                        stdout: collect_pipe(&out, name, deadline)?,
+                        stderr: collect_pipe(&err, name, deadline)?,
+                    })
+                })();
+                match result {
+                    Ok(output) => Ok(output),
+                    Err(error) => {
+                        let reap_deadline = Instant::now() + REAP_WINDOW;
+                        if let Err(reap_error) = reap(&job, reap_deadline) {
+                            return Err(unsettled(format!(
+                                "{name}: {error}; termination not confirmed: {reap_error}"
+                            )));
+                        }
+                        for pipe in [&out, &err] {
+                            // A consumed or failed read also closes its pipe.
+                            if let Err(mpsc::RecvTimeoutError::Timeout) = pipe.recv_timeout(
+                                reap_deadline.saturating_duration_since(Instant::now()),
+                            ) {
+                                return Err(unsettled(format!(
+                                    "{name}: {error}; pipe closure not confirmed"
+                                )));
+                            }
+                        }
+                        if effect == Effect::Write {
+                            return Err(unsettled(format!(
+                                "{name}: {error}; write result unknown, run internal-installer recover"
+                            )));
+                        }
+                        Err(Error::new(error.kind(), format!("{name}: {error}")))
+                    }
+                }
+            }
+
+            fn open_job(&self) -> Result<OwnedHandle> {
+                let sddl: Vec<_> = "O:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)\0".encode_utf16().collect();
+                let mut descriptor = null_mut();
+                // SAFETY: the terminated SDDL and output pointer are valid.
+                if unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut descriptor,
+                        null_mut(),
+                    )
+                } == 0
+                {
+                    return Err(Error::last_os_error());
+                }
+                let attributes = SECURITY_ATTRIBUTES {
+                    nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: descriptor,
+                    bInheritHandle: 0,
+                };
+                // SAFETY: the attributes and name are live for the call. The
+                // security descriptor is copied by the OS, then freed here.
+                let handle = unsafe { CreateJobObjectW(&attributes, self.0.as_ptr()) };
+                let error = handle.is_null().then(Error::last_os_error);
+                let existing =
+                    !handle.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+                unsafe { LocalFree(descriptor) };
+                if let Some(error) = error {
+                    return Err(error);
+                }
+                // SAFETY: CreateJobObjectW returned an owned, non-null handle.
+                let job = unsafe { OwnedHandle::from_raw_handle(handle) };
+                // A previous helper's kill-on-close job may still be
+                // terminating. Never adopt or mutate a preexisting object.
+                ensure(
+                    !existing,
+                    "prior command job has not retired; run internal-installer recover",
+                )?;
+                let mut limits = ExtendedLimits::default();
+                limits.basic.flags = KILL_ON_JOB_CLOSE;
+                // SAFETY: ABI buffer and size match JobObjectExtendedLimitInformation.
+                if unsafe {
+                    SetInformationJobObject(
+                        handle,
+                        EXTENDED_LIMITS,
+                        (&raw const limits).cast(),
+                        size_of::<ExtendedLimits>() as u32,
+                    )
+                } == 0
+                {
+                    return Err(Error::last_os_error());
+                }
+                Ok(job)
+            }
+        }
+
+        fn pipe() -> Result<(File, File)> {
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                bInheritHandle: 1,
+                ..Default::default()
+            };
+            let (mut reader, mut writer) = (null_mut(), null_mut());
+            // SAFETY: the pipe handles are initialized on success and the
+            // child inherits only the three handles selected at launch.
+            if unsafe { CreatePipe(&mut reader, &mut writer, &attributes, 0) } == 0 {
+                return Err(Error::last_os_error());
+            }
+            Ok(unsafe { (File::from_raw_handle(reader), File::from_raw_handle(writer)) })
+        }
+
+        fn job_empty(job: &OwnedHandle) -> Result<bool> {
+            let mut info = BasicAccounting::default();
+            // SAFETY: ABI buffer and size match JobObjectBasicAccountingInformation.
+            if unsafe {
+                QueryInformationJobObject(
+                    job.as_raw_handle(),
+                    BASIC_ACCOUNTING,
+                    (&raw mut info).cast(),
+                    size_of::<BasicAccounting>() as u32,
+                    null_mut(),
+                )
+            } == 0
+            {
+                return Err(Error::last_os_error());
+            }
+            Ok(info.active == 0)
+        }
+
+        fn wait_empty(job: &OwnedHandle, deadline: Instant) -> Result<()> {
+            loop {
+                if job_empty(job)? {
+                    return Ok(());
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(Error::new(
+                        ErrorKind::TimedOut,
+                        "command process tree still active",
+                    ));
+                }
+                sleep(remaining.min(Duration::from_millis(25)));
+            }
+        }
+
+        fn reap(job: &OwnedHandle, deadline: Instant) -> Result<()> {
+            if !job_empty(job)? {
+                // SAFETY: this is the current transaction's owned job handle.
+                if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
+                    let error = Error::last_os_error();
+                    if !job_empty(job)? {
+                        return Err(error);
+                    }
+                }
+            }
+            wait_empty(job, deadline)
+        }
+
+        fn exit_status(child: &OwnedHandle, name: &str, deadline: Instant) -> Result<ExitStatus> {
+            let millis = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis();
+            // SAFETY: this is the waitable process handle from CreateProcessW.
+            match unsafe {
+                WaitForSingleObject(
+                    child.as_raw_handle(),
+                    millis.min(u32::MAX as u128 - 1) as u32,
+                )
+            } {
+                WAIT_OBJECT_0 => (),
+                WAIT_TIMEOUT => {
+                    return Err(Error::new(ErrorKind::TimedOut, format!("{name} timed out")));
+                }
+                _ => return Err(Error::last_os_error()),
+            }
+            let mut code = 0;
+            // SAFETY: child is live as a handle even after process exit.
+            if unsafe { GetExitCodeProcess(child.as_raw_handle(), &mut code) } == 0 {
+                return Err(Error::last_os_error());
+            }
+            Ok(ExitStatus::from_raw(code))
+        }
+
+        struct Attributes {
+            _storage: Vec<usize>,
+            list: LPPROC_THREAD_ATTRIBUTE_LIST,
+        }
+
+        impl Drop for Attributes {
+            fn drop(&mut self) {
+                // SAFETY: storage is still allocated and the list initialized.
+                unsafe { DeleteProcThreadAttributeList(self.list) };
+            }
+        }
+
+        fn spawn(
+            command: &Command,
+            job: &OwnedHandle,
+            stdio: [&File; 3],
+            deadline: Instant,
+        ) -> Result<OwnedHandle> {
+            let exe = win32_wide_path(Path::new(command.get_program()))?;
+            let dir = command.get_current_dir().map(win32_wide_path).transpose()?;
+            let mut args = Vec::new();
+            for arg in std::iter::once(command.get_program()).chain(command.get_args()) {
+                if !args.is_empty() {
+                    args.push(b' ' as u16);
+                }
+                quote_arg(&mut args, arg)?;
+            }
+            args.push(0);
+            let mut env: BTreeMap<_, _> = std::env::vars_os()
+                .map(|(key, value)| (key.to_ascii_uppercase(), value))
+                .collect();
+            for (key, value) in command.get_envs() {
+                let key = key.to_ascii_uppercase();
+                if let Some(value) = value {
+                    env.insert(key, value.to_owned());
+                } else {
+                    env.remove(&key);
+                }
+            }
+            let mut variables = Vec::new();
+            for (key, value) in env {
+                variables.extend(key.encode_wide());
+                variables.push(b'=' as u16);
+                variables.extend(value.encode_wide());
+                variables.push(0);
+            }
+            if variables.is_empty() {
+                variables.push(0);
+            }
+            variables.push(0);
+
+            let jobs = [job.as_raw_handle()];
+            let stdio = stdio.map(|file| file.as_raw_handle());
+            let mut len = 0;
+            // SAFETY: null list asks Windows for the storage size. Both
+            // attribute buffers outlive the resulting list.
+            unsafe { InitializeProcThreadAttributeList(null_mut(), 2, 0, &mut len) };
+            let mut storage = vec![0usize; len.div_ceil(size_of::<usize>())];
+            let list = storage.as_mut_ptr().cast();
+            if unsafe { InitializeProcThreadAttributeList(list, 2, 0, &mut len) } == 0 {
+                return Err(Error::last_os_error());
+            }
+            let attrs = Attributes {
+                _storage: storage,
+                list,
+            };
+            for (kind, handles) in [
+                (PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs.as_slice()),
+                (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, stdio.as_slice()),
+            ] {
+                // SAFETY: the initialized list borrows stable HANDLE arrays
+                // that remain valid until the Attributes guard is dropped.
+                if unsafe {
+                    UpdateProcThreadAttribute(
+                        attrs.list,
+                        0,
+                        kind as usize,
+                        handles.as_ptr().cast(),
+                        size_of_val(handles),
+                        null_mut(),
+                        null(),
+                    )
+                } == 0
+                {
+                    return Err(Error::last_os_error());
+                }
+            }
+            let startup = STARTUPINFOEXW {
+                StartupInfo: STARTUPINFOW {
+                    cb: size_of::<STARTUPINFOEXW>() as u32,
+                    dwFlags: STARTF_USESTDHANDLES,
+                    hStdInput: stdio[0],
+                    hStdOutput: stdio[1],
+                    hStdError: stdio[2],
+                    ..Default::default()
+                },
+                lpAttributeList: attrs.list,
+            };
+            let mut child = PROCESS_INFORMATION::default();
+            if Instant::now() >= deadline {
+                return Err(Error::new(
+                    ErrorKind::TimedOut,
+                    "deadline expired before launch",
+                ));
+            }
+            // SAFETY: buffers are live and terminated. Assign the process
+            // to the job at creation, before it can start a descendant.
+            if unsafe {
+                CreateProcessW(
+                    exe.as_ptr(),
+                    args.as_mut_ptr(),
+                    null(),
+                    null(),
+                    1,
+                    CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                    variables.as_ptr().cast(),
+                    dir.as_ref().map_or(null(), |dir| dir.as_ptr()),
+                    &startup.StartupInfo,
+                    &mut child,
+                )
+            } == 0
+            {
+                return Err(Error::last_os_error());
+            }
+            unsafe {
+                CloseHandle(child.hThread);
+                Ok(OwnedHandle::from_raw_handle(child.hProcess))
+            }
+        }
+
+        // Quote wide arguments without converting a Windows path through UTF-8.
+        fn quote_arg(line: &mut Vec<u16>, arg: &OsStr) -> Result<()> {
+            const QUOTE: u16 = b'"' as u16;
+            const SLASH: u16 = b'\\' as u16;
+            line.push(QUOTE);
+            let mut slashes = 0;
+            for unit in arg.encode_wide() {
+                match unit {
+                    0 => {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "NUL in command argument",
+                        ));
+                    }
+                    SLASH => slashes += 1,
+                    _ => {
+                        let escaped = if unit == QUOTE {
+                            slashes * 2 + 1
+                        } else {
+                            slashes
+                        };
+                        line.extend(std::iter::repeat_n(SLASH, escaped));
+                        slashes = 0;
+                        line.push(unit);
+                    }
+                }
+            }
+            line.extend(std::iter::repeat_n(SLASH, slashes * 2));
+            line.push(QUOTE);
+            Ok(())
+        }
+    }
+
+    use commands::{Commands, Effect};
+
     struct Paths {
         store: TransactionStore,
+        commands: Commands,
         target: PathBuf,
         data: PathBuf,
         work: PathBuf,
@@ -659,12 +1109,13 @@ function Set-ProgramAcl($p) {
                 "unexpected identity directory",
             )?;
             let work = store.work(id)?;
-            let link = folder(CSIDL_COMMON_PROGRAMS)?.join("MioCube.lnk");
+            let link = folder(CSIDL_COMMON_PROGRAMS)?.join(TOAST_SHORTCUT_NAME);
             for path in [&data, &work, &link] {
                 check_path(path)?;
             }
             Ok(Self {
                 store,
+                commands: Commands::new(id),
                 target,
                 data,
                 work,
@@ -672,30 +1123,32 @@ function Set-ProgramAcl($p) {
             })
         }
 
-        fn ps(&self, script: &str) -> Result<String> {
+        fn ps(&self, name: &str, effect: Effect, script: &str) -> Result<String> {
             let system = folder(CSIDL_SYSTEM)?;
             let shell = system.join(r"WindowsPowerShell\v1.0");
-            let output = Command::new(shell.join("powershell.exe"))
-                .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
-                .arg(format!("{PRELUDE}\n{STATE_READERS}\n{script}"))
-                .current_dir(&system)
-                .env("PSModulePath", shell.join("Modules"))
-                .env("MIO_TARGET", &self.target)
-                .env("MIO_WORK", &self.work)
-                .env("MIO_LINK", &self.link)
-                .env("MIO_TASK", TASK)
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()?;
+            let output = self.commands.output(
+                Command::new(shell.join("powershell.exe"))
+                    .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+                    .arg(format!("{PRELUDE}\n{STATE_READERS}\n{script}"))
+                    .current_dir(&system)
+                    .env("PSModulePath", shell.join("Modules"))
+                    .env("MIO_TARGET", &self.target)
+                    .env("MIO_WORK", &self.work)
+                    .env("MIO_LINK", &self.link)
+                    .env("MIO_TASK", TASK)
+                    .env("MIO_TOAST_CLSID", toast_activator_clsid()),
+                name,
+                Instant::now() + SERVICE_COMMAND_TIMEOUT,
+                effect,
+            )?;
             if !output.status.success() {
-                return Err(Error::other(
-                    String::from_utf8_lossy(&output.stderr).into_owned(),
-                ));
+                return Err(command_failure(name, &output));
             }
             String::from_utf8(output.stdout).map_err(Error::other)
         }
 
         fn validate_acl(&self) -> Result<()> {
-            self.ps(r#"
+            self.ps("verify program permissions", Effect::Read, r#"
 function Assert-Protected($p) {
     $a = Get-Acl -LiteralPath $p
     $trusted = @('S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
@@ -730,7 +1183,7 @@ foreach ($root in @($target,$env:MIO_WORK,$link)) {
             std::io::copy(&mut File::open(std::env::current_exe()?)?, &mut helper)?;
             helper.sync_all()?;
             drop(helper);
-            self.ps(r#"
+            self.ps("register recovery task", Effect::Write, r#"
 $action = New-ScheduledTaskAction -Execute $helper -Argument 'internal-installer recover'
 $boot = New-ScheduledTaskTrigger -AtStartup
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
@@ -740,7 +1193,10 @@ Register-ScheduledTask -TaskName $task -Action $action -Trigger $boot -Settings 
         }
 
         fn disarm(&self) -> Result<()> {
-            self.ps(r#"
+            self.ps(
+                "remove recovery task",
+                Effect::Write,
+                r#"
 $t = Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -eq $task
 if ($t) {
     if ($t.Actions.Execute -ne $helper -or $t.Actions.Arguments -ne 'internal-installer recover') {
@@ -748,12 +1204,13 @@ if ($t) {
     }
     Unregister-ScheduledTask -TaskName $task -Confirm:$false
 }
-"#)?;
+"#,
+            )?;
             Ok(())
         }
 
         fn state(&self) -> Result<State> {
-            let raw = self.ps(r#"
+            let raw = self.ps("read service and machine registration", Effect::Read, r#"
 $services = @(Get-CimInstance Win32_Service -Filter "Name='MioCubeHostService'")
 $svc = $null
 if ($services.Count -gt 1) { throw 'Ambiguous service registration' }
@@ -822,7 +1279,7 @@ if ($shortcut) {
         fn integrate(&self, before: &State, desired: &State) -> Result<()> {
             let request = self.work.join("registration.json");
             save(&request, &json!({"before":before, "desired":desired}))?;
-            self.ps(r#"
+            self.ps("write machine registration", Effect::Write, r#"
 $j = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $env:MIO_WORK 'registration.json') | ConvertFrom-Json
 $v = $j.desired
 $current = Read-Raw $environment 'Path'
@@ -910,11 +1367,8 @@ if ($null -eq $v.arp) {
                 release.is_none(),
             );
             state.path = path;
-            state.shortcut = release.is_some();
-            state.aumid = release.map(|_| "MioCube.Desktop.Companion".into());
-            state.activator = release.map(|_| "{742484b1-611b-4db4-b0cf-0ecb8e3fba79}".into());
-            state.toast_server =
-                release.map(|_| format!(r#""{}" --tray"#, self.target.join(HOST).display()));
+            let host = self.target.join(HOST);
+            set_toast_registration(&mut state, release.map(|_| host.as_path()));
             let Some(release) = release else {
                 state.service = None;
                 state.tray = None;
@@ -922,7 +1376,6 @@ if ($null -eq $v.arp) {
                 return Ok(state);
             };
             let config = ServiceConfig::new(None, Some(self.data.clone())).map_err(Error::other)?;
-            let host = self.target.join(HOST);
             state.tray = Some(ServiceConfig::tray_autostart_command_line(&host));
             state.service.get_or_insert_with(|| Service {
                 command: config.service_command_line(&host),
@@ -947,21 +1400,25 @@ if ($null -eq $v.arp) {
         fn sc(&self, verb: &str, extra: &[&str]) -> Result<()> {
             let system = folder(CSIDL_SYSTEM)?;
             let name = format!("sc {verb}");
-            let output = timed_output(
+            let output = self.commands.output(
                 Command::new(system.join("sc.exe"))
                     .current_dir(system)
                     .args([verb, DEFAULT_SERVICE_NAME])
-                    .args(extra)
-                    .creation_flags(CREATE_NO_WINDOW),
+                    .args(extra),
                 &name,
-                SERVICE_COMMAND_TIMEOUT,
+                Instant::now() + SERVICE_COMMAND_TIMEOUT,
+                Effect::Write,
             )?;
             command_result(&name, output)
         }
 
         fn stop(&self) -> Result<()> {
             let current = self.state()?;
-            let pids = self.ps("Get-Companions | ForEach-Object { $_.ProcessId }")?;
+            let pids = self.ps(
+                "list desktop companions",
+                Effect::Read,
+                "Get-Companions | ForEach-Object { $_.ProcessId }",
+            )?;
             let pids: Vec<u32> = pids
                 .split_whitespace()
                 .map(str::parse)
@@ -971,19 +1428,23 @@ if ($null -eq $v.arp) {
                 // WM_CLOSE only hides the companion. Ask the UI message loop to exit.
                 // SAFETY: enumeration is synchronous and pids outlives the callback.
                 unsafe { EnumWindows(Some(quit_ui), (&pids as *const Vec<u32>) as isize) };
-                self.ps(r#"
+                self.ps(
+                    "wait for desktop companions",
+                    Effect::Read,
+                    r#"
 $until = [DateTime]::UtcNow.AddSeconds(15)
 while (Get-Companions) {
     if ([DateTime]::UtcNow -gt $until) { throw 'Exit MioCube from the tray in each user session' }
     Start-Sleep -Milliseconds 250
 }
-"#)?;
+"#,
+                )?;
             }
             if current.service.is_some_and(|s| s.running) {
                 self.sc("stop", &[])?;
             }
             wait_for_service(false)?;
-            self.ps(r#"
+            self.ps("wait for old host exit", Effect::Read, r#"
 $until = [DateTime]::UtcNow.AddSeconds(25)
 while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | Where-Object ExecutablePath -eq $exe) {
     if ([DateTime]::UtcNow -gt $until) { throw 'Close all MioCube windows and tray instances before retrying' }
@@ -994,14 +1455,14 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
         }
 
         fn host(&self, flag: &str) -> Result<()> {
-            let result = timed_output(
+            let result = self.commands.output(
                 Command::new(self.target.join(HOST))
                     .current_dir(&self.target)
                     .args([flag, "--data-dir"])
-                    .arg(&self.data)
-                    .creation_flags(CREATE_NO_WINDOW),
+                    .arg(&self.data),
                 flag,
-                SERVICE_COMMAND_TIMEOUT,
+                Instant::now() + SERVICE_COMMAND_TIMEOUT,
+                Effect::Write,
             )?;
             command_result(flag, result)?;
             if flag == "--uninstall-service" {
@@ -1018,22 +1479,29 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
             // Recheck ownership after the directory switch. state() rejects a
             // foreign command, account or service type before any SCM mutation.
             let current = self.state()?.service;
+            let config = ServiceConfig::new(None, Some(self.data.clone())).map_err(Error::other)?;
+            let exe = self.target.join(HOST);
+            let command = config.service_command_line(&exe);
+            ensure(
+                service.command.eq_ignore_ascii_case(&command)
+                    && service.account.eq_ignore_ascii_case("LocalSystem"),
+                "unexpected original service snapshot",
+            )?;
             let current_start = match service_rollback(previous, current.as_ref())? {
-                ServiceRollback::RepairManaged => {
-                    self.host("--repair-service")?;
-                    "auto"
+                ServiceRollback::RestoreManaged => {
+                    restore_service_registration(&exe, &config).map_err(Error::other)?;
+                    let stopped = self
+                        .state()?
+                        .service
+                        .filter(|service| !service.running)
+                        .ok_or_else(|| {
+                            Error::other("could not read back a stopped service registration")
+                        })?;
+                    return self.restore_start(service, &stopped.start);
                 }
                 ServiceRollback::ReuseRegistration { start } => start,
                 ServiceRollback::RecreateRegistration => {
                     // Never execute an arbitrary command from a recovery journal.
-                    let config =
-                        ServiceConfig::new(None, Some(self.data.clone())).map_err(Error::other)?;
-                    let command = config.service_command_line(&self.target.join(HOST));
-                    ensure(
-                        service.command.eq_ignore_ascii_case(&command)
-                            && service.account.eq_ignore_ascii_case("LocalSystem"),
-                        "unexpected pre-NSIS service snapshot",
-                    )?;
                     self.sc(
                         "create",
                         &["binPath=", &service.command, "start=", "demand"],
@@ -1055,18 +1523,17 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
                 self.sc("config", &["start=", start])?;
             }
             if service.running {
-                let result = self.sc("start", &[]);
+                self.sc("start", &[])?;
                 if service.start == "disabled" {
                     self.sc("config", &["start=", "disabled"])?;
                 }
-                result?;
             }
             Ok(())
         }
 
         fn verify_node(&self, expected: &State, node: NodeIntent) -> Result<()> {
             if expected.service.as_ref().is_some_and(|s| s.running) {
-                node.verify_host(online(&self.target.join(CLI))?)
+                node.verify_host(online(&self.commands, &self.target.join(CLI))?)
             } else {
                 ensure(
                     offline(&self.data)? == node,
@@ -1082,6 +1549,14 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
                 "machine state readback mismatch",
             )
         }
+    }
+
+    fn set_toast_registration(state: &mut State, host: Option<&Path>) {
+        state.shortcut = host.is_some();
+        state.aumid = host.map(|_| TOAST_AUMID.into());
+        state.activator = host.map(|_| toast_activator_clsid());
+        // Read-ToastServer independently requires this quoted COM command.
+        state.toast_server = host.map(|host| format!(r#""{}" --tray"#, host.display()));
     }
 
     unsafe extern "system" fn quit_ui(window: HWND, context: isize) -> i32 {
@@ -1106,10 +1581,11 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
             {
                 return Ok(());
             }
-            ensure(
-                start.elapsed() < Duration::from_secs(30),
-                "SCM stop/delete timeout",
-            )?;
+            if start.elapsed() >= SERVICE_COMMAND_TIMEOUT {
+                return Err(unsettled(
+                    "SCM stop/delete result unknown; run internal-installer recover",
+                ));
+            }
             sleep(Duration::from_millis(150));
         }
     }
@@ -1118,12 +1594,16 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
         if output.status.success() {
             return Ok(());
         }
-        Err(Error::other(format!(
+        Err(command_failure(command, &output))
+    }
+
+    fn command_failure(command: &str, output: &Output) -> Error {
+        Error::other(format!(
             "{command} failed ({}): {} {}",
             output.status,
             String::from_utf8_lossy(&output.stderr).trim(),
             String::from_utf8_lossy(&output.stdout).trim(),
-        )))
+        ))
     }
 
     fn node_path(data: &Path) -> Result<PathBuf> {
@@ -1148,17 +1628,20 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
         })
     }
 
-    fn online(cli: &Path) -> Result<ServiceObservation> {
+    fn online(commands: &Commands, cli: &Path) -> Result<ServiceObservation> {
         let deadline = Instant::now() + Duration::from_secs(25);
         loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            ensure(!remaining.is_zero(), "service status timed out")?;
-            let result = timed_output(
-                Command::new(cli)
-                    .args(["status", "--service-name", DEFAULT_SERVICE_NAME, "--json"])
-                    .creation_flags(CREATE_NO_WINDOW),
+            ensure(Instant::now() < deadline, "service status timed out")?;
+            let result = commands.output(
+                Command::new(cli).args([
+                    "status",
+                    "--service-name",
+                    DEFAULT_SERVICE_NAME,
+                    "--json",
+                ]),
                 "service status",
-                remaining,
+                deadline,
+                Effect::Read,
             )?;
             if let Ok(value) = serde_json::from_slice::<Value>(&result.stdout)
                 && value["snapshot"]["stage"] != "starting"
@@ -1176,7 +1659,7 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
     struct Journal {
         id: String,
         incoming: Option<ReleaseManifest>,
-        node_root: Option<NodeRoot>,
+        purge_scope: Option<NodePurgeScope>,
         phase: Phase,
         target: PathBuf,
         data: PathBuf,
@@ -1197,7 +1680,10 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
                 self.uninstall == self.incoming.is_none()
                     && (!self.uninstall || managed)
                     && (!self.purge || self.uninstall)
-                    && (self.node_root.is_none() || self.purge)
+                    && (self.purge_scope.is_none() || self.purge)
+                    && (!self.purge
+                        || !matches!(self.phase, Phase::Verified | Phase::Committed)
+                        || self.purge_scope.is_some())
                     && (!self.empty_target || self.previous.is_none())
                     && (!matches!(self.previous, Some(InstalledRelease::PreNsis))
                         || (self.before.service.is_some() && self.before.arp.is_null())),
@@ -1313,7 +1799,10 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
                         create_transaction_directory(&paths.work)?;
                         paths.arm()?;
                         self.node = if self.before.service.as_ref().is_some_and(|s| s.running) {
-                            NodeIntent::observed(online(&std::env::current_exe()?)?)
+                            NodeIntent::observed(online(
+                                &paths.commands,
+                                &std::env::current_exe()?,
+                            )?)
                         } else {
                             offline(&self.data)?
                         };
@@ -1325,11 +1814,15 @@ while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | W
                             copy(&source.join(MANIFEST), &staged.join(MANIFEST))?;
                             copy(&source.with_file_name(UNINSTALL), &staged.join(UNINSTALL))?;
                             release.verify(&staged, true)?;
-                            paths.ps(r#"
+                            paths.ps(
+                                "secure staged release",
+                                Effect::Write,
+                                r#"
 $stage = Join-Path $env:MIO_WORK 'staged'
 Set-ProgramAcl $stage
 Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-ProgramAcl $_.FullName }
-"#)?;
+"#,
+                            )?;
                         }
                         paths.validate_acl()?;
                         self.after = Some(paths.desired(&self.before, payload.map(|(_, r)| r))?);
@@ -1337,10 +1830,10 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                     Step::Stop => {
                         paths.stop()?;
                         self.verify_backup(paths)?;
-                        self.bind_stopped(paths)?;
                         if self.uninstall && self.purge {
-                            self.node_root = machine_node_root(&self.data)?;
+                            self.purge_scope = Some(NodePurgeScope::capture(&self.data)?);
                         }
+                        self.bind_stopped(paths)?;
                     }
                     Step::Switch => {
                         if self.uninstall {
@@ -1415,6 +1908,10 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                     .check_partial(&paths.target)?;
             }
             let current = paths.state()?;
+            ensure(
+                current.sas == self.before.sas || current.sas == self.after.as_ref().unwrap().sas,
+                "SAS policy changed concurrently",
+            )?;
             if files == FileRollback::KeepOriginal
                 && current == self.before
                 && !matches!(self.node, NodeIntent::Down(_))
@@ -1437,6 +1934,7 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                 publish(&old, &paths.target, false)?;
             }
             self.verify_backup(paths)?;
+            paths.integrate(self.after.as_ref().unwrap(), &self.before)?;
             if let Some(service) = &self.before.service {
                 ensure(
                     offline(&self.data)? == self.node,
@@ -1444,7 +1942,6 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                 )?;
                 paths.restore_service(self.previous.as_ref(), service)?;
             }
-            paths.integrate(self.after.as_ref().unwrap(), &self.before)?;
             paths.verify(&self.before, self.node)
         }
 
@@ -1482,13 +1979,15 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                 self.uninstall,
                 self.purge,
                 matches!(self.previous, Some(InstalledRelease::Managed(_))),
-            ) && paths.data.try_exists()?
-            {
+            ) {
                 ensure(
-                    paths.state()?.service.is_none(),
+                    try_query_service_process_status(DEFAULT_SERVICE_NAME).map_err(Error::other)?
+                        == ServiceProcessStatus::NotInstalled,
                     "service reappeared during purge",
                 )?;
-                purge_identity(&paths.data, self.node_root)
+                self.purge_scope
+                    .ok_or_else(|| Error::other("missing committed identity purge scope"))?
+                    .purge(&paths.data)
                     .map_err(|e| Error::other(format!("purge identity: {e}")))?;
             }
             // Never repeat rollback or a completed purge while retiring the
@@ -1653,77 +2152,6 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
         Ok(delete_or_delay(path)? || reboot)
     }
 
-    /// Only known records are ours. In particular neither "received" nor an
-    /// arbitrary path named by a transfer record is ever a deletion target.
-    fn purge_identity(data: &Path, node_root: Option<NodeRoot>) -> Result<()> {
-        let guard = pin_machine_profile(data)?;
-        for root in [data.join("node"), data.to_owned()] {
-            if (node_root != Some(NodeRoot::Nested) && root != data) || !root.try_exists()? {
-                continue;
-            }
-            ensure(reject_link(&root)?.is_dir(), "invalid identity root")?;
-            for entry in fs::read_dir(&root)? {
-                let path = entry?.path();
-                let name = path.file_name().unwrap().to_string_lossy();
-                if identity_record(
-                    &name,
-                    root == data,
-                    root != data || node_root == Some(NodeRoot::Flat),
-                ) && reject_link(&path)?.is_file()
-                {
-                    fs::remove_file(path)?;
-                }
-            }
-            if root == data && node_root != Some(NodeRoot::Flat) {
-                continue;
-            }
-            let tasks = root.join("file-tasks-v1");
-            if tasks.try_exists()? && reject_link(&tasks)?.is_dir() {
-                for entry in fs::read_dir(&tasks)? {
-                    let path = entry?.path();
-                    if reject_link(&path)?.is_file()
-                        && matches!(
-                            path.extension().and_then(|v| v.to_str()),
-                            Some("json" | "sent")
-                        )
-                        && path.file_stem().and_then(|v| v.to_str()).is_some_and(|id| {
-                            id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())
-                        })
-                    {
-                        fs::remove_file(path)?;
-                    }
-                }
-                remove_if_empty(&tasks)?;
-            }
-            if root != data {
-                remove_if_empty(&root)?;
-            }
-        }
-        let logs = data.join("logs");
-        for entry in fs::read_dir(&logs)? {
-            let path = entry?.path();
-            let name = path.file_name().unwrap().to_string_lossy();
-            if reject_link(&path)?.is_file()
-                && name.ends_with(".log")
-                && (name.starts_with("service-runtime-") || name.starts_with("link-"))
-            {
-                fs::remove_file(path)?;
-            }
-        }
-        drop(guard);
-        remove_if_empty(&logs)?;
-        remove_if_empty(&data.join("cli-staging"))?;
-        remove_if_empty(data)
-    }
-
-    fn remove_if_empty(path: &Path) -> Result<()> {
-        if path.try_exists()? && reject_link(path)?.is_dir() && fs::read_dir(path)?.next().is_none()
-        {
-            fs::remove_dir(path)?;
-        }
-        Ok(())
-    }
-
     fn prior(
         paths: &Paths,
         id: String,
@@ -1748,16 +2176,18 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                 !uninstall && before.service.is_some() && before.arp.is_null(),
             )?;
             inventory = files;
+            release.validate_host_for_transaction(
+                &inventory,
+                incoming.as_ref(),
+                before.service.as_ref().map(|service| {
+                    if service.running {
+                        ServiceState::Active
+                    } else {
+                        ServiceState::Stopped
+                    }
+                }),
+            )?;
             if let InstalledRelease::Managed(manifest) = &release {
-                if uninstall || before.service.is_some() {
-                    ensure(
-                        manifest
-                            .files
-                            .iter()
-                            .any(|entry| entry.path == HOST && inventory.contains(entry)),
-                        "installed service host failed integrity check",
-                    )?;
-                }
                 ensure(
                     before.arp.is_null() || before.arp["DisplayVersion"] == manifest.version,
                     "installed version does not match registration",
@@ -1779,7 +2209,7 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
         Ok(Journal {
             id,
             incoming,
-            node_root: None,
+            purge_scope: None,
             phase: Phase::Staging,
             target: paths.target.clone(),
             data: paths.data.clone(),
@@ -1904,6 +2334,11 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
         let result = journal.apply(&paths, payload.as_ref().map(|(dir, m)| (dir.as_path(), m)));
         let committed = matches!(journal.phase, Phase::Verified | Phase::Committed);
         if let Err(error) = &result {
+            if needs_command_recovery(error) {
+                // In particular, never call finish/rollback in the same
+                // invocation after losing the result of a machine write.
+                return Err(unsettled(error.to_string()));
+            }
             eprintln!("MioCube {:?}: {error}", journal.phase);
         }
         let code = journal
@@ -1972,11 +2407,135 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                 inventory: vec![],
                 after: None,
                 node: NodeIntent::Unconfigured,
-                node_root: None,
+                purge_scope: None,
                 uninstall: false,
                 purge: false,
                 empty_target: false,
             }
+        }
+
+        #[test]
+        fn command_wait_reaps_the_tree_and_keeps_unknown_writes_recoverable() -> Result<()> {
+            const MODE: &str = "MIOCUBE_TEST_COMMAND_MODE";
+            const MARKER: &str = "MIOCUBE_TEST_COMMAND_MARKER";
+            let command = |mode: &str| -> Result<Command> {
+                let mut command = Command::new(std::env::current_exe()?);
+                command
+                    .args([
+                        "command_wait_reaps_the_tree_and_keeps_unknown_writes_recoverable",
+                        "--nocapture",
+                    ])
+                    .env(MODE, mode);
+                Ok(command)
+            };
+            match std::env::var(MODE).as_deref() {
+                Ok("ok") => {
+                    println!("MioCube command replied");
+                    return Ok(());
+                }
+                Ok("stall") => {
+                    sleep(Duration::from_secs(60));
+                    return Ok(());
+                }
+                Ok("write") => {
+                    // This process exits, but a descendant still owns the
+                    // command's stdout/stderr and could do work after it.
+                    command("stall")?.spawn()?;
+                    fs::write(std::env::var_os(MARKER).unwrap(), b"written")?;
+                    return Ok(());
+                }
+                _ => (),
+            }
+
+            let base = workspace()?;
+            let store = TransactionStore::new(&base);
+            let journal = initial_journal(&base);
+            store.begin(&journal)?;
+            let run = Commands::new(&journal.id);
+            let output = run.output(
+                &command("ok")?,
+                "query",
+                Instant::now() + Duration::from_secs(10),
+                Effect::Read,
+            )?;
+            assert!(output.status.success());
+            assert!(String::from_utf8_lossy(&output.stdout).contains("MioCube command replied"));
+            let error = run
+                .output(
+                    &command("stall")?,
+                    "stalled query",
+                    Instant::now() + Duration::from_secs(2),
+                    Effect::Read,
+                )
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::TimedOut);
+            assert!(!needs_command_recovery(&error));
+
+            let marker = base.join("command-result");
+            let mut phase = journal.phase;
+            let error = apply_steps(&mut phase, |step, _| {
+                assert_eq!(step, Step::Stage);
+                run.output(
+                    command("write")?.env(MARKER, &marker),
+                    "write then stall",
+                    Instant::now() + Duration::from_secs(5),
+                    Effect::Write,
+                )?;
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(needs_command_recovery(&error), "{error}");
+            assert!(
+                error.to_string().contains("write result unknown"),
+                "{error}"
+            );
+            assert_eq!(fs::read(marker)?, b"written");
+            let resumed = store.discover()?.unwrap();
+            assert_eq!(resumed.phase, Phase::Staging);
+            assert_eq!(resumed.id, journal.id);
+            assert!(
+                Commands::new(&resumed.id)
+                    .output(
+                        &command("ok")?,
+                        "recovery readback",
+                        Instant::now() + Duration::from_secs(10),
+                        Effect::Read
+                    )?
+                    .status
+                    .success()
+            );
+            fs::remove_dir_all(base)
+        }
+
+        #[test]
+        fn installer_toast_registration_is_accepted_by_the_companion() -> Result<()> {
+            use miocube_native::windows_notifications::matches_toast_shortcut;
+
+            let base = std::env::temp_dir();
+            let mut state = initial_journal(&base).before;
+            let host = base.join(HOST);
+            set_toast_registration(&mut state, Some(&host));
+            let clsid = state
+                .activator
+                .as_deref()
+                .unwrap()
+                .trim_matches(['{', '}'])
+                .replace('-', "");
+            let clsid = u128::from_str_radix(&clsid, 16).map_err(Error::other)?;
+            let app = state.aumid.as_deref();
+            assert!(state.shortcut && matches_toast_shortcut(app, Some(clsid)));
+            assert!(!matches_toast_shortcut(Some("other app"), Some(clsid)));
+            assert!(!matches_toast_shortcut(app, Some(clsid ^ 1)));
+            assert!(!matches_toast_shortcut(app, None));
+            assert!(!matches_toast_shortcut(None, Some(clsid)));
+            assert_eq!(
+                state.toast_server,
+                Some(format!(r#""{}" --tray"#, host.display()))
+            );
+            set_toast_registration(&mut state, None);
+            assert!(!state.shortcut && state.toast_server.is_none());
+            assert!(!matches_toast_shortcut(state.aumid.as_deref(), None));
+            Ok(())
         }
 
         #[test]
@@ -2080,13 +2639,12 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                 set_node_paused(&node, true)?;
             }
             assert_eq!(offline(&data)?, paused);
-            let root = machine_node_root(&data)?;
-            assert_eq!(root, Some(NodeRoot::Nested));
+            let scope = NodePurgeScope::capture(&data)?;
             assert!(!Phase::Committed.may_purge(true, false, true));
             assert!(!Phase::Rollback.may_purge(true, true, true));
             assert!(node.join("replacement.source").exists());
             assert!(Phase::Committed.may_purge(true, true, true));
-            purge_identity(&data, root)?;
+            scope.purge(&data)?;
             assert!(!node.exists());
             assert!(archive.is_file());
             assert!(base.join("card").is_file());
@@ -2131,8 +2689,8 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                 create_transaction_file(path)?.write_all(b"mine")?;
             }
             drop(guard);
-            let scope = machine_node_root(&data)?;
-            assert_eq!(scope, Some(NodeRoot::Nested));
+            let scope = NodePurgeScope::capture(&data)?;
+            let scope: NodePurgeScope = serde_json::from_slice(&serde_json::to_vec(&scope)?)?;
             assert!(offline_node_id(&data)?.is_some());
             // Simulate interruption after deleting the key. Recovery must
             // use the committed scope, not require a still-openable identity.
@@ -2149,7 +2707,8 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                 create_transaction_file(&node.join(marker))?.write_all(b"residue")?;
             }
             for _ in 0..2 {
-                purge_identity(&data, scope)?;
+                let error = scope.purge(&data).unwrap_err();
+                assert!(error.to_string().contains("block creation of a new node"));
                 assert!(!node.join(&generation).exists());
                 assert!(markers.iter().all(|marker| !node.join(marker).exists()));
                 assert!(!node.join("node.key").exists());
@@ -2157,6 +2716,14 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                     assert_eq!(fs::read(path)?, b"mine");
                 }
             }
+            // Unknown files must be moved out by their owner before Fresh
+            // can be reported; replay itself never removes them.
+            for path in &keep[2..] {
+                fs::rename(path, base.join(path.file_name().unwrap()))?;
+            }
+            scope.purge(&data)?;
+            scope.purge(&data)?;
+            assert!(machine_node_root(&data)?.is_none());
             fs::remove_dir_all(base)
         }
     }
@@ -2256,7 +2823,8 @@ mod tests {
                     run_id: None,
                     network_id: None,
                     operator: None,
-                    alias: None,
+                    display_name: None,
+                    has_device_alias: false,
                     active_services: vec![],
                     notifications: Default::default(),
                     pending_actions: vec![],
@@ -2302,50 +2870,6 @@ mod tests {
     }
 
     #[test]
-    fn host_timeout_kills_and_reaps_child() -> Result<()> {
-        const SLEEPER: &str = "MIOCUBE_TEST_INSTALLER_SLEEPER";
-        if std::env::var_os(SLEEPER).is_some() {
-            sleep(Duration::from_secs(60));
-            return Ok(());
-        }
-
-        let mut child = Command::new(std::env::current_exe()?)
-            .arg("host_timeout_kills_and_reaps_child")
-            .env(SLEEPER, "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let start = Instant::now();
-        let error = wait_for_child(
-            &mut child,
-            "--repair-service",
-            start + Duration::from_millis(200),
-        )
-        .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::TimedOut);
-        assert!(error.to_string().contains("--repair-service timed out"));
-        assert!(child.try_wait()?.is_some_and(|status| !status.success()));
-        assert!(start.elapsed() < Duration::from_secs(5));
-        Ok(())
-    }
-
-    #[test]
-    fn timed_output_keeps_child_diagnostics() -> Result<()> {
-        let output = timed_output(
-            Command::new(std::env::current_exe()?).arg("--list"),
-            "list tests",
-            Duration::from_secs(5),
-        )?;
-        assert!(output.status.success());
-        assert!(
-            String::from_utf8_lossy(&output.stdout)
-                .contains("timed_output_keeps_child_diagnostics")
-        );
-        Ok(())
-    }
-
-    #[test]
     fn pre_nsis_rollback_uses_scm_even_if_registration_was_lost() -> Result<()> {
         let legacy = InstalledRelease::PreNsis;
         let stopped = Service {
@@ -2369,7 +2893,7 @@ mod tests {
         });
         assert_eq!(
             service_rollback(Some(&managed), Some(&stopped))?,
-            ServiceRollback::RepairManaged
+            ServiceRollback::RestoreManaged
         );
         assert!(service_rollback(None, Some(&stopped)).is_err());
         Ok(())
@@ -2471,38 +2995,6 @@ mod tests {
                 ..
             })
         ));
-    }
-
-    #[test]
-    fn purge_excludes_received_files_and_unmanaged_names() {
-        for name in [
-            "node.key",
-            "service.paused",
-            "replacement.source",
-            "replacement.retired",
-            "replacement.restore",
-            "replacement.precodes-stopped",
-            "replacement.settings",
-            "replacement.package",
-            "rotation.material.0123456789abcdef",
-        ] {
-            assert!(identity_record(name, false, true));
-            assert!(identity_record(name, true, true));
-            assert!(!identity_record(name, true, false));
-        }
-        assert!(identity_record("service-config.json", true, false));
-        assert!(!identity_record("service-config.json", false, true));
-        for name in [
-            "received",
-            "received/node.key",
-            "my-data.txt",
-            "backup.json",
-            "rotation.material.0123456789abcdeg",
-            "rotation.material.+123456789012345",
-            "replacement.source.bak",
-        ] {
-            assert!(!identity_record(name, true, true));
-        }
     }
 
     #[test]

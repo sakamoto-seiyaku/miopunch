@@ -476,7 +476,7 @@ async fn live_cards_clicks_single_use_actions_and_withdrawal() {
         next(&mut sink).await,
         Command::Navigate {
             user_session: sink.user_session,
-            target: Target::OpenDesktopStream {
+            target: Target::OpenDesktopStreamViewOnly {
                 origin_device_id: id(&a)
             },
         }
@@ -781,6 +781,515 @@ async fn replacement_silently_intersects_live_cards_without_replaying_reply_or_o
         source.commands.try_recv(),
         Err(tokio::sync::mpsc::error::TryRecvError::Empty)
     ));
+    b.close().await.unwrap();
+    a.close().await.unwrap();
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_local_api_provider_off_preserves_live_receive_intent() {
+    use miocube_native::{
+        local_api::{LocalApiConnectionContext, LocalApiServer, connect_and_call},
+        local_frame::LeaseRegistry,
+    };
+    use miocube_types::host_ipc::{
+        LocalApiAccessTier, LocalApiHostMode, LocalApiRequest as Request,
+        LocalApiResponse as Response,
+    };
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    let root = tempfile::tempdir().unwrap();
+    let (relay, _, resources) = spawn_local_relay_config(true).await;
+    let a = new_owner(root.path(), resources.clone()).await;
+    let b = Arc::new(admitted_peer(&a, root.path(), "b", resources).await);
+    let source = attach(&a);
+    let mut sink = attach(&b);
+    a.enable_notifications().await.unwrap();
+    grant_member_service(&a, Service::Notifications, [b.status().await.node.node_id])
+        .await
+        .unwrap();
+    subscribe(&a, &b, &source, &sink).await;
+    post(&source, 1, 1, "Before either off").await;
+    let (first, _) = show(&mut sink).await;
+    assert!(!b.notification_status().enabled);
+
+    let server = Arc::new(LocalApiServer::with_client(
+        b.clone(),
+        root.path().join("b"),
+        LocalApiHostMode::Standalone,
+        None,
+        LeaseRegistry::new(),
+    ));
+    let (mut client, pipe) = tokio::io::duplex(128 * 1024);
+    let stop = CancellationToken::new();
+    let driver = tokio::spawn({
+        let server = server.clone();
+        let stop = stop.clone();
+        async move {
+            server
+                .serve_stream(
+                    pipe,
+                    |_| {
+                        Ok(LocalApiConnectionContext {
+                            tier: LocalApiAccessTier::Admin,
+                            caller_id: "receive-only member".into(),
+                            transport_label: "duplex".into(),
+                        })
+                    },
+                    stop,
+                )
+                .await
+        }
+    });
+    for (revision, content) in [(2, "After first off"), (3, "After repeated off")] {
+        assert!(matches!(
+            timeout(
+                WAIT,
+                connect_and_call(
+                    &mut client,
+                    Request::AclSetService {
+                        service: "notifications".into(),
+                        enabled: false,
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            Response::Ok
+        ));
+        assert!(!b.notification_status().enabled);
+        post(&source, 1, revision, content).await;
+        let (updated, popup) = show(&mut sink).await;
+        assert!(!popup);
+        assert_eq!(updated.epoch, first.epoch);
+        assert_eq!(updated.card.item_id, first.card.item_id);
+        assert_eq!(updated.card.revision, N(revision));
+        assert_eq!(updated.card.preview.as_deref(), Some(content));
+        assert_eq!(b.notification_status().active_subscriptions, 1);
+    }
+
+    a.disable_notifications().await.unwrap();
+    cleared(&mut sink, &first).await;
+    stop.cancel();
+    timeout(WAIT, driver).await.unwrap().unwrap().unwrap();
+    drop(b);
+    server.shutdown().await;
+    a.close().await.unwrap();
+    relay.shutdown().await.unwrap();
+}
+
+async fn fanout(
+    root: &std::path::Path,
+) -> (
+    iroh_relay::server::Server,
+    NativeClient,
+    NativeClient,
+    NativeClient,
+    Bridge,
+    Bridge,
+    Bridge,
+) {
+    let (relay, _, resources) = spawn_local_relay_config(true).await;
+    let a = new_owner(root, resources.clone()).await;
+    let b = admitted_peer(&a, root, "b", resources.clone()).await;
+    let c = admitted_peer(&a, root, "c", resources).await;
+    let source = attach(&a);
+    let sink = attach(&b);
+    let other = attach(&c);
+    a.enable_notifications().await.unwrap();
+    grant_member_service(
+        &a,
+        Service::Notifications,
+        [b.status().await.node.node_id, c.status().await.node.node_id],
+    )
+    .await
+    .unwrap();
+    subscribe(&a, &b, &source, &sink).await;
+    preferences(&source, &c, Direction::Provide, Preview::Always).await;
+    preferences(&other, &a, Direction::Receive, Preview::Always).await;
+    c.sync_services(a.address()).await.unwrap();
+    wait_for(WAIT, "both receivers active", || {
+        a.notification_status().active_subscriptions == 2
+            && c.notification_status().active_subscriptions == 1
+    })
+    .await;
+    (relay, a, b, c, source, sink, other)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_revision_hide_retires_only_the_local_lifetime_across_recovery() {
+    let root = tempfile::tempdir().unwrap();
+    let (relay, a, b, c, mut source, mut sink, mut other) = fanout(root.path()).await;
+    post(&source, 1, 1, "First revision").await;
+    let (stale, _) = show(&mut sink).await;
+    show(&mut other).await;
+    post(&source, 1, 2, "Newer revision").await;
+    let (current, _) = show(&mut sink).await;
+    let (still_visible, _) = show(&mut other).await;
+    assert_eq!(current.card.item_id, stale.card.item_id);
+    assert_eq!(current.card.revision, N(2));
+    assert_eq!(still_visible.card.revision, N(2));
+    intent(
+        &sink,
+        &stale,
+        act(
+            &stale,
+            Action::Reply {
+                text: "Stale".into(),
+            },
+        ),
+    )
+    .await;
+    let Command::Pending { request_id, .. } = next(&mut sink).await else {
+        panic!("missing stale-action receipt");
+    };
+    assert!(matches!(
+        next(&mut sink).await,
+        Command::Result { request_id: id, outcome: Outcome::Stale, .. } if id == request_id
+    ));
+    intent(&sink, &stale, Intent::HideLocal).await;
+    hidden(&mut sink, &current).await;
+
+    let release = b.notifications().test_interrupt_receive(id(&a)).unwrap();
+    cleared(&mut sink, &current).await;
+    release.cancel();
+    wait_for(WAIT, "hidden receiver recovered", || {
+        b.notification_status().active_subscriptions == 1
+    })
+    .await;
+    assert_eq!(b.notification_status().visible_cards, 0);
+    assert_eq!(c.notification_status().visible_cards, 1);
+    post(&source, 1, 3, "Still only on the other receiver").await;
+    let (other_update, popup) = show(&mut other).await;
+    assert!(!popup);
+    assert_eq!(other_update.card.item_id, still_visible.card.item_id);
+    assert_eq!(other_update.card.revision, N(3));
+    remove(&source, 1).await;
+    hidden(&mut other, &other_update).await;
+    post(&source, 2, 1, "New lifetime").await;
+    let (fresh, popup) = show(&mut sink).await;
+    assert!(popup);
+    assert_ne!(fresh.card.item_id, current.card.item_id);
+    assert_eq!(fresh.card.preview.as_deref(), Some("New lifetime"));
+    assert!(matches!(
+        source.commands.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+
+    c.close().await.unwrap();
+    b.close().await.unwrap();
+    a.close().await.unwrap();
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claimed_reply_retracts_other_receivers_token_without_dismissing_the_card() {
+    let root = tempfile::tempdir().unwrap();
+    let (relay, a, b, c, mut source, mut sink, mut other) = fanout(root.path()).await;
+    let reply = Action::Reply {
+        text: "See you".into(),
+    };
+    post(&source, 1, 1, "First offer").await;
+    let (first, _) = show(&mut sink).await;
+    let (second, _) = show(&mut other).await;
+    let competing_intent = act(&second, reply.clone());
+    let winner = invoke(&mut source, &mut sink, &first, reply).await;
+
+    let (retracted, popup) = show(&mut other).await;
+    assert!(!popup);
+    assert_eq!(retracted.epoch, second.epoch);
+    assert_eq!(retracted.card.item_id, second.card.item_id);
+    assert_eq!(retracted.card.revision, second.card.revision);
+    assert_eq!(
+        retracted
+            .card
+            .actions
+            .iter()
+            .map(|action| action.kind)
+            .collect::<Vec<_>>(),
+        [Kind::Dismiss]
+    );
+    intent(&other, &second, competing_intent).await;
+    let Command::Pending { request_id, .. } = next(&mut other).await else {
+        panic!("missing competing reply receipt");
+    };
+    assert!(matches!(
+        next(&mut other).await,
+        Command::Result { request_id: id, outcome: Outcome::Stale, .. } if id == request_id
+    ));
+    source
+        .events
+        .send(Event::Outcome {
+            user_session: source.user_session,
+            epoch: first.epoch,
+            request_id: winner,
+            outcome: Outcome::Dispatched,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut sink).await,
+        Command::Result { request_id, outcome: Outcome::Dispatched, .. } if request_id == winner
+    ));
+    assert_eq!(b.notification_status().visible_cards, 1);
+    assert_eq!(c.notification_status().visible_cards, 1);
+    assert!(matches!(
+        source.commands.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+
+    post(&source, 1, 2, "Second offer").await;
+    let (b_revised, b_popup) = show(&mut sink).await;
+    let (c_revised, c_popup) = show(&mut other).await;
+    for (revised, popup, old) in [(&b_revised, b_popup, first), (&c_revised, c_popup, second)] {
+        assert!(!popup);
+        assert_eq!(revised.card.item_id, old.card.item_id);
+        assert_eq!(revised.card.revision, N(2));
+        assert!(
+            revised
+                .card
+                .actions
+                .iter()
+                .any(|action| action.kind == Kind::Reply)
+        );
+    }
+
+    // Both bridges now try before either one consumes its updated feed.
+    let reply = Action::Reply {
+        text: "Racing reply".into(),
+    };
+    tokio::join!(
+        intent(&sink, &b_revised, act(&b_revised, reply.clone())),
+        intent(&other, &c_revised, act(&c_revised, reply.clone())),
+    );
+    let offer = next(&mut source).await;
+    let Some(Event::CheckInvocation { invocation, .. }) = offer.invocation_check() else {
+        panic!("one new-revision invocation should win, got {offer:?}");
+    };
+    assert!(matches!(
+        a.notifications()
+            .check_invocation(source.user_session, invocation),
+        Decision::Allowed { .. }
+    ));
+    let Command::Invoke {
+        recipient_device_id,
+        revision,
+        ..
+    } = offer
+    else {
+        unreachable!("only Invoke has an invocation check")
+    };
+    assert_eq!(revision, N(2));
+    assert!([id(&b), id(&c)].contains(&recipient_device_id));
+    source
+        .events
+        .send(Event::Outcome {
+            user_session: source.user_session,
+            epoch: invocation.epoch,
+            request_id: invocation.request_id,
+            outcome: Outcome::Dispatched,
+        })
+        .await
+        .unwrap();
+
+    for (receiver, revised, consumer) in [(&mut sink, &b_revised, &b), (&mut other, &c_revised, &c)]
+    {
+        let mut pending = None;
+        let mut updated = false;
+        loop {
+            match next(receiver).await {
+                Command::Pending {
+                    request_id,
+                    item_id,
+                    ..
+                } => {
+                    assert_eq!(item_id, revised.card.item_id);
+                    assert!(pending.replace(request_id).is_none());
+                }
+                Command::Show {
+                    item, popup: false, ..
+                } => {
+                    assert!(!updated);
+                    assert_eq!(item.card.item_id, revised.card.item_id);
+                    assert_eq!(item.card.revision, N(2));
+                    assert_eq!(
+                        item.card
+                            .actions
+                            .iter()
+                            .map(|action| action.kind)
+                            .collect::<Vec<_>>(),
+                        [Kind::Dismiss]
+                    );
+                    updated = true;
+                }
+                Command::Result {
+                    request_id,
+                    outcome,
+                    ..
+                } => {
+                    assert!(updated && pending == Some(request_id));
+                    if id(consumer) == recipient_device_id {
+                        assert_eq!(request_id, invocation.request_id);
+                        assert_eq!(outcome, Outcome::Dispatched);
+                    } else {
+                        assert_eq!(outcome, Outcome::Stale);
+                    }
+                    break;
+                }
+                command => panic!("unexpected command in reply race: {command:?}"),
+            }
+        }
+    }
+    assert!(matches!(
+        source.commands.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+
+    c.close().await.unwrap();
+    b.close().await.unwrap();
+    a.close().await.unwrap();
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dismissal_stays_pending_without_readback_until_the_source_remove_callback() {
+    let root = tempfile::tempdir().unwrap();
+    let (relay, _, resources) = spawn_local_relay_config(true).await;
+    let a = new_owner(root.path(), resources.clone()).await;
+    let b = admitted_peer(&a, root.path(), "b", resources).await;
+    let mut source = attach(&a);
+    let mut sink = attach(&b);
+    a.enable_notifications().await.unwrap();
+    grant_member_service(&a, Service::Notifications, [b.status().await.node.node_id])
+        .await
+        .unwrap();
+    subscribe(&a, &b, &source, &sink).await;
+
+    post(&source, 1, 1, "To dismiss").await;
+    let (item, _) = show(&mut sink).await;
+    let request_id = invoke(&mut source, &mut sink, &item, Action::Dismiss).await;
+    // The local adapter has consumed the invocation, but its immediate
+    // readback was unavailable. No terminal outcome is sent back yet.
+    assert!(
+        timeout(Duration::from_millis(150), sink.commands.recv())
+            .await
+            .is_err()
+    );
+    assert_eq!(b.notification_status().visible_cards, 1);
+    intent(&sink, &item, act(&item, Action::Dismiss)).await;
+    let Command::Pending {
+        request_id: duplicate,
+        ..
+    } = next(&mut sink).await
+    else {
+        panic!("missing duplicate request receipt");
+    };
+    assert_ne!(request_id, duplicate);
+    assert!(matches!(
+        next(&mut sink).await,
+        Command::Result { request_id, outcome: Outcome::Stale, .. } if request_id == duplicate
+    ));
+    remove(&source, 1).await;
+    assert!(matches!(
+        next(&mut sink).await,
+        Command::Result { request_id: id, outcome: Outcome::ConfirmedRemoved, .. } if id == request_id
+    ));
+    hidden(&mut sink, &item).await;
+    assert!(matches!(
+        source.commands.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+
+    b.close().await.unwrap();
+    a.close().await.unwrap();
+    relay.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_live_set_replays_silently_without_a_reader_between_clear_and_recovery() {
+    use miocube_core::notifications::NotificationDrawer;
+    use std::collections::BTreeMap;
+
+    let root = tempfile::tempdir().unwrap();
+    let (relay, _, resources) = spawn_local_relay_config(true).await;
+    let a = new_owner(root.path(), resources.clone()).await;
+    let b = admitted_peer(&a, root.path(), "b", resources).await;
+    let source = attach(&a);
+    let mut sink = attach(&b);
+    a.enable_notifications().await.unwrap();
+    grant_member_service(&a, Service::Notifications, [b.status().await.node.node_id])
+        .await
+        .unwrap();
+    subscribe(&a, &b, &source, &sink).await;
+
+    let started = tokio::time::Instant::now();
+    let now = || started.elapsed().as_millis() as u64;
+    let mut drawer = NotificationDrawer::new(sink.user_session);
+    let mut expected = BTreeMap::new();
+    // Two batches keep the source's in-flight update budget independent of
+    // the receiver's full-size retained set.
+    for first in [1, 33] {
+        for lifetime in first..first + 32 {
+            post(&source, lifetime, 1, &format!("Message {lifetime}")).await;
+        }
+        for _ in 0..32 {
+            let command = next(&mut sink).await;
+            let Command::Show { item, .. } = &command else {
+                panic!("expected live card, got {command:?}");
+            };
+            assert!(
+                expected
+                    .insert(item.card.item_id, item.card.preview.clone())
+                    .is_none()
+            );
+            assert!(drawer.observe(now(), &command));
+        }
+    }
+    assert_eq!(drawer.snapshot(now()).len(), 64);
+    for read_after_clear in [false, true] {
+        let release = b.notifications().test_interrupt_receive(id(&a)).unwrap();
+        let clear = next(&mut sink).await;
+        assert!(matches!(clear, Command::ClearScope { .. }));
+        assert!(drawer.observe(now(), &clear));
+        if read_after_clear {
+            assert!(drawer.snapshot(now()).is_empty());
+        }
+        release.cancel();
+        for _ in 0..expected.len() {
+            let command = next(&mut sink).await;
+            assert!(matches!(&command,
+                Command::Show { item, popup: false, .. }
+                    if item.card.revision == N(1) && item.card.actions.is_empty()
+            ));
+            assert!(drawer.observe(now(), &command));
+        }
+        assert_eq!(
+            drawer
+                .snapshot(now())
+                .into_iter()
+                .map(|item| (item.card.item_id, item.card.preview))
+                .collect::<BTreeMap<_, _>>(),
+            expected
+        );
+        if !read_after_clear {
+            remove(&source, 1).await;
+            let command = next(&mut sink).await;
+            let Command::Hide { item_id, .. } = &command else {
+                panic!("expected withdrawal")
+            };
+            assert_eq!(
+                expected.remove(item_id).flatten().as_deref(),
+                Some("Message 1")
+            );
+            assert!(drawer.observe(now(), &command));
+        }
+    }
+    post(&source, 65, 1, "After recovery").await;
+    let (fresh, _) = show(&mut sink).await;
+    assert_eq!(fresh.card.preview.as_deref(), Some("After recovery"));
+    assert_eq!(b.notification_status().visible_cards, 64);
     b.close().await.unwrap();
     a.close().await.unwrap();
     relay.shutdown().await.unwrap();

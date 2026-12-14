@@ -2,15 +2,40 @@
 //! notification content are never published through the service snapshot.
 
 #[cfg(windows)]
-pub(crate) use desktop::start_companion;
+pub(crate) use desktop::{apply_drawer_recovery, start_companion};
 #[cfg(windows)]
 pub use desktop::{drain_drawer, drawer_session, submit};
 
+/// Machine-wide identity written by the installer and read by the companion.
+pub const TOAST_SHORTCUT_NAME: &str = "MioCube.lnk";
+pub const TOAST_AUMID: &str = "MioCube.Desktop.Companion";
+pub const TOAST_ACTIVATOR_CLSID: u128 = 0x742484b1_611b_4db4_b0cf_0ecb8e3fba79;
+
+/// Canonical braced registry spelling of the COM class identifier.
+pub fn toast_activator_clsid() -> String {
+    let n = TOAST_ACTIVATOR_CLSID;
+    format!(
+        "{{{:08x}-{:04x}-{:04x}-{:04x}-{:012x}}}",
+        (n >> 96) as u32,
+        (n >> 80) as u16,
+        (n >> 64) as u16,
+        (n >> 48) as u16,
+        n & 0xffff_ffff_ffff,
+    )
+}
+
+pub fn matches_toast_shortcut(app_id: Option<&str>, activator: Option<u128>) -> bool {
+    app_id == Some(TOAST_AUMID) && activator == Some(TOAST_ACTIVATOR_CLSID)
+}
+
 mod model {
-    use miocube_core::notifications::{NotificationOrigin, prepare_post};
-    use miocube_types::notifications::{
-        NotificationActionOutcomeDto as Outcome, NotificationCapabilityState as Capability,
-        NotificationHostCommand as Command, NotificationHostEvent as Event, *,
+    use miocube_core::notifications::{NotificationDrawer, NotificationOrigin, prepare_post};
+    use miocube_types::{
+        NodeId,
+        notifications::{
+            NotificationActionOutcomeDto as Outcome, NotificationCapabilityState as Capability,
+            NotificationHostCommand as Command, NotificationHostEvent as Event, *,
+        },
     };
     use std::{
         collections::{BTreeMap, HashMap},
@@ -249,6 +274,7 @@ mod model {
     }
 
     pub(super) trait ToastPort {
+        fn permission(&self) -> Result<(), Capability>;
         fn show(&self, key: &(String, String), body: &str, popup: bool) -> Result<(), Capability>;
         fn remove(&self, key: &(String, String)) -> bool;
         fn unregister(&mut self) -> bool;
@@ -276,6 +302,24 @@ mod model {
             self.remove(|_| true);
             if let Some(mut port) = self.toasts.take() {
                 self.incomplete |= !port.unregister();
+            }
+        }
+
+        pub(super) fn refresh_popup(
+            &mut self,
+            open: impl FnOnce() -> Result<Box<dyn ToastPort>, Capability>,
+        ) -> Capability {
+            let result = if let Some(port) = &self.toasts {
+                port.permission()
+            } else {
+                open().map(|port| self.toasts = Some(port))
+            };
+            match result {
+                Ok(()) => Capability::Ready,
+                Err(state) => {
+                    self.retire();
+                    state
+                }
             }
         }
 
@@ -352,23 +396,6 @@ mod model {
                 } => self.remove(|item| {
                     item.origin_device_id == *origin_device_id && item.epoch == *epoch
                 }),
-                Command::Pending {
-                    origin_device_id,
-                    epoch,
-                    item_id,
-                    revision,
-                    ..
-                } => {
-                    for card in self.cards.values_mut() {
-                        if card.item.origin_device_id == *origin_device_id
-                            && card.item.epoch == *epoch
-                            && card.item.card.item_id == *item_id
-                            && card.item.card.revision == *revision
-                        {
-                            card.nonce = None;
-                        }
-                    }
-                }
                 _ => (),
             }
             true
@@ -419,6 +446,59 @@ mod model {
         }
     }
 
+    pub(super) struct DrawerProjection {
+        user_session: NotificationCounter,
+        visible: NotificationDrawer,
+        events: Vec<NotificationDrawerEvent>,
+    }
+
+    impl DrawerProjection {
+        pub(super) fn new(user_session: NotificationCounter) -> Self {
+            Self {
+                user_session,
+                visible: NotificationDrawer::new(user_session),
+                events: Vec::new(),
+            }
+        }
+
+        pub(super) fn observe(&mut self, now_ms: u64, command: &Command) -> bool {
+            if !self.visible.observe(now_ms, command) {
+                return false;
+            }
+            if let Some(event) = NotificationDrawerEvent::from_command(self.user_session, command) {
+                // Preserve receipt order around a clear, including a terminal
+                // result for an action whose card is no longer visible.
+                if self.events.len() >= 64 {
+                    return false;
+                }
+                self.events.push(event);
+            }
+            true
+        }
+
+        /// Call once for the ordered, authoritative LiveSet handoff, even if
+        /// empty. Incremental silent Show has no recovery-boundary semantics.
+        pub(super) fn replace_scope(
+            &mut self,
+            now_ms: u64,
+            user_session: NotificationCounter,
+            origin_device_id: NodeId,
+            epoch: NotificationId,
+            items: Vec<NotificationFeedItemDto>,
+        ) -> bool {
+            self.visible
+                .replace_scope(now_ms, user_session, origin_device_id, epoch, items)
+        }
+
+        pub(super) fn read(&mut self, now_ms: u64) -> NotificationDrawerSnapshot {
+            NotificationDrawerSnapshot {
+                user_session: self.user_session,
+                items: self.visible.snapshot(now_ms),
+                events: std::mem::take(&mut self.events),
+            }
+        }
+    }
+
     pub(super) struct PendingInvocation {
         pub(super) key: NotificationInvocation,
         pub(super) deadline: Instant,
@@ -451,11 +531,14 @@ mod model {
 
 #[cfg(windows)]
 mod desktop {
-    use super::model::*;
+    use super::{
+        TOAST_ACTIVATOR_CLSID, TOAST_AUMID, TOAST_SHORTCUT_NAME, matches_toast_shortcut, model::*,
+    };
     use crate::windows_service::{
         collab_bridge::NotificationLane, collab_proto::NotificationFrame as Frame,
         user_bridge::current_windows_session_id,
     };
+    use miocube_types::NodeId;
     use miocube_types::notifications::{
         NotificationActionOutcomeDto as Outcome, NotificationCapabilityState as Capability,
         NotificationHostCommand as Command, NotificationHostEvent as Event, *,
@@ -499,8 +582,8 @@ mod desktop {
         interface, w,
     };
 
-    const APP: &str = "MioCube.Desktop.Companion";
-    const ACTIVATOR: GUID = GUID::from_u128(0x742484b1_611b_4db4_b0cf_0ecb8e3fba79);
+    const ACTIVATOR: GUID = GUID::from_u128(TOAST_ACTIVATOR_CLSID);
+    const POPUP_REFRESH: Duration = Duration::from_secs(5);
 
     // Only the Win32 projection is enabled in the workspace. These are the
     // WinRT ABI prefixes used below, in Windows.winmd order. Unused slots
@@ -679,7 +762,9 @@ mod desktop {
             SHGetFolderPathW(None, CSIDL_COMMON_PROGRAMS as i32, None, 0, &mut path)?;
             let end = path.iter().position(|v| *v == 0).ok_or(E_UNEXPECTED)?;
             let mut path = path[..end].to_vec();
-            path.extend("\\MioCube.lnk\0".encode_utf16());
+            path.push(u16::from(b'\\'));
+            path.extend(TOAST_SHORTCUT_NAME.encode_utf16());
+            path.push(0);
             let mut store = None;
             SHGetPropertyStoreFromParsingName(
                 PCWSTR(path.as_ptr()),
@@ -690,6 +775,8 @@ mod desktop {
             )
             .ok()?;
             let store = store.ok_or(E_POINTER)?;
+            let mut app_id = None;
+            let mut activator = None;
             for pid in [5, 26] {
                 let key = PROPERTYKEY {
                     fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
@@ -697,19 +784,22 @@ mod desktop {
                 };
                 let mut value = PROPVARIANT::default();
                 (store.vtable().value)(store.as_raw(), &key, &mut value).ok()?;
-                let valid = if pid == 5 {
-                    PropVariantToStringAlloc(&value).map(|s| {
-                        let same = !s.is_null() && s.to_string().is_ok_and(|s| s == APP);
+                if pid == 5 {
+                    app_id = PropVariantToStringAlloc(&value).ok().and_then(|s| {
+                        if s.is_null() {
+                            return None;
+                        }
+                        let text = s.to_string().ok();
                         CoTaskMemFree(Some(s.0.cast()));
-                        same
-                    })
+                        text
+                    });
                 } else {
-                    PropVariantToGUID(&value).map(|g| g == ACTIVATOR)
-                };
-                PropVariantClear(&mut value)?;
-                if !valid? {
-                    return Err(E_INVALIDARG.into());
+                    activator = PropVariantToGUID(&value).ok().map(|guid| guid.to_u128());
                 }
+                PropVariantClear(&mut value)?;
+            }
+            if !matches_toast_shortcut(app_id.as_deref(), activator) {
+                return Err(E_INVALIDARG.into());
             }
         }
         Ok(())
@@ -748,7 +838,7 @@ mod desktop {
             }
             // The COM caller owns the marshalled strings until Activate returns.
             unsafe {
-                if app.to_string().ok().as_deref() != Some(APP) {
+                if app.to_string().ok().as_deref() != Some(TOAST_AUMID) {
                     return HRESULT(1);
                 }
                 let Ok(args) = args.to_string() else {
@@ -873,7 +963,9 @@ mod desktop {
             );
             let app = toast_switch(
                 "open.app",
-                &format!(r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\{APP}"),
+                &format!(
+                    r"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\{TOAST_AUMID}"
+                ),
                 w!("Enabled"),
             );
             (global, app)
@@ -891,14 +983,14 @@ mod desktop {
         fn open(tx: SyncSender<Activation>) -> Result<Self, Capability> {
             toast_step("open.shortcut", shortcut())?;
             toast_step("open.aumid", unsafe {
-                SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(APP))
+                SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(TOAST_AUMID))
             })?;
             let manager: Manager = toast_step(
                 "open.manager",
                 factory("Windows.UI.Notifications.ToastNotificationManager"),
             )?;
             let notifier: Notifier = toast_object("open.notifier", |out| unsafe {
-                (manager.vtable().for_app)(manager.as_raw(), raw(&HSTRING::from(APP)), out)
+                (manager.vtable().for_app)(manager.as_raw(), raw(&HSTRING::from(TOAST_AUMID)), out)
             })?;
             check_toast_setting(&notifier)?;
             let manager2: Manager2 = toast_step("open.manager2", manager.cast())?;
@@ -923,6 +1015,10 @@ mod desktop {
     }
 
     impl ToastPort for Toasts {
+        fn permission(&self) -> Result<(), Capability> {
+            check_toast_setting(&self.notifier)
+        }
+
         fn show(&self, key: &(String, String), body: &str, popup: bool) -> Result<(), Capability> {
             unsafe {
                 let object: IUnknown = toast_object("show.activate", |out| {
@@ -965,7 +1061,7 @@ mod desktop {
                     self.history.as_raw(),
                     raw(&HSTRING::from(key.0.as_str())),
                     raw(&HSTRING::from(key.1.as_str())),
-                    raw(&HSTRING::from(APP)),
+                    raw(&HSTRING::from(TOAST_AUMID)),
                 )
             };
             toast_step("remove.history", hr.ok()).is_ok()
@@ -1316,14 +1412,15 @@ mod desktop {
         }
     }
 
-    // NSH reads this process-local queue only. Neither commands nor user
-    // preferences enter the service UI snapshot or a persistent event log.
+    // NSH reads a private, process-local visible set. Reading does not replay
+    // events or consume cards, and no UI poll drives system side effects.
     struct Drawer {
         session: NotificationCounter,
         lane: Arc<NotificationLane>,
         generation: u64,
         console: u32,
-        commands: Vec<Command>,
+        started: Instant,
+        projection: DrawerProjection,
     }
     static DRAWER: Mutex<Option<Drawer>> = Mutex::new(None);
 
@@ -1334,36 +1431,12 @@ mod desktop {
                 && unlocked(self.console)
         }
 
-        // Revocation and replacement must also remove undrained private data.
-        fn push(&mut self, command: Command) {
-            self.commands.retain(|pending| {
-                let Command::Show { item, .. } = pending else {
-                    return true;
-                };
-                match &command {
-                    Command::ClearScope {
-                        origin_device_id,
-                        epoch,
-                        ..
-                    } => item.origin_device_id != *origin_device_id || item.epoch != *epoch,
-                    Command::Hide {
-                        origin_device_id,
-                        epoch,
-                        item_id,
-                        ..
-                    } => {
-                        item.origin_device_id != *origin_device_id
-                            || item.epoch != *epoch
-                            || item.card.item_id != *item_id
-                    }
-                    Command::Show { item: new, .. } => tag_group(item) != tag_group(new),
-                    _ => true,
-                }
-            });
-            if self.commands.len() == 64 {
+        fn push(&mut self, command: &Command) {
+            if !self
+                .projection
+                .observe(self.started.elapsed().as_millis() as u64, command)
+            {
                 self.lane.stop();
-            } else {
-                self.commands.push(command);
             }
         }
     }
@@ -1375,15 +1448,53 @@ mod desktop {
         d.active().then_some(d.session)
     }
 
-    pub fn drain_drawer(session: NotificationCounter) -> Option<Vec<Command>> {
+    /// Read all current cards and drain only the one-shot events.
+    pub fn drain_drawer(session: NotificationCounter) -> Option<NotificationDrawerSnapshot> {
         let mut drawer = DRAWER.lock().unwrap();
         let d = drawer.as_mut()?;
-        (session == d.session && d.active()).then(|| std::mem::take(&mut d.commands))
+        (session == d.session && d.active())
+            .then(|| d.projection.read(d.started.elapsed().as_millis() as u64))
+    }
+
+    /// Publish one reassembled private-bus recovery after its ordered ClearScope.
+    /// Use the earliest receipt time of the batch to charge handoff delay.
+    pub(crate) fn apply_drawer_recovery(
+        generation: u64,
+        received: Instant,
+        user_session: NotificationCounter,
+        origin_device_id: NodeId,
+        epoch: NotificationId,
+        items: Vec<NotificationFeedItemDto>,
+    ) -> bool {
+        let mut drawer = DRAWER.lock().unwrap();
+        let Some(d) = drawer
+            .as_mut()
+            .filter(|d| d.generation == generation && d.session == user_session && d.active())
+        else {
+            return false;
+        };
+        let observed = received.saturating_duration_since(d.started).as_millis() as u64;
+        let accepted =
+            d.projection
+                .replace_scope(observed, user_session, origin_device_id, epoch, items);
+        if !accepted {
+            d.lane.stop();
+        }
+        accepted
     }
 
     pub fn submit(event: Event) -> bool {
-        if !matches!(event, Event::Preferences { .. } | Event::Intent { .. }) {
-            return false;
+        match &event {
+            Event::Preferences { preferences, .. } => {
+                if preferences.enabled
+                    && miocube_core::notifications::validate_notification_filters(preferences)
+                        .is_err()
+                {
+                    return false;
+                }
+            }
+            Event::Intent { .. } => {}
+            _ => return false,
         }
         let frame = Frame::Event(event);
         let drawer = DRAWER.lock().unwrap();
@@ -1435,6 +1546,7 @@ mod desktop {
         enabled: bool,
         status: Capability,
         popup: Capability,
+        next_popup_probe: Option<Instant>,
         online: bool,
         generation: u64,
     }
@@ -1447,6 +1559,7 @@ mod desktop {
         fn detach(&mut self) {
             *DRAWER.lock().unwrap() = None;
             self.online = false;
+            self.next_popup_probe = None;
             if let Some(user_session) = self.session.take() {
                 self.send(Frame::Event(Event::Lost { user_session }));
             }
@@ -1599,12 +1712,19 @@ mod desktop {
                 }));
                 return;
             }
-            if !self.presenter.apply(&command) && self.popup == Capability::Ready {
-                self.popup = Capability::Unsupported;
-                self.advertise();
+            // The grant is independent of the capture listener and drawer.
+            if let Command::Show { popup, .. } = &mut command {
+                *popup &= self.popup == Capability::Ready;
+            }
+            if !self.presenter.apply(&command) {
+                self.presenter.retire();
+                if self.popup == Capability::Ready {
+                    self.popup = Capability::Unsupported;
+                    self.advertise();
+                }
             }
             if let Some(drawer) = DRAWER.lock().unwrap().as_mut() {
-                drawer.push(command);
+                drawer.push(&command);
             }
         }
     }
@@ -1646,7 +1766,8 @@ mod desktop {
                                 lane: self.lane.clone(),
                                 generation,
                                 console: self.console,
-                                commands: Vec::new(),
+                                started: Instant::now(),
+                                projection: DrawerProjection::new(user_session),
                             });
                             self.send(Frame::Event(Event::Ready { user_session }));
                         }
@@ -1658,25 +1779,49 @@ mod desktop {
                             self.command(command, received);
                         }
                         Frame::Command(_) => self.retire(),
+                        Frame::Recovery { .. } if user != self.session => (),
+                        Frame::Recovery {
+                            user_session,
+                            origin_device_id,
+                            epoch,
+                            items,
+                        } if self.online && unlocked(self.console) => {
+                            super::apply_drawer_recovery(
+                                generation,
+                                received,
+                                user_session,
+                                origin_device_id,
+                                epoch,
+                                items,
+                            );
+                        }
+                        Frame::Recovery { .. } => self.retire(),
                         _ => return,
                     }
                 }
                 if active && self.generation != 0 && self.generation == self.lane.generation() {
                     if !self.online {
                         self.online = true;
-                        self.popup = match Toasts::open(tx.clone()) {
-                            Ok(toasts) => {
-                                self.presenter.toasts = Some(Box::new(toasts));
-                                Capability::Ready
-                            }
-                            Err(state) => state,
-                        };
                         self.status = if self.enabled && toast_origin().eligible() && packaged() {
                             Capability::PermissionRequired
                         } else {
                             Capability::Unsupported
                         };
-                        self.advertise();
+                    }
+                    let now = Instant::now();
+                    if self.next_popup_probe.is_none_or(|next| now >= next)
+                        && unlocked(self.console)
+                    {
+                        let first = self.next_popup_probe.is_none();
+                        self.next_popup_probe = Some(now + POPUP_REFRESH);
+                        let popup = self.presenter.refresh_popup(|| {
+                            Toasts::open(tx.clone())
+                                .map(|toasts| Box::new(toasts) as Box<dyn ToastPort>)
+                        });
+                        if first || self.popup != popup {
+                            self.popup = popup;
+                            self.advertise();
+                        }
                     }
                     if let Some(session) = self.session {
                         self.sample();
@@ -1741,6 +1886,7 @@ mod desktop {
                     enabled: false,
                     status: Capability::Unsupported,
                     popup: Capability::Unsupported,
+                    next_popup_probe: None,
                     online: false,
                     generation: 0,
                 };
@@ -1951,6 +2097,10 @@ mod tests {
     }
 
     impl ToastPort for Port {
+        fn permission(&self) -> Result<(), NotificationCapabilityState> {
+            Ok(())
+        }
+
         fn show(
             &self,
             _: &(String, String),
@@ -1989,6 +2139,218 @@ mod tests {
                 action_remaining_ms: 0,
             },
         }
+    }
+
+    #[test]
+    fn installer_identity_matches_the_companion_property_reader() {
+        use super::{
+            TOAST_ACTIVATOR_CLSID, TOAST_AUMID, matches_toast_shortcut, toast_activator_clsid,
+        };
+
+        assert_eq!(
+            toast_activator_clsid(),
+            "{742484b1-611b-4db4-b0cf-0ecb8e3fba79}"
+        );
+        assert!(matches_toast_shortcut(
+            Some(TOAST_AUMID),
+            Some(TOAST_ACTIVATOR_CLSID)
+        ));
+        assert!(!matches_toast_shortcut(
+            Some("other"),
+            Some(TOAST_ACTIVATOR_CLSID)
+        ));
+        assert!(!matches_toast_shortcut(
+            Some(TOAST_AUMID),
+            Some(TOAST_ACTIVATOR_CLSID + 1)
+        ));
+        assert!(!matches_toast_shortcut(None, Some(TOAST_ACTIVATOR_CLSID)));
+        assert!(!matches_toast_shortcut(Some(TOAST_AUMID), None));
+    }
+
+    #[test]
+    fn popup_recovers_independently_without_replaying_drawer_items() {
+        use NotificationCapabilityState::{PermissionRequired, Ready, Unsupported};
+
+        let user = NotificationCounter(7);
+        let launch = Rc::new(RefCell::new(String::new()));
+        let mut presenter = Presenter::default();
+        let mut drawer = DrawerProjection::new(user);
+        let new_port = || -> Result<Box<dyn ToastPort>, NotificationCapabilityState> {
+            Ok(Box::new(Port {
+                launch: launch.clone(),
+                removed: true,
+                unregistered: true,
+            }))
+        };
+
+        assert_eq!(
+            presenter.refresh_popup(|| Err(PermissionRequired)),
+            PermissionRequired
+        );
+        let NotificationHostCommand::Show { item, .. } = popup_command(user) else {
+            unreachable!()
+        };
+        let silent = NotificationHostCommand::Show {
+            user_session: user,
+            item,
+            popup: false,
+        };
+        assert!(drawer.observe(0, &silent));
+        assert!(presenter.apply(&silent));
+        assert_eq!(presenter.refresh_popup(new_port), Ready);
+        assert!(launch.borrow().is_empty());
+        assert!(presenter.apply(&popup_command(user)));
+        let old_nonce = launch.borrow().clone();
+        assert!(old_nonce.starts_with("click:"));
+        presenter.retire(); // Same popup-only teardown as a Show failure.
+        assert_eq!(presenter.refresh_popup(|| Err(Unsupported)), Unsupported);
+        assert_eq!(presenter.refresh_popup(new_port), Ready);
+        assert_eq!(*launch.borrow(), old_nonce);
+        assert!(
+            presenter
+                .activate(
+                    user,
+                    Activation {
+                        args: old_nonce,
+                        reply: None
+                    }
+                )
+                .is_none()
+        );
+        assert_eq!(drawer.read(1).items.len(), 1);
+    }
+
+    #[test]
+    fn slow_drawer_reads_complete_recovery_including_empty() {
+        let session = NotificationCounter(7);
+        let NotificationHostCommand::Show { item, .. } = popup_command(session) else {
+            unreachable!()
+        };
+        let (peer, epoch) = (item.origin_device_id, item.epoch);
+        for size in [0, 63, 64] {
+            for read_after_clear in [false, true] {
+                let mut drawer = DrawerProjection::new(session);
+                assert!(drawer.observe(0, &popup_command(session)));
+                let initial = drawer.read(0);
+                assert_eq!(initial.items.len(), 1);
+                assert!(drawer.observe(
+                    1,
+                    &NotificationHostCommand::ClearScope {
+                        user_session: session,
+                        origin_device_id: peer,
+                        epoch,
+                    }
+                ));
+                if read_after_clear {
+                    let cleared = drawer.read(1);
+                    assert!(cleared.items.is_empty());
+                    assert!(matches!(
+                        cleared.events.as_slice(),
+                        [NotificationDrawerEvent::ClearScope { .. }]
+                    ));
+                }
+                let recovered: Vec<_> = (0..size)
+                    .map(|n| {
+                        let mut item = item.clone();
+                        item.card.item_id = NotificationId([n + 10; 16]);
+                        item
+                    })
+                    .collect();
+                assert!(drawer.replace_scope(2, session, peer, epoch, recovered.clone()));
+                assert!(drawer.replace_scope(3, NotificationCounter(6), peer, epoch, vec![]));
+                let snapshot = drawer.read(3);
+                assert_eq!(snapshot.items.len(), recovered.len());
+                assert_eq!(snapshot.events.len(), usize::from(!read_after_clear));
+                assert!(
+                    snapshot
+                        .items
+                        .iter()
+                        .all(|i| i.card.actions.is_empty() && i.remaining_ms == 29999)
+                );
+                assert!(drawer.read(4).events.is_empty());
+                let next = NotificationHostCommand::Hide {
+                    user_session: session,
+                    origin_device_id: peer,
+                    epoch,
+                    item_id: NotificationId([10; 16]),
+                };
+                assert!(drawer.observe(5, &next));
+                assert_eq!(
+                    drawer.read(5).items.len(),
+                    recovered.len().saturating_sub(1)
+                );
+                assert!(
+                    DrawerProjection::new(NotificationCounter(8))
+                        .read(6)
+                        .items
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn receipt_and_reply_revocation_update_the_same_revision_without_rearming() {
+        let session = NotificationCounter(7);
+        let NotificationHostCommand::Show { mut item, .. } = popup_command(session) else {
+            unreachable!()
+        };
+        let dismiss = NotificationActionDto {
+            kind: NotificationActionKind::Dismiss,
+            action_id: NotificationId([5; 16]),
+        };
+        let reply = NotificationActionDto {
+            kind: NotificationActionKind::Reply,
+            action_id: NotificationId([6; 16]),
+        };
+        item.card.actions = vec![dismiss.clone(), reply];
+        item.action_remaining_ms = 10000;
+        let (peer, epoch, revision, item_id) = (
+            item.origin_device_id,
+            item.epoch,
+            item.card.revision,
+            item.card.item_id,
+        );
+        let show = |item: NotificationFeedItemDto| NotificationHostCommand::Show {
+            user_session: session,
+            item,
+            popup: false,
+        };
+        let mut drawer = DrawerProjection::new(session);
+        assert!(drawer.observe(0, &show(item.clone())));
+        let request_id = NotificationId([9; 16]);
+        assert!(drawer.observe(
+            1,
+            &NotificationHostCommand::Pending {
+                user_session: session,
+                origin_device_id: peer,
+                epoch,
+                item_id,
+                revision,
+                request_id,
+            }
+        ));
+        assert!(drawer.observe(
+            1,
+            &NotificationHostCommand::Result {
+                user_session: session,
+                origin_device_id: peer,
+                epoch,
+                request_id,
+                outcome: NotificationActionOutcomeDto::Denied,
+            }
+        ));
+        let rejected = drawer.read(1);
+        assert_eq!(rejected.items[0].card.actions.len(), 2);
+        assert_eq!(rejected.events.len(), 2);
+        let mut revoked = item.clone();
+        revoked.card.revoke_reply();
+        assert!(drawer.observe(2, &show(revoked)));
+        assert!(drawer.observe(3, &show(item)));
+        let snapshot = drawer.read(3);
+        assert_eq!(snapshot.items[0].card.revision, revision);
+        assert_eq!(snapshot.items[0].card.actions, vec![dismiss]);
+        assert!(snapshot.events.is_empty());
     }
 
     // On non-Windows the real Conn #3 harness includes this module.

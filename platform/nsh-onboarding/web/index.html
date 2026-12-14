@@ -20,7 +20,9 @@
     #picker input { max-width: 100%; }
     #picker button { margin-right: 8px; }
     #preview { width: 90vw; }
-    iframe { display: block; width: 100%; height: 70vh; border: none; margin-top: 12px; }
+    #response { display: block; margin-top: 12px; overflow-wrap: anywhere; }
+    #preview-follow { margin-top: 12px; background: #e2edff; }
+    iframe:not([hidden]) { display: block; width: 100%; height: 70vh; border: none; margin-top: 12px; }
     #desktop-stream-viewer {
       position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none;
       padding: 0; margin: 0; border-radius: 0; overflow: hidden; background: #070a10; color: white;
@@ -67,8 +69,9 @@
   </dialog>
   <dialog id="preview" aria-label="隔离的内网网页">
     <button data-close>关闭</button>
-    <span id="response"></span>
-    <iframe sandbox referrerpolicy="no-referrer" title="内网 Web 静态预览"></iframe>
+    <div id="response" role="status"></div>
+    <button id="preview-follow" hidden>继续预览</button>
+    <iframe hidden sandbox referrerpolicy="no-referrer" title="内网 Web 静态预览"></iframe>
   </dialog>
   <dialog id="desktop-stream-viewer" aria-label="桌面串流">
     <div id="desktop-surface">

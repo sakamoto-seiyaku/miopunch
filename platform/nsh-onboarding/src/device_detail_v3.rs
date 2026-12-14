@@ -416,15 +416,24 @@ fn rename_form(
     dispatch: Rc<dyn Fn(Action)>,
     p: UiPalette,
 ) -> View {
+    #[derive(PartialEq)]
+    enum RequestedName {
+        Alias(String),
+        System,
+    }
+
     let draft = signal(name);
-    let submitted = signal(None::<String>);
+    let submitted = signal(None::<RequestedName>);
     let ready =
         computed(move || state.with(host_ready) && draft.with(|name| !name.trim().is_empty()));
     effect(move || {
         let saved = submitted.with(|submitted| {
-            submitted.as_ref().is_some_and(|name| {
-                state.with(|snapshot| {
-                    snapshot.has_device_alias && snapshot.display_name.as_ref() == Some(name)
+            submitted.as_ref().is_some_and(|choice| {
+                state.with(|snapshot| match choice {
+                    RequestedName::Alias(name) => {
+                        snapshot.has_device_alias && snapshot.display_name.as_ref() == Some(name)
+                    }
+                    RequestedName::System => host_ready(snapshot) && !snapshot.has_device_alias,
                 })
             })
         });
@@ -437,13 +446,13 @@ fn rename_form(
         if ready.get_untracked() {
             let name = draft.with_untracked(|name| name.trim().to_owned());
             dispatch(Action::SaveAlias(name.clone()));
-            submitted.set(Some(name));
+            submitted.set(Some(RequestedName::Alias(name)));
         }
     };
     let submit = save.clone();
     let use_system = move || {
         dispatch_system(Action::UseSystemName);
-        open.set(false);
+        submitted.set(Some(RequestedName::System));
     };
     view()
         .flex_row()

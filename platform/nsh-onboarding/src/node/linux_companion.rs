@@ -116,6 +116,11 @@ fn same_owner(
         && (old.run_id.is_some() || old.stage != miocube_types::host_ipc::LocalApiStage::Running)
 }
 
+enum CompanionRequest {
+    Local(Request),
+    OrdinaryInvitation,
+}
+
 impl Companion {
     /// Attach to the daemon already pinned by discovery, never to a fallback
     /// standalone node. The session owns the private commands and event sink.
@@ -188,6 +193,23 @@ impl Companion {
         generation: NodeEpoch,
         request: Request,
     ) -> io::Result<Response> {
+        self.request(generation, CompanionRequest::Local(request))
+            .await
+    }
+
+    pub(super) async fn ordinary_invitation(
+        &mut self,
+        generation: NodeEpoch,
+    ) -> io::Result<Response> {
+        self.request(generation, CompanionRequest::OrdinaryInvitation)
+            .await
+    }
+
+    async fn request(
+        &mut self,
+        generation: NodeEpoch,
+        request: CompanionRequest,
+    ) -> io::Result<Response> {
         if generation != self.generation || self.suspended || self.link.is_none() {
             return Err(io::ErrorKind::NotConnected.into());
         }
@@ -204,10 +226,10 @@ impl Companion {
         }
         // The daemon reauthenticates every request. Keep typed denials as
         // responses, not transport failures triggering alternate discovery.
-        let result = if matches!(request, Request::Status) {
-            Response::Status { snapshot: current }
-        } else {
-            link.call(request).await?
+        let result = match request {
+            CompanionRequest::Local(Request::Status) => Response::Status { snapshot: current },
+            CompanionRequest::Local(request) => link.call(request).await?,
+            CompanionRequest::OrdinaryInvitation => link.ordinary_invitation().await?,
         };
         self.snapshot = Some(snapshot);
         self.link = Some(link);

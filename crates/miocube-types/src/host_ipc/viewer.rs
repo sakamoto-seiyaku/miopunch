@@ -6,7 +6,7 @@ use crate::{
     desktop_stream::{
         AudioHostState, AudioResetReason, Codec, CtrlAltDelOutcome, DisplayDescriptor,
         DisplayTopology, KeyframeReason, MediaResetReason, Rotation, StreamIssue, StreamSettings,
-        ViewerEvent,
+        ViewerEvent, ViewerInputIntent,
     },
     links::MemberPathKind,
 };
@@ -16,11 +16,12 @@ use crate::{
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum UserViewerClientMessage {
     /// First control message after `Hello(UserViewer)`/`Welcome`: opens the
-    /// remote QUIC `DesktopStream` viewer session to `peer` and acquires a
-    /// connection-owned `StreamInputSuspension { peer }` lease in Session 0.
+    /// remote QUIC `DesktopStream` viewer session to `peer`. View-only opens
+    /// must neither negotiate input nor acquire an input suspension lease.
     Open {
         peer: String,
         settings: StreamSettings,
+        input_intent: ViewerInputIntent,
     },
     UpdateSettings {
         settings: StreamSettings,
@@ -115,6 +116,37 @@ pub enum UserViewerServerMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop_stream::InputCapabilities;
+
+    #[test]
+    fn opening_access_is_explicit_and_bounds_the_input_offer() {
+        for (access, label, expected) in [
+            (
+                "view_only",
+                ViewerInputIntent::ViewOnly,
+                InputCapabilities::default(),
+            ),
+            (
+                "interactive",
+                ViewerInputIntent::Interactive,
+                InputCapabilities::WINDOWS,
+            ),
+        ] {
+            let request = UserViewerClientMessage::Open {
+                peer: "peer".into(),
+                settings: StreamSettings::with_codec(Codec::H264),
+                input_intent: label,
+            };
+            let mut wire = serde_json::to_value(&request).unwrap();
+            assert_eq!(wire["input_intent"], access);
+            let decoded = serde_json::from_value::<UserViewerClientMessage>(wire.clone()).unwrap();
+            assert_eq!(decoded, request);
+            assert_eq!(label.offered(InputCapabilities::WINDOWS), expected);
+
+            wire.as_object_mut().unwrap().remove("input_intent");
+            assert!(serde_json::from_value::<UserViewerClientMessage>(wire).is_err());
+        }
+    }
 
     #[test]
     fn reset_rotation_is_per_epoch_and_never_implicitly_zero() {

@@ -64,12 +64,15 @@ pub(crate) enum Command {
         #[arg(long)]
         alias: Option<String>,
     },
-    /// Open or cancel pairing.
+    /// Open, inspect or cancel pairing.
     Pair {
-        #[arg(long, conflicts_with = "cancel")]
+        #[arg(long, conflicts_with_all = ["cancel", "current"])]
         alias: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "current")]
         cancel: bool,
+        /// Read the current pairing code without opening a listener.
+        #[arg(long)]
+        current: bool,
     },
     /// Make one change to the node alias, local operator, or virtual networking.
     #[command(override_usage = "miocube set <SETTING-OPTION> [RELATED-OPTIONS]")]
@@ -528,9 +531,14 @@ pub(crate) enum Admin {
         peer: String,
     },
     Custody,
+    /// Check, start or reconfirm admission-secret rotation.
     Rotate {
-        #[arg(long)]
+        /// Start a new rotation.
+        #[arg(long, conflicts_with = "confirm")]
         trigger: bool,
+        /// Reconfirm the existing rotation using the ID from rotation status.
+        #[arg(long, value_name = "ROTATION_ID", value_parser = rotation_id)]
+        confirm: Option<[u8; 16]>,
     },
     Migrate,
     /// Inspect replacement progress without printing the signed receipt.
@@ -563,6 +571,15 @@ pub(crate) enum Admin {
         #[arg(long, value_name = "PATH")]
         passphrase_file: Option<PathBuf>,
     },
+}
+
+fn rotation_id(text: &str) -> Result<[u8; 16], &'static str> {
+    if text.len() != 32 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("rotation ID must be exactly 32 hexadecimal digits");
+    }
+    u128::from_str_radix(text, 16)
+        .map(u128::to_be_bytes)
+        .map_err(|_| "invalid rotation ID")
 }
 
 #[derive(Clone, Copy, ValueEnum)]

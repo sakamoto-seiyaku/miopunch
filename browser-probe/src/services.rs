@@ -1,6 +1,7 @@
 //! IndexedDB and background control adapter for the shared signed service
 //! ledger. A successful control reply follows the real snapshot transaction.
 use super::*;
+use crate::node_backup::ReplacementReceipt;
 use crate::notifications::{BrowserNotifications, NodeCounters, Runtime as NotificationRuntime};
 use crate::service_policy::{
     GuestExit, GuestInvitation, LocalGuestStatus, RuleTarget, Service, ServiceAccess,
@@ -10,7 +11,7 @@ use crate::service_protocol::{
     GuestRequest, MemberSync, MemberSyncMembership, MemberSyncMode, ServiceBundle,
     next_member_sync_peer, read_guest, write_guest,
 };
-use futures_util::FutureExt;
+use miocube_core::membership_view::ReplacementWork;
 use miocube_types::host_ipc::GuestDepartureReceipt;
 use std::{
     cell::{Cell, RefCell},
@@ -406,6 +407,7 @@ async fn member_sync_wire<T>(
 }
 
 pub(super) struct BrowserServices {
+    replacement: tokio::sync::Mutex<()>,
     notification_counters: Rc<NodeCounters>,
     notifications: RefCell<std::rc::Weak<NotificationRuntime>>,
     cancel: tokio_util::sync::CancellationToken,
@@ -441,6 +443,7 @@ impl BrowserServices {
         budget: Duration,
     ) -> Rc<Self> {
         let service = Rc::new(Self {
+            replacement: Default::default(),
             notification_counters: Default::default(),
             notifications: Default::default(),
             cancel: incoming.service_stop_token(),
@@ -614,6 +617,7 @@ impl BrowserServices {
         let files = network.files.clone();
         let coordinator = network.connection_coordinator();
         let endpoint = network.endpoint.clone();
+        let receipt_ready = network.admission.receipt_ready.clone();
         let policy = network
             .saved
             .resources
@@ -636,6 +640,43 @@ impl BrowserServices {
                 let attempt = async {
                     let saved = gate.service_snapshot()?;
                     let stage = saved.stage();
+                    if stage == "RestoringAuthorization" {
+                        let Some(work) = saved.replacement_work()? else {
+                            return Ok(());
+                        };
+                        let contact = match work {
+                            ReplacementWork::CheckMembers(members) => next_member_sync_peer(
+                                members
+                                    .into_iter()
+                                    .filter_map(|id| {
+                                        iroh_base::EndpointId::from_bytes(id.as_bytes()).ok()
+                                    })
+                                    .filter(|id| !retry_at.contains_key(id)),
+                                last,
+                            ),
+                            ReplacementWork::RedeemGuest => saved
+                                .guest
+                                .as_ref()
+                                .map(|g| g.issuer.id)
+                                .filter(|id| !retry_at.contains_key(id)),
+                        };
+                        if let Some(target) = contact {
+                            peer = Some(target);
+                            last = peer;
+                            service
+                                .complete_replacement(
+                                    &endpoint,
+                                    &coordinator,
+                                    &gate,
+                                    &files,
+                                    Some(target),
+                                    budget,
+                                )
+                                .await?;
+                            receipt_ready.notify_one();
+                        }
+                        return Ok(());
+                    }
                     if !matches!(stage, "Complete" | "Removed") {
                         return Ok(());
                     }
@@ -1082,6 +1123,188 @@ impl BrowserServices {
         }
         Ok(())
     }
+
+    pub(super) async fn complete_replacement(
+        &self,
+        endpoint: &RestrictedEndpoint,
+        coordinator: &crate::connection_coordinator::ConnectionCoordinator,
+        gate: &BrowserGate,
+        files: &Rc<files::BrowserFiles>,
+        contact: Option<iroh_base::EndpointId>,
+        budget: Duration,
+    ) -> Result<serde_json::Value, JsValue> {
+        let _operation = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(rejected()),
+            lock = self.replacement.lock() => lock,
+        };
+        let saved = gate.installed().await?;
+        let restored = saved
+            .restored
+            .as_ref()
+            .ok_or_else(|| error("not a restored replacement"))?;
+        if let Some(receipt) = &restored.receipt {
+            return Ok(
+                serde_json::json!({"ready":matches!(saved.stage(),"Complete"|"GuestActive"),"receipt":receipt,"reused":true}),
+            );
+        }
+        let deadline = n0_future::time::Instant::now() + budget;
+        let membership = match saved.replacement_work()? {
+            Some(ReplacementWork::CheckMembers(members)) => {
+                let target = contact
+                    .filter(|target| members.iter().any(|id| id.as_bytes() == target.as_bytes()))
+                    .ok_or_else(|| error("no current member to verify this replacement"))?;
+                let auth = saved.management_view()?.ok_or_else(rejected)?;
+                let membership = MemberSyncMembership::capture(&auth, saved.identity(), target)
+                    .ok_or_else(rejected)?;
+                let connection = coordinator
+                    .connect_alpn(
+                        saved.address_for(target)?,
+                        crate::service_policy::POLICY_ALPN,
+                        crate::connection_coordinator::AttemptContext::new(
+                            deadline,
+                            self.cancel.clone(),
+                        ),
+                    )
+                    .await
+                    .map_err(error)?;
+                let _close = RequestConnection(Some(connection.clone()));
+                self.sync_member(&connection, gate, files, MemberSyncMode::Full, deadline)
+                    .await?;
+                Some(membership)
+            }
+            Some(ReplacementWork::RedeemGuest) => {
+                let invitation = saved.guest.clone().ok_or_else(rejected)?;
+                self.redeem_guest_invitation(endpoint, gate, files, invitation, deadline)
+                    .await?;
+                None
+            }
+            None => return Err(error("restored authorization is no longer eligible")),
+        };
+        let package = restored.package.id;
+        let destination = restored.destination;
+        let guest = saved.guest.as_ref().map(GuestInvitation::id);
+        let cancel = self.cancel.clone();
+        gate.update_saved_owned(move |current| {
+            let auth = current.management_view()?.ok_or_else(rejected)?;
+            let state = current.restored.as_ref().ok_or_else(rejected)?;
+            if cancel.is_cancelled() || state.package.id != package || state.destination != destination {
+                return Err(rejected());
+            }
+            if let Some(receipt) = &state.receipt {
+                return Ok(serde_json::json!({"ready":matches!(current.stage(),"Complete"|"GuestActive"),"receipt":receipt,"reused":true}));
+            }
+            let authorized = match membership {
+                Some(membership) => current.replacement_work()?.is_some()
+                    && membership.is_current(&auth, current.identity()),
+                None => current.local_guest_status()?.is_some_and(|status|
+                    Some(status.scope.invitation) == guest && status.phase == GuestPhase::Active),
+            };
+            if !authorized {
+                return Err(error("restored authorization is no longer valid"));
+            }
+            let receipt = ReplacementReceipt::sign(
+                state.package.clone(), state.destination, auth.tips(),
+                &SigningKey::from_bytes(&current.key),
+            ).map_err(error)?;
+            current.restored.as_mut().unwrap().receipt = Some(receipt.clone());
+            Ok(serde_json::json!({"ready":matches!(current.stage(),"Complete"|"GuestActive"),"receipt":receipt,"reused":false,
+                "scope":"verified and saved from this contact; no global latest-state or physical single-instance claim"}))
+        }).await
+    }
+
+    async fn redeem_guest_invitation(
+        &self,
+        endpoint: &RestrictedEndpoint,
+        gate: &BrowserGate,
+        files: &Rc<files::BrowserFiles>,
+        invitation: GuestInvitation,
+        deadline: n0_future::time::Instant,
+    ) -> Result<(), JsValue> {
+        let files = files.current();
+        let id = invitation.id();
+        let checkpoint = gate.service_snapshot()?.admission_history.clone();
+        let cancel = self.cancel.clone();
+        let wire = member_sync_wire(deadline, async {
+            let connection = connect_guest(endpoint, gate, invitation.issuer.id, deadline).await?;
+            let _close = RequestConnection(Some(connection.clone()));
+            let exchange = connection.open_control_exchange().await.map_err(error)?;
+            write_guest(
+                &exchange,
+                &GuestRequest::Redeem {
+                    invitation: id,
+                    token: invitation.token,
+                },
+            )
+            .await
+            .map_err(error)?;
+            let incoming = ServiceBundle::read_guest_history(
+                &exchange,
+                &invitation,
+                checkpoint,
+                |checkpoint| {
+                    let gate = gate.clone();
+                    let cancel = cancel.clone();
+                    async move {
+                        gate.update_saved_owned(move |saved| {
+                            if cancel.is_cancelled()
+                                || saved.guest.as_ref().map(GuestInvitation::id) != Some(id)
+                            {
+                                return Err(rejected());
+                            }
+                            saved.admission_history = Some(checkpoint);
+                            Ok(())
+                        })
+                        .await
+                        .map_err(|cause| std::io::Error::other(format!("{cause:?}")))
+                    }
+                },
+            )
+            .await
+            .map_err(error)?;
+            exchange.finish_send().await.map_err(error)?;
+            Ok(incoming)
+        });
+        let incoming = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(rejected()),
+            incoming = wire => incoming?,
+        };
+        let policy_error = gate
+            .update_saved_owned(move |saved| {
+                if cancel.is_cancelled()
+                    || saved.guest.as_ref().map(GuestInvitation::id) != Some(id)
+                {
+                    return Err(rejected());
+                }
+                let (mut next, policy_error) = saved.with_service_bundle(&incoming)?;
+                if next
+                    .admission_history
+                    .as_ref()
+                    .is_some_and(|checkpoint| checkpoint.authorization == id)
+                {
+                    next.admission_history = None;
+                }
+                *saved = next;
+                Ok(policy_error)
+            })
+            .await?;
+        files.enforce_access();
+        if let Some(policy_error) = policy_error {
+            return Err(error(policy_error));
+        }
+        if !gate
+            .service_snapshot()?
+            .local_guest_status()?
+            .is_some_and(|status| {
+                status.scope.invitation == id && status.phase == GuestPhase::Active
+            })
+        {
+            return Err(rejected());
+        }
+        Ok(())
+    }
+
     async fn serve_guest(
         &self,
         connection: &crate::control_protocol::ControlOwner,
@@ -1459,83 +1682,18 @@ impl BrowserNetwork {
             .await
     }
     pub async fn redeem_guest(&mut self) -> Result<String, JsValue> {
-        let files = self.files.current();
-        let deadline = n0_future::time::Instant::now() + self.caller_budget;
-        self.refresh_service_snapshot().await?;
-        let invitation = self.saved.guest.clone().ok_or_else(rejected)?;
-        let connection = self.connect_guest(invitation.issuer.id).await?;
-        let _close = RequestConnection(Some(connection.clone()));
-        let exchange = connection.open_control_exchange().await.map_err(error)?;
-        write_guest(
-            &exchange,
-            &GuestRequest::Redeem {
-                invitation: invitation.id(),
-                token: invitation.token,
-            },
-        )
-        .await
-        .map_err(error)?;
-        let gate = self.gate.clone();
-        let id = invitation.id();
-        let incoming = n0_future::time::timeout(
-            deadline.saturating_duration_since(n0_future::time::Instant::now()),
-            ServiceBundle::read_guest_history(
-                &exchange,
-                &invitation,
-                self.saved.admission_history.clone(),
-                |checkpoint| {
-                    let gate = gate.clone();
-                    async move {
-                        gate.update_saved_owned(move |saved| {
-                            if saved.guest.as_ref().map(GuestInvitation::id) != Some(id) {
-                                return Err(rejected());
-                            }
-                            saved.admission_history = Some(checkpoint);
-                            Ok(())
-                        })
-                        .await
-                        .map_err(|cause| std::io::Error::other(format!("{cause:?}")))
-                    }
-                },
-            ),
-        )
-        .await
-        .map_err(error)?
-        .map_err(error)?;
-        exchange.finish_send().await.map_err(error)?;
-        let policy_error = self
-            .gate
-            .update_saved_owned(move |saved| {
-                if saved.guest.as_ref().map(GuestInvitation::id) != Some(id) {
-                    return Err(rejected());
-                }
-                let (mut next, policy_error) = saved.with_service_bundle(&incoming)?;
-                if next
-                    .admission_history
-                    .as_ref()
-                    .is_some_and(|checkpoint| checkpoint.authorization == id)
-                {
-                    next.admission_history = None;
-                }
-                *saved = next;
-                Ok(policy_error)
-            })
+        let saved = self.gate.installed().await?;
+        let invitation = saved.guest.clone().ok_or_else(rejected)?;
+        self.services
+            .redeem_guest_invitation(
+                &self.endpoint,
+                &self.gate,
+                &self.files,
+                invitation,
+                n0_future::time::Instant::now() + self.caller_budget,
+            )
             .await?;
         self.refresh_service_snapshot().await?;
-        files.enforce_access();
-        if let Some(policy_error) = policy_error {
-            return Err(error(policy_error));
-        }
-        let access = self.saved.service_access()?;
-        if !access.ledger.guest_access(
-            VerifyingKey::from_bytes(invitation.provider.id.as_bytes()).map_err(error)?,
-            invitation.details().map_err(error)?.service,
-            access.local,
-            &access.auth,
-            crate::service_policy::now(),
-        ) {
-            return Err(rejected());
-        }
         self.guest_status()
     }
     pub async fn revoke_guest(&mut self, invitation: String) -> Result<String, JsValue> {
@@ -1616,7 +1774,13 @@ impl BrowserNetwork {
             }
             let target = iroh_base::EndpointId::from_bytes(row.node.as_bytes()).map_err(error)?;
             let deliver = async {
-                let connection = self.connect_guest(target).await?;
+                let connection = connect_guest(
+                    &self.endpoint,
+                    &self.gate,
+                    target,
+                    n0_future::time::Instant::now() + self.caller_budget,
+                )
+                .await?;
                 let _close = RequestConnection(Some(connection.clone()));
                 let exchange = connection.open_control_exchange().await.map_err(error)?;
                 write_guest(
@@ -1695,27 +1859,27 @@ impl BrowserNetwork {
         files.enforce_access();
         Ok(Hash::digest(record).to_string())
     }
+}
 
-    async fn connect_guest(
-        &self,
-        target: iroh_base::EndpointId,
-    ) -> Result<crate::control_protocol::ControlOwner, JsValue> {
-        self.check_store().await?;
-        let address = self.target_address(target)?;
-        let deadline = n0_future::time::Instant::now() + self.caller_budget;
-        let connection = self
-            .endpoint
-            .connect_control_with_opts(
-                address,
-                crate::service_policy::GUEST_ALPN,
-                iroh::endpoint::ConnectOptions::new().with_caller_deadline(deadline),
-            )
-            .await
-            .map_err(error)?
-            .await
-            .map_err(error)?;
-        Ok(Arc::new(connection).retain_control())
-    }
+async fn connect_guest(
+    endpoint: &RestrictedEndpoint,
+    gate: &BrowserGate,
+    target: iroh_base::EndpointId,
+    deadline: n0_future::time::Instant,
+) -> Result<ControlOwner, JsValue> {
+    gate.check_version().await?;
+    let address = gate.service_snapshot()?.address_for(target)?;
+    let connection = endpoint
+        .connect_control_with_opts(
+            address,
+            crate::service_policy::GUEST_ALPN,
+            iroh::endpoint::ConnectOptions::new().with_caller_deadline(deadline),
+        )
+        .await
+        .map_err(error)?
+        .await
+        .map_err(error)?;
+    Ok(Arc::new(connection).retain_control())
 }
 
 #[cfg(test)]
@@ -1723,6 +1887,7 @@ mod tests {
     use super::*;
     use crate::file_transfer::{FileError, FileState, FileTaskStatus, FileTasks};
     use crate::management_action::ManagementAction;
+    use futures_util::FutureExt;
 
     #[test]
     fn guest_stage_uses_the_signed_deadline_before_the_first_tick() {

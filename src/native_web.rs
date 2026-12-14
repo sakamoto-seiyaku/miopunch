@@ -150,6 +150,27 @@ fn should_forward_header(name: &str, nominated: &BTreeSet<String>) -> bool {
     forward_header(name) && !nominated.contains(&name.to_ascii_lowercase())
 }
 
+fn forwarded_response_head(response: &reqwest::Response) -> Result<ResponseHead, ClientError> {
+    let nominated = connection_nominated_headers(
+        response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str(), value))),
+    );
+    // Keep every end-to-end Location verbatim. Preview validates the complete
+    // response and decides whether it may request another URL.
+    Ok(ResponseHead {
+        url: response.url().to_string(),
+        status: response.status().as_u16(),
+        headers: response
+            .headers()
+            .iter()
+            .filter(|(name, _)| should_forward_header(name.as_str(), &nominated))
+            .map(|(name, value)| Ok((name.to_string(), value.to_str()?.to_string())))
+            .collect::<Result<Vec<_>, reqwest::header::ToStrError>>()?,
+    })
+}
+
 /// Count only waits on the HTTP target. The business stream's backpressure
 /// between these waits must not spend either the total or per-read budget.
 async fn upstream<T>(
@@ -380,22 +401,7 @@ impl NativeWeb {
         self.phase(owner, "requesting_target");
         let mut upstream_budget = Duration::from_secs(30);
         let mut response = upstream(&mut upstream_budget, outgoing.send()).await?;
-        let resp_nominated = connection_nominated_headers(
-            response
-                .headers()
-                .iter()
-                .filter_map(|(name, value)| value.to_str().ok().map(|v| (name.as_str(), v))),
-        );
-        let head = ResponseHead {
-            url: response.url().to_string(),
-            status: response.status().as_u16(),
-            headers: response
-                .headers()
-                .iter()
-                .filter(|(name, _)| should_forward_header(name.as_str(), &resp_nominated))
-                .map(|(name, value)| Ok((name.to_string(), value.to_str()?.to_string())))
-                .collect::<Result<Vec<_>, reqwest::header::ToStrError>>()?,
-        };
+        let head = forwarded_response_head(&response)?;
         self.phase(owner, "writing_response");
         web::write_head(&mut stream, &head).await?;
         let mut received = 0;
@@ -1001,6 +1007,62 @@ mod tests {
         assert!(!should_forward_header("X-Temp", &nominated));
         assert!(!should_forward_header("Transfer-Encoding", &nominated));
         assert!(should_forward_header("X-App-Header", &nominated));
+    }
+
+    #[tokio::test]
+    async fn forwards_redirect_head_without_following_or_merging_location()
+    -> Result<(), ClientError> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+        for (headers, expected) in [
+            ("Location: /docs/\r\n", Some("/docs/")),
+            ("Location: /docs/\r\nLocation: /another/\r\n", None),
+            ("Location: /docs/\r\nConnection: Location, close\r\n", None),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/docs", listener.local_addr()?);
+            let config = NativeWeb::build_provider_config(vec![url.clone()], Vec::new())?;
+            let server = async {
+                let (socket, _) = listener.accept().await?;
+                drop(listener); // A followed redirect would need a new connection.
+                let mut socket = BufReader::new(socket);
+                let mut line = Vec::new();
+                socket.read_until(b'\n', &mut line).await?;
+                assert!(line.starts_with(b"GET /docs HTTP/1.1"));
+                while line.as_slice() != b"\r\n" {
+                    line.clear();
+                    if socket.read_until(b'\n', &mut line).await? == 0 {
+                        return Err("incomplete upstream request".into());
+                    }
+                }
+                let response = format!("HTTP/1.1 302 Found\r\nContent-Length: 0\r\n{headers}\r\n");
+                socket.get_mut().write_all(response.as_bytes()).await?;
+                Ok::<_, ClientError>(())
+            };
+            let request = async {
+                let mut response = config.client.get(&url).send().await?;
+                let head = forwarded_response_head(&response)?;
+                assert!(response.chunk().await?.is_none());
+                assert_eq!(head.url, url);
+                assert_eq!(head.status, 302);
+                if let Some(location) = expected {
+                    assert_eq!(
+                        head.preview_disposition()?,
+                        web::PreviewDisposition::Redirect { location }
+                    );
+                } else {
+                    assert!(head.preview_disposition().is_err());
+                }
+                Ok::<_, ClientError>(())
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::try_join!(server, request)
+            })
+            .await??;
+        }
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

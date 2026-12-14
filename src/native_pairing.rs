@@ -194,6 +194,16 @@ impl NativePairing {
             .with_ranked_routes(current_routes(&self.endpoint, &self.config))
     }
 
+    /// Read only this active listener's display capability. An accepted
+    /// invitation can finish before the host consumes the completion receipt.
+    pub fn current_information(&self) -> io::Result<Option<PairingInfo>> {
+        let accepted = self.acknowledged.borrow();
+        if self.cancel.is_cancelled() || self.listener.is_finished() || accepted.is_some() {
+            return Ok(None);
+        }
+        self.information_snapshot().map(Some)
+    }
+
     /// Register before handing the receiver to its host. The watch retains
     /// an early receipt and closes without one when the listener is drained.
     pub fn completion(&self) -> impl Future<Output = Option<PairingReceipt>> + use<> {
@@ -475,6 +485,25 @@ mod tests {
     use super::*;
     use crate::client_invitation::{MAX_CONTACT_ADDRESSES, MAX_INVITATION_BYTES};
     use miocube_core::transport_ids::tcp_address;
+
+    #[tokio::test]
+    async fn current_pairing_reads_the_same_listener_and_clears_on_cancel() {
+        let temp = tempfile::tempdir().unwrap();
+        let pairing = NativePairing::start(
+            temp.path().join("node"),
+            Ipv4Addr::LOCALHOST,
+            test_delivery::local_resources(),
+        )
+        .await
+        .unwrap();
+        let first = pairing.current_information().unwrap().unwrap();
+        let second = pairing.current_information().unwrap().unwrap();
+        assert_eq!(first.session_id(), pairing.information().session_id());
+        assert_eq!(second.session_id(), first.session_id());
+        pairing.cancel.cancel();
+        assert!(pairing.current_information().unwrap().is_none());
+        assert_eq!(pairing.close().await.unwrap(), PairingProfile::Fresh);
+    }
 
     #[test]
     fn pairing_address_limit_prefers_relays_and_routable_addresses() {

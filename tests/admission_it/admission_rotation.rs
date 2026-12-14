@@ -91,8 +91,43 @@ async fn distribute(initiator: &mut NativeNetwork, member: &mut NativeNetwork) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_sdk_resumes_the_same_rotation_and_switches_with_fresh_confirmation() {
     use miocube_native::{
-        admission_rotation::RotationProgress, manual_admission::AdmissionStage,
+        admission_rotation::RotationProgress,
+        local_api::{LocalApiConnectionContext, LocalApiServer, connect_and_call},
+        local_frame::LeaseRegistry,
+        manual_admission::AdmissionStage,
     };
+    use miocube_types::host_ipc::{
+        LocalApiAccessTier, LocalApiAdminAction as Action, LocalApiAdminResult as ResultDto,
+        LocalApiErrorCode, LocalApiHostMode, LocalApiRequest as Request,
+        LocalApiResponse as Response, LocalApiRotationConfirmation as Confirmation,
+        LocalApiRotationPhase, LocalApiRotationProgressDto,
+    };
+    use std::sync::Arc;
+    use tokio::io::DuplexStream;
+    use tokio_util::sync::CancellationToken;
+
+    async fn call(pipe: &mut DuplexStream, action: Action) -> Response {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_and_call(pipe, Request::AdminAction { action }),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    async fn status(pipe: &mut DuplexStream) -> LocalApiRotationProgressDto {
+        let Response::AdminAction {
+            result:
+                ResultDto::RotationStatus {
+                    progress: Some(progress),
+                },
+        } = call(pipe, Action::RotationStatus).await
+        else {
+            panic!("expected persisted rotation in LocalAPI");
+        };
+        progress
+    }
 
     // The scenario reopens three full runtimes in one test future. Keep the
     // startup future off the test thread's stack on each reopen.
@@ -183,10 +218,52 @@ async fn native_sdk_resumes_the_same_rotation_and_switches_with_fresh_confirmati
     );
     creator.close().await.unwrap();
 
-    let creator = reopen(&creator_path).await;
+    let creator = Arc::new(reopen(&creator_path).await);
     assert_eq!(
         creator.rotation_progress().await.unwrap().unwrap(),
         distributed
+    );
+    let server = Arc::new(LocalApiServer::with_client(
+        creator.clone(),
+        creator_path.clone(),
+        LocalApiHostMode::Standalone,
+        None,
+        LeaseRegistry::new(),
+    ));
+    let (mut owner, local) = tokio::io::duplex(128 * 1024);
+    let stop = CancellationToken::new();
+    let driver = tokio::spawn({
+        let server = server.clone();
+        let stop = stop.clone();
+        async move {
+            server
+                .serve_stream(
+                    local,
+                    |_| {
+                        Ok(LocalApiConnectionContext {
+                            tier: LocalApiAccessTier::Admin,
+                            caller_id: "original rotation initiator".into(),
+                            transport_label: "duplex".into(),
+                        })
+                    },
+                    stop,
+                )
+                .await
+        }
+    });
+    let restarted = status(&mut owner).await;
+    assert_eq!(restarted.id, started.id);
+    assert_eq!(
+        restarted.initiator.as_bytes(),
+        creator_status.node_id.as_bytes()
+    );
+    assert_eq!(restarted.phase, LocalApiRotationPhase::Distributing);
+    assert_eq!(restarted.confirmation, Confirmation::Required);
+    assert_eq!(
+        restarted.pending_peers,
+        [miocube_types::VerifyingKeyId::from_bytes(
+            *offline_id.as_bytes()
+        )]
     );
     let offline = reopen(&offline_path).await;
     let all_saved = observe_rotation(&creator, "returning member receipt", |p| {
@@ -202,14 +279,35 @@ async fn native_sdk_resumes_the_same_rotation_and_switches_with_fresh_confirmati
             .await
             .is_err()
     );
-    assert_eq!(
-        creator
-            .confirm_admission_rotation(started.id, None)
+    assert!(
+        online
+            .confirm_pending_admission_rotation(started.id)
             .await
-            .unwrap(),
-        all_saved
+            .is_err()
     );
-    for member in [&creator, &online] {
+    let mut stale_id = started.id;
+    stale_id[0] ^= 0xff;
+    assert!(matches!(
+        call(&mut owner, Action::RotationConfirm { id: stale_id }).await,
+        Response::Error {
+            code: LocalApiErrorCode::Conflict,
+            ..
+        }
+    ));
+    assert!(matches!(
+        call(&mut owner, Action::RotationTrigger).await,
+        Response::Error { .. }
+    ));
+    let waiting = status(&mut owner).await;
+    assert_eq!(waiting.id, started.id);
+    assert!(waiting.pending_peers.is_empty());
+    assert_eq!(waiting.phase, LocalApiRotationPhase::Distributing);
+    assert_eq!(waiting.confirmation, Confirmation::Required);
+    assert!(matches!(
+        call(&mut owner, Action::RotationConfirm { id: started.id }).await,
+        Response::Ok
+    ));
+    for member in [creator.as_ref(), &online] {
         let completed = observe_rotation(member, "initial completion", |p| {
             p.stage == RotationStage::Complete
         })
@@ -218,6 +316,17 @@ async fn native_sdk_resumes_the_same_rotation_and_switches_with_fresh_confirmati
         assert_eq!(completed.generation, 1);
         assert_eq!(completed.acknowledged.len(), 3);
     }
+    let completed = status(&mut owner).await;
+    assert_eq!(completed.id, started.id);
+    assert_eq!(completed.phase, LocalApiRotationPhase::Complete);
+    assert_eq!(completed.confirmation, Confirmation::NotApplicable);
+    assert!(matches!(
+        call(&mut owner, Action::RotationConfirm { id: started.id }).await,
+        Response::Error {
+            code: LocalApiErrorCode::Conflict,
+            ..
+        }
+    ));
     // The commit-time set remains authoritative when a staged device misses
     // completion and an unrelated applicant joins before it comes back.
     let next_invitation = creator.issue_precode(expiry(), Some(1)).await.unwrap();
@@ -234,7 +343,14 @@ async fn native_sdk_resumes_the_same_rotation_and_switches_with_fresh_confirmati
         AdmissionStage::Complete
     );
     let newcomer_id = newcomer.status().await.node.node_id;
-    creator.close().await.unwrap();
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(10), driver)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(creator);
+    server.shutdown().await;
     online.close().await.unwrap();
 
     let creator = reopen(&creator_path).await;

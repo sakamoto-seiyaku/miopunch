@@ -928,12 +928,13 @@ mod tests {
             slot.reserve(&next, None).unwrap().send(((), retry));
             let channel =
                 BusinessChannel::file_transfer(ChannelContext::new(Default::default()).unwrap());
-            let provider = channel.serve_provider(
+            let provider = channel.serve_provider_with_ready(
                 (Carrier(session), first),
                 replacements,
                 "slot closed",
                 |()| Err(io::Error::from(io::ErrorKind::PermissionDenied).into()),
                 async |carrier| Err(carrier_end(carrier, end.clone())),
+                || panic!("handoff ran before Ready"),
             );
             let error = tokio::time::timeout(std::time::Duration::from_secs(1), provider)
                 .await
@@ -947,6 +948,91 @@ mod tests {
                 assert_eq!(classify_error(error.as_ref()), end);
             }
         }
+        tokio::join!(client.close(), server.close());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn terminal_handoff_stays_pending_until_the_provider_sends_ready() {
+        use crate::{
+            channel_stream::Pairings,
+            forwarding::ChannelReady,
+            member_service::{MemberService, tests::pair_with_receive_window},
+        };
+        use std::{cell::Cell, time::Duration};
+        use tokio::{sync::Notify, time::timeout};
+
+        let (client, server, local, remote) = pair_with_receive_window(None).await;
+        timeout(Duration::from_secs(3), async {
+            let service = MemberService::TerminalChannel;
+            let (_, mut client_stream, _) = ChannelStream::open_member(&local, service, None)
+                .await
+                .unwrap();
+            let pairs = Pairings::new(&remote);
+            #[cfg(feature = "nat-lab-test-hooks")]
+            let fault = crate::channel_stream::PairingFault::default();
+            let accept = async || {
+                let incoming = remote.incoming_bi().await.unwrap();
+                let (offered, stream) = MemberService::accept(incoming, Duration::from_secs(2))
+                    .await
+                    .unwrap();
+                assert_eq!(offered, service);
+                stream
+            };
+            let first = accept().await;
+            let second = accept().await;
+            let bind = async |stream| {
+                pairs
+                    .match_stream(
+                        service,
+                        stream,
+                        #[cfg(feature = "nat-lab-test-hooks")]
+                        &fault,
+                    )
+                    .await
+                    .unwrap()
+            };
+            let (first, second) = tokio::join!(bind(first), bind(second));
+            let (_, stream) = first.xor(second).unwrap();
+            let channel = BusinessChannel::new(
+                ChannelContext::new(Default::default()).unwrap(),
+                ChannelClass::Terminal,
+            );
+            let (_send, replacements) = tokio::sync::mpsc::channel(1);
+            let prepared = Notify::new();
+            let send_ready = Notify::new();
+            let adopted = Cell::new(false);
+            let provider = channel.serve_provider_with_ready(
+                (NoopTransport, stream),
+                replacements,
+                "slot closed",
+                |()| Ok(NoopTransport),
+                async |_| {
+                    prepared.notify_one();
+                    send_ready.notified().await;
+                    Ok(())
+                },
+                || assert!(!adopted.replace(true)),
+            );
+            let consumer = async {
+                prepared.notified().await;
+                assert!(!adopted.get());
+                send_ready.notify_one();
+                let ready = client_stream
+                    .control
+                    .read_control::<ChannelReady>()
+                    .await
+                    .unwrap();
+                assert!(matches!(ready, ChannelReady::Connected { attached: true }));
+                assert!(adopted.get());
+            };
+            tokio::select! {
+                _ = consumer => {}
+                _ = provider => panic!("provider ended while the first carrier was still open"),
+            }
+        })
+        .await
+        .unwrap();
         tokio::join!(client.close(), server.close());
     }
 
@@ -2093,15 +2179,37 @@ impl BusinessChannel {
     /// The caller owns cancellation and what happens after the last carrier.
     pub async fn serve_provider<T, C: ChannelTransport>(
         &self,
+        first: (C, ChannelStream),
+        replacements: tokio::sync::mpsc::Receiver<(T, ChannelStream)>,
+        closed: impl Into<ChannelFailure>,
+        bind: impl Fn(T) -> Result<C, ChannelFailure>,
+        before_ready: impl AsyncFn(&C) -> Result<(), ChannelError>,
+    ) -> Result<C, ChannelFailure> {
+        self.serve_provider_with_ready(first, replacements, closed, bind, before_ready, || {})
+            .await
+    }
+
+    /// Like `serve_provider`, but notify the owner once when it first enters
+    /// carriage after writing Ready (and reconciling on a replacement). A
+    /// failed or cancelled Ready does not run this hook. This is the provider's
+    /// handoff point; it does not prove the consumer published a local handle.
+    pub async fn serve_provider_with_ready<T, C: ChannelTransport>(
+        &self,
         (mut carrier, mut stream): (C, ChannelStream),
         mut replacements: tokio::sync::mpsc::Receiver<(T, ChannelStream)>,
         closed: impl Into<ChannelFailure>,
         bind: impl Fn(T) -> Result<C, ChannelFailure>,
         before_ready: impl AsyncFn(&C) -> Result<(), ChannelError>,
+        on_ready: impl FnOnce(),
     ) -> Result<C, ChannelFailure> {
+        let mut on_ready = Some(on_ready);
         loop {
             let Err(error) = self
-                .accept_carrier(stream, &carrier, before_ready(&carrier))
+                .accept_carrier_with_ready(stream, &carrier, before_ready(&carrier), || {
+                    if let Some(notify) = on_ready.take() {
+                        notify();
+                    }
+                })
                 .await
             else {
                 return Ok(carrier);
@@ -2125,9 +2233,20 @@ impl BusinessChannel {
 
     pub async fn accept_carrier(
         &self,
+        stream: ChannelStream,
+        transport: &impl ChannelTransport,
+        before_ready: impl Future<Output = Result<(), ChannelError>>,
+    ) -> Result<(), ChannelError> {
+        self.accept_carrier_with_ready(stream, transport, before_ready, || {})
+            .await
+    }
+
+    async fn accept_carrier_with_ready(
+        &self,
         mut stream: ChannelStream,
         transport: &impl ChannelTransport,
         before_ready: impl Future<Output = Result<(), ChannelError>>,
+        on_ready: impl FnOnce(),
     ) -> Result<(), ChannelError> {
         let ready = async {
             before_ready.await?;
@@ -2150,7 +2269,7 @@ impl BusinessChannel {
             stream.fence.abort(error.stop_code());
             return Err(error);
         }
-        self.carry(stream, transport).await
+        self.carry_ready(stream, transport, on_ready).await
     }
 
     pub async fn carry(

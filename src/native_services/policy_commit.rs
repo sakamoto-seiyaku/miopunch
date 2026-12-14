@@ -35,6 +35,8 @@ struct LocalPolicy {
     // Linux opt-in and its canonical path are local, never signed or sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     linux_receiver: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linux_receive_folder: Option<crate::native_files::FileReceiveFolder>,
     desktop_input: Option<bool>,
     // Machine-wide master only. Consent and filters belong to the current
     // private bridge; they cannot be restored from this image.
@@ -90,6 +92,8 @@ impl NativeServices {
     ) -> Result<(), ClientError> {
         use std::os::unix::ffi::OsStrExt;
 
+        // The saved binding is the opt-in; explicit disable clears it.
+        // A previous declaration can be inactive because the folder was unavailable.
         let Some(bytes) = &self.image.local.linux_receiver else {
             return Ok(());
         };
@@ -98,17 +102,38 @@ impl NativeServices {
         if self.guest.is_some()
             || files.external_receive_enabled().is_some()
             || !access.member(access.local)
-            || !access
-                .current_declaration(access.local, Service::Files)
-                .is_some_and(|d| d.capable && d.enabled)
-            || !path.is_absolute()
-            || tokio::fs::canonicalize(&path).await.as_ref().ok() != Some(&path)
         {
             return Ok(());
         }
-        files
-            .enable(crate::native_file_transfer::ReceiveDirectory::Fixed(path))
-            .await?;
+        files.restore_linux_receiver(path).await?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn loaded_linux_receive_preference(&self) -> crate::native_files::FileReceiveFolder {
+        self.image
+            .local
+            .linux_receive_folder
+            .clone()
+            .unwrap_or_default()
+    }
+
+    /// Carry the profile's default, not the source network's receive opt-in.
+    /// Only used before the migration target has a policy writer.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn copy_linux_receive_folder(
+        source: &Path,
+        target: &Path,
+    ) -> Result<(), ClientError> {
+        let preference = PolicyImage::read(&source.join("services.records"))?
+            .local
+            .linux_receive_folder;
+        let path = target.join("services.records");
+        let mut image = PolicyImage::read(&path)?;
+        if image.local.linux_receive_folder != preference {
+            image.local.linux_receive_folder = preference;
+            crate::native_files::write_private_atomic(&path, &image.encode()?)?;
+        }
         Ok(())
     }
 
@@ -534,7 +559,7 @@ impl<'a> PolicyWrite<'a> {
         let files = &policy.files;
         let generation = match edit {
             FileDeclaration::Enable(generation) => generation,
-            _ => *policy.receive_generation.lock().unwrap(),
+            _ => policy.receiver.lock().unwrap().generation,
         };
         let external = files.external_receive_enabled();
         let enabled = match edit {
@@ -568,7 +593,7 @@ impl<'a> PolicyWrite<'a> {
             }
             Ok(())
         };
-        if *policy.receive_generation.lock().unwrap() != generation {
+        if policy.receiver.lock().unwrap().generation != generation {
             return Err("file receiver superseded during preparation".into());
         }
         check(&self)?;
@@ -609,8 +634,8 @@ impl<'a> PolicyWrite<'a> {
         } else {
             (self, None)
         };
-        let current = policy.receive_generation.lock().unwrap();
-        if *current != generation {
+        let current = policy.receiver.lock().unwrap();
+        if current.generation != generation {
             return Err("file receiver superseded during preparation".into());
         }
         check(&tx)?;
@@ -669,23 +694,70 @@ impl PolicyCommits {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) async fn move_linux_receiver(&self, path: PathBuf) -> Result<(), ClientError> {
+    pub(crate) fn with_linux_receive_preference(
+        mut self,
+        folder: crate::native_files::FileReceiveFolder,
+    ) -> Self {
+        self.receiver.get_mut().unwrap().preference = folder;
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn linux_receive_folder(
+        &self,
+    ) -> Result<(crate::native_files::FileReceiveFolder, Option<PathBuf>), ClientError> {
+        // The committed preference and binding are installed under one fence.
+        let current = self.receiver.lock().unwrap();
+        Ok((current.preference.clone(), self.files.receive_directory()?))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn linux_receive_preference(&self) -> crate::native_files::FileReceiveFolder {
+        self.receiver.lock().unwrap().preference.clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn set_linux_receive_folder(
+        &self,
+        folder: crate::native_files::FileReceiveFolder,
+        path: PathBuf,
+    ) -> Result<(), ClientError> {
         use std::os::unix::ffi::OsStrExt;
 
         let _writer = self.writer.lock().await;
-        let tx = PolicyWrite::lock(self).await;
-        if !self.files.configured_enabled() || self.files.has_external_backend() {
-            return Ok(());
+        let mut tx = PolicyWrite::lock(self).await;
+        let base = tx.access()?;
+        let generation = self.receiver.lock().unwrap().generation;
+        let external = self.files.has_external_backend();
+        // A saved opt-in may be inactive because its old folder vanished.
+        // Change that binding too, but do not activate the receiver here.
+        let relocate = !external && tx.services.image.local.linux_receiver.is_some();
+        let mut commit = PolicyCommit::prepare(&mut tx.services, None)?;
+        commit.image.local.linux_receive_folder = Some(folder.clone());
+        if relocate {
+            commit.image.local.linux_receiver = Some(path.as_os_str().as_bytes().to_vec());
         }
-        let generation = *self.receive_generation.lock().unwrap();
-        let receiver = path.as_os_str().as_bytes().to_vec();
-        let (mut tx, staged) = tx.stage(None, None, Some(Some(receiver))).await?;
-        let current = self.receive_generation.lock().unwrap();
-        if *current != generation || !self.files.configured_enabled() {
+        drop(tx);
+        let staged = commit.stage_async().await?;
+        let mut tx = PolicyWrite::lock(self).await;
+        tx.require_current(&base)?;
+        let mut current = self.receiver.lock().unwrap();
+        if current.generation != generation || self.files.has_external_backend() != external {
             return Err("file receiver changed during folder selection".into());
         }
-        tx.publish(staged, None)?;
-        self.files.set_receive_directory(path);
+        let ((), sync) = staged.publish(
+            &mut tx.services,
+            &tx.node,
+            &self.files,
+            Some(Box::new(|| {
+                current.preference = folder;
+                if relocate {
+                    self.files.set_receive_directory(path);
+                }
+            })),
+            || (),
+        )?;
+        tx.sync = Some(sync);
         Ok(())
     }
 
@@ -758,5 +830,71 @@ mod tests {
             .unwrap();
         assert!(!declaration.capable && !declaration.enabled);
         client.close().await.unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_receive_folder_commits_preference_with_the_binding() {
+        use crate::native_client::{FileReceiveFolder, NativeClient};
+        use std::{fs, net::Ipv4Addr};
+
+        let base = tempfile::tempdir().unwrap();
+        let profile = base.path().join("node");
+        let a = base.path().join("original");
+        let b = base.path().join("replacement");
+        for path in [&a, &b] {
+            fs::create_dir(path).unwrap();
+        }
+        let config = crate::native_pairing::test_delivery::local_resources();
+        let client = NativeClient::create_with_resources(&profile, Ipv4Addr::LOCALHOST, config)
+            .await
+            .unwrap();
+        client
+            .export_recovery_card(Some("test-passphrase"))
+            .await
+            .unwrap();
+        client.acknowledge_recovery_saved().await.unwrap();
+
+        let first = FileReceiveFolder::ChosenDirectory(a.clone());
+        let second = FileReceiveFolder::ChosenDirectory(b.clone());
+        client.set_file_receive_folder(first.clone()).await.unwrap();
+        client.enable_preferred_files().await.unwrap();
+        client.runtime().services.lock().await.fault = CommitFault::BeforeWrite;
+        assert!(
+            client
+                .set_file_receive_folder(second.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            client.file_receive_folder().unwrap(),
+            (first.clone(), a.canonicalize().unwrap())
+        );
+        client.disable_files().await.unwrap();
+        client.enable_preferred_files().await.unwrap();
+        assert_eq!(
+            client.file_receive_folder().unwrap(),
+            (first, a.canonicalize().unwrap())
+        );
+
+        client.runtime().services.lock().await.fault = CommitFault::LostReply;
+        client
+            .set_file_receive_folder(second.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            client.file_receive_folder().unwrap(),
+            (second.clone(), b.canonicalize().unwrap())
+        );
+        client.close().await.unwrap();
+
+        let reopened = NativeClient::open(&profile, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        assert!(reopened.files_enabled());
+        assert_eq!(
+            reopened.file_receive_folder().unwrap(),
+            (second, b.canonicalize().unwrap())
+        );
+        reopened.close().await.unwrap();
     }
 }

@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """Pin immutable build outputs once by SHA-256, independently of Cargo's cache."""
 import argparse
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 STORE = ROOT / ".artifacts"
 GIB = 1024 ** 3
 DEFAULT_KEEP_RUNS = 3
+_WEB_RUN_NAME = re.compile(r"web-app-(\d+)-\d+")
 
 
 def directory_is_active(path):
@@ -70,6 +74,34 @@ def create_artifact_directory(path, stack, *, store=STORE, mode=0o777, keep_runs
     path.mkdir(parents=True, mode=mode, exist_ok=False)
 
 
+@contextmanager
+def web_app_publication(stack, *, store=STORE):
+    """Stage verified release files before exit; keep the run leased until stack closes.
+
+    The caller pins into staging with keep_runs=None. A successful body publishes
+    the directory atomically and rotates Web App runs only.
+    """
+    store = Path(store).resolve()
+    run = store / "runs" / f"web-app-{time.time_ns()}-{os.getpid()}"
+    create_artifact_directory(run, stack, store=store, keep_runs=None)
+    staged, published = run / ".staged", run / "web-app"
+    try:
+        yield staged, published
+        if not (staged / "release.json").is_file():
+            raise RuntimeError("staged Web App is missing release.json")
+        # Rotate only when the caller has finished pinning and verifying the release.
+        with (store / ".pin.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            staged.rename(published)
+            prune_runs_unlocked(store, preserve=run)
+    except BaseException:
+        with (store / ".pin.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not published.is_dir():
+                shutil.rmtree(run)
+        raise
+
+
 def artifact_bytes(store):
     """Count allocated blocks once per inode across the whole artifact tree."""
     used, seen = 0, set()
@@ -95,7 +127,7 @@ def artifact_bytes(store):
 
 
 def prune_runs_unlocked(store=STORE, keep_runs=DEFAULT_KEEP_RUNS, preserve=None):
-    """Keep at most keep_runs newest non-empty run dirs under store/runs and GC unlinked sha256 blobs."""
+    """Rotate each run cohort, or just the preserved run's cohort, then GC unlinked blobs."""
     store = Path(store)
     runs_dir = store / "runs"
     removed_runs = 0
@@ -108,21 +140,35 @@ def prune_runs_unlocked(store=STORE, keep_runs=DEFAULT_KEEP_RUNS, preserve=None)
                     preserve_run = runs_dir / rel.parts[0]
             except ValueError:
                 pass
-        non_empty = []
-        empty = []
+        preserve_cohort = None
+        if preserve_run is not None:
+            preserve_cohort = "web" if _WEB_RUN_NAME.fullmatch(preserve_run.name) else "shared"
+        cohorts = {"shared": [], "web": []}
+        discarded = []
         for entry in runs_dir.iterdir():
-            if not entry.is_dir():
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            web = _WEB_RUN_NAME.fullmatch(entry.name)
+            cohort = "web" if web else "shared"
+            if preserve_cohort is not None and cohort != preserve_cohort:
                 continue
             if entry == preserve_run or directory_is_active(entry):
                 continue
-            has_files = any(p.name != ".active" and p.is_file() for p in entry.rglob("*"))
-            if has_files:
-                non_empty.append((entry.stat().st_mtime, entry))
+            if web:
+                # An interrupted web build leaves only staging, not a release.
+                if (entry / "web-app/release.json").is_file():
+                    cohorts[cohort].append((int(web[1]), entry))
+                else:
+                    discarded.append(entry)
+            elif any(p.name != ".active" and p.is_file() for p in entry.rglob("*")):
+                cohorts[cohort].append((entry.stat().st_mtime_ns, entry))
             else:
-                empty.append(entry)
-        non_empty.sort(reverse=True)
+                discarded.append(entry)
         keep_limit = max(0, keep_runs - (1 if preserve_run is not None else 0))
-        for entry in empty + [entry for _, entry in non_empty[keep_limit:]]:
+        for entries in cohorts.values():
+            entries.sort(reverse=True)
+            discarded.extend(entry for _, entry in entries[keep_limit:])
+        for entry in discarded:
             shutil.rmtree(entry, ignore_errors=True)
             removed_runs += 1
     gc_blobs = 0

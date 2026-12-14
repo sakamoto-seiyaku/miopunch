@@ -16,7 +16,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::Mutex,
+    sync::{Mutex, OwnedMutexGuard},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -180,6 +180,21 @@ impl Drop for ProvisionalWorkspace {
                 }
             });
         }
+    }
+}
+
+/// Keep Create settlement serialized with the first attachment for as long
+/// as it might still adopt this workspace. Dropping this guard without Ready
+/// leaves the provisional slot for Create to settle.
+pub(crate) struct PendingAttachment {
+    backend: Arc<Tmux>,
+    workspace: String,
+    _operation: OwnedMutexGuard<()>,
+}
+
+impl PendingAttachment {
+    pub(crate) fn ready(self) {
+        self.backend.release_slot(&self.workspace);
     }
 }
 
@@ -616,13 +631,13 @@ test -x /bin/bash
         columns: u16,
         rows: u16,
         cancel: &CancellationToken,
-    ) -> Result<ControlClient, ClientError> {
+    ) -> Result<(ControlClient, Option<PendingAttachment>), ClientError> {
         terminal::validate_workspace(workspace)?;
         terminal::validate_size(columns, rows)?;
         let gate = self.workspace_gate(workspace);
-        let _operation = tokio::select! { biased;
+        let operation = tokio::select! { biased;
             _ = cancel.cancelled() => return Err("terminal attachment cancelled".into()),
-            lock = gate.lock() => lock,
+            lock = gate.lock_owned() => lock,
         };
         if !self
             .list(cancel)
@@ -695,9 +710,71 @@ test -x /bin/bash
             let _ = client.close(cancel).await;
             return Err(primary);
         }
-        self.release_slot(workspace);
-        Ok(client)
+        let provisional = self
+            .operations
+            .lock()
+            .unwrap()
+            .provisional
+            .contains(workspace);
+        let handoff = provisional.then(|| PendingAttachment {
+            backend: self.clone(),
+            workspace: workspace.to_owned(),
+            _operation: operation,
+        });
+        Ok((client, handoff))
     }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "nat-lab-test-hooks"))]
+#[tokio::test]
+async fn provisional_workspace_is_adopted_at_ready_not_at_resize() -> Result<(), ClientError> {
+    let root = tempfile::tempdir()?;
+    let backend = Tmux::configure(
+        TerminalProvider {
+            directory: root.path().join("tmux").to_str().unwrap().to_owned(),
+            distribution: None,
+        },
+        "test".into(),
+    )
+    .await?;
+    let cancel = CancellationToken::new();
+    for (ready, acknowledged) in [(false, false), (true, false), (false, true)] {
+        let created = backend.create(&cancel).await?;
+        let name = created.name().to_owned();
+        let (client, handoff) = backend.attach(&name, 80, 24, &cancel).await?;
+        let handoff = handoff.expect("initial resize must not settle Create");
+        assert!(backend.workspace_gate(&name).try_lock().is_err());
+        assert!(
+            backend
+                .operations
+                .lock()
+                .unwrap()
+                .provisional
+                .contains(&name)
+        );
+        if ready {
+            handoff.ready();
+            client.close(&cancel).await?;
+        } else {
+            let revoked = CancellationToken::new();
+            revoked.cancel();
+            client.close(&revoked).await?;
+            drop(handoff);
+        }
+        created.settle(acknowledged).await?;
+        assert_eq!(backend.live_clients.load(Ordering::Acquire), 0);
+        assert_eq!(
+            backend.list(&cancel).await?.contains(&name),
+            ready || acknowledged
+        );
+        if ready || acknowledged {
+            let (reopened, handoff) = backend.attach(&name, 80, 24, &cancel).await?;
+            assert!(handoff.is_none());
+            reopened.close(&cancel).await?;
+            backend.end(&name, &cancel).await?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

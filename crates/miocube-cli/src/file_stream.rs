@@ -6,7 +6,12 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use miocube_core::file_transfer::{FileOffer, MAX_BASENAME, SendError};
+#[cfg(unix)]
+use std::os::fd::AsRawFd as SourceHandle;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle as SourceHandle;
+
+use miocube_core::file_transfer::{FileOffer, MAX_BASENAME, SendError, verify_upload_source_end};
 use miocube_native::local_api::LocalApiFileDigest;
 use miocube_types::host_ipc::{
     LOCAL_API_MAX_FILE_BYTES, LocalApiEvent, LocalApiStreamSpec, LocalApiUploadOutcome,
@@ -34,10 +39,10 @@ struct Version {
     #[cfg(unix)]
     changed: (i64, i64),
     #[cfg(windows)]
-    created: std::time::SystemTime,
+    changed: i64,
 }
 
-fn version(file: &File, meta: &fs::Metadata) -> io::Result<Version> {
+fn version(file: &impl SourceHandle, meta: &fs::Metadata) -> io::Result<Version> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt as _;
     #[cfg(unix)]
@@ -46,18 +51,30 @@ fn version(file: &File, meta: &fs::Metadata) -> io::Result<Version> {
         (meta.dev(), meta.ino())
     };
     #[cfg(windows)]
-    let object = {
-        use std::os::windows::io::AsRawHandle as _;
+    let (object, changed) = {
         use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+            BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
+            GetFileInformationByHandleEx,
         };
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let mut basic = FILE_BASIC_INFO::default();
         // SAFETY: the source handle stays open and info is writable.
-        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        if unsafe {
+            GetFileInformationByHandle(file.as_raw_handle(), &mut info) == 0
+                || GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileBasicInfo,
+                    (&raw mut basic).cast(),
+                    size_of::<FILE_BASIC_INFO>() as u32,
+                ) == 0
+        } {
             return Err(io::Error::last_os_error());
         }
         let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
-        (u64::from(info.dwVolumeSerialNumber), index)
+        (
+            (u64::from(info.dwVolumeSerialNumber), index),
+            basic.ChangeTime,
+        )
     };
     Ok(Version {
         object,
@@ -66,7 +83,7 @@ fn version(file: &File, meta: &fs::Metadata) -> io::Result<Version> {
         #[cfg(unix)]
         changed: (meta.ctime(), meta.ctime_nsec()),
         #[cfg(windows)]
-        created: meta.created()?,
+        changed,
     })
 }
 
@@ -520,6 +537,14 @@ impl<'a> Upload<'a> {
         output: &mut Output<'_>,
         report: &mut UploadReport<'_>,
     ) -> Result<()> {
+        let check_source = async |file: &mut tokio::fs::File| {
+            verify_upload_source_end(file, async |file| {
+                let metadata = file.metadata().await?;
+                Ok(version(file, &metadata)? == self.version)
+            })
+            .await
+            .map_err(|error| CliError::io(error, format!("verify {}", self.name)))
+        };
         let mut file = tokio::fs::File::from_std(self.file);
         let (spec, declared_digest) = match target {
             Destination::Peer(peer) => {
@@ -535,8 +560,11 @@ impl<'a> Upload<'a> {
                     digest.update(&buffer[..len]);
                     remaining -= len as u64;
                 }
+                check_source(&mut file).await?;
                 let sha256_hex = digest.finish();
-                file.seek(SeekFrom::Start(0)).await?;
+                if self.size != 0 {
+                    file.seek(SeekFrom::Start(0)).await?;
+                }
                 let spec = LocalApiStreamSpec::FileSend {
                     peer: peer.to_string(),
                     relative_name: self.name.to_string(),
@@ -573,6 +601,9 @@ impl<'a> Upload<'a> {
                 file.read_exact(&mut buffer[..length])
                     .await
                     .map_err(|error| CliError::io(error, format!("read {}", self.name)))?;
+                if remaining == length as u64 && matches!(target, Destination::Peer(_)) {
+                    check_source(&mut file).await?;
+                }
                 for chunk in buffer[..length].chunks(CHUNK_BYTES) {
                     writer.bytes(chunk).await?;
                 }

@@ -115,16 +115,18 @@ Function un.IdentityLeave
   ${EndIf}
 FunctionEnd
 
-; The helper owns service/node identity and run intent on both paths.
-; Do not start a paused node or infer configuration from an empty ID here.
+; The helper owns the machine lock, command deadlines, recovery and run intent.
+; Do not put an nsExec /TIMEOUT on a transaction: it could interrupt settlement.
 !macro FinishTransaction Step
   ; ExecToStack returns the exit code first, then combined stdout/stderr.
   Pop $ResultCode
   Pop $HelperOutput
   ${If} $ResultCode == "error"
-  ${OrIf} $ResultCode == "timeout"
     StrCpy $HelperOutput "nsExec: $ResultCode $HelperOutput"
     StrCpy $ResultCode 2
+  ${ElseIf} $ResultCode == "timeout"
+    StrCpy $HelperOutput "nsExec: $ResultCode; transaction outcome unknown. $HelperOutput"
+    StrCpy $ResultCode 4
   ${EndIf}
   SetErrorLevel $ResultCode
   ${If} $ResultCode == 3010
@@ -163,8 +165,6 @@ Section "MioCube ${VERSION}"
   SetOutPath "$PLUGINSDIR"
   StrCpy $HelperCommand '"$PLUGINSDIR\miocube.exe" internal-installer apply --payload-dir "$PLUGINSDIR\payload" --install-dir "$INSTDIR" --data-dir "$APPDATA\MioCube" $Quiet'
   nsExec::ExecToStack $HelperCommand
-  ; The transaction owns MioCube.lnk (MioCube.Desktop.Companion), its
-  ; ToastActivatorCLSID and LocalServer32, including rollback and removal.
   !insertmacro FinishTransaction apply
   ; SHCNE_UPDATEDIR / SHCNF_PATHW: refresh the shell's shortcut metadata
   ; only after the transactional property and COM registration readback.

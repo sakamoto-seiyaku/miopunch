@@ -70,30 +70,24 @@ impl CompanionShareTree {
         relative: &Path,
         offset: u64,
     ) -> io::Result<(u64, SendBody)> {
-        let index = usize::try_from(entry.checked_sub(1).ok_or(io::ErrorKind::InvalidInput)?)
-            .map_err(io::Error::other)?;
-        let item = self
-            .0
-            .manifest_entry(index)
-            .ok_or(io::ErrorKind::NotFound)?;
-        let mut names = vec![item.name.as_str()];
-        let mut parent = item.parent;
-        while parent != 0 {
-            let item = self
-                .0
-                .manifest_entry(parent as usize - 1)
-                .ok_or(io::ErrorKind::InvalidData)?;
-            names.push(&item.name);
-            parent = item.parent;
+        if entry == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        let expected = names.into_iter().rev().collect::<PathBuf>();
+        if entry > self.0.count() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let expected = self.0.relative_path(entry).map_err(io::Error::other)?;
         if relative != expected {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "share entry path mismatch",
             ));
         }
-        let source = self.0.open_file(index).await.map_err(io::Error::other)?;
+        let source = self
+            .0
+            .open_file((entry - 1) as usize)
+            .await
+            .map_err(io::Error::other)?;
         if offset > source.size {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -2232,15 +2226,45 @@ impl NativeFiles {
             }
             directory
         };
+        let setting = match setting {
+            ReceiveDirectory::Fixed(_) => ReceiveDirectory::Fixed(directory),
+            #[cfg(windows)]
+            ReceiveDirectory::Downloads => ReceiveDirectory::Downloads,
+        };
+        self.install_receiver(setting, generation)
+    }
+
+    /// Restore a policy-authorized local binding during startup. Storage
+    /// failure leaves receiving inactive and the saved intent untouched.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn restore_linux_receiver(&self, path: PathBuf) -> Result<(), FileError> {
+        if self.has_external_backend() {
+            return Err(FileError::ServiceDisabled);
+        }
+        let generation = self.generation.load(Ordering::Acquire);
+        let directory = path.clone();
+        let checked = tokio::task::spawn_blocking(move || {
+            crate::native_files::check_pinned_receive_directory(&directory)
+        })
+        .await
+        .map_err(|_| FileError::SaveFailed)?;
+        if let Err(error) = checked {
+            tracing::warn!(directory = %path.display(), %error, "saved file receive folder unavailable; receiving is inactive");
+            return Ok(());
+        }
+        self.install_receiver(ReceiveDirectory::Fixed(path), generation)
+    }
+
+    fn install_receiver(
+        &self,
+        setting: ReceiveDirectory,
+        generation: u64,
+    ) -> Result<(), FileError> {
         let mut active = self.directory.lock().unwrap();
         if active.is_some() || generation != self.generation.load(Ordering::Acquire) {
             return Err(FileError::Busy);
         }
-        *active = Some(match setting {
-            ReceiveDirectory::Fixed(_) => ReceiveDirectory::Fixed(directory),
-            #[cfg(windows)]
-            ReceiveDirectory::Downloads => ReceiveDirectory::Downloads,
-        });
+        *active = Some(setting);
         self.generation.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
@@ -2257,6 +2281,8 @@ impl NativeFiles {
         setting.map(|directory| directory.resolve()).transpose()
     }
 
+    /// Install a prepared, committed directory for new tasks without enabling
+    /// a disabled receiver or moving any existing partials and saved files.
     pub fn set_receive_directory(&self, directory: PathBuf) {
         if let Some(active) = self.directory.lock().unwrap().as_mut() {
             *active = ReceiveDirectory::Fixed(directory);
@@ -2958,7 +2984,7 @@ impl NativeFiles {
         upload: crate::spool_file::SealedUpload,
     ) -> Result<(String, file_transfer::SendAttempt), FileError> {
         let (size, digest) = upload.metadata();
-        let task = Self::send_task(&address.id.to_string(), name, size);
+        let task = Self::send_task(&address.id.to_string(), name, size)?;
         let offer = FileOffer {
             selected_destination: false,
             tree_entries: None,
@@ -3006,7 +3032,7 @@ impl NativeFiles {
         if path.is_some() && self.has_external_backend() {
             return Err(FileError::ServiceDisabled);
         }
-        let task = Self::send_task(&address.id.to_string(), name, size);
+        let task = Self::send_task(&address.id.to_string(), name, size)?;
         let id = task.id.clone();
         let cancel = self.begin_send(&task)?;
         let service = self.clone();
@@ -3030,8 +3056,21 @@ impl NativeFiles {
         Ok(id)
     }
 
-    fn send_task(peer: &str, name: String, size: u64) -> FileTaskStatus {
-        FileTaskStatus::new(Self::new_task_id(), "send", peer.into(), name, size)
+    fn send_task(peer: &str, name: String, size: u64) -> Result<FileTaskStatus, FileError> {
+        // The source can be a private staging file with an unrelated name.
+        // Validate the portable offer basename before admitting the task.
+        if !file_transfer::is_basename(&name)
+            || name.encode_utf16().count() > file_transfer::MAX_BASENAME
+        {
+            return Err(FileError::InvalidFile);
+        }
+        Ok(FileTaskStatus::new(
+            Self::new_task_id(),
+            "send",
+            peer.into(),
+            name,
+            size,
+        ))
     }
 
     pub(crate) fn new_task_id() -> String {
@@ -4742,6 +4781,126 @@ mod storage_tests {
     }
 
     #[tokio::test]
+    async fn staged_source_basename_survives_publication_and_receipt() {
+        let profile = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let files = NativeFiles::open(
+            test_gate(),
+            ChannelContext::new(Default::default()).unwrap(),
+            profile.path(),
+            None,
+        )
+        .unwrap();
+        let bytes = b"body";
+        let staged = profile.path().join("picker-random.tmp");
+        std::fs::write(&staged, bytes).unwrap();
+        let long = format!("{}.txt", "a".repeat(240));
+        let peer = p2panda_core::SigningKey::generate()
+            .verifying_key()
+            .to_string();
+        for (name, expected) in [
+            (".gitignore", ".gitignore"),
+            ("gitignore", "gitignore"),
+            (&long, long.as_str()),
+            (".gitignore", ".gitignore (2)"),
+        ] {
+            let file = FileSelection::open(&staged).await.unwrap();
+            let task = NativeFiles::send_task(&peer, name.to_owned(), file.size).unwrap();
+            let mut source = PreparedSource::Local(owned_source(Outgoing::File(file.source)));
+            let (offer, _) = files
+                .prepare_offer(&task, &mut source, false)
+                .await
+                .unwrap();
+            assert_eq!(offer.name, name);
+            offer.validate().unwrap();
+
+            let mut sink = NativeSink::new(dest.path(), &offer).await.unwrap();
+            sink.write(0, bytes.to_vec()).await.unwrap();
+            let saved = sink.save().await.unwrap();
+            assert_eq!(saved, expected);
+            assert_eq!(std::fs::read(dest.path().join(&saved)).unwrap(), bytes);
+            let receipt = checkpoint(&task.id, name, bytes).receipt(saved);
+            let Ok(verified) = SendError::receipt(&offer, receipt.clone()) else {
+                panic!("expected receipt to pass validation");
+            };
+            assert_eq!(verified, receipt);
+        }
+        assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 4);
+        for invalid in [
+            String::from("a/b"),
+            "a".repeat(file_transfer::MAX_BASENAME + 1),
+        ] {
+            assert!(matches!(
+                NativeFiles::send_task(&peer, invalid, bytes.len() as u64),
+                Err(FileError::InvalidFile)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn companion_tree_open_checks_selected_path_and_version() {
+        let source = tempfile::tempdir().unwrap();
+        for (dir, bytes) in [("a", b"alpha".as_slice()), ("b", b"beta".as_slice())] {
+            std::fs::create_dir(source.path().join(dir)).unwrap();
+            std::fs::write(source.path().join(dir).join("leaf"), bytes).unwrap();
+        }
+        let root = tree_fs::open_root(source.path(), false).unwrap();
+        let tree = CompanionShareTree::scan(root, source.path()).unwrap();
+        let manifest = tree.manifest_page(0, 4);
+        assert_eq!(manifest[2].name, "leaf");
+        assert_eq!(manifest[2].parent, manifest[0].id);
+        let id = manifest[2].id;
+        let relative = Path::new("a").join("leaf");
+        assert!(matches!(
+            tree.open(id, &Path::new("b").join("leaf"), 0).await,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        let (size, mut body) = tree.open(id, &relative, 2).await.unwrap();
+        let mut bytes = Vec::new();
+        body.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!((size, bytes.as_slice()), (5, b"pha".as_slice()));
+        std::fs::write(source.path().join(&relative), b"changed").unwrap();
+        assert!(tree.open(id, &relative, 0).await.is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn restoring_a_local_receiver_requires_a_writable_pinned_folder() {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path().canonicalize().unwrap();
+        let saved = root.join("received");
+        let files = NativeFiles::open(
+            test_gate(),
+            ChannelContext::new(Default::default()).unwrap(),
+            &root,
+            None,
+        )
+        .unwrap();
+        files.restore_linux_receiver(saved.clone()).await.unwrap();
+        assert!(!saved.exists());
+        assert_eq!(files.receive_directory().unwrap(), None);
+
+        std::fs::write(&saved, b"keep").unwrap();
+        files.restore_linux_receiver(saved.clone()).await.unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), b"keep");
+        assert_eq!(files.receive_directory().unwrap(), None);
+        std::fs::remove_file(&saved).unwrap();
+
+        let redirected = root.join("other");
+        std::fs::create_dir(&redirected).unwrap();
+        std::os::unix::fs::symlink(&redirected, &saved).unwrap();
+        files.restore_linux_receiver(saved.clone()).await.unwrap();
+        assert_eq!(std::fs::read_dir(redirected).unwrap().count(), 0);
+        assert_eq!(files.receive_directory().unwrap(), None);
+        std::fs::remove_file(&saved).unwrap();
+
+        std::fs::create_dir(&saved).unwrap();
+        files.restore_linux_receiver(saved.clone()).await.unwrap();
+        assert_eq!(std::fs::read_dir(&saved).unwrap().count(), 0);
+        assert_eq!(files.receive_directory().unwrap(), Some(saved));
+    }
+
+    #[tokio::test]
     async fn receipt_write_failure_preserves_the_original_intent_until_reconciliation() {
         let profile = tempfile::tempdir().unwrap();
         let user = tempfile::tempdir().unwrap();
@@ -5334,7 +5493,7 @@ mod storage_tests {
         // same authorized query must still see the journal after eviction.
         policy.apply(rule(true, Some(revoked))).await?;
         for index in 1..=file_transfer::TASK_HISTORY {
-            let task = NativeFiles::send_task(&peer, "failed".into(), 1);
+            let task = NativeFiles::send_task(&peer, "failed".into(), 1)?;
             files.tasks.begin(task.clone())?;
             files.tasks.finish(&task.id, &Err(FileError::SourceFailed));
             if index >= file_transfer::TASK_HISTORY - 1 {

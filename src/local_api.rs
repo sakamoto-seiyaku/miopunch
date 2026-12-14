@@ -174,11 +174,11 @@ pub mod host_features {
                 services,
                 ttl_secs,
             } => {
-                return create_host_guest(&client, node_dir, alias, services, ttl_secs).await;
+                return create_host_guest(&client, alias, services, ttl_secs).await;
             }
             UserRequest::ListGuests => {
                 return Ok(UserResponse::Guests {
-                    guests: list_host_guests(&client, node_dir).await?,
+                    guests: list_host_guests(&client).await?,
                 });
             }
             UserRequest::RevokeGuest { id } => revoke_host_guest(&client, id).await?,
@@ -387,7 +387,8 @@ use LocalApiLiveClient as Active;
 struct Identity {
     node_id: NodeId,
     network_id: NetworkId,
-    alias: Option<String>,
+    display_name: Option<String>,
+    has_device_alias: bool,
 }
 
 impl From<&ClientStatus> for Identity {
@@ -395,7 +396,8 @@ impl From<&ClientStatus> for Identity {
         Self {
             node_id: NodeId::from_bytes(*status.node.node_id.as_bytes()),
             network_id: network_id(status.node.anchor),
-            alias: status.display_name.clone(),
+            display_name: status.display_name.clone(),
+            has_device_alias: status.has_device_alias,
         }
     }
 }
@@ -568,6 +570,8 @@ impl LocalControl {
             }
             | Request::ListRequests
             | Request::AclGet
+            | Request::HostLocalAcl
+            | Request::ProviderRules
             | Request::ServeList
             | Request::ForwardList
             | Request::FilesList
@@ -581,7 +585,7 @@ impl LocalControl {
             Request::Up
             | Request::Down
             | Request::PairCancel
-            | Request::SetConfig(ConfigEdit::SetAlias { .. })
+            | Request::SetConfig(ConfigEdit::SetAlias { .. } | ConfigEdit::UseSystemName {})
             | Request::InviteOneTime
             | Request::InvitePrecode { .. }
             | Request::InviteGuest { .. }
@@ -617,6 +621,7 @@ impl LocalControl {
             | Request::RecordRecoveryCardDelivery { .. }
             | Request::AcknowledgeRecoverySaved
             | Request::PairStart { .. }
+            | Request::PairCurrent
             | Request::Join { .. }
             | Request::SetConfig(ConfigEdit::SetOperator { .. } | ConfigEdit::ClearOperator {})
             | Request::OpenArchive { .. }
@@ -1085,7 +1090,8 @@ impl LocalApiServer {
             } else {
                 state.operator.clone()
             },
-            alias: None,
+            display_name: None,
+            has_device_alias: false,
             active_services: Vec::new(),
             notifications: NotificationHostStatus::default(),
             pending_actions: Vec::new(),
@@ -1127,7 +1133,8 @@ impl LocalApiServer {
             };
             snapshot.node_id = Some(NodeId::from_bytes(*membership.node_id.as_bytes()));
             snapshot.network_id = Some(network_id(membership.anchor));
-            snapshot.alias = membership.display_name;
+            snapshot.display_name = membership.display_name;
+            snapshot.has_device_alias = membership.has_device_alias;
             if let MembershipStage::Guest(phase) = membership.view.stage {
                 snapshot.guest_phase = Some(phase);
             }
@@ -1365,12 +1372,25 @@ impl LocalApiServer {
         Ok(Response::Ok)
     }
 
+    async fn pair_current(&self) -> ApiResult {
+        let state = self.state.read().await;
+        let pairing_text = match &state.node {
+            Node::Pairing(pairing) => pairing
+                .current_information()
+                .and_then(|info| info.map(|info| info.text()).transpose())
+                .map_err(|_| error(Code::Internal, "could not encode pairing information"))?
+                .map(Into::into),
+            _ => None,
+        };
+        Ok(Response::CurrentPairing { pairing_text })
+    }
+
     async fn pair_start(&self, alias: &Option<String>) -> ApiResult {
         let alias = commands::alias(alias)?;
         let dir = {
             let mut state = self.state.write().await;
             match &state.node {
-                Node::Pairing(pairing) => return pairing_code(pairing),
+                Node::Pairing(pairing) => return pairing_started(pairing),
                 Node::Unconfigured => {}
                 _ => {
                     return Err(error(
@@ -1385,7 +1405,7 @@ impl LocalApiServer {
         };
         match NativePairing::start_named(&dir, BIND, Default::default(), alias).await {
             Ok(pairing) => {
-                let result = pairing_code(&pairing);
+                let result = pairing_started(&pairing);
                 let completion = pairing.completion();
                 self.state.write().await.node = Node::Pairing(pairing);
                 drop(self.watch_pairing(completion)?);
@@ -1570,20 +1590,44 @@ impl LocalApiServer {
             Request::VirtualNetworkStatus,
             Request::FilesList,
             Request::ForwardList,
+            Request::ProviderRules,
+            Request::HostLocalAcl,
         ] {
-            if tier == ReadOnly && matches!(request, Request::FilesList | Request::ForwardList) {
+            let optional = matches!(
+                request,
+                Request::FilesList
+                    | Request::ForwardList
+                    | Request::ProviderRules
+                    | Request::HostLocalAcl
+            );
+            if tier == ReadOnly && optional {
                 continue;
             }
             let grant = self.control().authorize(tier, request)?;
-            let section = self.dispatch(grant, SEQUENTIAL_REQUEST_ID, None).await?;
-            let offline = matches!(&section, Response::Status { snapshot } if snapshot.stage != Stage::Running);
-            let status = matches!(section, Response::Status { .. });
+            let section = match self.dispatch(grant, SEQUENTIAL_REQUEST_ID, None).await {
+                Ok(reply) => reply,
+                Err(failure) if optional => failure.into(),
+                Err(failure) => return Err(failure),
+            };
+            let stage = match &section {
+                Response::Status { snapshot } => Some(snapshot.stage),
+                _ => None,
+            };
             sections.push(UnixSection::Reply(section));
-            if offline {
-                *previous = None;
-                return Ok(sections);
-            }
-            if status {
+            if let Some(stage) = stage {
+                if stage != Stage::Running {
+                    *previous = None;
+                    if stage == Stage::Pairing
+                        && let Ok(grant) = self.control().authorize(tier, Request::PairCurrent)
+                    {
+                        let pairing = self
+                            .dispatch(grant, SEQUENTIAL_REQUEST_ID, None)
+                            .await
+                            .unwrap_or_else(Response::from);
+                        sections.push(UnixSection::Reply(pairing));
+                    }
+                    return Ok(sections);
+                }
                 let active = active.as_ref().ok_or_else(changed)?;
                 let membership = active
                     .client
@@ -1692,8 +1736,7 @@ impl LocalApiServer {
             #[cfg(target_os = "linux")]
             if decoded.is_err()
                 && self.host_mode == LocalApiHostMode::UnixDaemon
-                && let Ok(UnixRead::UnixSnapshot { wait_for_change }) =
-                    serde_json::from_slice(&payload)
+                && let Ok(request) = serde_json::from_slice::<UnixRead>(&payload)
             {
                 drop(payload);
                 tokio::select! {
@@ -1702,7 +1745,18 @@ impl LocalApiServer {
                     _ = &mut revoked => return Ok(()),
                     _ = operator_epoch.cancelled() => return Ok(()),
                     result = async {
-                        let sections = self.unix_sections(tier, wait_for_change, &mut cursor).await;
+                        let sections = match request {
+                            UnixRead::UnixSnapshot { wait_for_change } =>
+                                self.unix_sections(tier, wait_for_change, &mut cursor).await,
+                            UnixRead::OrdinaryInvitation => {
+                                // Like the public invitation operations, this read contains
+                                // network credentials and requires a qualified local caller.
+                                let result = self.unix_ordinary_invitation(tier).await
+                                    .unwrap_or_else(Response::from);
+                                self.log_request(tier, "OrdinaryInvitation", &result);
+                                Ok(vec![UnixSection::Reply(result)])
+                            }
+                        };
                         for section in sections.unwrap_or_else(|err| vec![UnixSection::Reply(err.into())]) {
                             match section {
                                 UnixSection::Reply(response) => respond(&mut stream, SEQUENTIAL_REQUEST_ID, response).await?,
@@ -1907,7 +1961,8 @@ fn parse_operator(host: LocalApiHostMode, value: &str) -> ApiResult<String> {
 fn set_identity(snapshot: &mut LocalApiStatusDto, identity: Identity) {
     snapshot.node_id = Some(identity.node_id);
     snapshot.network_id = Some(identity.network_id);
-    snapshot.alias = identity.alias;
+    snapshot.display_name = identity.display_name;
+    snapshot.has_device_alias = identity.has_device_alias;
 }
 
 pub(crate) struct LocalApiInitialization {
@@ -1975,13 +2030,13 @@ impl LocalApiInitialization {
     }
 }
 
-fn pairing_code(pairing: &NativePairing) -> ApiResult {
-    let code = pairing
+fn pairing_started(pairing: &NativePairing) -> ApiResult {
+    let text = pairing
         .information_snapshot()
         .and_then(|info| info.text())
         .map_err(|_| error(Code::Internal, "could not encode pairing information"))?;
     Ok(Response::PairingStarted {
-        pairing_text: code.into(),
+        pairing_text: text.into(),
     })
 }
 
@@ -2200,18 +2255,12 @@ async fn drive_admission(active: &Active) {
                     });
                 }
             }
-            match stage {
-                MembershipStage::RestoringAuthorization => {
-                    secrets::qualify_restored(active.clone()).await;
+            if stage == MembershipStage::Guest(GuestPhase::Pending) {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = client.redeem_guest() => {}
                 }
-                MembershipStage::Guest(GuestPhase::Pending) => {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => break,
-                        _ = client.redeem_guest() => {}
-                    }
-                }
-                _ => {}
             }
         }
         // Never retire the observer on rejection: a later explicit request
@@ -2318,7 +2367,11 @@ enum UnixSection {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum UnixRead {
-    UnixSnapshot { wait_for_change: bool },
+    UnixSnapshot {
+        wait_for_change: bool,
+    },
+    /// Read the ordinary invitation without issuing or saving a Precode.
+    OrdinaryInvitation,
 }
 
 const SEQUENTIAL_REQUEST_ID: u64 = 1;

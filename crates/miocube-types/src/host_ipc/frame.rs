@@ -1,4 +1,4 @@
-//! MCIP v1 wire contract. No transport, runtime or connection state.
+//! MCIP wire framing. No transport, runtime or connection state.
 
 use std::{io, time::Duration};
 
@@ -9,7 +9,7 @@ use thiserror::Error;
 pub const FRAME_MAGIC: [u8; 4] = *b"MCIP";
 
 /// Current local IPC wire protocol version.
-pub const IPC_VERSION: u16 = 1;
+pub const IPC_VERSION: u16 = 2;
 
 /// Maximum permitted payload length per frame (8 MiB).
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -217,7 +217,7 @@ pub fn decode_frame_header(
     Ok((kind, len))
 }
 
-/// Encode the fixed MCIP v1 header. Binary lengths include the channel tag.
+/// Encode the fixed MCIP header. Binary lengths include the channel tag.
 pub fn encode_frame_header(
     kind: FrameKind,
     len: usize,
@@ -235,6 +235,20 @@ pub fn encode_frame_header(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_control_contract_is_rejected_at_the_header() {
+        let mut header = encode_frame_header(FrameKind::ControlJson, 24).unwrap();
+        assert_eq!(
+            decode_frame_header(&header, FrameLimit::HELLO).unwrap(),
+            (FrameKind::ControlJson, 24)
+        );
+        header[4..6].copy_from_slice(&1u16.to_le_bytes());
+        assert!(matches!(
+            decode_frame_header(&header, FrameLimit::HELLO),
+            Err(FrameFault::UnsupportedVersion(1))
+        ));
+    }
 
     #[test]
     fn binary_window_keeps_original_allocation_and_checked_offsets() {

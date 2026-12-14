@@ -144,6 +144,22 @@ class ArtifactPinTests(unittest.TestCase):
                                      set("ABCD"[max(0, index-2):index+1]) | {"busy"})
                 self.assertEqual((runs / "busy/file").read_text(), "active")
 
+    def test_failed_web_app_publication_does_not_evict_a_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Path(directory)
+            for i in range(3):
+                with ExitStack() as active, pins.web_app_publication(active, store=store) as (staged, _):
+                    staged.mkdir()
+                    (staged / "release.json").write_text(str(i))
+            before = set((store / "runs").iterdir())
+            with self.assertRaisesRegex(RuntimeError, "manifest mismatch"), ExitStack() as active:
+                with pins.web_app_publication(active, store=store) as (staged, published):
+                    staged.mkdir()
+                    (staged / "sdk.js").write_text("unverified")
+                    self.assertFalse(published.exists())
+                    raise RuntimeError("manifest mismatch")
+            self.assertEqual(set((store / "runs").iterdir()), before)
+
 
 if __name__ == "__main__":
     unittest.main()

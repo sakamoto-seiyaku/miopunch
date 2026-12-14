@@ -31,6 +31,7 @@ fn project(mut web: Value) -> Snapshot {
         "Removed" => Stage::Removed,
         _ if status["network"].is_null() => Stage::New,
         "AwaitingRecoverySave" => Stage::Recovery,
+        "RestoringAuthorization" => Stage::RestoringAuthorization,
         "GuestPending" => Stage::Contacting,
         "PendingMaterials" => Stage::Saving,
         "AwaitingApproval" => match attempt["progress"].as_str() {
@@ -146,7 +147,12 @@ impl local::LocalHost for Browser {
                 Action::Create(alias) => json!(["create", alias]),
                 Action::Join {
                     invitation, alias, ..
-                } => json!(["join", invitation.as_str(), alias]),
+                } => json!([
+                    "join",
+                    invitation.as_str(),
+                    alias,
+                    crate::web_host::SERVICES.map(|(service, _)| service)
+                ]),
                 Action::RecoverySaved => json!(["saved"]),
                 Action::SaveAlias(alias) => json!(["alias", alias]),
                 Action::Invite => json!(["invite"]),
@@ -155,7 +161,16 @@ impl local::LocalHost for Browser {
                 } => json!(["precode", ttl_secs, max_uses]),
                 Action::Decide(peer, request, accept) => json!(["decide", peer, request, accept]),
                 Action::Manage(peer, action) => json!(["propose", action, peer]),
-                Action::Web("desktopOpen", peer) => json!(["openDesktopStream", peer]),
+                Action::Web("desktopOpen", peer) => json!([
+                    "openDesktopStream",
+                    peer,
+                    miocube_types::desktop_stream::ViewerInputIntent::Interactive
+                ]),
+                Action::Web("desktopOpenViewOnly", peer) => json!([
+                    "openDesktopStream",
+                    peer,
+                    miocube_types::desktop_stream::ViewerInputIntent::ViewOnly
+                ]),
                 Action::Web("desktopClose", peer) => json!(["closeDesktopStream", peer]),
                 Action::Web(name, args) => json!([name, args]),
                 _ => return Err("此平台不支持该操作。".into()),
@@ -184,6 +199,11 @@ mod tests {
             ("AwaitingApproval", "Delivered", Stage::AwaitingApproval),
             ("AwaitingApproval", "Authorized", Stage::Saving),
             ("PendingMaterials", "Authorized", Stage::Saving),
+            (
+                "RestoringAuthorization",
+                "Complete",
+                Stage::RestoringAuthorization,
+            ),
             ("Complete", "Complete", Stage::Ready),
             ("Rejected", "Rejected", Stage::Rejected),
             ("Removed", "Complete", Stage::Removed),
@@ -378,8 +398,8 @@ pub(crate) fn submit_notification(ui: crate::Ui, event: NotificationHostEvent) -
             );
             let key = (origin_device_id, epoch, item_id, revision);
             nsh_core::prelude::spawn(async move {
-                // Pending / Result normally arrive via the listener. Immediate
-                // rejection has no Pending, but still consumes this UI attempt.
+                // Pending / Result normally arrive via the listener. An
+                // immediate local rejection has no corresponding Pending.
                 let outcome = match resolve(promise).await {
                     Ok(value) if value.is_null() => return,
                     Ok(value) => json_text(value).and_then(|raw| serde_json::from_str(&raw).ok()),

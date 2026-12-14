@@ -3,6 +3,8 @@ use super::*;
 use crate::service_policy::LocalGuestStatus;
 use crate::state_observation::{StateChanges, StateCursor};
 use miocube_core::membership_view::{MembershipFacts, MembershipView, ViewScope};
+#[cfg(feature = "miocube-test-hooks")]
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -49,6 +51,8 @@ struct GateState {
     rtc_qualifications: std::collections::BTreeMap<usize, RtcQualificationSource>,
     #[cfg(all(feature = "rtc-probe", any(test, feature = "miocube-test-hooks")))]
     rtc_cleanup_observers: usize,
+    #[cfg(feature = "miocube-test-hooks")]
+    held_member_dials: BTreeMap<iroh::EndpointId, (tokio_util::sync::CancellationToken, u32)>,
 }
 
 pub(super) struct MembershipRead {
@@ -385,6 +389,20 @@ impl BrowserGate {
             || gate.saved.as_ref().is_some_and(|previous| {
                 previous.generation != saved.generation || previous.secret != saved.secret
             });
+        let relay_enabled = |node: &SavedNode| {
+            node.resources
+                .as_ref()
+                .is_some_and(Configuration::allows_member_data_relay)
+        };
+        if let Some(relay) = &gate.member_relay
+            && (network_changed
+                || gate
+                    .saved
+                    .as_ref()
+                    .is_some_and(|old| relay_enabled(old) != relay_enabled(saved)))
+        {
+            relay.set_enabled(relay_enabled(saved));
+        }
         #[cfg(feature = "rtc-probe")]
         {
             let mut qualifications = std::mem::take(&mut gate.rtc_qualifications);
@@ -1347,15 +1365,25 @@ impl crate::connection_coordinator::MemberPathAdapter<ControlHandle> for Browser
 pub(super) struct BrowserBeforeConnect(pub(super) BrowserGate);
 impl EndpointHooks for BrowserBeforeConnect {
     async fn before_connect(&self, target: &EndpointAddr, alpn: &[u8]) -> BeforeConnectOutcome {
-        let state = self.0.0.lock().unwrap();
-        let pairing = alpn == crate::invitation_pairing::PAIRING_ALPN
-            && state.pairing_peer == Some(target.id);
-        if pairing
-            || state
-                .saved
-                .as_ref()
-                .is_some_and(|saved| BrowserGate::permits(saved, target.id, alpn))
-        {
+        let permitted = self.permits(target, alpn);
+        #[cfg(feature = "miocube-test-hooks")]
+        if permitted && alpn == member_services::FUSED_MEMBER_ALPN {
+            let hold = {
+                let mut state = self.0.0.lock().unwrap();
+                state
+                    .held_member_dials
+                    .get_mut(&target.id)
+                    .map(|(hold, count)| {
+                        *count += 1;
+                        hold.clone()
+                    })
+            };
+            if let Some(hold) = hold {
+                hold.cancelled().await;
+                return BeforeConnectOutcome::Reject;
+            }
+        }
+        if permitted {
             BeforeConnectOutcome::Accept
         } else {
             BeforeConnectOutcome::Reject
@@ -1379,6 +1407,59 @@ impl EndpointHooks for BrowserBeforeConnect {
                 .await;
         }
         self.before_connect(target, alpn).await
+    }
+}
+
+impl BrowserBeforeConnect {
+    fn permits(&self, target: &EndpointAddr, alpn: &[u8]) -> bool {
+        let state = self.0.0.lock().unwrap();
+        let pairing = alpn == crate::invitation_pairing::PAIRING_ALPN
+            && state.pairing_peer == Some(target.id);
+        pairing
+            || state
+                .saved
+                .as_ref()
+                .is_some_and(|saved| BrowserGate::permits(saved, target.id, alpn))
+    }
+}
+
+#[cfg(feature = "miocube-test-hooks")]
+#[wasm_bindgen]
+impl BrowserNetwork {
+    /// Test-only: stop selected fused dials when the endpoint sees the actual
+    /// connect call, after shared construction capacity has been acquired.
+    pub fn hold_member_dials(&self, peers: String) -> Result<(), JsValue> {
+        let peers: Vec<String> = serde_json::from_str(&peers).map_err(error)?;
+        let mut state = self.gate.0.lock().unwrap();
+        if peers.len() > iroh::endpoint::MEMBER_BUILD_LIMIT + 1
+            || !state.held_member_dials.is_empty()
+        {
+            return Err(rejected());
+        }
+        state.held_member_dials = peers
+            .into_iter()
+            .map(|peer| Ok((peer.parse().map_err(error)?, (Default::default(), 0))))
+            .collect::<Result<_, JsValue>>()?;
+        Ok(())
+    }
+
+    /// Release a held hook by refusing just that attempted connect.
+    pub fn reject_held_member_dial(&self, peer: String) -> Result<(), JsValue> {
+        let peer: iroh::EndpointId = peer.parse().map_err(error)?;
+        let state = self.gate.0.lock().unwrap();
+        let (hold, _) = state.held_member_dials.get(&peer).ok_or_else(rejected)?;
+        hold.cancel();
+        Ok(())
+    }
+
+    pub fn member_dial_entries(&self) -> Result<String, JsValue> {
+        let state = self.gate.0.lock().unwrap();
+        let entries: BTreeMap<_, _> = state
+            .held_member_dials
+            .iter()
+            .map(|(peer, (_, count))| (peer.to_string(), count))
+            .collect();
+        serde_json::to_string(&entries).map_err(error)
     }
 }
 impl BrowserGate {

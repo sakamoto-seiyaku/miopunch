@@ -528,7 +528,7 @@ impl Coordinator {
             Err(error) => self.status.cause = Some(error.to_string()),
         }
     }
-    async fn persist_contacts(&self) -> Result<(), NodeError> {
+    fn persist_contacts(&self) -> Result<(), NodeError> {
         let contacts = self
             .candidates
             .values()
@@ -537,6 +537,13 @@ impl Coordinator {
             .collect::<Vec<_>>();
         self.node.save_maintenance_contacts(&contacts)
     }
+    fn failed_contact(&mut self, attempt: &ContactAttempt, error: impl std::fmt::Display) {
+        let cause = error.to_string();
+        attempt.failed(cause.clone());
+        self.status.cause = Some(cause);
+        self.status.state = MaintenanceState::TemporarilyUnreachable;
+    }
+
     async fn synchronize(
         &mut self,
         delivery: ConnectionDelivery,
@@ -553,7 +560,12 @@ impl Coordinator {
         let id = control.remote_id();
         let mut owned = CloseExchange(Some(control));
         let connection = owned.0.as_ref().unwrap();
-        let result = async {
+        let deadline = attempt.deadline();
+        let timed_out = || std::io::Error::other(ReplicaError::Transport);
+        let exchange = async {
+            if Instant::now() >= deadline {
+                return Err(timed_out());
+            }
             if connection.alpn() == RECOVERY_REPLICA_ALPN {
                 if !self.node.gate.allows(connection, ProtocolScope::Bootstrap) {
                     return Err(std::io::Error::other(ReplicaError::Rejected));
@@ -566,19 +578,23 @@ impl Coordinator {
                 return Ok(None);
             }
             self.node
-                .sync_replica(connection)
+                .sync_replica_with_deadline(connection, deadline)
                 .await
                 .map(Some)
                 .map_err(std::io::Error::other)
-        }
-        .await;
+        };
+        let result = tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => Err(timed_out()),
+            result = exchange => result,
+        };
         match result {
             Ok(None) => {}
             Ok(Some(outcome)) => {
                 let complete =
                     outcome.complete() && self.node.gate.allows_member_path_upgrade(connection);
-                self.status.last_sync = Some(outcome);
                 if !complete {
+                    self.status.last_sync = Some(outcome);
                     self.status.state = MaintenanceState::WaitingForDependencies;
                     attempt.failed("candidate recovery did not complete".into());
                     return Ok(());
@@ -596,12 +612,23 @@ impl Coordinator {
                     address,
                     verified: true,
                 };
-                self.resources
-                    .remember(candidate.address.clone(), ContactClass::Background);
-                self.sampler.insert(&candidate).await?;
+                match tokio::time::timeout_at(deadline, self.sampler.insert(&candidate)).await {
+                    Ok(result) if Instant::now() < deadline => result?,
+                    _ => {
+                        self.failed_contact(&attempt, timed_out());
+                        return Ok(());
+                    }
+                }
+                let address = candidate.address.clone();
                 self.candidates.insert(id, candidate);
-                self.persist_contacts().await?;
+                self.persist_contacts()?;
+                if Instant::now() >= deadline {
+                    self.failed_contact(&attempt, timed_out());
+                    return Ok(());
+                }
+                self.resources.remember(address, ContactClass::Background);
                 attempt.succeeded();
+                self.status.last_sync = Some(outcome);
                 self.status.cause = None;
                 self.status.state = MaintenanceState::Connected;
                 if connection.alpn() == REPLICA_ALPN
@@ -618,11 +645,7 @@ impl Coordinator {
                     );
                 }
             }
-            Err(error) => {
-                attempt.failed(error.to_string());
-                self.status.cause = Some(error.to_string());
-                self.status.state = MaintenanceState::TemporarilyUnreachable;
-            }
+            Err(error) => self.failed_contact(&attempt, error),
         }
         Ok(())
     }
@@ -673,7 +696,11 @@ impl Coordinator {
             if self.activity.is_active() {
                 return Ok(());
             }
-            match self.node.sync_replica(&connection).await {
+            match self
+                .node
+                .sync_replica_with_deadline(&connection, contact.deadline())
+                .await
+            {
                 Ok(outcome) => {
                     if outcome.complete() {
                         contact.succeeded();
@@ -687,9 +714,7 @@ impl Coordinator {
                 Err(error) => {
                     connection.close(0u32.into(), b"maintenance sync failed");
                     self.neighbors.remove(&id);
-                    contact.failed(error.to_string());
-                    self.status.cause = Some(error.to_string());
-                    self.status.state = MaintenanceState::TemporarilyUnreachable;
+                    self.failed_contact(&contact, error);
                 }
             }
             if self.activity.is_active() {
@@ -710,7 +735,8 @@ impl Coordinator {
                 .min(self.policy.max_neighbors - self.neighbors.len())
         } else {
             1
-        }.min(crate::maintenance_policy::MEMBER_BUILD_LIMIT.saturating_sub(self.standby.len()));
+        }
+        .min(crate::maintenance_policy::MEMBER_BUILD_LIMIT.saturating_sub(self.standby.len()));
         {
             for _ in 0..self.candidates.len().saturating_mul(2) {
                 if chosen.len() >= contact_limit {
@@ -760,7 +786,10 @@ impl Coordinator {
                 (result, udp_hints)
             });
         }
-        self.status.max_in_flight = self.status.max_in_flight.max(dials.len() + self.standby.len());
+        self.status.max_in_flight = self
+            .status
+            .max_in_flight
+            .max(dials.len() + self.standby.len());
         if !dials.is_empty() {
             self.last_attempt_at = Some(Instant::now());
         }
@@ -819,11 +848,16 @@ impl Coordinator {
     ) {
         loop {
             let activity = self.activity.clone();
-            let step_at = (!activity.is_active()).then_some(self.explore_at)
-                .into_iter().chain(self.standby.next_due()).min();
+            let step_at = (!activity.is_active())
+                .then_some(self.explore_at)
+                .into_iter()
+                .chain(self.standby.next_due())
+                .min();
             #[cfg(feature = "rtc-probe")]
-            let step_at = step_at.into_iter()
-                .chain(self.rtc_maintenance.as_ref().map(|rtc| rtc.next_due)).min();
+            let step_at = step_at
+                .into_iter()
+                .chain(self.rtc_maintenance.as_ref().map(|rtc| rtc.next_due))
+                .min();
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => break,
@@ -855,6 +889,189 @@ impl Coordinator {
         self.published.send_replace(self.status.clone());
         let _ = router.shutdown().await;
         self.node.close().await;
+    }
+}
+
+#[cfg(test)]
+mod replica_deadline_tests {
+    use super::*;
+    use tokio::{sync::oneshot, time::timeout};
+
+    type HeldExchange = (usize, oneshot::Sender<ReplicaProvider>);
+
+    #[derive(Debug)]
+    struct HeldReplica(mpsc::UnboundedSender<HeldExchange>);
+
+    impl ProtocolHandler for HeldReplica {
+        async fn accept(&self, connection: Connection) -> Result<(), iroh::protocol::AcceptError> {
+            while let Ok(streams) = connection.accept_bi().await {
+                let (release, provider) = oneshot::channel::<ReplicaProvider>();
+                if self.0.send((connection.stable_id(), release)).is_err() {
+                    break;
+                }
+                let provider = tokio::select! {
+                    biased;
+                    _ = connection.closed() => break,
+                    provider = provider => match provider {
+                        Ok(provider) => provider,
+                        Err(_) => break,
+                    },
+                };
+                if provider.serve_stream(&connection, streams).await.is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn maintenance_deadline_covers_new_contacts_and_neighbor_rechecks() {
+        let (root, a, b) = crate::native_link_throughput::tests::admitted_pair().await;
+        tokio::try_join!(
+            Arc::try_unwrap(a).ok().unwrap().close(),
+            Arc::try_unwrap(b).ok().unwrap().close(),
+        )
+        .unwrap();
+        let mut provider = NativeNetwork::open(root.path().join("provider"))
+            .await
+            .unwrap();
+        let consumer = NativeNetwork::open(root.path().join("consumer"))
+            .await
+            .unwrap();
+        let history = provider.management_history().await.unwrap();
+        let original = ReplicaProvider::new(&provider, history);
+        let addition = p2panda_core::SigningKey::generate().verifying_key();
+        let mut session = provider.begin_management_session();
+        provider
+            .manage(
+                &mut session,
+                crate::daily_management::ManagementAction::AddMember(addition),
+            )
+            .await
+            .unwrap();
+        let updated = ReplicaProvider::new(&provider, provider.management_history().await.unwrap());
+        let addition = *addition.as_bytes();
+
+        let mut config = consumer.resource_configuration().unwrap();
+        config.maintenance.exploration_interval_ms = 250;
+        config.maintenance.contact_timeout_ms = 1000;
+        config.maintenance.standby_member_limit = Some(0);
+        consumer.save_resource_configuration(&config).unwrap();
+        provider
+            .gate
+            .register_protocol(REPLICA_ALPN, ProtocolScope::Member);
+        let resources = provider
+            .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        let (events, mut exchanges) = mpsc::unbounded_channel();
+        let router = Router::builder(resources.endpoint().clone())
+            .accept(REPLICA_ALPN, HeldReplica(events))
+            .spawn();
+        let consumer = consumer
+            .maintain_network(Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        let mut status = consumer.watch_maintenance();
+        consumer.offer_contact(resources.addr()).await.unwrap();
+
+        let (_, late) = timeout(Duration::from_secs(3), exchanges.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let replica_failed = |status: &MaintenanceStatus| {
+            status.neighbors.is_empty()
+                && status.cause.as_deref() == Some("replica transport failed or timed out")
+        };
+        assert!(
+            timeout(Duration::from_secs(2), status.wait_for(replica_failed))
+                .await
+                .unwrap()
+                .unwrap()
+                .last_sync
+                .is_none()
+        );
+        let _ = late.send(updated.clone());
+
+        let (established, retry) = timeout(Duration::from_secs(3), exchanges.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(retry.send(original).is_ok());
+        let previous_scope = timeout(
+            Duration::from_secs(2),
+            status.wait_for(|status| {
+                status.neighbors.len() == 1
+                    && status
+                        .last_sync
+                        .as_ref()
+                        .is_some_and(ReplicaOutcome::complete)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .last_sync
+        .as_ref()
+        .unwrap()
+        .scope
+        .clone();
+
+        let (rechecked, late) = timeout(Duration::from_secs(3), exchanges.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            established, rechecked,
+            "recheck must use the existing neighbor"
+        );
+        {
+            let failed = timeout(Duration::from_secs(2), status.wait_for(replica_failed))
+                .await
+                .unwrap()
+                .unwrap();
+            let previous = failed.last_sync.as_ref().unwrap();
+            assert_eq!(previous.source, resources.endpoint().id());
+            assert_eq!(previous.scope, previous_scope);
+            assert!(previous.complete());
+            assert!(
+                !failed
+                    .node
+                    .members
+                    .iter()
+                    .any(|(id, _)| id.as_bytes() == &addition)
+            );
+        }
+        let _ = late.send(updated.clone());
+
+        let (_, retry) = timeout(Duration::from_secs(3), exchanges.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(retry.send(updated).is_ok());
+        timeout(
+            Duration::from_secs(2),
+            status.wait_for(|status| {
+                status.neighbors.len() == 1
+                    && status
+                        .last_sync
+                        .as_ref()
+                        .is_some_and(|sync| sync.complete() && sync.scope != previous_scope)
+                    && status
+                        .node
+                        .members
+                        .iter()
+                        .any(|(id, _)| id.as_bytes() == &addition)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        consumer.close().await;
+        router.shutdown().await.unwrap();
+        resources.close().await;
+        provider.close().await;
     }
 }
 impl NativeNetwork {
@@ -1027,7 +1244,12 @@ impl NativeNetwork {
         let cancel = CancellationToken::new();
         #[cfg(feature = "rtc-probe")]
         let rtc_maintenance = rtc_repair.as_ref().map(|adapter| {
-            rtc::RtcMaintenance::new(resources.clone(), self.gate.clone(), adapter.clone(), cancel.clone())
+            rtc::RtcMaintenance::new(
+                resources.clone(),
+                self.gate.clone(),
+                adapter.clone(),
+                cancel.clone(),
+            )
         });
         let mut coordinator = Coordinator {
             standby: crate::member_standby::MemberStandby::new(&resources),

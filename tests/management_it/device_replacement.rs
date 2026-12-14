@@ -9,7 +9,7 @@ use std::{
 use miocube_native::{
     genesis_recovery::GenesisCredential,
     manual_admission::{AdmissionRequest, AdmissionStage},
-    native_client::{MembershipStage, NativeClient},
+    native_client::{DeviceAlias, MembershipStage, NativeClient, NativeHostCapabilities},
     native_network::NativeNetwork,
     node_backup::{NodeBackup, ReplacementPackage, ReplacementReceipt},
     service_policy::{Service, ServiceRule},
@@ -145,6 +145,183 @@ async fn backup_compositions_require_qualification_on_every_open() {
             "{composition} discarded the qualification requirement"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn explicit_machine_name_survives_initial_creation_join_and_replacement_until_uds_reset() {
+    use miocube_native::{
+        local_api::connect_and_call,
+        unix_local_api::{
+            CancellationToken, UnixDaemonConfig, connect_unix_socket, run_unix_daemon,
+        },
+    };
+    use miocube_types::host_ipc::{
+        ConfigEdit, LocalApiRequest as Request, LocalApiResponse as Response,
+    };
+    use std::{path::Path, time::Duration};
+
+    async fn restore_named(
+        client: NativeClient,
+        contact: iroh::EndpointAddr,
+        root: &Path,
+        machine: &str,
+    ) -> PathBuf {
+        let status = client.status().await;
+        assert!(status.has_device_alias);
+        assert_eq!(status.display_name.as_deref(), Some(machine));
+        let identity = status.node.node_id;
+        let archive = root.join("copy");
+        client
+            .prepare_node_replacement(&archive, BACKUP_PASSPHRASE)
+            .await
+            .unwrap();
+        let target = root.join("restored");
+        let restored = NativeClient::restore_node_replacement_from(
+            &archive,
+            &target,
+            Ipv4Addr::LOCALHOST,
+            BACKUP_PASSPHRASE,
+        )
+        .await
+        .unwrap();
+        let status = restored.status().await;
+        assert!(status.has_device_alias);
+        assert_eq!(status.display_name.as_deref(), Some(machine));
+        assert_eq!(status.node.node_id, identity);
+        // Use the ordinary qualification gate, not a bypass for opening settings.
+        restored.complete_node_replacement(contact).await.unwrap();
+        assert!(restored.status().await.replacement_ready);
+        restored.close().await.unwrap();
+        target
+    }
+
+    async fn check_uds_reset(path: PathBuf, machine: &str) {
+        let config = UnixDaemonConfig {
+            socket_path: path.parent().unwrap().join("run/api.sock"),
+            data_dir: path.clone(),
+            operator_uid: None,
+        };
+        let shutdown = CancellationToken::new();
+        let mut daemon = tokio::spawn(run_unix_daemon(config.clone(), shutdown.clone()));
+        let mut stream = tokio::select! {
+            result = &mut daemon => panic!("daemon exited during startup: {result:?}"),
+            stream = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Ok(stream) = connect_unix_socket(&config.socket_path).await {
+                        break stream;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => stream.expect("daemon did not bind"),
+        };
+        let Response::Status { snapshot } = connect_and_call(&mut stream, Request::Status)
+            .await
+            .unwrap()
+        else {
+            panic!("expected LocalAPI status");
+        };
+        assert_eq!(snapshot.stage, LocalApiStage::Running);
+        assert!(snapshot.has_device_alias);
+        assert_eq!(snapshot.display_name.as_deref(), Some(machine));
+        assert!(matches!(
+            connect_and_call(
+                &mut stream,
+                Request::SetConfig(ConfigEdit::UseSystemName {})
+            )
+            .await
+            .unwrap(),
+            Response::Ok
+        ));
+        let Response::Status { snapshot } = connect_and_call(&mut stream, Request::Status)
+            .await
+            .unwrap()
+        else {
+            panic!("expected LocalAPI status after choosing the system name");
+        };
+        assert!(!snapshot.has_device_alias);
+        assert_eq!(snapshot.display_name.as_deref(), Some(machine));
+        drop(stream);
+        shutdown.cancel();
+        daemon.await.unwrap().unwrap();
+        let reopened = NativeClient::open(path, Ipv4Addr::LOCALHOST).await.unwrap();
+        let status = reopened.status().await;
+        assert!(!status.has_device_alias);
+        assert_eq!(status.display_name.as_deref(), Some(machine));
+        reopened.close().await.unwrap();
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let (relay, _, resources) = spawn_local_relay_config(false).await;
+    let guest = NativeClient::create_with_resources(
+        root.path().join("default-name"),
+        Ipv4Addr::LOCALHOST,
+        resources.clone(),
+    )
+    .await
+    .unwrap();
+    let default = guest.status().await;
+    assert!(!default.has_device_alias);
+    let machine = default
+        .display_name
+        .expect("test system must have a valid machine name");
+    guest.close().await.unwrap();
+    let alias = DeviceAlias::new(&machine).unwrap();
+    let host = NativeHostCapabilities::default();
+    let owner = host
+        .clone()
+        .create(
+            root.path().join("owner"),
+            Ipv4Addr::LOCALHOST,
+            resources.clone(),
+            Some(&alias),
+        )
+        .await
+        .unwrap();
+    owner
+        .export_recovery_card(Some(BACKUP_PASSPHRASE))
+        .await
+        .unwrap();
+    owner.acknowledge_recovery_saved().await.unwrap();
+    let invitation = owner.invitation().await.unwrap();
+    let joined = host
+        .join(
+            root.path().join("member"),
+            &invitation,
+            Ipv4Addr::LOCALHOST,
+            resources,
+            Some(&alias),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        joined.request_admission(&invitation).await.unwrap(),
+        AdmissionStage::AwaitingApproval
+    );
+    let request = owner.requests().await.unwrap().pop().unwrap();
+    owner.approve(&request).await.unwrap();
+    assert_eq!(
+        joined.request_admission(&invitation).await.unwrap(),
+        AdmissionStage::Complete
+    );
+    let member_contact = joined.address();
+    let owner_contact = owner.address();
+    let created_copy_dir = root.path().join("creation");
+    let joined_copy_dir = root.path().join("join");
+    std::fs::create_dir(&created_copy_dir).unwrap();
+    std::fs::create_dir(&joined_copy_dir).unwrap();
+    // Keep the qualified member live while replacing the owner. The restored
+    // owner then acts as the member's contact for its own replacement.
+    let created = restore_named(owner, member_contact, &created_copy_dir, &machine).await;
+    let restored_owner = NativeClient::open(&created, Ipv4Addr::LOCALHOST)
+        .await
+        .unwrap();
+    assert_eq!(restored_owner.address().id, owner_contact.id);
+    let joined = restore_named(joined, restored_owner.address(), &joined_copy_dir, &machine).await;
+    restored_owner.close().await.unwrap();
+    check_uds_reset(created, &machine).await;
+    check_uds_reset(joined, &machine).await;
+    relay.shutdown().await.unwrap();
 }
 
 #[tokio::test]

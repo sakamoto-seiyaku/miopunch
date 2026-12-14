@@ -456,6 +456,128 @@ pub async fn exchange(
     Ok(response)
 }
 
+/// Bridge one authorized unbounded TCP flow on a scoped stream. Progress in
+/// either direction keeps the flow alive. Each write still has its own stall
+/// limit. A clean FIN closes only its write half; dropping the bridge cancels
+/// the carrier, as does a timeout or I/O error.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn bridge_tcp(
+    stream: DataStream,
+    socket: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+) -> io::Result<()> {
+    use std::time::Duration;
+    const IDLE: Duration = Duration::from_secs(60);
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+    bridge_tcp_with_timeouts(stream, socket, IDLE, WRITE_TIMEOUT).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn bridge_tcp_with_timeouts(
+    stream: DataStream,
+    socket: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    idle: std::time::Duration,
+    write_timeout: std::time::Duration,
+) -> io::Result<()> {
+    use crate::data_stream::{CHUNK_BYTES, DataReader, DataWriter};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        time::{Instant, sleep_until, timeout},
+    };
+
+    struct Carrier {
+        outgoing: DataWriter,
+        incoming: DataReader,
+        complete: bool,
+    }
+
+    impl Drop for Carrier {
+        fn drop(&mut self) {
+            if !self.complete {
+                self.outgoing.cancel();
+                self.incoming.cancel();
+            }
+        }
+    }
+
+    let (outgoing, incoming) = stream.split();
+    let mut carrier = Carrier {
+        outgoing,
+        incoming,
+        complete: false,
+    };
+    let Carrier {
+        outgoing, incoming, ..
+    } = &mut carrier;
+    let (mut local_read, mut local_write) = tokio::io::split(socket);
+    // Both pumps share one timestamp. Only the deadline waiter reads it; a
+    // later activity needs no timer wakeup until the old deadline is reached.
+    let activity = std::sync::Mutex::new(Instant::now());
+    let delivered = || *activity.lock().expect("TCP activity") = Instant::now();
+    let idle_wait = async {
+        loop {
+            let deadline = *activity.lock().expect("TCP activity") + idle;
+            if Instant::now() >= deadline {
+                return Err::<(), _>(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "forwarded TCP flow idle",
+                ));
+            }
+            sleep_until(deadline).await;
+        }
+    };
+    let upload = async {
+        let mut buffer = vec![0; CHUNK_BYTES];
+        loop {
+            let count = local_read.read(&mut buffer).await?;
+            if count == 0 {
+                return outgoing.finish();
+            }
+            timeout(
+                write_timeout,
+                outgoing.write_chunk_without_timeout(&buffer[..count]),
+            )
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "forwarded TCP carrier write stalled",
+                )
+            })??;
+            delivered();
+        }
+    };
+    let download = async {
+        while let Some(bytes) = incoming.read_chunk_without_timeout().await? {
+            if !bytes.is_empty() {
+                timeout(write_timeout, local_write.write_all(&bytes))
+                    .await
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "forwarded TCP socket write stalled",
+                        )
+                    })??;
+                delivered();
+            }
+        }
+        timeout(write_timeout, local_write.shutdown())
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "forwarded TCP socket shutdown stalled",
+                )
+            })?
+    };
+    tokio::select! {
+        biased;
+        result = async { tokio::try_join!(upload, download).map(|_| ()) } => result?,
+        result = idle_wait => result?,
+    };
+    carrier.complete = true;
+    Ok(())
+}
+
 /// After authorization, target connect and Ready, deliver exactly one request
 /// to the original socket. Never issue the receipt on a reset or short reply.
 #[cfg(not(target_arch = "wasm32"))]
@@ -518,6 +640,90 @@ mod tests {
     use super::*;
     use p2panda_core::SigningKey;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn either_tcp_direction_keeps_one_flow_alive_through_an_idle_period() {
+        use std::time::Duration;
+        use tokio::time::{sleep, timeout};
+
+        for upload_only in [false, true] {
+            let (socket, mut app) = tokio::io::duplex(128);
+            let (stream, mut read, mut write) = DataStream::local(128);
+            let idle = Duration::from_millis(100);
+            let bridge = bridge_tcp_with_timeouts(stream, socket, idle, Duration::from_secs(1));
+            let exchange = async {
+                // Keep one write half open and silent longer than the idle
+                // interval, then send bytes in that direction too.
+                for byte in 0..8 {
+                    if upload_only {
+                        app.write_all(&[byte]).await.unwrap();
+                        assert_eq!(read.read_u32().await.unwrap(), 1);
+                        assert_eq!(read.read_u8().await.unwrap(), byte);
+                    } else {
+                        write.write_all(&[0, 0, 0, 1, byte]).await.unwrap();
+                        assert_eq!(app.read_u8().await.unwrap(), byte);
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+
+                if upload_only {
+                    app.shutdown().await.unwrap();
+                    assert_eq!(read.read(&mut [0]).await.unwrap(), 0);
+                    write.write_all(b"\0\0\0\x01r").await.unwrap();
+                    assert_eq!(app.read_u8().await.unwrap(), b'r');
+                    write.shutdown().await.unwrap();
+                } else {
+                    write.shutdown().await.unwrap();
+                    assert_eq!(app.read(&mut [0]).await.unwrap(), 0);
+                    app.write_all(b"r").await.unwrap();
+                    assert_eq!(read.read_u32().await.unwrap(), 1);
+                    assert_eq!(read.read_u8().await.unwrap(), b'r');
+                    app.shutdown().await.unwrap();
+                }
+            };
+            let (result, ()) = timeout(Duration::from_secs(2), async {
+                tokio::join!(bridge, exchange)
+            })
+            .await
+            .unwrap();
+            result.unwrap();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn guest_tcp_distinguishes_silence_a_blocked_write_and_cancellation() {
+        use std::time::Duration;
+
+        let short = Duration::from_millis(20);
+        let long = Duration::from_secs(1);
+        let (socket, _app) = tokio::io::duplex(1);
+        let (stream, _read, _write) = DataStream::local(64);
+        let idle = bridge_tcp_with_timeouts(stream, socket, short, long)
+            .await
+            .unwrap_err();
+        assert_eq!(idle.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(idle.to_string(), "forwarded TCP flow idle");
+
+        let (socket, _app) = tokio::io::duplex(1);
+        let (stream, _read, mut write) = DataStream::local(64);
+        write.write_all(b"\0\0\0\x02ab").await.unwrap();
+        let stalled = bridge_tcp_with_timeouts(stream, socket, long, short)
+            .await
+            .unwrap_err();
+        assert_eq!(stalled.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(stalled.to_string(), "forwarded TCP socket write stalled");
+
+        let (socket, mut app) = tokio::io::duplex(1);
+        let (stream, mut read, mut write) = DataStream::local(64);
+        let mut bridge = Box::pin(bridge_tcp(stream, socket));
+        assert!(futures_util::poll!(bridge.as_mut()).is_pending());
+        drop(bridge);
+        assert_eq!(app.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(read.read(&mut [0]).await.unwrap(), 0);
+        assert!(write.write_all(b"x").await.is_err());
+    }
 
     #[test]
     fn serve_whitelist_denies_unlisted_targets_disabled_rules_and_unlisted_peers() {

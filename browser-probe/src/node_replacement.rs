@@ -7,8 +7,8 @@ use crate::{
         ReplacementPackage, ReplacementReceipt, RestoredNode, SourceRuntime,
     },
     node_control_backup::JoinRequest,
-    service_protocol::ServiceBundle,
 };
+use miocube_core::membership_view::ReplacementWork;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct SourcePause {
@@ -73,6 +73,17 @@ fn browser_configuration(settings: &PortableSettings) -> Result<Configuration, J
 }
 
 impl SavedNode {
+    pub(super) fn replacement_work(&self) -> Result<Option<ReplacementWork>, JsValue> {
+        if !self.replacement_pending() || self.host_transition(false).is_some() {
+            return Ok(None);
+        }
+        let auth = self.management_view()?.ok_or_else(rejected)?;
+        let guest = self.local_guest_status()?.map(|guest| guest.phase);
+        Ok(self
+            .stage_facts(Some(&auth), guest)
+            .replacement_work(self.identity(), &auth.nodes()))
+    }
+
     fn node_backup(&self, source: &SourcePause) -> Result<NodeBackup, JsValue> {
         let mut admission = self.admission.clone();
         admission.own_request = if self.recovery.is_some() {
@@ -295,64 +306,26 @@ impl BrowserNetwork {
     }
 
     pub async fn complete_node_replacement(&mut self, contact: String) -> Result<String, JsValue> {
-        self.refresh_service_snapshot().await?;
-        let restored = self
-            .saved
-            .restored
-            .clone()
-            .ok_or_else(|| error("not a restored replacement"))?;
-        if let Some(receipt) = restored.receipt {
-            return Ok(serde_json::json!({"ready":matches!(self.saved.stage(),"Complete"|"GuestActive"),"receipt":receipt,"reused":true}).to_string());
-        }
-        if self.saved.guest.is_some() {
-            self.redeem_guest().await?;
+        let saved = self.gate.service_snapshot()?;
+        let contact = if saved.replacement_pending() && saved.guest.is_none() {
+            Some(contact.parse().map_err(error)?)
         } else {
-            let connection = self
-                .connect_target(
-                    contact.parse().map_err(error)?,
-                    crate::service_policy::POLICY_ALPN,
-                )
-                .await?;
-            let _close = RequestConnection(Some(connection.clone()));
-            let mut stream = crate::data_stream::DataStream::open(&connection)
-                .await
-                .map_err(error)?;
-            self.saved
-                .service_bundle()
-                .write(&mut stream)
-                .await
-                .map_err(error)?;
-            let incoming =
-                ServiceBundle::read_verified(&mut stream, self.saved.invitation()?.anchor)
-                    .await
-                    .map_err(error)?;
-            self.apply_exchange_history(&incoming).await?;
-            stream.finish().map_err(error)?;
-        }
+            None
+        };
+        let report = self
+            .services
+            .complete_replacement(
+                &self.endpoint,
+                &self.connection_coordinator(),
+                &self.gate,
+                &self.files,
+                contact,
+                self.caller_budget,
+            )
+            .await?;
         self.refresh_service_snapshot().await?;
-        let auth = self.saved.verify()?.ok_or_else(rejected)?;
-        if self.saved.guest.is_none()
-            && !auth
-                .nodes()
-                .iter()
-                .any(|(id, _)| *id == self.saved.identity())
-        {
-            return Err(error("restored membership is no longer valid"));
-        }
-        let mut next = self.saved.clone();
-        let state = next.restored.as_mut().ok_or_else(rejected)?;
-        let receipt = ReplacementReceipt::sign(
-            state.package.clone(),
-            state.destination,
-            auth.tips(),
-            &SigningKey::from_bytes(&self.saved.key),
-        )
-        .map_err(error)?;
-        state.receipt = Some(receipt.clone());
-        self.commit(next).await?;
         self.admission.receipt_ready.notify_one();
-        Ok(serde_json::json!({"ready":matches!(self.saved.stage(),"Complete"|"GuestActive"),"receipt":receipt,"reused":false,
-            "scope":"verified and saved from this contact; no global latest-state or physical single-instance claim"}).to_string())
+        Ok(report.to_string())
     }
 
     pub fn node_replacement_status(&self) -> Result<String, JsValue> {

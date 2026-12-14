@@ -70,6 +70,8 @@ impl LocalApiServer {
         let request = &request;
         if let Some(hooks) = &self.host_hooks {
             match request {
+                // Read the host's listener without taking the lifecycle write lock.
+                Request::PairCurrent => return Ok(hooks.clone().lifecycle(request).await),
                 Request::Init { .. }
                 | Request::Join { .. }
                 | Request::RecordRecoveryCardDelivery { .. }
@@ -112,6 +114,7 @@ impl LocalApiServer {
         match request {
             Request::Ping { seq } => return Ok(Response::Pong { seq: *seq }),
             Request::Status => return Ok(self.status(tier).await),
+            Request::PairCurrent => return self.pair_current().await,
             Request::AdminAction {
                 action:
                     action @ (LocalApiAdminAction::ReplacementStatus
@@ -164,6 +167,15 @@ impl LocalApiServer {
                     Request::PairCancel => self.pair_cancel().await,
                     Request::SetConfig(edit) => match edit {
                         ConfigEdit::SetAlias { alias } => self.set_alias(alias).await,
+                        ConfigEdit::UseSystemName {} => {
+                            self.active()
+                                .await?
+                                .client
+                                .use_system_device_name()
+                                .await
+                                .map_err(failed("could not restore the system device name"))?;
+                            Ok(Response::Ok)
+                        }
                         ConfigEdit::SetOperator { operator } => {
                             self.set_operator(Some(operator)).await
                         }
@@ -326,6 +338,12 @@ impl LocalApiServer {
                 Ok(Response::Ok)
             }
             Request::AclGet => acl_get(client).await,
+            Request::HostLocalAcl => Ok(Response::HostLocalAcl {
+                snapshot: local_acl(client, true, false).await?,
+            }),
+            Request::ProviderRules => Ok(Response::ProviderRules {
+                rules: client.serve_rule_summaries(),
+            }),
             Request::AclSetService { service, enabled } => {
                 let service = parse_service(service)?;
                 let _update = match service {
@@ -464,6 +482,7 @@ impl LocalApiServer {
             | Request::Up
             | Request::Down
             | Request::PairStart { .. }
+            | Request::PairCurrent
             | Request::PairCancel
             | Request::SetConfig(_)
             | Request::OpenArchive { .. } => {
@@ -490,6 +509,40 @@ impl LocalApiServer {
         let (entry, rollback) =
             prepare_host_forward(active.client, peer, bind_addr, target, protocol).await?;
         Ok((Response::ForwardAdded { entry }, rollback))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn unix_ordinary_invitation(&self, tier: LocalApiAccessTier) -> ApiResult {
+        if !access_tier_allows(tier, Operator) {
+            return Err(error(
+                Code::PermissionDenied,
+                "invitation requires operator access",
+            ));
+        }
+        let active = self.active().await?;
+        let _transition = active.client.migration.transition.lock().await;
+        let invitation = active.client.invitation().await.map_err(|err| {
+            if matches!(
+                err.downcast_ref::<ManualAdmissionError>(),
+                Some(ManualAdmissionError::Rejected)
+            ) {
+                error(
+                    Code::PermissionDenied,
+                    "network administrator access is required",
+                )
+            } else {
+                failed("could not read the ordinary invitation")(err)
+            }
+        })?;
+        if active.cancel.is_cancelled() {
+            return Err(error(
+                Code::Conflict,
+                "the node changed during the invitation request",
+            ));
+        }
+        Ok(Response::Invitation {
+            invitation_text: secret_invitation(&invitation)?,
+        })
     }
 
     async fn netcheck(&self, redact_addresses: bool) -> LocalApiNetcheckDto {
@@ -1267,7 +1320,10 @@ async fn set_service(
     }
 
     // The notification runtime owns revocation even when the desktop bridge is detached.
-    if service != Service::Notifications {
+    // On Linux an inactive receiver can still have persisted opt-in to clear.
+    if service != Service::Notifications
+        && !(cfg!(target_os = "linux") && service == Service::Files && !enabled)
+    {
         let snapshot = client
             .local_service_snapshot(true, false)
             .await
@@ -1635,10 +1691,11 @@ pub(super) async fn stop_host_forward(client: &NativeClient, id: &str) -> ApiRes
 
 pub async fn read_host_features(
     client: &NativeClient,
-    node_dir: &Path,
     clipboard_attached: bool,
     stream_supported: bool,
 ) -> HostFeaturesSnapshot {
+    // All sections describe the same issuer, even if a migration is ready to switch.
+    let _transition = client.migration.transition.lock().await;
     let access = host_access(client).await.ok();
     let (local_acl, remote_acl, guests) = if let Some(access) = &access {
         (
@@ -1646,7 +1703,7 @@ pub async fn read_host_features(
                 .await
                 .ok(),
             Some(remote_acl(access)),
-            guest_inventory(client, access, node_dir).await.ok(),
+            guest_inventory(client, access).await.ok(),
         )
     } else {
         (None, None, None)
@@ -1654,7 +1711,7 @@ pub async fn read_host_features(
     HostFeaturesSnapshot {
         local_acl,
         remote_acl,
-        serve_rules: client.serve_rule_summaries(),
+        serve_rules: Some(client.serve_rule_summaries()),
         forward_rules: list_forwards(client).ok(),
         guests,
     }
@@ -1950,13 +2007,13 @@ async fn invite_guests(
     if link_bytes + result_bytes + 1024 > MAX_FRAME_BYTES {
         return Err(invalid("guest batch is too large for a LocalAPI response"));
     }
-    let node_dir = client.runtime().node.lock().await.directory.clone();
+    let _transition = client.migration.transition.lock().await;
     let mut seen = BTreeSet::new();
     let mut outcomes = Vec::with_capacity(services.len());
     for scope in services {
         // Record attempts, not just successes: a duplicate must never retry a write.
         let result = if seen.insert(scope) {
-            issue_guest(client, &node_dir, alias, scope, ttl_secs).await
+            issue_guest(client, alias, scope, ttl_secs).await
         } else {
             Err(invalid(
                 "duplicate service; only the first occurrence is processed",
@@ -1976,7 +2033,6 @@ async fn invite_guests(
 
 pub(super) async fn create_host_guest(
     client: &NativeClient,
-    node_dir: &Path,
     alias: Option<String>,
     services: Vec<String>,
     ttl_secs: u64,
@@ -1986,7 +2042,8 @@ pub(super) async fn create_host_guest(
             "a guest invitation must name exactly one supported service",
         ));
     };
-    let issued = issue_guest(client, node_dir, alias.as_deref(), scope, ttl_secs).await?;
+    let _transition = client.migration.transition.lock().await;
+    let issued = issue_guest(client, alias.as_deref(), scope, ttl_secs).await?;
     Ok(UserControlResponse::GuestInvitationCreated {
         invitation_text: issued.invitation_text,
         guest_id: issued.guest_id,
@@ -1994,9 +2051,9 @@ pub(super) async fn create_host_guest(
     })
 }
 
+// Caller holds the migration transition through issuance, note persistence and rollback.
 async fn issue_guest(
     client: &NativeClient,
-    node_dir: &Path,
     alias: Option<&str>,
     scope: &str,
     ttl_secs: u64,
@@ -2018,16 +2075,8 @@ async fn issue_guest(
         .await
         .map_err(guest_issue_failure)?;
     let id = invitation.id();
-    if let Some(alias) = alias
-        && let Err(failure) = write_note(guest_alias_path(node_dir, id), alias.to_owned()).await
-    {
-        client.revoke_guest(id).await.map_err(|_| {
-            error(
-                Code::Internal,
-                format!("could not save the alias or revoke guest {id}; check the guest inventory"),
-            )
-        })?;
-        return Err(failure);
+    if let Some(alias) = alias {
+        save_guest_note(client, id, alias).await?;
     }
     Ok(LocalApiGuestInvitation {
         service: scope.to_owned(),
@@ -2038,6 +2087,21 @@ async fn issue_guest(
         guest_id: id.to_string(),
         expires_at_unix_ms,
     })
+}
+
+// The caller holds the migration transition, including rollback on write failure.
+pub(super) async fn save_guest_note(client: &NativeClient, id: Hash, note: &str) -> ApiResult<()> {
+    let directory = client.runtime().node.lock().await.directory.clone();
+    if let Err(failure) = write_note(guest_alias_path(&directory, id), note.to_owned()).await {
+        client.revoke_guest(id).await.map_err(|_| {
+            error(
+                Code::Internal,
+                format!("could not save the alias or revoke guest {id}; check the guest inventory"),
+            )
+        })?;
+        return Err(failure);
+    }
+    Ok(())
 }
 
 fn guest_issue_failure(err: ClientError) -> Failure {
@@ -2058,15 +2122,17 @@ fn guest_issue_failure(err: ClientError) -> Failure {
     }
 }
 
+// The access snapshot, issuer directory, and note cache must use the same runtime.
 async fn guest_inventory(
     client: &NativeClient,
     access: &service_policy::ServiceAccess,
-    node_dir: &Path,
 ) -> ApiResult<Vec<GuestSummary>> {
+    let runtime = client.runtime();
+    let directory = runtime.node.lock().await.directory.clone();
     let mut guests = Vec::new();
     let mut paths = Vec::new();
     for (grant, active) in access.managed_guests() {
-        paths.push(guest_alias_path(node_dir, grant.invitation));
+        paths.push(guest_alias_path(&directory, grant.invitation));
         guests.push(GuestSummary {
             id: DigestId::from_bytes(*grant.invitation.as_bytes()),
             node: grant.guest.map(|node| NodeId::from_bytes(*node.as_bytes())),
@@ -2078,18 +2144,16 @@ async fn guest_inventory(
             ended: grant.ended,
         });
     }
-    let aliases = read_notes(&client.runtime(), paths).await?;
+    let aliases = read_notes(&runtime, paths).await?;
     for (guest, alias) in guests.iter_mut().zip(aliases) {
         guest.alias = alias;
     }
     Ok(guests)
 }
 
-pub(crate) async fn list_host_guests(
-    client: &NativeClient,
-    node_dir: &Path,
-) -> ApiResult<Vec<GuestSummary>> {
-    guest_inventory(client, &*host_access(client).await?, node_dir).await
+pub(crate) async fn list_host_guests(client: &NativeClient) -> ApiResult<Vec<GuestSummary>> {
+    let _transition = client.migration.transition.lock().await;
+    guest_inventory(client, &*host_access(client).await?).await
 }
 
 pub(super) async fn revoke_host_guest(client: &NativeClient, id: DigestId) -> ApiResult<()> {
@@ -2427,6 +2491,40 @@ fn migration_progress(
     }
 }
 
+fn rotation_progress(
+    status: crate::admission_rotation::RotationStatus,
+) -> LocalApiRotationProgressDto {
+    use crate::{
+        admission_rotation::RotationStage, admission_rotation_wire::RotationInitiatorConfirmation,
+        protocol_types::verifying_key_id,
+    };
+
+    let progress = status.progress;
+    let confirmation = match status.confirmation {
+        RotationInitiatorConfirmation::NotApplicable => LocalApiRotationConfirmation::NotApplicable,
+        RotationInitiatorConfirmation::Unavailable => LocalApiRotationConfirmation::Unavailable,
+        RotationInitiatorConfirmation::Required(id) if id == progress.id => {
+            LocalApiRotationConfirmation::Required
+        }
+        RotationInitiatorConfirmation::Confirmed(id) if id == progress.id => {
+            LocalApiRotationConfirmation::Confirmed
+        }
+        _ => LocalApiRotationConfirmation::Unavailable,
+    };
+    LocalApiRotationProgressDto {
+        id: progress.id,
+        initiator: verifying_key_id(progress.initiator),
+        pending_peers: progress.waiting_members().map(verifying_key_id).collect(),
+        // Native keeps activation pending in Distributing until the active
+        // credential has switched. Its signed decision no longer needs consent.
+        phase: match progress.stage {
+            RotationStage::Distributing => LocalApiRotationPhase::Distributing,
+            RotationStage::Complete => LocalApiRotationPhase::Complete,
+        },
+        confirmation,
+    }
+}
+
 async fn admin(client: &NativeClient, action: &LocalApiAdminAction) -> ApiResult {
     let result = match action {
         LocalApiAdminAction::ReplacementStatus
@@ -2460,26 +2558,27 @@ async fn admin(client: &NativeClient, action: &LocalApiAdminAction) -> ApiResult
                 holds_genesis,
             }
         }
-        LocalApiAdminAction::RotationStatus => {
-            let progress = client
-                .rotation_progress()
+        LocalApiAdminAction::RotationStatus => LocalApiAdminResult::RotationStatus {
+            progress: client
+                .rotation_status()
                 .await
-                .map_err(|_| error(Code::Internal, "could not read rotation progress"))?;
-            LocalApiAdminResult::RotationStatus {
-                stage: progress
-                    .as_ref()
-                    .map(|p| format!("{:?}", p.stage).to_lowercase()),
-                pending_peers: progress
-                    .into_iter()
-                    .flat_map(|p| {
-                        let acknowledged = p.acknowledged;
-                        p.retained
-                            .into_iter()
-                            .filter(move |peer| !acknowledged.contains(peer))
-                            .map(|peer| VerifyingKeyId::from_bytes(*peer.as_bytes()))
-                    })
-                    .collect(),
-            }
+                .map_err(|_| error(Code::Internal, "could not read rotation progress"))?
+                .map(rotation_progress),
+        },
+        LocalApiAdminAction::RotationConfirm { id } => {
+            client
+                .confirm_pending_admission_rotation(*id)
+                .await
+                .map_err(|err| {
+                    match err.downcast_ref::<crate::admission_rotation::RotationError>() {
+                        Some(crate::admission_rotation::RotationError::Rejected) => error(
+                            Code::Conflict,
+                            "this node cannot confirm the specified pending rotation",
+                        ),
+                        _ => failed("could not confirm admission-secret rotation")(err),
+                    }
+                })?;
+            return Ok(Response::Ok);
         }
         LocalApiAdminAction::RotationTrigger => {
             client

@@ -28,6 +28,14 @@ const EXITED: &str = "migration.exited";
 const CANCELLING: &str = "migration.cancelling";
 const CANCELLED: &str = "migration.cancelled";
 const RESTART: &str = "migration.restart";
+pub(crate) const MANAGED: &str = "migration.managed";
+
+pub(crate) fn is_migration_marker(name: &str) -> bool {
+    matches!(
+        name,
+        INVITATION | VALIDATED | SWITCHED | EXITED | CANCELLING | CANCELLED | RESTART | MANAGED
+    )
+}
 
 pub use crate::migration_progress::MigrationPhase;
 
@@ -119,6 +127,76 @@ pub(crate) fn target_directory(source: &Path) -> PathBuf {
     source.join(TARGET)
 }
 
+/// Inspect the stopped profile while both identities are still intact.
+/// Record the returned child in the purge transaction before removing either
+/// node. Cleanup replay must use that saved scope, not re-read deleted keys.
+pub fn migration_target_for_identity_purge(source: &Path) -> Result<Option<PathBuf>, NodeError> {
+    fn regular(path: &Path, directory: bool) -> Result<bool, NodeError> {
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                return Err(NodeError::InvalidData);
+            }
+        }
+        if (directory && !metadata.is_dir()) || (!directory && !metadata.is_file()) {
+            return Err(NodeError::InvalidData);
+        }
+        Ok(true)
+    }
+
+    if !regular(source, true)? {
+        return Ok(None);
+    }
+    let target = target_directory(source);
+    if !regular(&target, true)? {
+        return if regular(&source.join(SWITCHED), false)? {
+            Err(NodeError::InvalidData)
+        } else {
+            Ok(None)
+        };
+    }
+    if !regular(&target.join(MANAGED), false)? || !marker(&target, MANAGED)? {
+        return Err(NodeError::InvalidData);
+    }
+    for path in [source, &target] {
+        for name in ["node.key", "network.anchor", "management.sqlite"] {
+            if !regular(&path.join(name), false)? {
+                return Err(NodeError::InvalidData);
+            }
+        }
+    }
+    let (source_id, source_anchor) = NativeNetwork::saved_identity_binding(source)?;
+    let (target_id, target_anchor) = NativeNetwork::saved_identity_binding(&target)?;
+    if source_id != target_id || source_anchor == target_anchor {
+        return Err(NodeError::InvalidData);
+    }
+    for name in [INVITATION, RESTART] {
+        let invitation = source.join(name);
+        if !regular(&invitation, false)? {
+            continue;
+        }
+        let bytes = std::fs::read(invitation)?;
+        let material = if name == INVITATION && bytes.len() == 96 {
+            bytes.try_into().map_err(|_| NodeError::InvalidData)?
+        } else {
+            crate::client_invitation::ClientInvitation::decode(&bytes)?.material_bytes()?
+        };
+        let anchor = ManualInvitation::decode(&material)
+            .map_err(|_| NodeError::InvalidData)?
+            .anchor;
+        if anchor == target_anchor {
+            return Ok(Some(target));
+        }
+    }
+    Err(NodeError::InvalidData)
+}
+
 pub(crate) fn target_validated(source: &Path) -> Result<bool, NodeError> {
     marker(source, VALIDATED)
 }
@@ -137,6 +215,20 @@ pub(crate) fn committed_switch(source: &Path) -> Result<bool, NodeError> {
 
 pub(crate) fn mark_switched(source: &Path) -> Result<(), NodeError> {
     publish(source, SWITCHED, b"1")
+}
+
+/// Transfer the local choice, never the source network's resource constraints.
+pub(crate) fn copy_member_relay_choice(
+    source: &NativeNetwork,
+    target: &NativeNetwork,
+) -> Result<(), NodeError> {
+    let disabled = source.resource_configuration()?.member_data_relay_disabled;
+    let mut config = target.resource_configuration()?;
+    if config.member_data_relay_disabled != disabled {
+        config.member_data_relay_disabled = disabled;
+        target.save_resource_configuration(&config)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -488,6 +580,7 @@ impl NetworkMigration {
         {
             return Err(MigrationError::Stage);
         }
+        copy_member_relay_choice(&self.source, &self.target)?;
         let published = mark_switched(&self.directory);
         // Publication may succeed before directory flushing reports an error.
         // Honor a possibly committed switch in this process too; never keep
@@ -681,5 +774,28 @@ mod tests {
             marker(directory.path(), SWITCHED),
             Err(NodeError::Io(_))
         ));
+    }
+    #[tokio::test]
+    async fn purge_scope_rejects_an_unrelated_node_at_the_managed_path() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("node");
+        let source = NativeNetwork::create(&profile).await.unwrap();
+        assert!(
+            migration_target_for_identity_purge(&profile)
+                .unwrap()
+                .is_none()
+        );
+        let child = target_directory(&profile);
+        let unrelated = NativeNetwork::create(&child).await.unwrap();
+        let invitation = unrelated.manual_invitation().unwrap().encode();
+        publish(&profile, INVITATION, &invitation).unwrap();
+        write_private(&child.join(MANAGED), b"1").unwrap();
+        source.close().await;
+        unrelated.close().await;
+        assert!(matches!(
+            migration_target_for_identity_purge(&profile),
+            Err(NodeError::InvalidData)
+        ));
+        assert!(child.join("node.key").is_file());
     }
 }

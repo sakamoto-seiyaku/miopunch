@@ -1,4 +1,4 @@
-//! MCIP v1 wire format and connection-scoped LocalAPI stream leases.
+//! MCIP v2 wire format and connection-scoped LocalAPI stream leases.
 //! The transport authenticates the peer; the codec never reads past a frame.
 
 use std::{
@@ -497,7 +497,7 @@ mod tests {
     #[tokio::test]
     async fn frame_reader_is_cancel_safe_across_split_writes_and_detects_partial_eof() {
         let (mut tx, mut rx) = tokio::io::duplex(128);
-        let wire = b"MCIP\x01\x00\x01\x00\x05\x00\x00\x0012345";
+        let wire = b"MCIP\x02\x00\x01\x00\x05\x00\x00\x0012345";
         let mut reader = FrameReader::new();
         // Cancel after consuming each individual byte of both header and body.
         for byte in &wire[..wire.len() - 1] {
@@ -531,7 +531,7 @@ mod tests {
         for (mut wire, detail) in [
             (&b""[..], "IPC stream closed cleanly"),
             (
-                &b"MCIP\x01\x00\x01\x00\x02\x00\x00\x00x"[..],
+                &b"MCIP\x02\x00\x01\x00\x02\x00\x00\x00x"[..],
                 "IPC stream closed mid-frame",
             ),
         ] {
@@ -558,7 +558,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn binary_tags_and_length_match_mcip_v1() {
+    async fn binary_tags_and_length_match_mcip_v2() {
         use BinaryChannelKind::*;
         for (tag, channel) in [
             (1, VideoFrame),
@@ -573,7 +573,7 @@ mod tests {
             write_binary_frame_with_timeout(&mut wire, channel, &[0, 255], WRITE_TIMEOUT)
                 .await
                 .unwrap();
-            assert_eq!(&wire[..12], b"MCIP\x01\x00\x02\x00\x03\x00\x00\x00");
+            assert_eq!(&wire[..12], b"MCIP\x02\x00\x02\x00\x03\x00\x00\x00");
             assert_eq!(&wire[12..], &[tag, 0, 255]);
             let (kind, payload) = read_raw_frame(&mut &wire[..]).await.unwrap();
             assert_eq!(kind, FrameKind::BinaryPayload);

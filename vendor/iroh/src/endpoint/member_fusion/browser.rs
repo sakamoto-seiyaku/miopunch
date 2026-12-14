@@ -16,6 +16,8 @@ use std::{
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+#[path = "building.rs"]
+mod building;
 #[path = "session.rs"]
 mod session;
 pub use session::MemberFusionEvent;
@@ -146,6 +148,7 @@ pub(super) fn shared_policy(
     timeout: Duration,
 ) -> (Arc<dyn DynEndpointAdmission>, SharedOwner) {
     let fusion = Arc::new(Fusion {
+        building: building::Building::default(),
         peers: Mutex::default(),
         shutdown: CancellationToken::new(),
         selected: SelectedQueue::default(),
@@ -204,6 +207,14 @@ impl MemberFusionEndpoint {
     pub fn id(&self) -> EndpointId {
         self.0.endpoint.id()
     }
+
+    /// Active construction peers in this endpoint's shared budget.
+    #[cfg(feature = "miocube-test-hooks")]
+    #[doc(hidden)]
+    pub fn test_building_peers(&self) -> Vec<EndpointId> {
+        self.0.fusion.building.active_peers()
+    }
+
     /// Join a pending dial or reuse the selected session for this peer.
     pub async fn connect(&self, target: super::EndpointAddr) -> io::Result<MemberConnection> {
         self.connect_with_relay_candidates(target, streams::empty())
@@ -217,36 +228,45 @@ impl MemberFusionEndpoint {
         target: super::EndpointAddr,
         candidates: impl Stream<Item = iroh_base::CustomAddr> + Send + 'static,
     ) -> io::Result<MemberConnection> {
+        let deadline = Instant::now() + self.0.setup;
         let peer = self.0.fusion.peer(target.id);
         let acquire = peer.acquire(
             &self.0.fusion.shutdown,
-            DialOptions::default(),
+            DialOptions { race_routes: true },
             DialFailurePolicy::WaitForIncoming,
             |attempt| {
                 let endpoint = self.clone();
                 n0_future::task::spawn(async move {
-                    let result = tokio::select! {
-                        _ = attempt.cancel().cancelled() => Err(io::ErrorKind::Interrupted.into()),
-                        result = endpoint.dial_routes(target, candidates) => result,
-                    };
+                    let result = attempt
+                        .run_build(
+                            &endpoint.0.fusion.building,
+                            target.id,
+                            deadline,
+                            endpoint.dial_routes(target, candidates, deadline, attempt.cancel()),
+                        )
+                        .await;
                     attempt.complete(result);
                 });
             },
         );
-        time::timeout(self.0.setup, acquire)
-            .await
-            .map_err(|_| io::ErrorKind::TimedOut)?
+        tokio::select! { biased;
+            _ = time::sleep_until(deadline) => Err(io::ErrorKind::TimedOut.into()),
+            result = acquire => result,
+        }
     }
 
     async fn dial_routes(
         &self,
         target: super::EndpointAddr,
         candidates: impl Stream<Item = iroh_base::CustomAddr>,
+        deadline: Instant,
+        cancel: &CancellationToken,
     ) -> io::Result<()> {
-        let deadline = Instant::now() + self.0.setup;
         let id = target.id;
         let connect = |address, route| async move {
-            let mut options = ConnectOptions::new().with_caller_deadline(deadline);
+            let mut options = ConnectOptions::new()
+                .with_caller_deadline(deadline)
+                .with_attempt_cancellation(cancel.clone());
             if let Some(route) = route {
                 options = options.with_bootstrap_route(route);
             }
@@ -299,6 +319,7 @@ impl MemberFusionEndpoint {
 
 #[derive(Debug)]
 pub(super) struct Fusion {
+    building: building::Building,
     peers: Mutex<HashMap<EndpointId, Weak<Peer>>>,
     shutdown: CancellationToken,
     selected: SelectedQueue,
@@ -525,5 +546,117 @@ impl IncomingMemberStream {
             stream.finish_opening();
         }
         Ok(stream)
+    }
+}
+
+#[cfg(all(test, with_crypto_provider))]
+mod tests {
+    use std::{collections::BTreeSet, future::pending};
+
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::{
+        Endpoint, EndpointAddr, RelayMode, SecretKey,
+        endpoint::{
+            BeforeConnectOutcome, EndpointAdmission, EndpointHooks, MEMBER_BUILD_LIMIT, presets,
+        },
+    };
+
+    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
+
+    #[derive(Debug)]
+    struct HoldDials(mpsc::UnboundedSender<EndpointId>);
+
+    impl EndpointHooks for HoldDials {
+        async fn before_connect(&self, remote: &EndpointAddr, _: &[u8]) -> BeforeConnectOutcome {
+            self.0.send(remote.id).unwrap();
+            pending().await
+        }
+    }
+
+    #[derive(Debug)]
+    struct Deny;
+
+    impl EndpointAdmission for Deny {
+        fn is_current(&self, _: &ControlConnection) -> bool {
+            false
+        }
+    }
+
+    impl MemberFusionAdmission for Deny {
+        async fn authorize(&self, _: &ControlConnection) -> io::Result<ControlConfirmation> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+
+        fn is_current(&self, _: &ControlConnection) -> bool {
+            false
+        }
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn shared_browser_dials_wait_for_a_different_member_to_leave() {
+        let budget = Duration::from_secs(5);
+        time::timeout(budget, async {
+            let (started, mut starts) = mpsc::unbounded_channel();
+            // Browsers need a transport installed; the hook holds every dial
+            // before route resolution, so no remote relay service is needed.
+            let relay = RelayMode::custom(["http://127.0.0.1:9".parse().unwrap()]);
+            let (endpoint, members) = Endpoint::builder(presets::Minimal)
+                .relay_mode(relay)
+                .hooks(HoldDials(started))
+                .restricted(Deny)
+                .admission_timeout(budget)
+                .bind_with_member_fusion(b"test/member-building", Deny, budget)
+                .await
+                .unwrap();
+            let address = |i| EndpointAddr::new(SecretKey::from_bytes(&[i as u8; 32]).public());
+            let mut background = Vec::new();
+            for i in 0..MEMBER_BUILD_LIMIT {
+                let mut call = Box::pin(members.connect(address(i)));
+                assert!(futures_util::poll!(call.as_mut()).is_pending());
+                background.push(call);
+            }
+            let mut active = BTreeSet::new();
+            for _ in 0..MEMBER_BUILD_LIMIT {
+                assert!(active.insert(starts.recv().await.unwrap()));
+            }
+            assert_eq!(
+                active,
+                (0..MEMBER_BUILD_LIMIT).map(|i| address(i).id).collect()
+            );
+
+            let mut duplicate =
+                Box::pin(members.connect_with_relay_candidates(
+                    address(MEMBER_BUILD_LIMIT - 1),
+                    streams::empty(),
+                ));
+            let mut foreground = Box::pin(
+                members
+                    .connect_with_relay_candidates(address(MEMBER_BUILD_LIMIT), streams::empty()),
+            );
+            assert!(futures_util::poll!(duplicate.as_mut()).is_pending());
+            assert!(futures_util::poll!(foreground.as_mut()).is_pending());
+            assert!(
+                time::timeout(Duration::from_millis(20), starts.recv())
+                    .await
+                    .is_err()
+            );
+
+            drop(background.pop().unwrap());
+            assert!(
+                time::timeout(Duration::from_millis(20), starts.recv())
+                    .await
+                    .is_err()
+            );
+            drop(duplicate);
+            assert_eq!(starts.recv().await, Some(address(MEMBER_BUILD_LIMIT).id));
+
+            drop((foreground, background));
+            members.close().await;
+            endpoint.close().await;
+        })
+        .await
+        .expect("member dial did not reach the pre-connect hook");
     }
 }

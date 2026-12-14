@@ -17,7 +17,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 
 async function mount(permission = 'granted', stage = 'Complete') {
   const calls = [], popups = [], storage = [], intents = [], prefs = [];
-  let session = 0, emit;
+  let session = 0, active = false, emit;
   const document = Object.assign(new EventTarget(), {
     hidden: false, querySelectorAll: () => [], getElementById: () => ({ close() {} }),
   });
@@ -42,9 +42,18 @@ async function mount(permission = 'granted', stage = 'Complete') {
     [type]: { user_session: String(user), ...data },
   }), tag);
   const handle = {
-    activate() { calls.push('activate'); return String(++session); },
-    suspend() { calls.push('suspend'); },
-    status: () => JSON.stringify({ enabled: true, capture: 'unsupported', receive: 'ready', active_subscriptions: 1 }),
+    activate() {
+      calls.push('activate');
+      if (!active) session++;
+      active = true;
+      return String(session);
+    },
+    suspend() { calls.push('suspend'); active = false; },
+    suspend_page_hidden() { calls.push('suspend_page_hidden'); active = false; },
+    status: () => JSON.stringify({
+      enabled: true, capture: 'unsupported', receive: active ? 'ready' : 'suspended',
+      active_subscriptions: active ? 1 : 0,
+    }),
     set_preferences(id, raw) { prefs.push([id, JSON.parse(raw)]); },
     send_intent(raw, viewer) {
       const input = JSON.parse(raw);
@@ -226,20 +235,30 @@ test('clear by scope, then pagehide immediately retires handles and settles pend
   assert.equal(await result, 'unknown');
   await window.stop();
   assert.equal(calls.filter(c => c === 'suspend').length, 1);
+  assert.ok(!calls.includes('suspend_page_hidden'));
   assert.deepEqual(storage, []);
 });
 
 test('visibility starts a fresh session; beforeunload and node stop retire the drawer', async () => {
   const { api, window, document, calls, popups, show } = await mount();
+  const first = api.getNotificationSession();
+  assert.ok(first);
   show();
   document.hidden = true;
   document.dispatchEvent(new Event('visibilitychange'));
+  assert.deepEqual(calls, ['activate', 'suspend_page_hidden']);
   assert.ok(popups[0].closed);
   assert.equal(api.getNotificationStatus().visible_cards, 0);
+  assert.equal(api.getNotificationStatus().receive, 'suspended');
+  show('2');
+  assert.equal(api.getNotificationStatus().visible_cards, 0);
+  assert.equal(popups.length, 1);
   document.hidden = false;
   document.dispatchEvent(new Event('visibilitychange'));
   await flush();
-  show('2', true, 1);
+  const current = api.getNotificationSession();
+  assert.ok(current && current !== first);
+  show('2', true, first);
   assert.equal(api.getNotificationCards().length, 0);
   show('3');
   assert.equal(api.getNotificationCards().length, 1);
@@ -248,6 +267,7 @@ test('visibility starts a fresh session; beforeunload and node stop retire the d
   assert.ok(popups[1].closed);
   await window.stop();
   assert.equal(calls.filter(c => c === 'suspend').length, 2);
+  assert.equal(calls.filter(c => c === 'suspend_page_hidden').length, 1);
 });
 
 test('guest membership cannot attach the private feed', async () => {

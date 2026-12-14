@@ -53,6 +53,10 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
     private var resolution = 1080
     private var fps = 60
     private var peer = ""
+    private lateinit var peerId: String
+    // Fixed by the Rust session, not by a display label or changing media capabilities.
+    private var viewOnly = true
+    private var negotiatedOnce = false
     private var videoWidth = 0
     private var videoHeight = 0
     private var videoCodec = 0
@@ -72,6 +76,8 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
     private var cursorX = 0.5
     private var cursorY = 0.5
     private val preferences by lazy { getSharedPreferences("stream", MODE_PRIVATE) }
+    // Keep ID-keyed modes separate from the old label-keyed settings.
+    private val peerModes by lazy { getSharedPreferences("stream-peer-modes", MODE_PRIVATE) }
     private val tuning by lazy {
         PadTuning(preferences.getInt("pointerPercent", 100), preferences.getInt("scrollPercent", 100))
     }
@@ -79,7 +85,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
     private val physical = mutableSetOf<Triple<Int, Int, Int>>()
     private val keys = StreamKeys { usage, down -> control(KEY, usage, if (down) 1 else 0) }
     private val native = StreamNativeMultiTouch { gesture, sample, contacts ->
-        nativeTouch(handle, gesture, sample, contacts)
+        if (!viewOnly) nativeTouch(handle, gesture, sample, contacts)
     }
     private var flushPending = false
     private val flush = Runnable {
@@ -117,13 +123,16 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
     external fun nativeCursor(handle: Long, bytes: ByteBuffer, meta: LongArray): Int
     private external fun nativeOffer(handle: Long, mask: Int)
     private external fun nativeCaps(handle: Long): Int
+    private external fun nativeViewOnly(handle: Long): Boolean
     external fun nativeControl(handle: Long, kind: Int, a: Int, b: Int)
     private external fun nativeText(handle: Long, chunks: Array<String>, taps: IntArray): Boolean
     private external fun nativeTouch(handle: Long, gesture: Long, sample: Long, contacts: IntArray)
     private external fun nativeAudio(handle: Long, bytes: ByteBuffer, meta: LongArray): Int
 
     private fun control(kind: Int, a: Int = 0, b: Int = 0) {
-        if (handle != 0L) nativeControl(handle, kind, a, b)
+        if (handle != 0L && (!viewOnly || kind == QUALITY || kind == AUDIO || kind == AUDIO_RESET)) {
+            nativeControl(handle, kind, a, b)
+        }
     }
 
     private fun fixed(value: Double) = if (value.isFinite()) (value * 65536).roundToInt() else 0
@@ -148,14 +157,13 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
                 caps = live
                 toolbar?.let { controls.removeView(it) }
                 toolbar = editor.toolbar(controls, caps, { sink.click(StreamButton.Right) }, { control(SAS) })
-                if (!caps.supports(mode)) {
-                    mode = StreamMode.entries.firstOrNull(caps::supports) ?: StreamMode.DirectTouch
-                    pad.visibility = View.GONE
-                }
+                mode = caps.resolveMode(preferredMode())
+                pad.visibility = if (mode == StreamMode.OnScreenTouchpad) View.VISIBLE else View.GONE
                 hud.refresh()
             }
             val state = when {
-                displayedEpoch == 0L -> "等待画面"
+                displayedEpoch == 0L -> if (viewOnly) "仅观看 · 等待画面" else "等待画面"
+                viewOnly -> "仅观看"
                 !StreamMode.entries.any(caps::supports) && !caps.keyboard && !caps.text -> "仅观看"
                 flags and 32768 == 0 -> "等待控制授权"
                 else -> mode.title
@@ -177,10 +185,13 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
         super.onCreate(state)
         handle = intent.getLongExtra(EXTRA_HANDLE, 0)
         peer = intent.getStringExtra(EXTRA_PEER).orEmpty()
-        if (handle == 0L) {
+        val openingPeer = intent.getStringExtra(EXTRA_PEER_ID)
+        if (handle == 0L || openingPeer.isNullOrEmpty()) {
             finish()
             return
         }
+        peerId = openingPeer
+        viewOnly = nativeViewOnly(handle)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         buildScreen()
         enterFullscreen()
@@ -199,7 +210,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
                 videoHeight = height
                 rotation = degrees
                 fitSurface()
-                if (toolbar == null) negotiated(id)
+                if (!negotiatedOnce) negotiated(id)
             },
             onCursor = ::updateCursor,
             onPresented = { epoch ->
@@ -222,27 +233,33 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
         ).also { it.start() }
     }
 
+    private fun preferredMode(): StreamMode {
+        val saved = peerModes.getString(peerId, null)
+        return StreamMode.entries.find { it.name == saved }
+            ?: if (caps.android && caps.contacts > 0) StreamMode.NativeMultiTouch else StreamMode.DirectTouch
+    }
+
     private fun negotiated(id: Long) {
         val flags = nativeCaps(id)
         resolution = if (flags and 65536 != 0) 720 else 1080
         fps = if (flags and 131072 != 0) 30 else 60
         caps = StreamCaps(flags and 0x3fff)
-        val saved = preferences.getString("mode.$peer", null)
-        val preferred = StreamMode.entries.find { it.name == saved }
-            ?: if (caps.android && caps.contacts > 0) StreamMode.NativeMultiTouch else StreamMode.DirectTouch
-        mode = preferred.takeIf(caps::supports) ?: StreamMode.entries.firstOrNull(caps::supports)
-            ?: StreamMode.DirectTouch
-        if (!caps.supports(mode)) notice("对方未提供触屏或鼠标控制")
-        else if (preferred != mode) notice("对方不支持${preferred.title}，已切换为${mode.title}")
-        if (caps.windows && caps.keyboard && caps.relative && Build.VERSION.SDK_INT >= 34) {
-            hardware.three = preferences.getBoolean("three", false)
-            hardware.four = preferences.getBoolean("four", false)
+        negotiatedOnce = true
+        val preferred = preferredMode()
+        if (!viewOnly) {
+            mode = caps.resolveMode(preferred)
+            if (!caps.supports(mode)) notice("对方未提供触屏或鼠标控制")
+            else if (preferred != mode) notice("对方不支持${preferred.title}，已切换为${mode.title}")
+            if (caps.windows && caps.keyboard && caps.relative && Build.VERSION.SDK_INT >= 34) {
+                hardware.three = preferences.getBoolean("three", false)
+                hardware.four = preferences.getBoolean("four", false)
+            }
+            pad.visibility = if (mode == StreamMode.OnScreenTouchpad) View.VISIBLE else View.GONE
+            toolbar = editor.toolbar(controls, caps, { sink.click(StreamButton.Right) }, { control(SAS) })
         }
-        pad.visibility = if (mode == StreamMode.OnScreenTouchpad) View.VISIBLE else View.GONE
-        toolbar = editor.toolbar(controls, caps, { sink.click(StreamButton.Right) }, { control(SAS) })
         if (caps.audio) {
             player = StreamAudioPlayer(this, { bytes, meta -> nativeAudio(id, bytes, meta) },
-                { control(AUDIO, if (it) 1 else 0) }, { control(14) }, {
+                { control(AUDIO, if (it) 1 else 0) }, { control(AUDIO_RESET) }, {
                     audioFailed = true
                     notice("无法播放串流音频，已静音")
                     hud.refresh()
@@ -266,14 +283,15 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
             isFocusableInTouchMode = true
             holder.addCallback(this@StreamViewerActivity)
             contentDescription = "远程桌面"
-            setOnTouchListener { _, e -> hardware.event(e, false) || touch(e) }
+            setOnTouchListener { _, e -> !viewOnly && (hardware.event(e, false) || touch(e)) }
             setOnGenericMotionListener { _, e ->
+                if (viewOnly) return@setOnGenericMotionListener false
                 if (e.actionMasked == MotionEvent.ACTION_SCROLL && e.hardware() && !hasPointerCapture() &&
                     canPoint() && caps.absolute && !point(e.x, e.y, false)
                 ) true else hardware.event(e, false)
             }
-            setOnHoverListener { _, e -> hardware.event(e, false) }
-            setOnCapturedPointerListener { _, e -> hardware.event(e, true) }
+            setOnHoverListener { _, e -> !viewOnly && hardware.event(e, false) }
+            setOnCapturedPointerListener { _, e -> !viewOnly && hardware.event(e, true) }
         }
         hardware = StreamHardwarePointer(screen, sink, keys, tuning, ::canPoint, ::point, ::notice)
         trackpad = StreamTouchTrackpad(PadMotion(sink, density(metrics.xdpi), density(metrics.ydpi),
@@ -289,7 +307,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
             visibility = View.GONE
         }
         viewport.addView(cursor, FrameLayout.LayoutParams(-2, -2))
-        adjustment = buildAdjustment()
+        adjustment = buildAdjustment().apply { if (viewOnly) visibility = View.VISIBLE }
         viewport.addView(adjustment, FrameLayout.LayoutParams(-1, -1))
         viewport.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
             if (r - l != oldR - oldL || b - t != oldB - oldT) {
@@ -321,7 +339,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
             insets
         }
         editor = StreamImeInput(this, keys, ::canType) {
-            nativeText(handle, it.chunks.toTypedArray(), it.taps.toIntArray())
+            !viewOnly && nativeText(handle, it.chunks.toTypedArray(), it.taps.toIntArray())
         }
         controls.addView(editor, FrameLayout.LayoutParams(1, 1))
         pad = StreamOnScreenTouchpad(controls, sink, ::canPoint) { trackpad.route(it) }
@@ -339,43 +357,45 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
     }
 
     private fun StreamHudOverlay.menu() {
-        for (choice in StreamMode.entries) {
-            val ok = caps.supports(choice)
-            val label = when {
-                !ok -> "${choice.title} · 对方未提供"
-                choice == StreamMode.NativeMultiTouch -> "${choice.title} · ${caps.contacts} 指"
-                else -> choice.title
+        if (!viewOnly) {
+            for (choice in StreamMode.entries) {
+                val ok = caps.supports(choice)
+                val label = when {
+                    !ok -> "${choice.title} · 对方未提供"
+                    choice == StreamMode.NativeMultiTouch -> "${choice.title} · ${caps.contacts} 指"
+                    else -> choice.title
+                }
+                option(label, ok, ok && mode == choice) {
+                    mode = choice
+                    peerModes.edit().putString(peerId, mode.name).apply()
+                    pad.visibility = if (mode == StreamMode.OnScreenTouchpad) View.VISIBLE else View.GONE
+                    adjustment.visibility = View.GONE
+                }
             }
-            option(label, ok, ok && mode == choice) {
-                mode = choice
-                preferences.edit().putString("mode.$peer", mode.name).apply()
-                pad.visibility = if (mode == StreamMode.OnScreenTouchpad) View.VISIBLE else View.GONE
-                adjustment.visibility = View.GONE
+            option(if (caps.text) "打开输入法" else "对方不支持文本提交", caps.text) { toggleIme() }
+            option("快捷键", caps.keyboard || caps.sas) { shortcuts() }
+            option("捕获鼠标", caps.relative, hardware.capture) { hardware.capture = !hardware.capture }
+            if (caps.relative) {
+                slider("指针速度", tuning.pointerPercent, 200) {
+                    tuning.pointerPercent = it
+                    preferences.edit().putInt("pointerPercent", it).apply()
+                }
+                slider("滚动速度", tuning.scrollPercent, 400) {
+                    tuning.scrollPercent = it
+                    preferences.edit().putInt("scrollPercent", it).apply()
+                }
             }
-        }
-        option(if (caps.text) "打开输入法" else "对方不支持文本提交", caps.text) { toggleIme() }
-        option("快捷键", caps.keyboard || caps.sas) { shortcuts() }
-        option("捕获鼠标", caps.relative, hardware.capture) { hardware.capture = !hardware.capture }
-        if (caps.relative) {
-            slider("指针速度", tuning.pointerPercent, 200) {
-                tuning.pointerPercent = it
-                preferences.edit().putInt("pointerPercent", it).apply()
-            }
-            slider("滚动速度", tuning.scrollPercent, 400) {
-                tuning.scrollPercent = it
-                preferences.edit().putInt("scrollPercent", it).apply()
-            }
-        }
-        if (caps.windows && caps.keyboard && caps.relative) {
-            val available = Build.VERSION.SDK_INT >= 34
-            val suffix = if (hardware.supportsRaw) "原始触点" else "仅系统转交 · 原始需 Android 17"
-            option("三指切窗 · $suffix", available, hardware.three) {
-                hardware.three = !hardware.three
-                preferences.edit().putBoolean("three", hardware.three).apply()
-            }
-            option("四指桌面 · $suffix", available, hardware.four) {
-                hardware.four = !hardware.four
-                preferences.edit().putBoolean("four", hardware.four).apply()
+            if (caps.windows && caps.keyboard && caps.relative) {
+                val available = Build.VERSION.SDK_INT >= 34
+                val suffix = if (hardware.supportsRaw) "原始触点" else "仅系统转交 · 原始需 Android 17"
+                option("三指切窗 · $suffix", available, hardware.three) {
+                    hardware.three = !hardware.three
+                    preferences.edit().putBoolean("three", hardware.three).apply()
+                }
+                option("四指桌面 · $suffix", available, hardware.four) {
+                    hardware.four = !hardware.four
+                    preferences.edit().putBoolean("four", hardware.four).apply()
+                }
             }
         }
         option("切换横竖屏") {
@@ -463,7 +483,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
         if (ownsFrame()) control(RESUME)
     }
 
-    private fun canType() = ownsFrame() && nativeCaps(handle) and 32768 != 0
+    private fun canType() = !viewOnly && ownsFrame() && nativeCaps(handle) and 32768 != 0
 
     private fun canPoint() = canType() && !editor.editing && adjustment.visibility != View.VISIBLE
 
@@ -566,6 +586,10 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
     }
 
     private fun toggleIme() {
+        if (viewOnly) {
+            notice("此会话仅观看。")
+            return
+        }
         if (editor.editing) {
             editor.hide()
             screen.requestFocus()
@@ -710,6 +734,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
 
     private var escape = false
     private fun sendHardwareKey(e: KeyEvent): Boolean {
+        if (viewOnly) return false
         if (e.keyCode == KeyEvent.KEYCODE_Z && escape) {
             if (e.action == KeyEvent.ACTION_UP) escape = false
             return true
@@ -762,6 +787,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
     companion object {
         internal const val EXTRA_HANDLE = "sessionHandle"
         internal const val EXTRA_PEER = "peerLabel"
+        internal const val EXTRA_PEER_ID = "peerId"
         internal const val EXTRA_CODEC = "codec"
         internal const val EXTRA_WIDTH = "width"
         internal const val EXTRA_HEIGHT = "height"
@@ -777,6 +803,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
         private const val KEY = 9
         private const val RELEASE = 10
         private const val RESUME = 11
+        private const val AUDIO_RESET = 14
     }
 }
 

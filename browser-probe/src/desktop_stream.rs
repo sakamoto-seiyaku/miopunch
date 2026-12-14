@@ -5,7 +5,7 @@ use crate::data_stream::{DataReader, DataStream, DataWriter};
 use crate::desktop_stream_wire::{
     self as wire, AudioFrame, AudioStreamHeader, ClientHello, Codec, Frame, HostControl,
     HostHandshake, InputCapabilities, InputPacket, InputSequence, InputStamp, KeyframeReason,
-    MediaHeader, ServerReady, StreamSettings, ViewerControl, ViewerEvent,
+    MediaHeader, ServerReady, StreamSettings, ViewerControl, ViewerEvent, ViewerInputIntent,
 };
 use crate::error;
 use crate::member_service::MemberService;
@@ -38,6 +38,7 @@ struct Capabilities {
     profiles: Option<Vec<wire::VideoProfile>>,
     opus_48k_stereo: bool,
     inputs: InputCapabilities,
+    input_intent: Option<ViewerInputIntent>,
     #[serde(default)]
     typed_media: bool,
 }
@@ -78,6 +79,7 @@ struct Input {
 struct Session {
     member: MemberConnection,
     hello: ClientHello,
+    input_intent: ViewerInputIntent,
     callback: Function,
     typed_media: bool,
     presentation: Cell<wire::ViewerPresentation>,
@@ -221,6 +223,7 @@ impl Session {
             audio_enabled: caps.opus_48k_stereo && !caps.typed_media,
             ..StreamSettings::with_codec(codec)
         };
+        let input_intent = caps.input_intent.unwrap_or(ViewerInputIntent::Interactive);
         let hello = ClientHello {
             version: wire::PROTOCOL_VERSION,
             session_id: rand::random::<u64>().max(1),
@@ -228,7 +231,7 @@ impl Session {
             strict_codec: false,
             profiles,
             settings,
-            inputs: caps.inputs,
+            inputs: input_intent.offered(caps.inputs),
             opus_48k_stereo: caps.opus_48k_stereo,
             datagrams: member
                 .connection()
@@ -251,6 +254,7 @@ impl Session {
             audio_interrupted: Cell::new(false),
             inputs: RefCell::new(wire::LiveInputs::new(hello.inputs)),
             hello,
+            input_intent,
             callback,
             ready: watch::channel(None).0,
             input: RefCell::default(),
@@ -508,13 +512,13 @@ impl Session {
 
     async fn read(&self, mut reader: DataReader) -> Result<(), JsValue> {
         loop {
-            let control: HostControl =
+            let mut control: HostControl =
                 timeout(IDLE, reader.read_control_limited(wire::HOST_CONTROL_BYTES))
                     .await
                     .map_err(|_| error("desktop control timed out"))?
                     .map_err(error)?;
             let mut ready = self.ready.borrow().clone().unwrap();
-            match &control {
+            match &mut control {
                 HostControl::MediaReset {
                     media_epoch,
                     geometry_generation,
@@ -559,6 +563,7 @@ impl Session {
                     self.ready.send_replace(Some(ready));
                 }
                 HostControl::InputsChanged { caps } => {
+                    *caps = self.input_intent.offered(*caps);
                     self.inputs.borrow_mut().apply(*caps, None).map_err(error)?;
                     self.input.replace(Input::default());
                 }
@@ -569,7 +574,8 @@ impl Session {
                     {
                         return Err(error("invalid desktop input grant"));
                     }
-                    if self.input.borrow().grant.is_some()
+                    if self.input_intent == ViewerInputIntent::ViewOnly
+                        || self.input.borrow().grant.is_some()
                         || !self
                             .video
                             .borrow()
@@ -1315,6 +1321,7 @@ mod fixture {
                 codecs: vec![Codec::Hevc],
                 profiles: None,
                 inputs: InputCapabilities::WINDOWS,
+                input_intent: None,
                 typed_media: false,
                 opus_48k_stereo: true,
             };
@@ -1324,7 +1331,10 @@ mod fixture {
             let cancel = stop.clone();
             let stalled = Session::open(
                 viewer.clone(),
-                caps(),
+                Capabilities {
+                    input_intent: Some(ViewerInputIntent::ViewOnly),
+                    ..caps()
+                },
                 events.clone(),
                 || Ok(()),
                 async move {
@@ -1337,10 +1347,11 @@ mod fixture {
                 assert_eq!(kind, MemberService::DesktopStream);
                 let (send, recv, lease) = stream.into_parts();
                 let (writer, mut reader) = DataStream::from_parts(send, recv).split();
-                let _: ClientHello = reader
+                let hello: ClientHello = reader
                     .read_control_limited(wire::HELLO_BYTES)
                     .await
                     .map_err(error)?;
+                assert_eq!(hello.inputs, InputCapabilities::default());
                 cancel.cancel();
                 Ok::<_, JsValue>((writer, lease))
             };

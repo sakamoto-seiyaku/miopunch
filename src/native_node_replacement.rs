@@ -7,13 +7,19 @@ use std::{
     io::{self, Read},
     net::Ipv4Addr,
     path::{Path, PathBuf},
-    sync::atomic::Ordering,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use iroh::EndpointAddr;
+use miocube_core::membership_view::ReplacementWork;
 use p2panda_core::{Hash, SigningKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -21,16 +27,17 @@ use crate::{
     device_operation::PortableHistory,
     encrypted_envelope,
     management_auth::NetworkAnchor,
-    native_client::{ClientError, NativeClient, secret_job},
+    native_client::{ClientError, NativeClient, NativeClientRuntime, secret_job},
     native_files::{PrivateReplacement, sync_directory},
     native_migration::{active_node_directory, marker_present},
     native_network::{CredentialFile, NativeNetwork, NodeFileKind},
+    native_services::{NativeServices, PolicyCommits},
     node_backup::{
         MAX_NODE_BACKUP_FILE_LEN, NodeBackup, PortableContact, PortableNode, PortableSettings,
         PortableTransport, ReplacementPackage, ReplacementReceipt, RestoredNode, Retirement,
         SourceRuntime,
     },
-    resources::{Resource, ResourceConfig, ResourceUse},
+    resources::{ContactClass, Resource, ResourceConfig, ResourceEndpoint, ResourceUse},
     service_protocol::MemberSyncMode,
 };
 
@@ -215,6 +222,172 @@ pub(crate) async fn prepare_for_open(node: &NativeNetwork) -> Result<bool, Clien
         )?;
     }
     Ok(state.receipt.is_some())
+}
+
+/// One qualification owner for the live runtime and any explicit SDK request.
+pub(crate) struct ReplacementQualification {
+    pub(crate) node: Arc<Mutex<NativeNetwork>>,
+    pub(crate) services: Arc<Mutex<NativeServices>>,
+    pub(crate) policy: Arc<PolicyCommits>,
+    pub(crate) resources: Arc<ResourceEndpoint>,
+    pub(crate) removal_commits: tokio_util::task::TaskTracker,
+    pub(crate) ready: Arc<AtomicBool>,
+    pub(crate) recovery_saved: Arc<AtomicBool>,
+    pub(crate) operation: Mutex<()>,
+}
+
+impl ReplacementQualification {
+    pub(crate) async fn run(self: Arc<Self>) {
+        const RETRY: Duration = Duration::from_secs(5);
+        let mut last = None;
+        loop {
+            match self.work().await {
+                Ok(None) => return,
+                Ok(Some(ReplacementWork::RedeemGuest)) => {
+                    if self.complete(None, ContactClass::Background).await.is_ok() {
+                        return;
+                    }
+                }
+                Ok(Some(ReplacementWork::CheckMembers(peers))) => {
+                    let peers = peers
+                        .into_iter()
+                        .filter_map(|peer| iroh::EndpointId::from_bytes(peer.as_bytes()).ok());
+                    if let Some(peer) = crate::service_protocol::next_member_sync_peer(peers, last)
+                    {
+                        last = Some(peer);
+                        if self
+                            .complete(Some(EndpointAddr::new(peer)), ContactClass::Background)
+                            .await
+                            .is_ok()
+                        {
+                            return;
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not read replacement authorization work")
+                }
+            }
+            tokio::time::sleep(RETRY).await;
+        }
+    }
+
+    async fn work(&self) -> Result<Option<ReplacementWork>, ClientError> {
+        if self.ready.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let node = self.node.lock().await;
+        loop {
+            let cursor = node.store.changes.cursor();
+            let status = NativeClientRuntime::read_status(
+                &node,
+                self.recovery_saved.load(Ordering::Acquire),
+                self.ready.load(Ordering::Acquire),
+            )
+            .await;
+            let guest = self.services.lock().await.local_guest_status(&node)?;
+            if cursor == node.store.changes.cursor() {
+                return Ok(status
+                    .stage_facts(guest.map(|status| status.phase))
+                    .replacement_work(status.node.node_id, &status.node.members));
+            }
+        }
+    }
+
+    async fn complete(
+        &self,
+        contact: Option<EndpointAddr>,
+        class: ContactClass,
+    ) -> Result<Value, ClientError> {
+        let _operation = self.operation.lock().await;
+        {
+            let node = self.node.lock().await;
+            let state = restored(&node)?.ok_or("not a restored replacement")?;
+            if let Some(receipt) = state.receipt {
+                if !self.ready.load(Ordering::Acquire) {
+                    // A previous directory flush may have returned an error
+                    // after publication. Complete durability before unblocking.
+                    sync_directory(&node.directory)?;
+                    self.current_access(&node).await?;
+                    self.publish_ready(&node);
+                }
+                return Ok(json!({"ready":true,"receipt":receipt,"reused":true}));
+            }
+        }
+
+        match self.work().await? {
+            Some(ReplacementWork::RedeemGuest) => {
+                self.policy.redeem_guest(&self.resources).await?;
+            }
+            Some(ReplacementWork::CheckMembers(_)) => {
+                let contact = contact.ok_or("no current member to verify this replacement")?;
+                let deadline = self.resources.contact_deadline();
+                // An automatic identity-only probe must not put an explicit
+                // caller with fresh route hints into foreground backoff.
+                let (connection, attempt) = self
+                    .resources
+                    .connect_data_attempt(
+                        contact,
+                        crate::service_policy::POLICY_ALPN,
+                        class,
+                        deadline,
+                    )
+                    .await?;
+                attempt.succeeded();
+                drop(attempt);
+                let result = crate::native_services::sync_member(
+                    &connection,
+                    &self.policy,
+                    MemberSyncMode::Full,
+                    deadline.into(),
+                    &self.removal_commits,
+                )
+                .await;
+                connection.close(0u32.into(), b"replacement authorization check ended");
+                result?;
+            }
+            None => return Err("restored authorization is no longer eligible".into()),
+        }
+
+        let node = self.node.lock().await;
+        let access = self.current_access(&node).await?;
+        let mut state = restored(&node)?.ok_or("replacement state disappeared")?;
+        let receipt = ReplacementReceipt::sign(
+            state.package.clone(),
+            state.destination,
+            access.auth.tips(),
+            &node.node_key,
+        )?;
+        state.receipt = Some(receipt.clone());
+        crate::native_files::write_private_atomic(
+            &node.directory.join(RESTORED),
+            &serde_json::to_vec(&state)?,
+        )?;
+        self.publish_ready(&node);
+        Ok(json!({"ready":true,"receipt":receipt,"reused":false,
+            "scope":"verified and saved from this contact; no global latest-state or physical single-instance claim"}))
+    }
+
+    async fn current_access(
+        &self,
+        node: &NativeNetwork,
+    ) -> Result<crate::service_policy::ServiceAccess, ClientError> {
+        let services = self.services.lock().await;
+        let access = services.access(node).await?;
+        let authorized = match services.local_guest_status(node)? {
+            Some(status) => status.phase == crate::service_policy::GuestPhase::Active,
+            None => access.member(access.local),
+        };
+        if !authorized {
+            return Err("restored authorization is no longer valid".into());
+        }
+        Ok(access)
+    }
+
+    fn publish_ready(&self, node: &NativeNetwork) {
+        self.ready.store(true, Ordering::Release);
+        node.store.changes.publish();
+    }
 }
 
 async fn export_paused(
@@ -455,69 +628,16 @@ impl NativeClient {
         Self::start(node, bind).await
     }
 
-    /// Complete only after an ordinary current peer has supplied/verified the
-    /// current authorization view. A revoked old snapshot stays blocked.
+    /// Complete only after a current peer has verified this restored identity.
+    /// Hosts normally let the running node retry its saved qualification work.
     pub async fn complete_node_replacement(
         &self,
         contact: EndpointAddr,
     ) -> Result<Value, ClientError> {
-        let client_runtime = self.runtime();
-        let state = {
-            let node = client_runtime.node.lock().await;
-            restored(&node)?.ok_or("not a restored replacement")?
-        };
-        if let Some(receipt) = state.receipt {
-            return Ok(json!({"ready":true,"receipt":receipt,"reused":true}));
-        }
-        let guest = client_runtime.services.lock().await.guest.is_some();
-        if guest {
-            self.redeem_guest().await?;
-        } else {
-            // POLICY_ALPN replies can negotiate a verified prefix even when
-            // the restored node already has every original.
-            let deadline = client_runtime.resources.contact_deadline();
-            let connection = client_runtime
-                .resources
-                .connect_until(contact, crate::service_policy::POLICY_ALPN, deadline)
-                .await?;
-            let result = crate::native_services::sync_member(
-                &connection,
-                &client_runtime.policy,
-                MemberSyncMode::Full,
-                deadline.into(),
-                &client_runtime.removal_commits,
-            )
-            .await;
-            connection.close(0u32.into(), b"replacement authorization check ended");
-            result?;
-        }
-        let node = client_runtime.node.lock().await;
-        let access = client_runtime.services.lock().await.access(&node).await?;
-        if !guest && !access.member(access.local) {
-            return Err("restored membership is no longer valid".into());
-        }
-        let mut state = restored(&node)?.ok_or("replacement state disappeared")?;
-        if state.receipt.is_some() {
-            let receipt = state.qualified_receipt(node.status().node_id, node.anchor)?;
-            return Ok(json!({"ready":true,"receipt":receipt,"reused":true}));
-        }
-        let receipt = ReplacementReceipt::sign(
-            state.package.clone(),
-            state.destination,
-            access.auth.tips(),
-            &node.node_key,
-        )?;
-        state.receipt = Some(receipt.clone());
-        crate::native_files::write_private_atomic(
-            &node.directory.join(RESTORED),
-            &serde_json::to_vec(&state)?,
-        )?;
-        client_runtime
-            .replacement_ready
-            .store(true, Ordering::Release);
-        node.store.changes.publish();
-        Ok(json!({"ready":true,"receipt":receipt,"reused":false,
-            "scope":"verified and saved from this contact; no global latest-state or physical single-instance claim"}))
+        self.runtime()
+            .replacement_qualification
+            .complete(Some(contact), ContactClass::Foreground)
+            .await
     }
 
     /// Read the same durable receipt after qualification, including after restart.
@@ -1188,6 +1308,87 @@ mod tests {
     use super::*;
 
     const RELAY: &str = "https://data.example/";
+
+    #[tokio::test]
+    async fn reopened_target_completes_when_its_current_peer_returns() {
+        let mut relay_config = iroh_relay::server::ServerConfig::default();
+        relay_config.relay = Some(iroh_relay::server::RelayConfig::new((
+            Ipv4Addr::LOCALHOST,
+            0,
+        )));
+        let relay = iroh_relay::server::Server::spawn(relay_config)
+            .await
+            .unwrap();
+        let mut config = crate::native_pairing::test_delivery::local_resources();
+        config.replacement = Some(vec![Resource {
+            url: relay.http_url().unwrap().to_string(),
+            uses: BTreeSet::from([ResourceUse::DataRelay]),
+            limitation: "replacement qualification loopback relay".into(),
+        }]);
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("original");
+        let peer_path = temp.path().join("peer");
+        let target_path = temp.path().join("target");
+        let owner =
+            NativeClient::create_with_resources(&original, Ipv4Addr::LOCALHOST, config.clone())
+                .await
+                .unwrap();
+        owner.mark_recovery_exported().await.unwrap();
+        owner.acknowledge_recovery_saved().await.unwrap();
+        let invitation = owner
+            .issue_precode(crate::service_policy::now() + 300, Some(1))
+            .await
+            .unwrap();
+        let peer =
+            NativeClient::join_with_resources(&peer_path, &invitation, Ipv4Addr::LOCALHOST, config)
+                .await
+                .unwrap();
+        assert_eq!(
+            peer.request_admission(&invitation).await.unwrap(),
+            crate::manual_admission::AdmissionStage::Complete
+        );
+        peer.close().await.unwrap();
+        owner.close().await.unwrap();
+        NativeNetwork::open(&original)
+            .await
+            .unwrap()
+            .create_backup(&target_path)
+            .await
+            .unwrap();
+
+        let target = NativeClient::open(&target_path, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        assert!(!target.status().await.replacement_ready);
+        assert!(target.invitation().await.is_err());
+        target.close().await.unwrap();
+
+        let target = NativeClient::open(&target_path, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        assert!(!target.status().await.replacement_ready);
+        let peer = NativeClient::open(&peer_path, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let mut state = target.state_snapshot().await.unwrap();
+            while !state.status.replacement_ready {
+                state = target.observe_state(state.cursor).await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        target.replacement_receipt().await.unwrap();
+        target.close().await.unwrap();
+        peer.close().await.unwrap();
+
+        let target = NativeClient::open(&target_path, Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        assert!(target.status().await.replacement_ready);
+        target.replacement_receipt().await.unwrap();
+        target.close().await.unwrap();
+    }
 
     fn browser_settings(configuration: Value) -> PortableSettings {
         PortableSettings {

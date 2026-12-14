@@ -519,16 +519,24 @@ impl NativeTerminal {
                     if connection.is_member() {
                         return Err("member terminal attachment requires a paired carrier".into());
                     }
-                    let client = backend.attach(&workspace, columns, rows, &owner.cancel).await?;
+                    let (client, handoff) = backend.attach(&workspace, columns, rows, &owner.cancel).await?;
                     let response = json!({"ok":true,"workspace":workspace,"attached":true,
                         "max_chunk_bytes":terminal::MAX_BYTES,"queue_capacity":terminal::QUEUE_CAPACITY});
                     let ready = tokio::select! { biased;
                         _ = owner.cancel.cancelled() => Err("terminal attachment cancelled".into()),
-                        result = stream.write_control(&response) => result.map_err(Into::into),
+                        result = async {
+                            #[cfg(feature = "nat-lab-test-hooks")]
+                            self.ready_hook.clone().wait(connection.clone()).await?;
+                            stream.write_control(&response).await?;
+                            Ok::<_, ClientError>(())
+                        } => result,
                     };
                     if let Err(error) = ready {
                         let _ = client.close(&owner.cancel).await;
                         return Err(error);
+                    }
+                    if let Some(handoff) = handoff {
+                        handoff.ready();
                     }
                     return self.serve_attachment(&owner, Some(&connection), stream, client).await;
                 }
@@ -718,7 +726,7 @@ impl NativeTerminal {
                 return Ok(());
             }
         };
-        let client = match backend
+        let (client, mut handoff) = match backend
             .attach(&workspace, columns, rows, &owner.cancel)
             .await
         {
@@ -734,7 +742,7 @@ impl NativeTerminal {
             #[cfg(feature = "nat-lab-test-hooks")]
             let ready_hook = self.ready_hook.clone();
             channel
-                .serve_provider(
+                .serve_provider_with_ready(
                     (transport, stream),
                     replacements,
                     "terminal channel ended",
@@ -747,6 +755,11 @@ impl NativeTerminal {
                     move |transport: &ServiceTransport| ready_hook.clone().wait(transport.clone()),
                     #[cfg(not(feature = "nat-lab-test-hooks"))]
                     async |_| Ok(()),
+                    || {
+                        if let Some(handoff) = handoff.take() {
+                            handoff.ready();
+                        }
+                    },
                 )
                 .await?;
             Ok(())

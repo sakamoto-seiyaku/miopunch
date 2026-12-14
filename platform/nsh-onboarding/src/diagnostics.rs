@@ -142,6 +142,7 @@ pub(crate) struct Summary {
     pub(crate) services: Vec<ServiceSlot>,
     pub(crate) last_error: Option<String>,
     pub(crate) log_name: Option<String>,
+    log_notice: Option<String>,
 }
 
 impl Summary {
@@ -151,6 +152,10 @@ impl Summary {
         #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
         let links =
             LinkDiagnostic::fallback(state.devices.iter().filter(|device| !device.own).count());
+        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+        let log_notice = state.links.log_notice();
+        #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
+        let log_notice = None;
 
         let mut services = Vec::new();
         let mut errors: Vec<DiagnosticError> = Vec::new();
@@ -221,6 +226,7 @@ impl Summary {
             services,
             last_error,
             log_name: links.log_name,
+            log_notice,
         }
     }
 
@@ -263,6 +269,9 @@ impl Summary {
         ];
         if let Some(name) = &self.log_name {
             lines.push(format!("本次日志：{name}"));
+        }
+        if let Some(notice) = &self.log_notice {
+            lines.push(notice.clone());
         }
         for peer in &self.peer_lines {
             lines.push(format!("- {}", sanitize_diagnostic_text(peer)));
@@ -930,6 +939,10 @@ pub(crate) fn diagnostics_panel(ui: Ui) -> AnyElement {
     ui_kit::card(palette)
         .gap_1()
         .child(header)
+        .child(element::when(
+            move || summary.with(|s| s.log_notice.is_some()),
+            move || text(move || summary.with(|s| s.log_notice.clone().unwrap_or_default())),
+        ))
         .child(
             element::when(ui.developer_debug, move || {
                 view()
@@ -1167,7 +1180,8 @@ mod tests {
             Some("本地操作失败")
         );
 
-        // A new log error gets a higher seq, and an active log path clears it.
+        // A new log error gets a higher seq. An existing readable part does
+        // not change the writer's health or allocate a newer error sequence.
         snapshot
             .links
             .set_log_status(None, Some("服务日志磁盘已满".into()));
@@ -1179,12 +1193,20 @@ mod tests {
             Some(LogAccess::Redacted("miocube.log".into())),
             Some("服务日志磁盘已满".into()),
         );
+        let summary = Summary::from_snapshot(&snapshot);
+        assert_eq!(summary.log_name.as_deref(), Some("miocube.log"));
+        assert_eq!(summary.last_error.as_deref(), Some("服务日志磁盘已满"));
         assert!(
-            snapshot
-                .links
-                .diagnostic(&snapshot.devices)
-                .latest_error
-                .is_none()
+            summary
+                .to_clipboard_text()
+                .contains("日志未在记录 · 服务日志磁盘已满")
         );
+        snapshot
+            .links
+            .set_log_status(Some(LogAccess::Redacted("next.log".into())), None);
+        let summary = Summary::from_snapshot(&snapshot);
+        assert_eq!(summary.log_name.as_deref(), Some("next.log"));
+        assert_eq!(summary.log_notice, None);
+        assert_eq!(summary.last_error.as_deref(), Some("本地操作失败"));
     }
 }

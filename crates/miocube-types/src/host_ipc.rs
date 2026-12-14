@@ -894,9 +894,12 @@ pub struct GuestSummary {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostFeaturesSnapshot {
+    /// Full host ACL matrix, including support and configured state for each service.
+    /// Do not populate this with a single service's observation.
     pub local_acl: Option<LocalAclSnapshot>,
     pub remote_acl: Option<RemoteAclSnapshot>,
-    pub serve_rules: Vec<ServeRuleSummary>,
+    /// Provider whitelist; consumer forwarding listeners are a different section.
+    pub serve_rules: Option<Vec<ServeRuleSummary>>,
     pub forward_rules: Option<Vec<ForwardRuleSummary>>,
     pub guests: Option<Vec<GuestSummary>>,
 }
@@ -908,8 +911,7 @@ pub struct ServiceRuntimeSnapshot {
     pub run_id: Option<NodeRunId>,
     pub service_name: String,
     pub service_pid: u32,
-    pub active_log_path: Option<PathBuf>,
-    pub log_error: Option<String>,
+    pub link_log: LinkLogStatusDto,
     pub agent_connected: bool,
     pub agent_session_id: Option<u32>,
     pub host_mute_enabled: bool,
@@ -1102,6 +1104,48 @@ pub struct RemoteProviderPolicyDto {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unread_provider_inventory_does_not_follow_consumer_inventory() {
+        let wire = serde_json::json!({ "forward_rules": [] });
+        let features: HostFeaturesSnapshot = serde_json::from_value(wire).unwrap();
+        assert_eq!(features.forward_rules, Some(vec![]));
+        assert_eq!(features.serve_rules, None);
+        assert_eq!(features.local_acl, None);
+
+        let wire = serde_json::json!({ "serve_rules": [] });
+        let features: HostFeaturesSnapshot = serde_json::from_value(wire).unwrap();
+        assert_eq!(features.serve_rules, Some(vec![]));
+        assert_eq!(features.forward_rules, None);
+        let wire = serde_json::to_value(features).unwrap();
+        assert_eq!(wire["serve_rules"], serde_json::json!([]));
+        assert!(wire["forward_rules"].is_null());
+    }
+
+    #[test]
+    fn a_failed_writer_does_not_erase_the_readable_log() {
+        let runtime = ServiceRuntimeSnapshot {
+            link_log: LinkLogStatusDto {
+                readable_path: Some("current.log".into()),
+                writer: LinkLogWriterState::Failed {
+                    error: "disk write failed".into(),
+                },
+            },
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&runtime).unwrap();
+        assert_eq!(
+            wire["link_log"],
+            serde_json::json!({
+                "readable_path": "current.log",
+                "writer": { "state": "failed", "error": "disk write failed" }
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ServiceRuntimeSnapshot>(wire).unwrap(),
+            runtime
+        );
+    }
     use crate::files::FileReceipt;
 
     #[test]

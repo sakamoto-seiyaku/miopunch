@@ -99,9 +99,25 @@ struct StoredDeviceName {
 }
 
 impl DeviceNaming {
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn has_alias(&self) -> bool {
         self.explicit_alias
+    }
+
+    /// Apply a submitted alias, or seed a first name from the host default.
+    /// Call on identity selection, with an alias only when the user chose one.
+    pub fn initialize_local(
+        &mut self,
+        key: &SigningKey,
+        host_name: Option<&str>,
+        alias: Option<&DeviceAlias>,
+    ) -> io::Result<()> {
+        if let Some(alias) = alias {
+            return self.set_alias(key, alias);
+        }
+        if self.names.record(key.verifying_key()).is_none() {
+            self.refresh_system_name(key, host_name)?;
+        }
+        Ok(())
     }
 
     pub fn set_alias(&mut self, key: &SigningKey, alias: &DeviceAlias) -> io::Result<()> {
@@ -110,10 +126,20 @@ impl DeviceNaming {
         Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_system_name(&mut self, key: &SigningKey, name: &str) -> io::Result<()> {
         self.names.set_local(key, name)?;
         self.explicit_alias = false;
+        Ok(())
+    }
+
+    /// On open or replacement, update only a name that follows the host.
+    /// A missing or invalid host name leaves the saved name intact.
+    pub fn refresh_system_name(&mut self, key: &SigningKey, name: Option<&str>) -> io::Result<()> {
+        if !self.has_alias()
+            && let Some(name) = name.map(str::trim).filter(|name| valid_name(name))
+        {
+            self.names.sign_local(key, name)?;
+        }
         Ok(())
     }
 
@@ -267,6 +293,63 @@ impl DeviceNames {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_submitted_name_survives_replacement_even_when_it_matches_the_host_name() {
+        let key = SigningKey::generate();
+        let local = key.verifying_key();
+        let alias = DeviceAlias::new("  书房  ").unwrap();
+        for submit_alias in [false, true] {
+            let mut naming = DeviceNaming::default();
+            naming
+                .initialize_local(&key, Some("书房"), submit_alias.then_some(&alias))
+                .unwrap();
+            assert_eq!(naming.names.name(local), Some("书房"));
+            assert_eq!(naming.has_alias(), submit_alias);
+
+            let original = naming.names.record(local).unwrap().clone();
+            let json = serde_json::to_vec(&naming).unwrap();
+            let mut restored: DeviceNaming = serde_json::from_slice(&json).unwrap();
+            // A default on a later startup cannot overwrite a saved name.
+            restored
+                .initialize_local(&key, Some("ignored"), None)
+                .unwrap();
+            assert_eq!(restored.names.record(local), Some(&original));
+            restored.refresh_system_name(&key, Some("LAPTOP")).unwrap();
+            assert_eq!(
+                restored.names.name(local),
+                Some(if submit_alias { "书房" } else { "LAPTOP" })
+            );
+            assert_eq!(restored.has_alias(), submit_alias);
+
+            // Choosing the currently displayed name still changes the local
+            // preference, but must not create another signed record.
+            let current = restored.names.record(local).unwrap().clone();
+            restored
+                .set_alias(&key, &DeviceAlias::new(&current.name).unwrap())
+                .unwrap();
+            assert_eq!(restored.names.record(local), Some(&current));
+            assert!(restored.has_alias());
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let bytes = restored.to_native_storage(local).unwrap();
+                restored = DeviceNaming::from_native_storage(&bytes, local).unwrap();
+                assert!(restored.has_alias());
+                assert_eq!(restored.names.record(local), Some(&current));
+            }
+            assert!(restored.set_system_name(&key, "\0").is_err());
+            assert!(restored.has_alias());
+            restored.set_system_name(&key, "LAPTOP").unwrap();
+            assert!(!restored.has_alias());
+            restored.refresh_system_name(&key, Some("")).unwrap();
+            assert_eq!(restored.names.name(local), Some("LAPTOP"));
+            restored
+                .refresh_system_name(&key, Some("NEW NAME"))
+                .unwrap();
+            assert_eq!(restored.names.name(local), Some("NEW NAME"));
+        }
+    }
+
     #[test]
     fn an_offline_rename_survives_until_the_peer_knows_the_signed_revision() {
         let a = SigningKey::generate();

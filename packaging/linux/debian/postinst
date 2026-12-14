@@ -5,6 +5,93 @@ case "$1" in
     abort-upgrade|abort-remove|abort-deconfigure) exit 0 ;;
     *) echo "Unexpected postinst action: $1" >&2; exit 1 ;;
 esac
+
+unit=miocube.service
+fragment=/usr/lib/systemd/system/$unit
+legacy_fragment=/lib/systemd/system/$unit
+exe=/usr/bin/miocube
+socket=/run/miocube/localapi.sock
+
+foreign_host() {
+    echo "MioCube: $unit is not using the Debian host. Stop and uninstall the system tar package with /usr/local/lib/miocube-tar/uninstall.sh --system, or move conflicting local unit files or overrides aside before retrying." >&2
+    exit 1
+}
+
+verify_unit() {
+    effective=$(systemctl show --property=FragmentPath --value "$unit") || return 1
+    case "$effective" in
+        "$fragment") ;;
+        "$legacy_fragment") [ "$effective" -ef "$fragment" ] || return 1 ;;
+        *) return 1 ;;
+    esac
+    [ -f "$fragment" ] && [ ! -L "$fragment" ] &&
+        [ -x "$exe" ] && [ ! -L "$exe" ] || return 1
+    start=$(systemctl show --property=ExecStart --value "$unit") || return 1
+    expected="{ path=$exe ; argv[]=$exe daemon --data-dir /var/lib/miocube --socket $socket ; "
+    # ExecStart can be an array. Accept exactly the single packaged command.
+    case "${start#"$expected"}" in
+        "$start"|*'{'*) return 1 ;;
+        *' }') ;;
+        *) return 1 ;;
+    esac
+}
+
+verify_transition() {
+    verify_unit || foreign_host
+    pid=$(systemctl show --property=MainPID --value "$unit")
+    case "$pid" in ''|*[!0-9]*) foreign_host ;; esac
+    [ "$pid" -ne 0 ] || return 0
+    running=$(readlink "/proc/$pid/exe") || foreign_host
+    if [ "$running" = "$exe" ] && [ "$exe" -ef "/proc/$pid/exe" ]; then return 0; fi
+    # dpkg has already replaced the previous Debian inode on upgrade.
+    [ -n "${1:-}" ] && [ "$running" = "$exe (deleted)" ] || foreign_host
+}
+
+localapi_owner() {
+    verify_unit || return 1
+    pid=$(systemctl show --property=MainPID --value "$unit") || return 1
+    case "$pid" in ''|0|*[!0-9]*) return 1 ;; esac
+    invocation=$(systemctl show --property=InvocationID --value "$unit") || return 1
+    [ -n "$invocation" ] && [ "$exe" -ef "/proc/$pid/exe" ] &&
+        [ "$(readlink "/proc/$pid/exe")" = "$exe" ] || return 1
+    [ -S "$socket" ] && [ ! -L "$socket" ] || return 1
+    socket_file=$(stat -Lc '%d:%i' "$socket") || return 1
+    # A filesystem socket inode and the kernel listener inode are different.
+    # Require the unique listening stream for this path to be open in MainPID.
+    inode=$(awk -v path="$socket" '
+        $8 == path && $4 == "00010000" && $5 == "0001" && $6 == "01" { inode = $7; n++ }
+        END { if (n != 1) exit 1; print inode }
+    ' /proc/net/unix) || return 1
+    for fd in "/proc/$pid/fd/"*; do
+        if [ "$(readlink "$fd")" = "socket:[$inode]" ]; then
+            printf '%s\n' "$pid:$invocation:$socket_file:$inode"
+            return 0
+        fi
+    done
+    return 1
+}
+
+healthy() {
+    before=$(localapi_owner) || return 1
+    # The unconfigured daemon responds with a real status and CLI exit 3.
+    status=$(timeout 3 "$exe" --socket "$socket" --json status 2>/dev/null) ||
+        [ "$?" -eq 3 ] || return 1
+    case "$status" in *'"host_mode":"unix_daemon"'*) ;; *) return 1 ;; esac
+    after=$(localapi_owner) && [ "$before" = "$after" ]
+}
+
+# deb-systemd-helper also runs on offline systems. Do not register against a
+# leftover tar fragment or an administrator's alternate file in that case.
+for path in /usr/local/lib/systemd/system/"$unit" /usr/local/bin/miocube /etc/systemd/system/"$unit"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then foreign_host; fi
+done
+if { [ -e "$legacy_fragment" ] || [ -L "$legacy_fragment" ]; } &&
+    ! [ "$legacy_fragment" -ef "$fragment" ]; then foreign_host; fi
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    verify_transition "${2:-}"
+fi
+
 umask 077
 getent group miocube >/dev/null || addgroup --system miocube
 if ! getent passwd miocube >/dev/null; then
@@ -46,32 +133,32 @@ fi
 umask 022
 if command -v update-desktop-database >/dev/null; then update-desktop-database -q || :; fi
 if command -v gtk-update-icon-cache >/dev/null; then gtk-update-icon-cache -q -t /usr/share/icons/hicolor || :; fi
-unit=miocube.service
-if deb-systemd-helper debian-installed "$unit"; then
-    deb-systemd-helper unmask "$unit" >/dev/null || :
-fi
 if deb-systemd-helper --quiet was-enabled "$unit"; then
     deb-systemd-helper enable "$unit" >/dev/null || :
 else
     deb-systemd-helper update-state "$unit" >/dev/null || :
 fi
 if [ -d /run/systemd/system ]; then
-    systemctl daemon-reload
+    verify_transition "${2:-}"
+    started=no
     if systemctl is-active --quiet "$unit"; then
         deb-systemd-invoke restart "$unit"
+        started=yes
     elif [ -z "${2:-}" ] && systemctl is-enabled --quiet "$unit"; then
         deb-systemd-invoke start "$unit"
+        started=yes
     fi
-    if systemctl is-active --quiet "$unit"; then
-        # A fresh daemon reports status=unconfigured with CLI exit 3. That
-        # alone does not distinguish it from an unreachable socket.
+    active=$(systemctl show --property=ActiveState --value "$unit")
+    # A fresh start may have been intentionally denied by policy-rc.d.
+    # A failed start, or a requested restart of a previously running host,
+    # must not silently pass as inactive.
+    if [ "$active" = active ] ||
+        { [ "$started" = yes ] && { [ "$active" != inactive ] || [ "$pid" -ne 0 ]; }; }; then
         tries=10
-        while :; do
-            status=$(timeout 3 /usr/bin/miocube --socket /run/miocube/localapi.sock --json status 2>/dev/null) || :
-            case "$status" in *'"host_mode":"unix_daemon"'*) break ;; esac
+        until healthy; do
             tries=$((tries - 1))
             if [ "$tries" -eq 0 ]; then
-                echo "MioCube: service active but LocalAPI did not report Unix daemon status" >&2
+                echo "MioCube: the installed Debian binary did not serve Unix daemon status on $socket" >&2
                 exit 1
             fi
             sleep 1

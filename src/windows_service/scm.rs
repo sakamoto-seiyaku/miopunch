@@ -82,9 +82,9 @@ use windows::{
                 SERVICE_AUTO_START, SERVICE_CONFIG_FAILURE_ACTIONS,
                 SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, SERVICE_CONTROL_INTERROGATE,
                 SERVICE_CONTROL_POWEREVENT, SERVICE_CONTROL_SESSIONCHANGE,
-                SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
-                SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS,
-                SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+                SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DEMAND_START,
+                SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW,
+                SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
                 SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS,
                 SERVICE_STOP, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
                 SERVICE_WIN32_OWN_PROCESS, SetServiceObjectSecurity, SetServiceStatus,
@@ -124,7 +124,7 @@ use super::{
         install_plan::{
             DataDirectory, InstallExecutor, InstallInventory, InstallOperation, InstallOutcome,
             InstallScope, InstallStep, InstallationSpec, MachineInventory, ServiceInventory,
-            ServiceState, ShellField, UserInventory,
+            ServiceState, ShellField, UserInventory, plan_restore_registration, release::HOST,
         },
         prepare_machine_data, strip_verbatim_prefix, validate_production_install_path,
         validate_service_name, win32_wide_path,
@@ -139,7 +139,7 @@ use super::{
         AgentAdmission, AgentEvent, AgentIdentity, AgentPlatform, SessionSupervisor,
         SupervisorEvent, normalize_console_session,
     },
-    user_bridge::{ServiceNodeHost, UserBridgeHub},
+    user_bridge::{ServiceLinkLog, ServiceNodeHost, UserBridgeHub},
 };
 use crate::{
     local_api::{LocalApiConnectionContext, LocalApiServer},
@@ -598,13 +598,36 @@ fn run_machine_plan(
     exe_path: Option<&Path>,
     config: &ServiceConfig,
 ) -> InstallOutcome {
-    let inventory = MachineInstaller::inspect(operation, exe_path, config);
+    let intent = if operation == InstallOperation::Uninstall {
+        MachineIntent::Uninstall
+    } else {
+        MachineIntent::Configure(exe_path)
+    };
+    let inventory = MachineInstaller::inspect(intent, config);
     match inventory {
         Ok((mut installer, desired, actual)) => operation
             .plan(&desired, &InstallInventory::Machine(actual))
             .execute(&mut installer),
         Err(error) => InstallOutcome::inventory_error(error),
     }
+}
+
+/// Restore a stopped managed service's registration without running its
+/// executable or changing shared policy. The transaction owns the directory
+/// and restores the original startup setting only after its own readback.
+pub fn restore_service_registration(exe_path: &Path, config: &ServiceConfig) -> Result<(), String> {
+    let (mut installer, desired, actual) =
+        MachineInstaller::inspect(MachineIntent::RestoreRegistration(exe_path), config)?;
+    plan_restore_registration(&desired, &actual)
+        .execute(&mut installer)
+        .into_result()
+}
+
+#[derive(Clone, Copy)]
+enum MachineIntent<'a> {
+    Configure(Option<&'a Path>),
+    Uninstall,
+    RestoreRegistration(&'a Path),
 }
 
 fn installation_executable(path: Option<&Path>) -> Result<PathBuf, String> {
@@ -622,27 +645,39 @@ struct MachineInstaller {
     service: Option<ScHandleGuard>,
     _secured_state: Option<MachineDataGuard>,
     stop_deadline: Option<Instant>,
+    restore_registration: bool,
 }
 
 impl MachineInstaller {
     fn inspect(
-        operation: InstallOperation,
-        exe_path: Option<&Path>,
+        intent: MachineIntent<'_>,
         config: &ServiceConfig,
     ) -> Result<(Self, InstallationSpec, MachineInventory), String> {
         validate_service_name(&config.service_name)?;
         check_install_scope(InstallScope::Machine)?;
-        let uninstall = operation == InstallOperation::Uninstall;
+        let uninstall = matches!(intent, MachineIntent::Uninstall);
+        let restore_registration = matches!(intent, MachineIntent::RestoreRegistration(_));
         let mut actual = MachineInventory::default();
-        let executable = if uninstall {
-            PathBuf::new()
-        } else {
-            let path = installation_executable(exe_path)?;
-            if !config.is_custom_service_name() {
-                validate_production_install_path(&path, &allowed_production_install_roots())?;
+        let executable = match intent {
+            MachineIntent::Uninstall => PathBuf::new(),
+            MachineIntent::Configure(path) => installation_executable(path)?,
+            MachineIntent::RestoreRegistration(path) => {
+                let parent = path
+                    .parent()
+                    .filter(|_| path.file_name().is_some_and(|name| name == HOST))
+                    .ok_or("expected the managed service host path")?;
+                let parent = fs::canonicalize(parent).map_err(|err| {
+                    format!(
+                        "cannot resolve install directory '{}': {err}",
+                        parent.display()
+                    )
+                })?;
+                strip_verbatim_prefix(&parent).join(HOST)
             }
-            path
         };
+        if !uninstall && !config.is_custom_service_name() {
+            validate_production_install_path(&executable, &allowed_production_install_roots())?;
+        }
         let desired = InstallationSpec::new(config.clone(), executable);
         let (manager_access, access) = if uninstall {
             (
@@ -664,9 +699,13 @@ impl MachineInstaller {
             Err(err) => return Err(format!("OpenServiceW failed: {err}")),
         };
         if let Some(service) = &service {
-            actual.service = Some(inspect_service(service.0, uninstall)?);
+            actual.service = Some(inspect_service(
+                service.0,
+                uninstall,
+                restore_registration.then(|| desired.command()).as_deref(),
+            )?);
         }
-        if !uninstall {
+        if !uninstall && !restore_registration {
             actual.sas_policy = query_software_sas_policy()?;
             actual.data = match fs::symlink_metadata(&config.data_dir) {
                 Ok(_) => DataDirectory::Existing,
@@ -674,7 +713,7 @@ impl MachineInstaller {
                 Err(err) => return Err(format!("cannot inspect service data directory: {err}")),
             };
         }
-        if !config.is_custom_service_name() {
+        if !restore_registration && !config.is_custom_service_name() {
             actual.tray_command = read_string(HKEY_LOCAL_MACHINE, RUN_KEY, RUN_VALUE_NAME)?;
         }
         let installer = Self {
@@ -682,6 +721,7 @@ impl MachineInstaller {
             service,
             _secured_state: None,
             stop_deadline: None,
+            restore_registration,
         };
         Ok((installer, desired, actual))
     }
@@ -706,7 +746,11 @@ impl MachineInstaller {
                 PCWSTR(display.as_ptr()),
                 SERVICE_ALL_ACCESS,
                 SERVICE_WIN32_OWN_PROCESS,
-                SERVICE_AUTO_START,
+                if self.restore_registration {
+                    SERVICE_DEMAND_START
+                } else {
+                    SERVICE_AUTO_START
+                },
                 SERVICE_ERROR_NORMAL,
                 PCWSTR(command.as_ptr()),
                 PCWSTR::null(),
@@ -851,7 +895,11 @@ fn query_status(service: SC_HANDLE) -> Result<SERVICE_STATUS, String> {
 const RESET_PERIOD: u32 = 300;
 const RESTART_DELAYS: [u32; 3] = [2_000, 5_000, 10_000];
 
-fn inspect_service(service: SC_HANDLE, uninstall: bool) -> Result<ServiceInventory, String> {
+fn inspect_service(
+    service: SC_HANDLE,
+    uninstall: bool,
+    restore_command: Option<&str>,
+) -> Result<ServiceInventory, String> {
     let state = match query_status(service)?.dwCurrentState {
         SERVICE_STOPPED => ServiceState::Stopped,
         SERVICE_STOP_PENDING => ServiceState::StopPending,
@@ -890,15 +938,24 @@ fn inspect_service(service: SC_HANDLE, uninstall: bool) -> Result<ServiceInvento
             .lpDisplayName
             .to_string()
             .map_err(|err| err.to_string())?;
-        actual.auto_start_own_process_as_system = config.dwServiceType == SERVICE_WIN32_OWN_PROCESS
-            && config.dwStartType == SERVICE_AUTO_START
-            && config.dwErrorControl == SERVICE_ERROR_NORMAL
+        let own_process_as_system = config.dwServiceType == SERVICE_WIN32_OWN_PROCESS
             && !config.lpServiceStartName.is_null()
             && config
                 .lpServiceStartName
                 .to_string()
                 .map_err(|err| err.to_string())?
                 .eq_ignore_ascii_case("LocalSystem");
+
+        if let Some(command) = restore_command
+            && (state != ServiceState::Stopped
+                || !own_process_as_system
+                || !actual.command.eq_ignore_ascii_case(command))
+        {
+            return Err("cannot restore over an active or foreign service registration".into());
+        }
+        actual.auto_start_own_process_as_system = own_process_as_system
+            && config.dwStartType == SERVICE_AUTO_START
+            && config.dwErrorControl == SERVICE_ERROR_NORMAL;
 
         QueryServiceConfig2W(
             service,
@@ -1916,13 +1973,11 @@ async fn host_service_async_main(
     status_reporter: ServiceStatusReporter,
 ) -> Result<(), String> {
     let logs_dir = config.logs_dir();
-    let (active_log_path, mut service_link_log, log_error) = match open_service_link_log(&logs_dir)
-    {
-        Ok((path, log)) => (Some(path), Some(log), Arc::new(Mutex::new(None))),
+    let (link_log, mut service_link_log) = match open_service_link_log(&logs_dir) {
+        Ok(log) => (ServiceLinkLog::Live(log.status()), Some(log)),
         Err(err) => (
+            ServiceLinkLog::CreationFailed(format!("无法创建服务日志 · {err}")),
             None,
-            None,
-            Arc::new(Mutex::new(Some(format!("无法创建服务日志 · {err}")))),
         ),
     };
     let exe_path = std::env::current_exe()
@@ -1935,8 +1990,7 @@ async fn host_service_async_main(
         config.clone(),
         Arc::clone(&agent_hub),
         leases.clone(),
-        active_log_path,
-        Arc::clone(&log_error),
+        link_log,
         shutdown.clone(),
     );
     let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<AgentEvent>();
@@ -2397,7 +2451,7 @@ async fn run_agent_pipe_accept_loop(
     }
 }
 
-fn open_service_link_log(logs_dir: &Path) -> std::io::Result<(PathBuf, LinkLog)> {
+fn open_service_link_log(logs_dir: &Path) -> std::io::Result<LinkLog> {
     let started = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(std::io::Error::other)?;
@@ -2406,8 +2460,7 @@ fn open_service_link_log(logs_dir: &Path) -> std::io::Result<(PathBuf, LinkLog)>
         started.as_millis(),
         std::process::id()
     ));
-    let log = LinkLog::start(&path)?;
-    Ok((path, log))
+    LinkLog::start(path)
 }
 
 /// High-level Windows SCM status of the MioCube Host Service, queryable from

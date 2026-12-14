@@ -746,3 +746,63 @@ async fn lost_create_delivery_reclaims_only_unadopted_workspaces() {
     let cleanup = pair.close().await;
     finish(product, cleanup);
 }
+
+#[cfg(feature = "nat-lab-test-hooks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revocation_before_first_ready_reclaims_unacknowledged_workspace() {
+    let mut pair = Pair::start("first-ready").await.unwrap();
+    let product = async {
+        let provider = pair.provider();
+        let consumer = pair.consumer();
+        let peer = consumer.status().await.node.node_id;
+        let list = || consumer.request_terminal(provider.address(), TerminalRequest::List);
+        let retained = pair.create().await?;
+        pair.settle_provider().await?;
+        let before = list().await?;
+
+        let received = consumer.test_hold_terminal_create_ack();
+        let mut create = Box::pin(pair.create());
+        let workspace = tokio::select! {
+            name = received => name?,
+            _ = &mut create => return Err("unacknowledged Create finished early".into()),
+        };
+        provider.test_pause_terminal_ready(true);
+        let mut attach = Box::pin(consumer.attach_terminal(
+            provider.address(), workspace.clone(), 80, 24,
+        ));
+        let started = wait_until(Duration::from_secs(5), || {
+            provider.terminal_status()["attachment_process_owners"] == 1
+        });
+        tokio::select! {
+            result = started => result?,
+            result = &mut attach => return Err(format!("first attachment bypassed Ready: {result:?}").into()),
+        }
+        assert_eq!(consumer.terminal_status()["attachment_handles"], 0);
+
+        provider.set_local_service_peer_rule(service_policy::Service::Terminal, peer, false).await?;
+        assert!(tokio::time::timeout(Duration::from_secs(5), attach).await?.is_err());
+        drop(create);
+        pair.settle_provider().await?;
+        provider.test_pause_terminal_ready(false);
+        provider.set_local_service_peer_rule(service_policy::Service::Terminal, peer, true).await?;
+        consumer.sync_services(provider.address()).await?;
+        assert_eq!(list().await?, before, "only the acknowledged Create survives");
+
+        let id = pair.attach(&retained).await?;
+        consumer.detach_terminal(&id).await?;
+        pair.settle_provider().await?;
+        let mut filled = vec![retained];
+        for _ in 1..miocube_native::terminal::MAX_WORKSPACES {
+            filled.push(pair.create().await?);
+        }
+        assert!(pair.create().await.is_err(), "workspace limit was not enforced");
+        for name in filled {
+            assert_ne!(name, workspace);
+            pair.end(&name).await?;
+        }
+        Ok::<_, ClientError>(())
+    }
+    .await;
+    let cleanup = pair.close().await;
+    finish(product, cleanup);
+}

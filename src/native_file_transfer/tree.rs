@@ -111,8 +111,8 @@ impl TreeSource {
         // Hold only the pinned root handle while enumerating in deterministic
         // BFS order; reopen directories and files on demand so large trees
         // never exhaust per-process descriptor/handle limits.
-        let mut dirs = VecDeque::from([(0u64, 0u16, display.to_owned())]);
-        while let Some((parent, depth, path)) = dirs.pop_front() {
+        let mut dirs = VecDeque::from([(0u64, 0u16)]);
+        while let Some((parent, depth)) = dirs.pop_front() {
             if cancelled.load(Ordering::Relaxed) {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
@@ -120,6 +120,8 @@ impl TreeSource {
                 ));
             }
             let dir = tree.open_directory(parent)?;
+            // Only the active directory needs a display path for errors.
+            let path = display.join(tree.relative_path(parent).map_err(io::Error::other)?);
             let remaining = file_transfer::MAX_TREE_ENTRIES - tree.count();
             for name in fs::names_bounded(&dir, remaining)? {
                 if cancelled.load(Ordering::Relaxed) {
@@ -128,16 +130,16 @@ impl TreeSource {
                         "file selection cancelled",
                     ));
                 }
-                let display = path.join(&name);
-                let file = fs::open_child(&dir, &name)
-                    .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", display.display())))?;
+                let at_child = |e: io::Error| {
+                    io::Error::new(e.kind(), format!("{}: {e}", path.join(&name).display()))
+                };
+                let file = fs::open_child(&dir, &name).map_err(at_child)?;
                 let meta = file.metadata()?;
-                fs::check_object(&meta)
-                    .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", display.display())))?;
+                fs::check_object(&meta).map_err(at_child)?;
                 let identity = file_identity(&file)?;
                 let id = tree.entries.len() as u64 + 1;
                 let (kind, version) = if meta.is_dir() {
-                    dirs.push_back((id, fs::child_directory_depth(depth)?, display));
+                    dirs.push_back((id, fs::child_directory_depth(depth)?));
                     (TreeKind::Directory, None)
                 } else {
                     let size = meta.len();
@@ -253,8 +255,15 @@ impl TreeSource {
             .collect()
     }
 
-    pub(super) fn manifest_entry(&self, index: usize) -> Option<&TreeEntry> {
-        self.entries.get(index).map(|item| &item.entry)
+    pub(super) fn relative_path(&self, id: u64) -> Result<PathBuf, FileError> {
+        file_transfer::tree_relative_path(&self.entries, id, |item| {
+            let entry = &item.entry;
+            (
+                entry.parent as usize,
+                entry.name.as_str(),
+                matches!(entry.kind, TreeKind::Directory),
+            )
+        })
     }
 
     pub(super) fn total_size(&self) -> u64 {
@@ -1569,12 +1578,14 @@ mod tests {
             panic!("expected directory source");
         };
         assert_eq!(tree.count(), 129);
-        let leaf = tree.manifest_entry(128).unwrap();
+        let leaf = &tree.entries[128].entry;
         assert_eq!(
             (leaf.id, leaf.parent, leaf.name.as_str()),
             (129, 128, "leaf")
         );
         assert!(matches!(leaf.kind, TreeKind::File { .. }));
+        let expected = (0..128).map(|_| "d").chain(["leaf"]).collect::<PathBuf>();
+        assert_eq!(tree.relative_path(leaf.id).unwrap(), expected);
 
         fs::create_dir(&parent, "extra").unwrap();
         assert_eq!(

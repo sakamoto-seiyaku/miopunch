@@ -1,7 +1,9 @@
 //! Linux X11 capture/encode adapter. A listed encoder is only a candidate:
 //! it must deliver a complete Annex-B bootstrap before the v3 handshake.
+use miocube_types::desktop_stream::InputDeltaRemainder;
+
 use crate::{
-    desktop_input::{Button, Input, PhysicalKey, Point},
+    desktop_input::{Button, Input, Point},
     desktop_stream::{
         Codec, CongestionRateController, DesktopStreamHost, DirectInput, DisplayDescriptor,
         DisplayTopology, Frame, HostControlItem, HostSession, HostStreamItem, InputCapabilities,
@@ -10,7 +12,7 @@ use crate::{
         encode_dimensions_for_cap,
     },
     desktop_stream_wire::{MAX_MEDIA_FRAME_BYTES, validate_first},
-    linux_desktop_input::{X11, screen_size},
+    linux_desktop_input::{X11, X11_WHEEL_BATCH_TICKS, screen_size},
     linux_desktop_session::{self as session, SessionKind},
 };
 use std::{
@@ -520,26 +522,37 @@ impl LinuxCapture {
 }
 
 #[derive(Default)]
-struct Fraction(i64);
-impl Fraction {
-    fn take(&mut self, value: i32) -> i32 {
-        self.0 += i64::from(value);
-        let whole = self.0 / 65536;
-        self.0 %= 65536;
-        whole as i32
-    }
-}
-
-#[derive(Default)]
 struct Remainders {
-    motion: [Fraction; 2],
-    wheel: [Fraction; 2],
+    motion: [InputDeltaRemainder; 2],
+    wheel: [InputDeltaRemainder; 2],
 }
 
 impl Remainders {
     fn release(&mut self, release_pressed: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         *self = Self::default();
         release_pressed()
+    }
+
+    fn wheel(
+        &mut self,
+        delta_x: i32,
+        delta_y: i32,
+        release_pending: &dyn Fn() -> bool,
+        mut inject_batch: impl FnMut(bool, i32) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let x = self.wheel[0].take_whole(delta_x);
+        let y = self.wheel[1].take_whole(delta_y);
+        for (horizontal, mut ticks) in [(true, x), (false, y)] {
+            while ticks != 0 {
+                if release_pending() {
+                    return Ok(());
+                }
+                let batch = ticks.clamp(-X11_WHEEL_BATCH_TICKS, X11_WHEEL_BATCH_TICKS);
+                inject_batch(horizontal, batch)?;
+                ticks -= batch;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -550,7 +563,7 @@ struct Injector {
 }
 
 impl Injector {
-    fn event(&mut self, event: ViewerEvent) -> io::Result<()> {
+    fn event(&mut self, event: ViewerEvent, release_pending: &dyn Fn() -> bool) -> io::Result<()> {
         match event {
             ViewerEvent::ReleaseInput => self.pending.release(|| self.x.release_all()),
             ViewerEvent::Pointer { x, y } => {
@@ -560,10 +573,7 @@ impl Injector {
                 self.x
                     .place(Point::new(scale(x, self.screen.0), scale(y, self.screen.1)))
             }
-            ViewerEvent::Key { usage, down } => self.x.inject(Input::Key {
-                key: PhysicalKey { page: 7, usage },
-                down,
-            }),
+            ViewerEvent::Key { usage, down } => self.x.inject_stream_key(usage, down),
             ViewerEvent::Button { button, down } => {
                 let button = match button {
                     MouseButton::Left => Button::Left,
@@ -576,8 +586,8 @@ impl Injector {
             }
             ViewerEvent::RelativePointer { dx, dy } => {
                 let delta = Point::new(
-                    self.pending.motion[0].take(dx),
-                    self.pending.motion[1].take(dy),
+                    self.pending.motion[0].take_whole(dx),
+                    self.pending.motion[1].take_whole(dy),
                 );
                 if delta != Point::default() {
                     self.x.inject(Input::Motion(delta))?;
@@ -585,16 +595,10 @@ impl Injector {
                 Ok(())
             }
             ViewerEvent::Wheel { delta_x, delta_y } => {
-                for (i, value) in [delta_x, delta_y].into_iter().enumerate() {
-                    let ticks = self.pending.wheel[i].take(value).clamp(-32, 32);
-                    if ticks != 0 {
-                        self.x.inject(Input::Wheel {
-                            horizontal: i == 0,
-                            delta: (ticks * 120) as i16,
-                        })?;
-                    }
-                }
-                Ok(())
+                self.pending
+                    .wheel(delta_x, delta_y, release_pending, |horizontal, ticks| {
+                        self.x.inject_wheel_batch(horizontal, ticks)
+                    })
             }
             _ => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -663,14 +667,14 @@ impl LinuxDesktopStreamHost {
         let backlog = session.backlog_signal();
         let resets = session.media_backlog_resets();
         let mut telemetry = session.telemetry();
-        let mut input = DirectInput::start(&session, move || {
-            move |event| {
+        let mut input = DirectInput::start_interruptible(&session, move || {
+            move |event, release_pending: &dyn Fn() -> bool| {
                 let Some(event) = event else { return Ok(false) };
                 if event != ViewerEvent::ReleaseInput && !allowed.allows(&event) {
                     return Err(io::ErrorKind::PermissionDenied.into());
                 }
                 match &mut injector {
-                    Some(input) => input.event(event)?,
+                    Some(input) => input.event(event, release_pending)?,
                     None if event == ViewerEvent::ReleaseInput => (),
                     None => return Err(io::ErrorKind::PermissionDenied.into()),
                 }
@@ -1035,8 +1039,8 @@ mod tests {
     fn release_discards_subpixel_remainders() {
         let mut pending = Remainders::default();
         let mut released = false;
-        assert_eq!(pending.motion[0].take(32768), 0);
-        assert_eq!(pending.wheel[1].take(-32768), 0);
+        assert_eq!(pending.motion[0].take_whole(32768), 0);
+        assert_eq!(pending.wheel[1].take_whole(-32768), 0);
         assert!(
             pending
                 .release(|| {
@@ -1046,9 +1050,82 @@ mod tests {
                 .is_err()
         );
         assert!(released);
-        assert_eq!(pending.motion[0].take(32768), 0);
-        assert_eq!(pending.motion[0].take(32768), 1);
-        assert_eq!(pending.wheel[1].take(-32768), 0);
-        assert_eq!(pending.wheel[1].take(-32768), -1);
+        assert_eq!(pending.motion[0].take_whole(32768), 0);
+        assert_eq!(pending.motion[0].take_whole(32768), 1);
+        assert_eq!(pending.wheel[1].take_whole(-32768), 0);
+        assert_eq!(pending.wheel[1].take_whole(-32768), -1);
+    }
+
+    #[test]
+    fn wheel_grouping_preserves_the_clicks_on_each_axis() -> io::Result<()> {
+        let mut pending = Remainders::default();
+        let mut clicks = Vec::new();
+        for (deltas, batches) in [
+            (&[20, 20][..], &[20, 20][..]),
+            (&[40][..], &[32, 8][..]),
+            (&[32, 8][..], &[32, 8][..]),
+        ] {
+            let mut observed = Vec::new();
+            for &units in deltas {
+                pending.wheel(0, units << 16, &|| false, |horizontal, ticks| {
+                    observed.push(ticks);
+                    clicks.extend((0..ticks).map(|_| horizontal));
+                    Ok(())
+                })?;
+            }
+            assert_eq!(observed.as_slice(), batches);
+            assert_eq!(clicks, vec![false; 40]);
+            clicks.clear();
+        }
+
+        let mut batches = Vec::new();
+        for (x, y) in [
+            (-(40 << 16) - 32768, (32 << 16) + 32768),
+            (-32768, 32768),
+            (2 << 16, -(2 << 16)),
+        ] {
+            pending.wheel(x, y, &|| false, |horizontal, ticks| {
+                batches.push((horizontal, ticks));
+                Ok(())
+            })?;
+        }
+        assert_eq!(
+            batches,
+            [
+                (true, -32),
+                (true, -8),
+                (false, 32),
+                (true, -1),
+                (false, 1),
+                (true, 2),
+                (false, -2),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wheel_release_stops_the_unstarted_batches_and_discards_carry() -> io::Result<()> {
+        use std::cell::Cell;
+
+        let release_pending = Cell::new(false);
+        let mut pending = Remainders::default();
+        let mut batches = Vec::new();
+        pending.wheel(
+            (40 << 16) + 32768,
+            3 << 16,
+            &|| release_pending.get(),
+            |horizontal, ticks| {
+                batches.push((horizontal, ticks));
+                release_pending.set(true);
+                Ok(())
+            },
+        )?;
+        assert_eq!(batches, [(true, 32)]);
+        pending.release(|| Ok(()))?;
+        pending.wheel(32768, 0, &|| false, |_, _| {
+            panic!("new input must not use the released wheel remainder")
+        })?;
+        Ok(())
     }
 }

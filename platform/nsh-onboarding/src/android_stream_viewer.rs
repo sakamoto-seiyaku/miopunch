@@ -174,13 +174,13 @@ mod transport {
     #[cfg(target_os = "android")]
     use crate::android_bridge;
     use miocube_native::desktop_stream::{
-        EncodeResolutionCap, InputStamp, KeyframeReason, MouseButton, PresentationRetry, TargetFps,
-        TextCommit, VideoProfile, ViewerEvent,
+        EncodeResolutionCap, InputCapabilities, InputStamp, KeyframeReason, MouseButton,
+        PresentationRetry, TargetFps, TextCommit, VideoProfile, ViewerEvent, ViewerInputIntent,
     };
     #[cfg(target_os = "android")]
     use miocube_native::desktop_stream::{
-        InputCapabilities, InputReadiness, Rotation, TouchContact, TouchFrame, TouchPhase,
-        TouchTool, VideoCaptureKind, ViewerCapabilities,
+        InputReadiness, Rotation, TouchContact, TouchFrame, TouchPhase, TouchTool,
+        VideoCaptureKind, ViewerCapabilities,
     };
     #[cfg(target_os = "android")]
     use miocube_native::{
@@ -251,6 +251,7 @@ mod transport {
         fn start_session(
             self: &Arc<Self>,
             format: Option<VideoFormat>,
+            intent: ViewerInputIntent,
             spawn: impl FnOnce(Arc<AndroidStreamSession>) -> JoinHandle<()>,
         ) -> Result<i64, String> {
             let mut sessions = self.sessions.lock().unwrap();
@@ -264,6 +265,7 @@ mod transport {
                 handle,
                 Arc::downgrade(self),
                 format,
+                intent,
             ));
             let task = spawn(session.clone());
             sessions.active = Some((handle, session, task));
@@ -429,6 +431,7 @@ mod transport {
     pub(crate) struct AndroidStreamSession {
         handle: i64,
         manager: Weak<AndroidStreamSessionManager>,
+        intent: ViewerInputIntent,
         state: Mutex<State>,
         decoder_ready: Condvar,
         audio_ready: Condvar,
@@ -443,6 +446,7 @@ mod transport {
             handle: i64,
             manager: Weak<AndroidStreamSessionManager>,
             format: Option<VideoFormat>,
+            intent: ViewerInputIntent,
         ) -> Self {
             let mut state = State::default();
             if let Some(format) = format {
@@ -451,6 +455,7 @@ mod transport {
             Self {
                 handle,
                 manager,
+                intent,
                 state: Mutex::new(state),
                 decoder_ready: Condvar::new(),
                 audio_ready: Condvar::new(),
@@ -459,6 +464,33 @@ mod transport {
                 input_ready: Notify::new(),
                 stopping: Notify::new(),
             }
+        }
+
+        fn interactive(&self) -> bool {
+            self.intent == ViewerInputIntent::Interactive
+        }
+
+        fn offered_inputs(&self) -> InputCapabilities {
+            self.intent.offered(InputCapabilities::WINDOWS)
+        }
+
+        fn reset_media(&self, state: &mut State, format: VideoFormat) {
+            state.mailbox.reset_video(format);
+            #[cfg(target_os = "android")]
+            {
+                if let Some(settings) = &mut state.settings {
+                    settings.codec = format.codec;
+                }
+                state.touch = None;
+            }
+            state.presented = None;
+            state.inputs.clear();
+            state.motion = None;
+            state.highest_presented = None;
+            state.retry.release();
+            state.grant = None;
+            state.keyframe = None;
+            self.decoder_ready.notify_one();
         }
 
         fn poll_event(&self, dst: &mut [u8], meta: &mut [i64; 8], timeout: Duration) -> i32 {
@@ -550,7 +582,7 @@ mod transport {
                 && state.highest_presented.is_none_or(|old| sequence > old)
             {
                 let first = state.highest_presented.replace(sequence).is_none();
-                if first && !state.suspended && state.grant.is_none() {
+                if first && (!self.interactive() || (!state.suspended && state.grant.is_none())) {
                     state.presented.get_or_insert((epoch, sequence));
                     self.input_ready.notify_one();
                 }
@@ -573,6 +605,9 @@ mod transport {
         }
 
         fn send_reliable(&self, input: Input) {
+            if !self.interactive() {
+                return;
+            }
             let mut state = self.state.lock().unwrap();
             if state.terminal.is_some() || state.grant.is_none() {
                 return;
@@ -616,6 +651,9 @@ mod transport {
         }
 
         fn submit_edit(&self, chunks: Vec<String>, taps: &[i32]) -> bool {
+            if !self.interactive() {
+                return false;
+            }
             let count = chunks.len() + 2 * taps.len();
             if count == 0
                 || count > INPUT_LIMIT
@@ -662,6 +700,9 @@ mod transport {
         }
 
         pub(crate) fn send_pointer(&self, x: u16, y: u16, reliable: bool) {
+            if !self.interactive() {
+                return;
+            }
             if reliable {
                 self.send_reliable(Input::ReliablePointer(x, y));
             } else {
@@ -691,6 +732,9 @@ mod transport {
         }
 
         pub(crate) fn release_input(&self) {
+            if !self.interactive() {
+                return;
+            }
             let mut state = self.state.lock().unwrap();
             if state.terminal.is_some() || state.suspended {
                 return;
@@ -726,7 +770,7 @@ mod transport {
                 if state.terminal.is_some() {
                     return;
                 }
-                let caps = ready.inputs;
+                let caps = self.intent.offered(ready.inputs);
                 let settings = state.settings.as_mut().unwrap();
                 settings.codec = ready.codec;
                 settings.resolution_cap = ready.resolution_cap;
@@ -743,14 +787,16 @@ mod transport {
                     ) as i32)
                         << 13;
                 state.audio_active = ready.audio_state.active();
-                state.mailbox.reset_video(VideoFormat {
-                    epoch: ready.media_epoch,
-                    codec: ready.codec,
-                    width: ready.width,
-                    height: ready.height,
-                    rotation: degrees(ready.rotation),
-                });
-                self.decoder_ready.notify_one();
+                self.reset_media(
+                    &mut state,
+                    VideoFormat {
+                        epoch: ready.media_epoch,
+                        codec: ready.codec,
+                        width: ready.width,
+                        height: ready.height,
+                        rotation: degrees(ready.rotation),
+                    },
+                );
             }
             let (mut video, mut input, mut audio) = viewer.into_parts_with_audio();
             let mut held = Held::default();
@@ -783,7 +829,7 @@ mod transport {
             };
             // Keep the receiver's transport guard alive through the release. A
             // failed control write instead closes the stream, releasing on the host.
-            if can_release {
+            if can_release && self.interactive() {
                 let _ = tokio::time::timeout(CONTROL_TIMEOUT, held.release(&mut input)).await;
             }
         }
@@ -837,25 +883,16 @@ mod transport {
                         if media_epoch < state.mailbox.gop.generation() {
                             continue;
                         }
-                        state.mailbox.reset_video(VideoFormat {
-                            epoch: media_epoch,
-                            codec,
-                            width,
-                            height,
-                            rotation: degrees(rotation),
-                        });
-                        if let Some(settings) = &mut state.settings {
-                            settings.codec = codec;
-                        }
-                        state.touch = None;
-                        state.presented = None;
-                        state.inputs.clear();
-                        state.motion = None;
-                        state.highest_presented = None;
-                        state.retry.release();
-                        state.grant = None;
-                        state.keyframe = None;
-                        self.decoder_ready.notify_one();
+                        self.reset_media(
+                            &mut state,
+                            VideoFormat {
+                                epoch: media_epoch,
+                                codec,
+                                width,
+                                height,
+                                rotation: degrees(rotation),
+                            },
+                        );
                     }
                     ViewerMediaEvent::Cursor(update) => {
                         use miocube_native::desktop_stream::cursor_sync::CursorShapeKind;
@@ -965,8 +1002,12 @@ mod transport {
                         return Ok(());
                     }
                     let epoch = state.mailbox.gop.generation();
-                    let readiness = input.readiness();
-                    let caps = input.capabilities();
+                    let readiness = if self.interactive() {
+                        input.readiness()
+                    } else {
+                        InputReadiness::Released
+                    };
+                    let caps = self.intent.offered(input.capabilities());
                     state.capabilities = (state.capabilities & !0xf7f) | input_bits(caps);
                     let releasing = state
                         .inputs
@@ -1233,7 +1274,7 @@ mod transport {
                 strict_codec: false,
                 opus_48k_stereo: settings.audio_enabled,
                 datagrams: true,
-                inputs: InputCapabilities::WINDOWS,
+                inputs: session.offered_inputs(),
             };
             Ok((settings, caps))
         };
@@ -1243,19 +1284,29 @@ mod transport {
             .map_err(|error| error.to_string())
     }
 
-    /// The launch bridge has no codec probe. Reserve the active slot first; the decoder
-    /// worker probes alongside authorized acquisition. Only HostReady publishes a format.
     #[cfg(target_os = "android")]
     pub(crate) async fn open_remote_desktop_stream(
         peer: EndpointId,
         label: String,
     ) -> Result<(), String> {
+        open_remote_desktop_stream_with_intent(peer, label, ViewerInputIntent::Interactive).await
+    }
+
+    /// The Activity receives the same full peer ID for both intents. Its handle
+    /// identifies the immutable Rust session, including through media resets.
+    #[cfg(target_os = "android")]
+    pub(crate) async fn open_remote_desktop_stream_with_intent(
+        peer: EndpointId,
+        label: String,
+        intent: ViewerInputIntent,
+    ) -> Result<(), String> {
         let client = android_bridge::running_client().ok_or("MioCube 节点未运行。")?;
+        let peer_id = peer.to_string();
         let (offer_tx, offer_rx) = tokio::sync::oneshot::channel();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = android_bridge::with_running_client(&client, || {
             let client = client.clone();
-            SESSIONS.start_session(None, |session| {
+            SESSIONS.start_session(None, intent, |session| {
                 session.state.lock().unwrap().offer = Some(offer_tx);
                 tokio::spawn(async move {
                     let result = tokio::select! {
@@ -1277,7 +1328,14 @@ mod transport {
         })?;
         let opened = tokio::task::spawn_blocking(move || {
             // Legacy launch hints describe the preferred request, never the selected codec.
-            android_bridge::open_stream_viewer(handle, &label, Codec::H264 as i32, 1920, 1080)
+            android_bridge::open_stream_viewer(
+                handle,
+                &peer_id,
+                &label,
+                Codec::H264 as i32,
+                1920,
+                1080,
+            )
         })
         .await
         .map_err(|error| error.to_string())
@@ -1313,6 +1371,19 @@ mod transport {
                 }
                 Ok(())
             });
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativeViewOnly(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+        ) -> u8 {
+            jni_boundary(&mut env, 1, |_| {
+                Ok(SESSIONS
+                    .get(handle)
+                    .is_none_or(|session| !session.interactive()) as u8)
+            })
         }
 
         #[unsafe(no_mangle)]
@@ -1582,6 +1653,10 @@ mod transport {
                 let Some(session) = SESSIONS.get(handle) else {
                     return Ok(());
                 };
+                // Quality, audio and surface lifecycle are media controls, not remote input.
+                if !session.interactive() && !matches!(kind, 5 | 6 | 12 | 13 | 14) {
+                    return Ok(());
+                }
                 match kind {
                     1 if a != 0 || b != 0 => {
                         session.send_reliable(Input::Event(ViewerEvent::RelativePointer {
@@ -1743,6 +1818,9 @@ mod transport {
                 let Some(session) = SESSIONS.get(handle) else {
                     return Ok(());
                 };
+                if !session.interactive() {
+                    return Ok(());
+                }
                 let len = env.get_array_length(&packed)? as usize;
                 if gesture <= 0 || sample < 0 || !(4..=40).contains(&len) || len % 4 != 0 {
                     return Ok(());
@@ -1817,9 +1895,11 @@ mod transport {
         }
 
         fn start(manager: &Arc<AndroidStreamSessionManager>, epoch: u64) -> Result<i64, String> {
-            manager.start_session(Some(VideoFormat { epoch, ..FORMAT }), |session| {
-                tokio::spawn(async move { session.stopping.notified().await })
-            })
+            manager.start_session(
+                Some(VideoFormat { epoch, ..FORMAT }),
+                ViewerInputIntent::Interactive,
+                |session| tokio::spawn(async move { session.stopping.notified().await }),
+            )
         }
 
         fn poll(manager: &AndroidStreamSessionManager, handle: i64) -> (i32, [i64; 8]) {
@@ -1869,8 +1949,53 @@ mod transport {
         }
 
         #[test]
+        fn view_only_media_replacement_keeps_receipts_without_accepting_input() {
+            let session = AndroidStreamSession::new(
+                1,
+                Weak::new(),
+                Some(FORMAT),
+                ViewerInputIntent::ViewOnly,
+            );
+            assert_eq!(session.offered_inputs(), InputCapabilities::default());
+            for epoch in [FORMAT.epoch, FORMAT.epoch + 1] {
+                {
+                    let mut state = session.state.lock().unwrap();
+                    session.reset_media(&mut state, VideoFormat { epoch, ..FORMAT });
+                    // Even a stale grant must not admit input to a read-only session.
+                    state.grant = Some(InputStamp::new(1, epoch, 1));
+                    state.surfaced = true;
+                    state.capabilities = 12;
+                }
+                session.send_key(4, true);
+                session.send_pointer(20, 42, false);
+                session.send_pointer(20, 42, true);
+                session.send_mouse_button(MouseButton::Left, true, 20, 42);
+                session.send_wheel(0, 120);
+                session.send_reliable(Input::Event(ViewerEvent::SendCtrlAltDel));
+                session.release_input();
+                assert!(!session.submit_edit(vec!["hello".into()], &[4]));
+                {
+                    let state = session.state.lock().unwrap();
+                    assert!(state.inputs.is_empty() && state.motion.is_none());
+                    assert!(!state.suspended);
+                }
+                session.report_presented(epoch, 1);
+                session.request_keyframe(epoch, KeyframeReason::SequenceGap);
+                let state = session.state.lock().unwrap();
+                assert_eq!(state.presented, Some((epoch, 1)));
+                assert_eq!(state.keyframe, Some((epoch, KeyframeReason::SequenceGap)));
+                assert_eq!(session.offered_inputs(), InputCapabilities::default());
+            }
+        }
+
+        #[test]
         fn whole_edit_is_reserved_before_any_key_or_text() {
-            let session = AndroidStreamSession::new(1, Weak::new(), Some(FORMAT));
+            let session = AndroidStreamSession::new(
+                1,
+                Weak::new(),
+                Some(FORMAT),
+                ViewerInputIntent::Interactive,
+            );
             assert!(!session.submit_edit(vec!["hello".into()], &[]));
             {
                 let mut state = session.state.lock().unwrap();
@@ -1897,8 +2022,49 @@ mod transport {
         }
 
         #[test]
+        fn wheel_queue_preserves_whole_and_fractional_notches_across_groupings() {
+            const NOTCH: i32 = 1 << 16;
+            let queued = |parts: &[i32]| {
+                let session = AndroidStreamSession::new(
+                    1,
+                    Weak::new(),
+                    Some(FORMAT),
+                    ViewerInputIntent::Interactive,
+                );
+                session.state.lock().unwrap().grant = Some(InputStamp::new(1, 5, 1));
+                for &part in parts {
+                    session.send_reliable(Input::Event(ViewerEvent::Wheel {
+                        delta_x: part / 2,
+                        delta_y: -part,
+                    }));
+                }
+                let mut state = session.state.lock().unwrap();
+                let [Input::Event(ViewerEvent::Wheel { delta_x, delta_y })] =
+                    state.inputs.make_contiguous()
+                else {
+                    panic!("expected one coalesced wheel event");
+                };
+                (*delta_x, *delta_y)
+            };
+            for parts in [
+                &[20 * NOTCH, 20 * NOTCH][..],
+                &[40 * NOTCH],
+                &[32 * NOTCH, 8 * NOTCH],
+            ] {
+                assert_eq!(queued(parts), (20 * NOTCH, -40 * NOTCH));
+            }
+            let part = 20 * NOTCH + NOTCH / 4;
+            assert_eq!(queued(&[part, part]), queued(&[part * 2]));
+        }
+
+        #[test]
         fn attach_does_not_request_another_epoch_before_the_first_complete_idr() {
-            let session = AndroidStreamSession::new(1, Weak::new(), Some(FORMAT));
+            let session = AndroidStreamSession::new(
+                1,
+                Weak::new(),
+                Some(FORMAT),
+                ViewerInputIntent::Interactive,
+            );
             session.request_keyframe(5, KeyframeReason::Explicit);
             assert!(session.state.lock().unwrap().keyframe.is_none());
             session
@@ -1913,7 +2079,12 @@ mod transport {
 
         #[test]
         fn release_cancels_submitted_retry_even_on_a_static_frame() {
-            let session = AndroidStreamSession::new(1, Weak::new(), Some(FORMAT));
+            let session = AndroidStreamSession::new(
+                1,
+                Weak::new(),
+                Some(FORMAT),
+                ViewerInputIntent::Interactive,
+            );
             session.report_presented(5, 1);
             let now = std::time::Instant::now();
             {
@@ -1943,7 +2114,12 @@ mod transport {
 
         #[test]
         fn grant_suppresses_receipts_but_not_local_progress() {
-            let session = AndroidStreamSession::new(1, Weak::new(), Some(FORMAT));
+            let session = AndroidStreamSession::new(
+                1,
+                Weak::new(),
+                Some(FORMAT),
+                ViewerInputIntent::Interactive,
+            );
             session.report_presented(5, 1);
             session.report_presented(5, 2);
             {

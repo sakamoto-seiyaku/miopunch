@@ -13,8 +13,8 @@ use miocube_types::{
     NetworkId, NodeId,
     host_ipc::{
         LocalApiAdminResult, LocalApiErrorCode, LocalApiEvent, LocalApiForwardEntryDto,
-        LocalApiGuestOutcome, LocalApiResponse, LocalApiStage, LocalApiUploadOutcome,
-        MemberPingDto, RelayProbeOutcome, ThroughputProvenance,
+        LocalApiGuestOutcome, LocalApiResponse, LocalApiRotationConfirmation, LocalApiStage,
+        LocalApiUploadOutcome, MemberPingDto, RelayProbeOutcome, ThroughputProvenance,
     },
     virtual_network::{
         OverlayProbeState, SubnetAcceptMode, SubnetApprovalAction, SubnetOfferApproval,
@@ -1107,8 +1107,8 @@ fn render_response(
             )?;
             writeln!(
                 out,
-                "Alias:     {}",
-                terminal_text(snapshot.alias.as_deref().unwrap_or("-"))
+                "Name:      {}",
+                terminal_text(snapshot.display_name.as_deref().unwrap_or("-"))
             )?;
             writeln!(out, "Host:      {}", label(snapshot.host_mode))?;
             writeln!(out, "Access:    {}", label(snapshot.access_tier))?;
@@ -1272,6 +1272,10 @@ fn render_response(
             )
         }
         LocalApiResponse::PairingStarted { pairing_text } => writeln!(out, "{}", &**pairing_text),
+        LocalApiResponse::CurrentPairing { pairing_text } => match pairing_text {
+            Some(code) => writeln!(out, "{}", &**code),
+            None => writeln!(out, "No active pairing."),
+        },
         LocalApiResponse::Invitation { invitation_text } => writeln!(out, "{}", &**invitation_text),
         LocalApiResponse::GuestInvitations { outcomes } => {
             for item in outcomes {
@@ -1466,16 +1470,31 @@ fn render_response(
                     opt(holder.as_ref())
                 )
             }
-            LocalApiAdminResult::RotationStatus {
-                stage,
-                pending_peers,
-            } => {
+            LocalApiAdminResult::RotationStatus { progress } => {
+                let Some(progress) = progress else {
+                    return writeln!(out, "No rotation.");
+                };
+                let id = u128::from_be_bytes(progress.id);
                 writeln!(
                     out,
-                    "Rotation: {}\nPeers pending: {}",
-                    opt(stage.as_deref()),
-                    pending_peers.len()
-                )
+                    "Rotation: {}\nID: {id:032x}\nInitiator: {}\nPeers pending: {}",
+                    label(progress.phase),
+                    progress.initiator,
+                    progress.pending_peers.len()
+                )?;
+                match progress.confirmation {
+                    LocalApiRotationConfirmation::NotApplicable => Ok(()),
+                    LocalApiRotationConfirmation::Unavailable => {
+                        writeln!(out, "Confirmation unavailable on this node.")
+                    }
+                    LocalApiRotationConfirmation::Required => writeln!(
+                        out,
+                        "Confirmation required: miocube admin rotate --confirm {id:032x}"
+                    ),
+                    LocalApiRotationConfirmation::Confirmed => {
+                        writeln!(out, "Confirmed on this node.")
+                    }
+                }
             }
             LocalApiAdminResult::MigrationStatus { progress } => {
                 use miocube_types::host_ipc::LocalApiSourceExit as SourceExit;
@@ -1510,6 +1529,8 @@ fn render_response(
             writeln!(out, "Opened stream {stream_id}")
         }
         LocalApiResponse::ArchiveReady { .. }
+        | LocalApiResponse::HostLocalAcl { .. }
+        | LocalApiResponse::ProviderRules { .. }
         | LocalApiResponse::RecoveryCard { .. }
         | LocalApiResponse::Error { .. } => Err(io::Error::other("unexpected LocalAPI response")),
     }

@@ -26,15 +26,15 @@ private fun filters() {
 }
 
 private fun privacy() {
-    check(!maskedPreview("Alice", "Meet by the door", false, null))
-    check(maskedPreview("Alice", null, false, null))
-    check(maskedPreview(null, "   ", false, null))
-    check(maskedPreview(null, "hello", true, null))
-    check(maskedPreview(null, "hidden", false, "hidden"))
-    check(maskedPreview("验", "证码", false, null))
-    check(maskedPreview("O", "Ｔ\u200fＰ", false, null))
-    check(maskedPreview(null, "x".repeat(513) + " １２３４", false, null))
-    check(maskedPreview(null, "x".repeat(8193), false, null))
+    check(prepareNotificationPreview("Alice", "Meet by the door", false, null) != null)
+    check(prepareNotificationPreview("Alice", null, false, null) == null)
+    check(prepareNotificationPreview(null, "   ", false, null) == null)
+    check(prepareNotificationPreview(null, "hello", true, null) == null)
+    check(prepareNotificationPreview(null, "hidden", false, "hidden") == null)
+    check(prepareNotificationPreview("验", "证码", false, null) == null)
+    check(prepareNotificationPreview("O", "Ｔ\u200fＰ", false, null) == null)
+    check(prepareNotificationPreview(null, "x".repeat(513) + " １２３４", false, null) == null)
+    check(prepareNotificationPreview(null, "x".repeat(8193), false, null) == null)
     check(sensitiveText("支付"))
     check(sensitiveText("Security alert"))
     check(cleanNotificationText("a\u202Eb\n\u200Ec", 3) == "abc")
@@ -53,17 +53,17 @@ private fun notificationPreviews() {
         "型号" to "A1234 5678B 123456789",
         "编号" to "A123-456 / 123 456B",
         "版本" to "12-34 / １.２.３.４",
+        "12" to "34",
+        "123" to "456",
     )) {
-        check(!maskedPreview(title, body, false, null))
-        val cleanTitle = cleanNotificationText(title, 192)
-        val cleanBody = cleanNotificationText(body, 512)
-        check(cleanTitle == title && cleanBody == body)
-        check(!sensitiveText(cleanTitle + cleanBody))
+        val content = prepareNotificationPreview(title, body, false, null)
+        check(content == NotificationPreview(title, body))
+        val entry = checkNotNull(handles.post("key", 100, 10, true, "reply", content == null))
+        check(!entry.masked && entry.consumeReply() == "reply")
     }
-    check(!maskedPreview("12", "34", false, null))
 
     fun hidden(title: String, body: String, redacted: Boolean = false, systemText: String? = null) {
-        val masked = maskedPreview(title, body, redacted, systemText)
+        val masked = prepareNotificationPreview(title, body, redacted, systemText) == null
         val entry = checkNotNull(handles.post("key", 100, 10, true, "reply", masked))
         check(entry.masked && entry.consumeReply() == null)
     }
@@ -79,8 +79,29 @@ private fun notificationPreviews() {
     hidden("验证码", "482910")
     hidden("OTP", "请尽快输入")
     hidden("4829", "Hello")
+    hidden("Alice", "123\n4") // Removing controls exposes an OTP.
+    hidden("x".repeat(187) + " 2026-12-13", "Hello") // Clipping exposes four digits.
     hidden("Alice", "Hello", redacted = true)
     hidden("Alice", "hidden", systemText = "hidden")
+}
+
+private fun dismissEvidence() {
+    var cancels = 0
+    var confirms = 0
+    val cancel = { cancels += 1 }
+    val confirm = { confirms += 1 }
+    dispatchNotificationDismiss(cancel, { error("readback unavailable") }, confirm)
+    check(cancels == 1 && confirms == 0)
+    dispatchNotificationDismiss(cancel, { true }, confirm)
+    check(cancels == 2 && confirms == 0)
+    dispatchNotificationDismiss(cancel, { false }, confirm)
+    check(cancels == 3 && confirms == 1)
+
+    val denied = SecurityException("cancel denied")
+    check(runCatching {
+        dispatchNotificationDismiss({ throw denied }, { error("read without dispatch") }, confirm)
+    }.exceptionOrNull() === denied)
+    check(confirms == 1)
 }
 
 private fun singleUse() {
@@ -149,6 +170,7 @@ fun main() {
     filters()
     privacy()
     notificationPreviews()
+    dismissEvidence()
     singleUse()
     lifecycle()
 }

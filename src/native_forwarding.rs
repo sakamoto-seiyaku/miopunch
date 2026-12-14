@@ -26,7 +26,6 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     task::{JoinHandle, JoinSet},
     time::Instant,
@@ -898,7 +897,7 @@ impl NativeForwarding {
                             stream.write_control(&forwarding::Ready { connected: true }).await?;
                             match open.tcp_response_bytes {
                                 Some(bytes) => forwarding::serve_tcp_exchange(stream, socket, bytes).await?,
-                                None => tcp_bridge(socket, stream).await?,
+                                None => forwarding::bridge_tcp(stream, socket).await?,
                             }
                             // Preserve final bytes until the consumer releases its reader.
                             tokio::time::timeout(IDLE, connection.wait_for_drain()).await?;
@@ -1152,42 +1151,6 @@ fn wildcard(target: SocketAddr) -> SocketAddr {
     )
 }
 
-async fn tcp_bridge(socket: TcpStream, stream: DataStream) -> Result<(), ClientError> {
-    let (mut local_read, mut local_write) = socket.into_split();
-    let (mut remote_write, mut remote_read) = stream.split();
-    let result = {
-        let upload = async {
-            let mut buffer = vec![0u8; crate::data_stream::CHUNK_BYTES];
-            loop {
-                let count = tokio::time::timeout(IDLE, local_read.read(&mut buffer)).await??;
-                if count == 0 {
-                    remote_write.finish()?;
-                    return Ok::<_, ClientError>(());
-                }
-                remote_write.write_chunk(&buffer[..count]).await?;
-            }
-        };
-        let download = async {
-            loop {
-                let bytes = match remote_read.read_chunk_or_end().await? {
-                    Some(bytes) => bytes,
-                    None => {
-                        local_write.shutdown().await?;
-                        return Ok::<_, ClientError>(());
-                    }
-                };
-                tokio::time::timeout(IDLE, local_write.write_all(&bytes)).await??;
-            }
-        };
-        tokio::try_join!(upload, download)
-    };
-    if result.is_err() {
-        remote_write.cancel();
-        remote_read.cancel();
-    }
-    result?;
-    Ok(())
-}
 /// None means one unsupported host datagram was consumed. Other receive errors
 /// remain errors; they must not be silently converted into a packet drop.
 async fn receive_udp_datagram(
@@ -1514,6 +1477,8 @@ impl NativeClient {
         .await
     }
 
+    /// Saved provider inventory for both ServeList and the typed provider section.
+    /// A successful empty list says nothing about local listeners or ACL coverage.
     pub(crate) fn serve_rule_summaries(&self) -> Vec<miocube_types::host_ipc::ServeRuleSummary> {
         let runtime = self.runtime();
         let web = runtime.web.provider_enabled();
@@ -1718,7 +1683,8 @@ impl NativeClient {
                                         match input {
                                             Input::Tcp(socket) => {
                                                 let stream = forwarding::open_on_stream(connection.stream(true).await?, target).await?;
-                                                tcp_bridge(socket, stream).await
+                                                forwarding::bridge_tcp(stream, socket).await?;
+                                                Ok(())
                                             }
                                             Input::Udp(socket, source, payload, pending) => {
                                                 let stream = forwarding::open_on_stream(connection.stream(true).await?, target).await?;
@@ -1821,6 +1787,7 @@ mod tests {
         service_policy::{Service, ServiceRule, now},
     };
     use std::net::Ipv4Addr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn serve_revocation_closes_all_matching_target_and_member_streams()

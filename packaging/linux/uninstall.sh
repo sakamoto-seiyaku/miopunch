@@ -10,6 +10,36 @@ esac
 state=$prefix/lib/miocube-tar
 replay_entry=lib/miocube-tar/uninstall.sh
 
+systemd_running() {
+    # A chroot or container can see the host's /run without booting systemd.
+    [ -d /run/systemd/system ] || return 1
+    case "$(cat /proc/1/comm)" in systemd|init) return 0 ;; *) return 1 ;; esac
+}
+
+verify_inactive_system_unit() {
+    # show can return a nonzero exit for a not-found unit with default values.
+    active=$(systemctl show --property=ActiveState --value "$unit") ||
+        [ "$active" = inactive ] || return 1
+    pid=$(systemctl show --property=MainPID --value "$unit") ||
+        [ "$pid" = 0 ] || return 1
+    case "$active:$pid" in inactive:0|failed:0) return 0 ;; *) return 1 ;; esac
+}
+
+verify_tar_unit() {
+    fragment=$prefix/lib/systemd/system/$unit
+    exe=$prefix/bin/miocube
+    effective=$(systemctl show --property=FragmentPath --value "$unit") || return 1
+    [ "$effective" = "$fragment" ] && [ -f "$fragment" ] && [ ! -L "$fragment" ] &&
+        [ -x "$exe" ] && [ ! -L "$exe" ] || return 1
+    start=$(systemctl show --property=ExecStart --value "$unit") || return 1
+    expected="{ path=$exe ; argv[]=$exe daemon --data-dir /var/lib/miocube --socket /run/miocube/localapi.sock ; "
+    case "${start#"$expected"}" in
+        "$start"|*'{'*) return 1 ;;
+        *' }') ;;
+        *) return 1 ;;
+    esac
+}
+
 validate_path() {
     case "$1" in
         *..*) exit 1 ;;
@@ -80,7 +110,19 @@ recover() {
         echo "Existing tar installation; uninstall it first" >&2
         exit 1
     fi
-    if command -v systemctl >/dev/null && systemctl "$scope" is-active --quiet "$unit"; then
+    if [ "$scope" = --system ] && systemd_running; then
+        # Inspect the loaded unit rather than reload first: an old process
+        # can survive replacement of its fragment on disk.
+        if ! verify_inactive_system_unit; then
+            if verify_tar_unit && [ "${pid:-0}" -gt 0 ] &&
+                [ "$(readlink "/proc/$pid/exe")" = "$exe" ] && [ "$exe" -ef "/proc/$pid/exe" ]; then
+                echo "Stop and disable the tar host $unit before uninstalling" >&2
+            else
+                echo "MioCube: cannot confirm that $unit is inactive. Verify its effective configuration and running executable before uninstalling." >&2
+            fi
+            exit 1
+        fi
+    elif [ "$scope" = --user ] && command -v systemctl >/dev/null && systemctl "$scope" is-active --quiet "$unit"; then
         echo "Stop $unit before uninstalling" >&2; exit 1
     fi
     # Only a complete, synced journal can have published names. Keep it
@@ -126,7 +168,11 @@ flock -n 9 || { echo "Another tar transaction is running" >&2; exit 1; }
 [ ! -L "$state" ] || exit 1
 recover "${2:-}"
 if [ "${2:-}" = --prepare ]; then return 0; fi
-if command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then systemctl "$scope" daemon-reload || :; fi
+if [ "$scope" = --system ] && systemd_running; then
+    systemctl daemon-reload
+elif [ "$scope" = --user ] && command -v systemctl >/dev/null && [ -d /run/systemd/system ]; then
+    systemctl "$scope" daemon-reload || :
+fi
 if [ -d "$prefix/share/applications" ] && command -v update-desktop-database >/dev/null; then
     update-desktop-database -q "$prefix/share/applications" || :
 fi
