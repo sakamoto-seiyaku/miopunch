@@ -1404,7 +1404,7 @@ impl ObservationValidity {
 #[cfg(all(test, not(wasm_browser)))]
 #[test]
 fn route_validity_survives_an_unrelated_family_but_not_source_loss() {
-    use netwatch::interfaces::{Interface, InterfaceSpec, State};
+    use netwatch::interfaces::{Interface, InterfaceSpec, IpNet, Ipv6AddrFlags, State};
 
     let mut state = State::fake();
     let mut bindings = network::Bindings::new(state.clone());
@@ -1421,7 +1421,11 @@ fn route_validity_survives_an_unrelated_family_but_not_source_loss() {
     let v6 = Interface::from_spec(InterfaceSpec {
         name: "v6".into(),
         is_up: true,
-        addrs: vec!["2001:db8::1/64".parse().unwrap()],
+        addrs: vec![IpNet::V6 {
+            net: "2001:db8::1/64".parse().unwrap(),
+            scope_id: 0,
+            flags: Ipv6AddrFlags::default(),
+        }],
         ..Default::default()
     });
     state.interfaces.insert(v6.name().to_owned(), v6);
