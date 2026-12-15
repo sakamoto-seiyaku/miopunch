@@ -154,6 +154,28 @@ fn audio_frames_are_borrowed_and_capacity_is_checked_before_conversion() {
     assert!(process.contains("output_pcm->samples_per_ch = (size_t)converted"));
 }
 
+#[test]
+fn ffmpeg_validate_checks_d3d11va2_decoders_and_libopus() {
+    let validate = function("mio_ffmpeg_validate");
+    for required in [
+        "\"h264\"",
+        "\"hevc\"",
+        "\"av1\"",
+        "avcodec_find_decoder_by_name",
+        "avcodec_get_hw_config",
+        "AV_HWDEVICE_TYPE_D3D11VA",
+        "AV_PIX_FMT_D3D11",
+        "AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX",
+        "avcodec_find_encoder_by_name(\"libopus\")",
+        "avcodec_find_decoder_by_name(\"libopus\")",
+    ] {
+        assert!(
+            validate.contains(required),
+            "mio_ffmpeg_validate must enforce {required}"
+        );
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use super::HEADER;

@@ -40,6 +40,21 @@ class WindowsMediaFfmpegGateTests(unittest.TestCase):
         self.assertIn("--enable-version3", prep.FFMPEG_CONFIGURE_BASE)
         self.assertIn("--disable-gpl", prep.FFMPEG_CONFIGURE_BASE)
         self.assertIn("--disable-nonfree", prep.FFMPEG_CONFIGURE_BASE)
+        self.assertEqual(
+            prep.REQUIRED_HWACCELS,
+            (
+                "h264_d3d11va",
+                "h264_d3d11va2",
+                "hevc_d3d11va",
+                "hevc_d3d11va2",
+                "av1_d3d11va",
+                "av1_d3d11va2",
+            ),
+        )
+        self.assertIn(
+            "--enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,av1_d3d11va,av1_d3d11va2",
+            prep.FFMPEG_CONFIGURE_BASE,
+        )
         self.assertNotIn("-fdata-sections", prep.FFMPEG_EXTRA_CFLAGS)
         for flag in prep.OPUS_CMAKE_FLAGS:
             self.assertNotIn("OPUS_STACK_PROTECTOR=OFF", flag)
@@ -165,6 +180,53 @@ class WindowsMediaFfmpegGateTests(unittest.TestCase):
             (sdk / "bin/avcodec-62.dll").write_bytes(b"tampered")
             with self.assertRaisesRegex(RuntimeError, "DLL digest mismatch"):
                 prep.verify_existing_sdk(sdk, check_live_pe=False)
+
+    def test_verify_media_runtime_directory_accepts_valid_and_rejects_missing_d3d11va2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime_dir = Path(tmp) / "media-runtime"
+            for rel in (*prep.REQUIRED_DLLS, *prep.REQUIRED_RUNTIME_METADATA):
+                if rel == "ffmpeg-receipt.json":
+                    continue
+                target = runtime_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(f"runtime:{rel}".encode("utf-8"))
+            receipt = {
+                "schemaVersion": prep.SCHEMA_VERSION,
+                "version": prep.VERSION,
+                "licenseVariant": "LGPL version 3 or later",
+                "sources": prep.SOURCES,
+                "verifiedComponents": {
+                    "configFlags": dict(prep.REQUIRED_CONFIG_FLAGS),
+                    "encoders": list(prep.REQUIRED_ENCODERS),
+                    "decoders": list(prep.REQUIRED_DECODERS),
+                    "hwaccels": [
+                        "h264_d3d11va",
+                        "h264_d3d11va2",
+                        "hevc_d3d11va",
+                        "hevc_d3d11va2",
+                        "av1_d3d11va",
+                        "av1_d3d11va2",
+                    ],
+                },
+                "dlls": {
+                    dll: {"sha256": prep.sha256_file(runtime_dir / dll)}
+                    for dll in prep.REQUIRED_DLLS
+                },
+                "licenses": {
+                    "LICENSE.txt": prep.sha256_file(runtime_dir / "FFmpeg-LICENSE.txt"),
+                    **{rel: prep.sha256_file(runtime_dir / rel) for rel in prep.REQUIRED_LICENSE_FILES},
+                },
+            }
+            (runtime_dir / "ffmpeg-receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+            verified = prep.verify_media_runtime_directory(runtime_dir)
+            self.assertEqual(verified["version"], prep.VERSION)
+
+            # Reject a stale 3-hwaccel receipt missing *_d3d11va2.
+            stale = json.loads((runtime_dir / "ffmpeg-receipt.json").read_text(encoding="utf-8"))
+            stale["verifiedComponents"]["hwaccels"] = ["h264_d3d11va", "hevc_d3d11va", "av1_d3d11va"]
+            (runtime_dir / "ffmpeg-receipt.json").write_text(json.dumps(stale), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "verifiedComponents are incomplete"):
+                prep.verify_media_runtime_directory(runtime_dir)
 
     def test_windows_media_backend_rejects_symlinked_receipt_output(self):
         import build_windows_media_backend as backend

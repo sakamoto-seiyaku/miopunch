@@ -116,15 +116,20 @@ pinned upstream source commit
 static `libvpl` (`v2.15.0`), and static `opus` (`v1.5.2`, stack protector enabled and
 statically linked against MinGW `libssp`).
 `scripts/prepare_windows_media_ffmpeg.py` fixes every upstream tarball URL and
-SHA-256 digest, builds only the required codecs/hwaccels (`h264`/`hevc`/`av1` D3D11VA
-decoders, NVENC/AMF/QSV encoders, `libopus` encoder/decoder, `swscale`, `swresample`),
-and enforces hard gates on generated `config.h`, `config_components.h`,
-`libavcodec/codec_list.c`, PE import tables (forbidding external MinGW runtime DLLs),
-and bundled licenses (`FFmpeg-LICENSE.txt` plus `licenses/` covering LGPLv3, GPLv3,
-libvpl MIT, Opus BSD, AMF MIT, nv-codec-headers MIT, and source provenance).
+SHA-256 digest, builds only the required codecs/hwaccels (`h264`/`hevc`/`av1`
+with both `*_d3d11va` for `dxva2_*.o` and `get_format` `AV_PIX_FMT_D3D11`
+candidates plus `*_d3d11va2` for `AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX`
+registration, NVENC/AMF/QSV encoders, `libopus` encoder/decoder, `swscale`,
+`swresample`), and enforces hard gates on generated `config.h`,
+`config_components.h`, `libavcodec/codec_list.c`, PE import tables (forbidding
+external MinGW runtime DLLs), and bundled licenses (`FFmpeg-LICENSE.txt` plus
+`licenses/` covering LGPLv3, GPLv3, libvpl MIT, Opus BSD, AMF MIT,
+nv-codec-headers MIT, and source provenance).
 `HwBackend::license()` and `configuration()` expose the loaded FFmpeg libraries'
-actual license and build configuration. The bridge checks the four linked library ABI
-majors and requires LGPL libraries.
+actual license and build configuration. On startup, `mio_ffmpeg_validate()`
+checks the four linked library ABI majors, requires LGPL libraries, and
+verifies that `h264`/`hevc`/`av1` expose D3D11VA2 `HW_DEVICE_CTX` decode
+configs and that both the `libopus` encoder and decoder are present.
 
 `scripts/build_windows_media_backend.py` compiles the bridge directly with the host
 `x86_64-w64-mingw32-gcc` toolchain under the shared build lease (no Docker container

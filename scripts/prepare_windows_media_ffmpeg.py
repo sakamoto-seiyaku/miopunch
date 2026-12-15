@@ -97,9 +97,16 @@ REQUIRED_DECODERS = (
 )
 
 REQUIRED_HWACCELS = (
+    # FFmpeg's libavcodec/Makefile builds dxva2_{h264,hevc,av1}.o and exposes
+    # AV_PIX_FMT_D3D11 in get_format under CONFIG_*_D3D11VA_HWACCEL, while
+    # ffmpeg_bridge.c consumes the AV_PIX_FMT_D3D11 HW_DEVICE_CTX hw_config
+    # registered by *_d3d11va2. Both families are required for all three codecs.
     "h264_d3d11va",
+    "h264_d3d11va2",
     "hevc_d3d11va",
+    "hevc_d3d11va2",
     "av1_d3d11va",
+    "av1_d3d11va2",
 )
 
 REQUIRED_DLLS = (

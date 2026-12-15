@@ -332,6 +332,37 @@ int mio_ffmpeg_validate(char *error, size_t size)
         strncmp(swscale_license(), "LGPL", 4) ||
         strncmp(swresample_license(), "LGPL", 4))
         return fail(error, size, "this experiment requires the fixed LGPL shared FFmpeg build");
+    /* Validate the codec baseline required on every Windows machine (D3D11VA2
+       hardware decode configs for H.264/HEVC/AV1 plus Opus audio). Vendor
+       hardware encoders (NVENC/AMF/QSV) are enforced by the SDK build gate and
+       probed per GPU adapter in mio_encoder_open. */
+    static const char *const required_decoders[] = { "h264", "hevc", "av1" };
+    for (size_t i = 0; i < sizeof(required_decoders) / sizeof(required_decoders[0]); i++) {
+        const AVCodec *codec = avcodec_find_decoder_by_name(required_decoders[i]);
+        if (!codec) {
+            return fail(error, size, "fixed FFmpeg build is missing required native video decoder: %s", required_decoders[i]);
+        }
+        int supports_d3d11 = 0;
+        for (int index = 0; ; index++) {
+            const AVCodecHWConfig *config = avcodec_get_hw_config(codec, index);
+            if (!config) break;
+            if (config->device_type == AV_HWDEVICE_TYPE_D3D11VA &&
+                config->pix_fmt == AV_PIX_FMT_D3D11 &&
+                (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
+                supports_d3d11 = 1;
+                break;
+            }
+        }
+        if (!supports_d3d11) {
+            return fail(error, size, "fixed FFmpeg build is missing D3D11VA2 hardware decode config for %s", required_decoders[i]);
+        }
+    }
+    if (!avcodec_find_encoder_by_name("libopus")) {
+        return fail(error, size, "fixed FFmpeg build is missing libopus encoder");
+    }
+    if (!avcodec_find_decoder_by_name("libopus")) {
+        return fail(error, size, "fixed FFmpeg build is missing libopus decoder");
+    }
     return 0;
 }
 
