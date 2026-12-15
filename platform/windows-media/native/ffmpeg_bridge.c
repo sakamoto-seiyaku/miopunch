@@ -1679,8 +1679,12 @@ int mio_decoder_receive(void *opaque, MioDecodedFrame *output,
         NULL, NULL, NULL);
     if (!decoder->scaler) { fail(error, size, "create NV12-to-BGRA readback converter"); goto failed; }
     const int *coefficients = sws_getCoefficients(SWS_CS_ITU709);
-    sws_setColorspaceDetails(decoder->scaler, coefficients, hardware->color_range == AVCOL_RANGE_JPEG,
-                            coefficients, 1, 0, 1 << 16, 1 << 16);
+    if (sws_setColorspaceDetails(decoder->scaler, coefficients,
+            hardware->color_range == AVCOL_RANGE_JPEG, coefficients, 1, 0,
+            1 << 16, 1 << 16) < 0) {
+        fail(error, size, "configure BT.709 colorspace for decoded BGRA readback");
+        goto failed;
+    }
     uint8_t *destination[4] = {output->data, NULL, NULL, NULL};
     int strides[4] = {(int)output->stride, 0, 0, 0};
     result = sws_scale(decoder->scaler, (const uint8_t *const *)cpu->data,

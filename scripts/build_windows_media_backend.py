@@ -15,7 +15,12 @@ import time
 from build_nsh_windows import require_mingw_tools
 from cargo_cache import ARTIFACTS, ROOT, allocate_receipt_directory, cache_lease, disk_state, prune_receipts
 from pin_artifact import create_artifact_directory
-from prepare_windows_media_ffmpeg import SDK, prepare
+from prepare_windows_media_ffmpeg import (
+    REQUIRED_LICENSE_FILES,
+    SDK,
+    prepare,
+    verify_pe_imports,
+)
 
 DEFAULT_RUNTIME_DIR = ROOT / ".artifacts/tools/windows-media-runtime"
 INSTALLER_SCRIPT = ROOT / "packaging/windows/miocube.nsi"
@@ -46,6 +51,50 @@ def required_payload(script):
 
 ROOT_FILES, BRIDGE_DLL, FFMPEG_DLLS = required_payload(INSTALLER_SCRIPT)
 MEDIA_DLLS = (BRIDGE_DLL, *FFMPEG_DLLS)
+
+
+def expected_bridge_exports(header: Path) -> set[str]:
+    names = set(re.findall(r"^\s*MIO_EXPORT\b[^;]*?\b(mio_[a-z0-9_]+)\s*\(", header.read_text(encoding="utf-8"), re.M))
+    if not names:
+        raise RuntimeError(f"no MIO_EXPORT declarations found in {header}")
+    return names
+
+
+def parse_pe_exports(objdump_output: str) -> set[str]:
+    exports: set[str] = set()
+    in_table = False
+    for line in objdump_output.splitlines():
+        if "[Ordinal/Name Pointer] Table" in line:
+            in_table = True
+            continue
+        if in_table:
+            match = re.match(r"^\s*\[\s*\d+\]\s+(\S+)\s*$", line)
+            if match:
+                exports.add(match.group(1))
+            elif line.strip():
+                break
+    return exports
+
+
+def verify_bridge_exports(dll_path: Path, header: Path, exports: set[str] | None = None) -> list[str]:
+    expected = expected_bridge_exports(header)
+    if exports is None:
+        result = subprocess.run(
+            ["rtk", "proxy", "x86_64-w64-mingw32-objdump", "-p", str(dll_path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        actual = parse_pe_exports(result.stdout)
+    else:
+        actual = set(exports)
+    if actual != expected:
+        missing = sorted(expected - actual)
+        extra = sorted(actual - expected)
+        raise RuntimeError(
+            f"bridge PE export gate failed for {dll_path.name}: missing={missing}, extra={extra}"
+        )
+    return sorted(actual)
 
 
 def sha256(path: Path) -> str:
@@ -105,7 +154,7 @@ def build(output: Path | None = None, runtime_dir: Path | None = None) -> dict:
                     "-std=c11", "-O2", "-Wall", "-Wextra",
                     "-Werror=implicit-function-declaration",
                     "-Werror=incompatible-pointer-types",
-                    "-shared", "-static-libgcc", "-Wl,--no-undefined",
+                    "-shared", "-static-libgcc", "-Wl,--no-undefined", "-Wl,-s",
                     "-I", str(SDK / "include"),
                     "-I", str(source),
                     str(source / "ffmpeg_bridge.c"),
@@ -135,24 +184,45 @@ def build(output: Path | None = None, runtime_dir: Path | None = None) -> dict:
                 shutil.copy2(artifact, bridge_dest)
                 bridge_dest.chmod(0o444)
 
+                bridge_exports = verify_bridge_exports(bridge_dest, source / "ffmpeg_bridge.h")
+                bridge_imports = verify_pe_imports(bridge_dest)
+
                 runtime_manifest = {
                     artifact.name: {
                         "path": str(bridge_dest),
                         "bytes": bridge_dest.stat().st_size,
                         "sha256": sha256(bridge_dest),
+                        "imports": bridge_imports,
+                        "exportCount": len(bridge_exports),
                     }
                 }
                 for dll_name in FFMPEG_DLLS:
                     src_dll = SDK / "bin" / dll_name
                     dst_dll = runtime / dll_name
                     mode = link_or_copy_readonly(src_dll, dst_dll)
+                    dll_imports = verify_pe_imports(dst_dll)
                     runtime_manifest[dll_name] = {
                         "path": str(dst_dll),
                         "source": str(src_dll),
                         "mode": mode,
                         "bytes": dst_dll.stat().st_size,
                         "sha256": sha256(dst_dll),
+                        "imports": dll_imports,
                     }
+
+                licenses_dst = runtime / "licenses"
+                if licenses_dst.exists():
+                    for item in licenses_dst.rglob("*"):
+                        if item.is_file():
+                            item.chmod(0o644)
+                    shutil.rmtree(licenses_dst)
+                licenses_dst.mkdir(parents=True, exist_ok=True)
+                for rel in REQUIRED_LICENSE_FILES:
+                    src_license = SDK / rel
+                    dst_license = runtime / rel
+                    dst_license.parent.mkdir(parents=True, exist_ok=True)
+                    dst_license.write_bytes(src_license.read_bytes())
+                    dst_license.chmod(0o444)
 
                 for license_dst, license_src in (
                     (runtime / "FFmpeg-LICENSE.txt", SDK / "LICENSE.txt"),
@@ -161,7 +231,11 @@ def build(output: Path | None = None, runtime_dir: Path | None = None) -> dict:
                     if license_dst.exists():
                         license_dst.chmod(0o644)
                     license_dst.write_bytes(license_src.read_bytes())
-                (runtime / "ffmpeg-receipt.json").write_text(json.dumps(sdk, indent=2) + "\n")
+                    license_dst.chmod(0o444)
+                receipt_dst = runtime / "ffmpeg-receipt.json"
+                if receipt_dst.exists():
+                    receipt_dst.chmod(0o644)
+                receipt_dst.write_text(json.dumps(sdk, indent=2) + "\n", encoding="utf-8")
 
                 report["runtime"] = runtime_manifest
                 report["diskAfter"] = disk_state(target)

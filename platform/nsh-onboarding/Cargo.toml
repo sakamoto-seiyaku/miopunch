@@ -20,7 +20,7 @@ web-host = ["dep:nsh-platform-web", "dep:wasm-bindgen", "dep:wasm-bindgen-future
 linux-gui = ["host-runtime", "dep:nsh-platform-linux"]
 host-runtime = [
     "dep:miocube-native", "dep:nsh-platform-windows", "dep:windows",
-    "dep:miocube-share-ipc", "nsh-base/default", "tokio/rt-multi-thread", "tokio/time",
+    "dep:miocube-share-ipc", "tokio/rt-multi-thread", "tokio/time",
 ]
 
 [dependencies]

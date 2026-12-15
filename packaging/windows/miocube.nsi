@@ -3,6 +3,7 @@ RequestExecutionLevel admin
 ManifestDPIAware true
 ManifestDPIAwareness PerMonitorV2,PerMonitor
 SetCompressor /SOLID lzma
+SetCompressorDictSize 32
 Name "MioCube"
 OutFile "${OUTPUT}"
 InstallDir "$PROGRAMFILES64\MioCube"
@@ -157,13 +158,11 @@ FunctionEnd
 !macroend
 
 Section "MioCube ${VERSION}"
-  SetOutPath "$PLUGINSDIR"
-  File "/oname=miocube.exe" "${PAYLOAD}/miocube.exe"
   SetOutPath "$PLUGINSDIR\payload"
   File /r "${PAYLOAD}/*.*"
   WriteUninstaller "$PLUGINSDIR\Uninstall.exe"
   SetOutPath "$PLUGINSDIR"
-  StrCpy $HelperCommand '"$PLUGINSDIR\miocube.exe" internal-installer apply --payload-dir "$PLUGINSDIR\payload" --install-dir "$INSTDIR" --data-dir "$APPDATA\MioCube" $Quiet'
+  StrCpy $HelperCommand '"$PLUGINSDIR\payload\miocube.exe" internal-installer apply --payload-dir "$PLUGINSDIR\payload" --install-dir "$INSTDIR" --data-dir "$APPDATA\MioCube" $Quiet'
   nsExec::ExecToStack $HelperCommand
   !insertmacro FinishTransaction apply
   ; SHCNE_UPDATEDIR / SHCNF_PATHW: refresh the shell's shortcut metadata
@@ -172,7 +171,7 @@ Section "MioCube ${VERSION}"
 SectionEnd
 
 Function LaunchCompanion
-  nsExec::ExecToLog '"$PLUGINSDIR\miocube.exe" internal-installer verify-manifest --payload-dir "$INSTDIR" --launch-as-user'
+  nsExec::ExecToLog '"$PLUGINSDIR\payload\miocube.exe" internal-installer verify-manifest --payload-dir "$INSTDIR" --launch-as-user'
   Pop $0
   ${If} $0 != 0
     MessageBox MB_ICONEXCLAMATION "请从开始菜单以普通用户身份启动 MioCube。"

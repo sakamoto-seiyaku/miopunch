@@ -108,23 +108,33 @@ hwcodec license. The separate library remains excluded.
 
 ## Fixed FFmpeg backend
 
-The dependency is the **LGPL shared** Windows x86-64 SDK
-[`n8.1.3-1018-g945159fc5b`](https://github.com/FFmpeg/FFmpeg/commit/945159fc5b),
-from the immutable
-[`autobuild-2026-11-30-12-45` release](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45).
-`scripts/prepare_windows_media_ffmpeg.py` fixes its exact asset URL and published
-SHA-256 download digest. Its package `LICENSE.txt` states LGPLv3; the runtime
-bundle preserves that file. `HwBackend::license()` and `configuration()` expose
-the loaded FFmpeg libraries' actual license and build configuration. The bridge
-checks the three linked library ABI majors and requires LGPL libraries.
+The dependency is MioCube's minimal **LGPLv3 shared** Windows x86-64 SDK built from
+pinned upstream source commit
+[`945159fc5ba05803b630b64bfe62ace6d50b85ad`](https://github.com/FFmpeg/FFmpeg/commit/945159fc5ba05803b630b64bfe62ace6d50b85ad)
+(`n8.1.3-1018-g945159fc5b-win64-lgpl-minimal-8.1`), together with pinned upstream
+`nv-codec-headers` (`n12.2.72.0`, Windows NVIDIA driver >= 551.76), `AMF` (`v1.4.36`),
+static `libvpl` (`v2.15.0`), and static `opus` (`v1.5.2`, stack protector enabled and
+statically linked against MinGW `libssp`).
+`scripts/prepare_windows_media_ffmpeg.py` fixes every upstream tarball URL and
+SHA-256 digest, builds only the required codecs/hwaccels (`h264`/`hevc`/`av1` D3D11VA
+decoders, NVENC/AMF/QSV encoders, `libopus` encoder/decoder, `swscale`, `swresample`),
+and enforces hard gates on generated `config.h`, `config_components.h`,
+`libavcodec/codec_list.c`, PE import tables (forbidding external MinGW runtime DLLs),
+and bundled licenses (`FFmpeg-LICENSE.txt` plus `licenses/` covering LGPLv3, GPLv3,
+libvpl MIT, Opus BSD, AMF MIT, nv-codec-headers MIT, and source provenance).
+`HwBackend::license()` and `configuration()` expose the loaded FFmpeg libraries'
+actual license and build configuration. The bridge checks the four linked library ABI
+majors and requires LGPL libraries.
 
-`scripts/build_windows_media_backend.py` compiles the new bridge with the
-repository's established immutable Windows compiler image, under its shared
-build lease. The receipt includes the compiler command, SDK identity, exact
-bridge source snapshot and selected runtime files. There is no FFmpeg CLI or
-codec subprocess. The four redistributed runtime DLLs are `avcodec-62.dll`,
-`avutil-60.dll`, `swscale-9.dll` and avcodec's dependency `swresample-6.dll`.
-The external DLLs remain replaceable alongside the independently built bridge.
+`scripts/build_windows_media_backend.py` compiles the bridge directly with the host
+`x86_64-w64-mingw32-gcc` toolchain under the shared build lease (no Docker container
+required), strips debug symbols while verifying the exact PE export symbol set
+against `ffmpeg_bridge.h` and PE import cleanliness across all five runtime DLLs.
+The receipt includes the compiler command, verified SDK receipt, and exact staged
+runtime digests. There is no FFmpeg CLI or codec subprocess. The four redistributed
+runtime DLLs are `avcodec-62.dll`, `avutil-60.dll`, `swscale-9.dll`, and
+`swresample-6.dll`. The external DLLs remain replaceable alongside the independently
+built bridge.
 
 All three codecs pass through the same extracted RustDesk parameter and packet
 adapter. The bridge selects vendor-native hardware encoders by PCI vendor ID:

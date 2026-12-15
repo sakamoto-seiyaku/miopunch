@@ -58,14 +58,44 @@ class CargoCacheTests(unittest.TestCase):
 
     def test_profile_and_incremental_overrides_cannot_silently_split_the_cache(self):
         for environment in ({'CARGO_PROFILE_DEV_DEBUG': '2'}, {'CARGO_PROFILE_TEST_DEBUG': '0'},
+                            {'CARGO_PROFILE_RELEASE_LTO': 'off'}, {'CARGO_PROFILE_RELEASE_OPT_LEVEL': '3'},
                             {'CARGO_INCREMENTAL': '0'}):
             with self.subTest(environment=environment), self.assertRaises(cache.CacheError):
                 cache.build_environment(Path('/tmp/shared'), environment)
+        for environment in ({'CARGO_PROFILE_RELEASE_LTO': 'fat'}, {'CARGO_PROFILE_DEV_OPT_LEVEL': '0'}):
+            with self.subTest(release_env=environment), self.assertRaises(cache.CacheError):
+                cache.build_environment(Path('/tmp/shared'), environment, incremental=False)
         self.assertEqual(cache.build_environment(Path('/tmp/shared'), {})['CARGO_INCREMENTAL'], '1')
+        self.assertEqual(
+            cache.build_environment(Path('/tmp/shared'), {}, incremental=False)['CARGO_INCREMENTAL'],
+            '0',
+        )
+
+    def test_release_cargo_argument_detection_handles_profile_forms_and_separator(self):
+        for args in (
+            ['build', '--release'],
+            ['build', '--profile', 'release'],
+            ['build', '--profile=release'],
+            ['test', '--profile', 'release', '--', '--nocapture'],
+        ):
+            with self.subTest(release=args):
+                self.assertTrue(cache.is_release_cargo_args(args))
+        for args in (
+            ['build'],
+            ['build', '--profile', 'dev'],
+            ['build', '--profile=test'],
+            ['test', '--', '--release'],
+            ['test', '--', '--profile', 'release'],
+            ['test', '--', '--profile=release'],
+        ):
+            with self.subTest(non_release=args):
+                self.assertFalse(cache.is_release_cargo_args(args))
 
     def test_environment_compiler_flags_cannot_silently_split_the_cache(self):
-        for name in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'RUSTC_WRAPPER',
-                     'RUSTC_WORKSPACE_WRAPPER', 'CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS'):
+        for name in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_BUILD_RUSTFLAGS',
+                     'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER',
+                     'CARGO_BUILD_RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER',
+                     'CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS'):
             with self.subTest(name=name), self.assertRaises(cache.CacheError):
                 cache.build_environment(Path('/tmp/shared'), {name: 'different compiler input'})
         cache.build_environment(Path('/tmp/shared'), {'RUSTFLAGS': ''})

@@ -230,22 +230,44 @@ def with_sccache(target, environment):
         return environment
 
 
-def build_environment(target, environment=None, *, jobs=None):
+def is_release_cargo_args(arguments):
+    cargo_flags = arguments[:arguments.index("--")] if "--" in arguments else arguments
+    index = 0
+    while index < len(cargo_flags):
+        flag = cargo_flags[index]
+        if flag == "--release" or flag == "--profile=release":
+            return True
+        if flag == "--profile" and index + 1 < len(cargo_flags):
+            if cargo_flags[index + 1] == "release":
+                return True
+            index += 2
+            continue
+        index += 1
+    return False
+
+
+def build_environment(target, environment=None, *, jobs=None, incremental=True):
     result = dict(os.environ if environment is None else environment)
-    overrides = [key for key in result if key.startswith(("CARGO_PROFILE_DEV_", "CARGO_PROFILE_TEST_"))]
+    overrides = [
+        key for key in result
+        if key.startswith(("CARGO_PROFILE_DEV_", "CARGO_PROFILE_TEST_", "CARGO_PROFILE_RELEASE_"))
+    ]
     if overrides:
         raise CacheError("profile overrides split the cache: " + ", ".join(sorted(overrides)))
-    if result.get("CARGO_INCREMENTAL") not in (None, "1"):
+    if incremental and result.get("CARGO_INCREMENTAL") not in (None, "1"):
         raise CacheError("incremental compilation must stay enabled consistently for this shared cache")
     flags = [key for key, value in result.items() if value and
-             (key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER")
+             (key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS",
+                      "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+                      "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
               or key.startswith("CARGO_TARGET_") and key.endswith("_RUSTFLAGS"))]
     if flags:
         raise CacheError("compiler flag/wrapper overrides split the cache: " + ", ".join(sorted(flags)))
     # quick, gate and cross checks reuse the same lanes. Switching incremental
     # per command would invalidate their fingerprints. SCCACHE_ALLOW_INCREMENTAL=1
     # leaves incremental crates to Cargo and shares only cacheable non-incremental work.
-    result.update(CARGO_TARGET_DIR=str(target), CARGO_INCREMENTAL="1")
+    # Release builds pass incremental=False so [profile.release] ThinLTO runs cleanly.
+    result.update(CARGO_TARGET_DIR=str(target), CARGO_INCREMENTAL="1" if incremental else "0")
     if jobs is not None:
         result.setdefault("CARGO_BUILD_JOBS", str(jobs))
     result.setdefault("CC_x86_64_pc_windows_gnu", "x86_64-w64-mingw32-gcc")
@@ -813,7 +835,8 @@ def run_cargo(
     cdylib_pin=None,
 ):
     command = cargo_command(arguments, target)
-    environment = build_environment(target, jobs=build_jobs)
+    is_release = is_release_cargo_args(arguments)
+    environment = build_environment(target, jobs=build_jobs, incremental=not is_release)
     if command[3] == "test" and build_jobs is not None:
         environment.setdefault("TOKIO_WORKER_THREADS", "2")
     with ExitStack() as active:
@@ -823,7 +846,7 @@ def run_cargo(
             output = Path(output).resolve()
             create_artifact_directory(output, active, store=ARTIFACTS)
         report = {"command": command, "targetDirectory": str(target), "isolationReason": isolation_reason,
-                  "incremental": True, "exit": None}
+                  "incremental": not is_release, "exit": None}
         try:
             with cache_lease(target, min_free, max_cache) as before:
                 report["diskBefore"] = before

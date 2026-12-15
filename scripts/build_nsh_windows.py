@@ -93,6 +93,7 @@ def run_phase(name, cargo_args, target, output, env, receipt):
 def media_runtime_files():
     # The media builder imports require_mingw_tools from this module.
     from build_windows_media_backend import DEFAULT_RUNTIME_DIR, MEDIA_DLLS
+    from prepare_windows_media_ffmpeg import verify_media_runtime_directory
 
     missing = [name for name in MEDIA_DLLS if not (DEFAULT_RUNTIME_DIR / name).is_file()]
     if missing:
@@ -100,6 +101,7 @@ def media_runtime_files():
             f"missing prebuilt media runtime files in {DEFAULT_RUNTIME_DIR}: {', '.join(missing)}; "
             "run scripts/build_windows_media_backend.py first"
         )
+    verify_media_runtime_directory(DEFAULT_RUNTIME_DIR)
     return [
         (source, source.relative_to(DEFAULT_RUNTIME_DIR))
         for source in sorted(DEFAULT_RUNTIME_DIR.rglob("*"))
@@ -167,7 +169,7 @@ def build(args, target, output):
     try:
         wintun = ensure_wintun_runtime(ROOT) if subcommand == "build" else None
         require_mingw_tools()
-        env = build_environment(target)
+        env = build_environment(target, incremental=args.mode != "release")
         with cache_lease(target, max_cache=max_cache) as before:
             receipt["diskBefore"] = before
             runtime = media_runtime_files() if subcommand == "build" else ()

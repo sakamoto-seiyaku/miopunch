@@ -14,6 +14,7 @@ import time
 
 from build_windows_media_backend import INSTALLER_SCRIPT as SCRIPT, MEDIA_DLLS, ROOT_FILES
 from pin_artifact import ROOT, STORE, create_artifact_directory, hold_run, pin_artifact, sha256
+from prepare_windows_media_ffmpeg import verify_media_runtime_directory
 
 MAKENSIS = "/usr/bin/makensis"
 
@@ -36,6 +37,10 @@ def release_manifest(bundle, version):
     for name in MEDIA_DLLS:
         if not (media / name).is_file():
             raise ValueError(f"missing media-runtime/{name}")
+    try:
+        verify_media_runtime_directory(media)
+    except (RuntimeError, ValueError, json.JSONDecodeError) as error:
+        raise ValueError(str(error)) from error
     seen = set()
     for path in sorted(media.rglob("*")):
         name = path.relative_to(bundle).as_posix()

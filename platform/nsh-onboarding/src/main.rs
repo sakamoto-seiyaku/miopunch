@@ -117,7 +117,7 @@ fn main() -> std::process::ExitCode {
     let root = miocube_onboarding::root()
         .app_id(options.app_id.clone())
         .main_window(window_options);
-    nsh_platform_windows::set_ui_sets(vec![nsh_base::registry()]);
+    nsh_platform_windows::set_ui_sets(vec![miocube_onboarding::ui_registry()]);
     nsh_platform_windows::run_app(nsh_platform_windows::AppSource::Rust(root), options)
 }
 

@@ -159,9 +159,12 @@ The runner uses client-side compilation and a local disk cache only. It
 ignores external sccache configuration except for `SCCACHE_CACHE_SIZE`
 (default `30G`, part of the 200 GiB budget). The running server uses the
 size set at startup. Late server startup failures allow local compilation.
-Keep `CARGO_INCREMENTAL=1` across all commands and lanes:
+Keep `CARGO_INCREMENTAL=1` across routine dev/test/check commands and lanes:
 `SCCACHE_ALLOW_INCREMENTAL=1` leaves incremental compilations uncached while
-allowing matching non-incremental dependencies to hit the shared cache.
+allowing matching non-incremental dependencies to hit the shared cache. Explicit
+`--release` builds pass `CARGO_INCREMENTAL=0` so `[profile.release]` ThinLTO
+(`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`) runs cleanly without
+invalidating debug/check incremental caches.
 Different targets, features or compiler inputs can still require compilation.
 Cargo's Fresh count and sccache hits measure different things.
 
@@ -194,7 +197,9 @@ the existing target tree. Preserve the reason and remove the regenerable isolate
 cache when its required artifact has been pinned and its owner has no live jobs.
 
 Keep `.cargo/config.toml` dev/test/release profiles unchanged between routine commands.
-They keep incremental IR reusable for local edits. Do not vary
+Dev/test profiles keep incremental IR reusable for local edits, while `[profile.release]`
+optimizes final artifacts for size with ThinLTO, single codegen unit, symbol stripping,
+and `panic = "unwind"` (required by Win32/Android `catch_unwind` FFI boundaries). Do not vary
 `CARGO_PROFILE_*`, `CARGO_INCREMENTAL`, or Rust flags to speed up one isolated
 check. Distinct platforms, intentional features and source changes can require
 compilation; repeated identical inputs should report zero rebuilt artifacts.

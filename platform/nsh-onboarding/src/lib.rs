@@ -1663,8 +1663,16 @@ pub fn linux_main() -> std::process::ExitCode {
         eprintln!("MioCube 桌面客户端已经启动。");
         return ExitCode::FAILURE;
     }
-    set_ui_sets(vec![nsh_base::registry()]);
+    set_ui_sets(vec![ui_registry()]);
     run_app(AppSource::Rust(root()), options).into()
+}
+
+/// Register only `nsh/base`'s core part (button, switch, progress, built-in
+/// scrollbars, plus the always-on `Input`, `Dialog`, and theme tokens).
+/// MioCube is a pure-Rust NSH app and leaves unused editor/plot/term/text-view
+/// UI sets out of every platform binary.
+pub fn ui_registry() -> nsh_core::element::Registry {
+    nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part])
 }
 
 pub fn root() -> element::Root {
@@ -2167,6 +2175,6 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-nsh::ui_sets!(vec![nsh_base::registry()]);
+nsh::ui_sets!(vec![ui_registry()]);
 #[cfg(target_os = "android")]
 nsh::main!(root());

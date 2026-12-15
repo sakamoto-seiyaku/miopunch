@@ -57,10 +57,14 @@ stages `miocube_ffmpeg_bridge.dll` plus the four required FFmpeg DLLs and
 license/receipt files into `.artifacts/tools/windows-media-runtime/` by default;
 pass that directory to `HwBackend::load` and deploy those files together.
 
-The preparation script fixes the LGPL shared release and verifies its published
-download digest. External SDK DLLs stay as one read-only copy under
-`.artifacts/tools/ffmpeg/`; runtime directories hardlink that fixed copy. The
-small compiled bridge is pinned through the repository's immutable output store.
+The preparation script cross-builds the minimal LGPLv3 shared FFmpeg 8.1 SDK
+from pinned upstream source archives (verifying every SHA-256 digest, generated
+codec/hwaccel registration, PE import hygiene, and third-party license bundle).
+External SDK DLLs stay as one read-only copy under `.artifacts/tools/ffmpeg/`;
+runtime directories hardlink that fixed copy and stage `licenses/` alongside
+`FFmpeg-LICENSE.txt`, `MioCube-bridge-LICENSE-MIT.txt`, and `ffmpeg-receipt.json`.
+The small compiled bridge is verified against `ffmpeg_bridge.h` PE exports and
+pinned through the repository's immutable output store.
 
 ## Verify the backend on the test desktop
 

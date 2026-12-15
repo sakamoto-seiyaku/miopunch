@@ -10,7 +10,7 @@ use miocube_types::{device::DeviceAction, host_ipc::LocalApiSecret};
 use nsh_base::{ButtonElement, input};
 use serde_json::{Value, json};
 
-nsh_platform_web::rust_app!(vec![nsh_base::registry()], crate::root());
+nsh_platform_web::rust_app!(vec![crate::ui_registry()], crate::root());
 
 pub(crate) const SERVICES: [(&str, &str); 5] = [
     ("files", "文件"),

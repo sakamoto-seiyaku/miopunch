@@ -318,7 +318,7 @@ def build_incremental(args):
     if args.jobs is not None:
         cargo_args.extend(["--jobs", str(args.jobs)])
     command = cargo_command(cargo_args, target)
-    env = build_environment(target)
+    env = build_environment(target, incremental=not args.release)
     max_cache = None if args.max_cache_gib is None else int(args.max_cache_gib * GIB)
     started = time.monotonic()
     with cache_lease(target, max_cache=max_cache) as before:
@@ -497,7 +497,7 @@ def build_web_app(args):
         arguments.append("--release")
     if args.jobs:
         arguments.extend(["--jobs", str(args.jobs)])
-    env = build_environment(target)
+    env = build_environment(target, incremental=not args.release)
     env.setdefault("CC_wasm32_unknown_unknown", "clang")
     env.setdefault("AR_wasm32_unknown_unknown", "llvm-ar")
     maximum = None if args.max_cache_gib is None else int(args.max_cache_gib * GIB)

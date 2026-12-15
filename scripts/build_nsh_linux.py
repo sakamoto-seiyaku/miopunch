@@ -196,7 +196,7 @@ def package(args, binaries, work, report):
 
 def compile_graph(args, receipt, report, expected, pins):
     target = ROOT / "target"
-    env = cache.build_environment(target, jobs=args.jobs)
+    env = cache.build_environment(target, jobs=args.jobs, incremental=args.mode != "release")
     triple = None if args.arch == platform.machine() else f"{args.arch}-unknown-linux-gnu"
     graphs = cache.linux_delivery_targets(args.mode, args.with_gui, triple)
     if args.with_gui:

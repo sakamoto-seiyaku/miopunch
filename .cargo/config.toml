@@ -66,9 +66,16 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 incremental = true
 
-# Keep release builds incremental so Windows --release iterations reuse unchanged CGUs.
+# Release artifacts prioritize binary size and cross-crate dead-code elimination.
+# Keep panic = "unwind" because Win32 WndProc/Hook/SCM and Android JNI FFI
+# boundaries rely on std::panic::catch_unwind.
 [profile.release]
-incremental = true
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+incremental = false
+strip = "symbols"
+panic = "unwind"
 
 # Link host Linux binaries and test executables with mold without changing crate RUSTFLAGS.
 [target.x86_64-unknown-linux-gnu]
