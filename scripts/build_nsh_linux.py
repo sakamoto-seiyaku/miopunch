@@ -204,6 +204,7 @@ def compile_graph(args, receipt, report, expected, pins):
         report["gitSources"] = sorted({p["source"] for p in lock["package"]
                                        if p.get("source", "").startswith("git+")})
     binaries = {}
+    protected_paths = []
     report["phases"] = {}
     with cache.cache_lease(target) as before:
         report["diskBefore"] = before
@@ -213,6 +214,7 @@ def compile_graph(args, receipt, report, expected, pins):
             output.mkdir()
             phase = report["phases"][name] = {}
             artifacts = frozen_build.run_cargo(ROOT, output, arguments, env, phase)
+            protected_paths.extend(cache.emitted_executable_paths(artifacts))
             frozen_build.validate_inputs(ROOT, expected, input_paths(args.with_gui))
             if args.mode == "check":
                 continue
@@ -227,12 +229,13 @@ def compile_graph(args, receipt, report, expected, pins):
             if len(matches) != 1:
                 raise RuntimeError(f"expected one built executable: {name}")
             binary = matches[0]
+            protected_paths.append(binary)
             frozen_build.capture_depfiles(ROOT, artifacts, output, expected, binary.with_suffix(".d"), phase)
             dynamic = verify_elf(binary, args.arch)
             if name == GUI and "libgtk-4.so" not in dynamic:
                 raise RuntimeError("NSH binary does not link GTK4; check the Linux GUI entry point")
             binaries[name] = Path(pin_artifact(binary, pins / name))
-        cache.bound_profile_executables(target)
+        cache.bound_profile_executables(target, protected_paths=protected_paths)
     return binaries
 
 
@@ -264,8 +267,7 @@ def main():
         cache.ensure_worktree_allowed()
     with ExitStack() as active:
         if args.output:
-            receipt = args.output.resolve()
-            create_artifact_directory(receipt, active)
+            receipt = create_artifact_directory(args.output, active)
         else:
             receipt = cache.allocate_receipt_directory(f"linux-{args.mode}", active=active)
         # Offline packaging has no mutable Cargo outputs to pin. Keep those

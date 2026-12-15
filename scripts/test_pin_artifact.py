@@ -160,6 +160,121 @@ class ArtifactPinTests(unittest.TestCase):
                     raise RuntimeError("manifest mismatch")
             self.assertEqual(set((store / "runs").iterdir()), before)
 
+    def test_prune_runs_refuses_symlinked_runs_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            external = root / "external-runs"
+            for idx in range(5):
+                slot = external / f"run-{idx}"
+                slot.mkdir(parents=True)
+                (slot / "evidence.txt").write_text(f"keep-{idx}")
+            store = root / ".artifacts"
+            store.mkdir()
+            (store / "runs").symlink_to(external, target_is_directory=True)
+            report = pins.prune_runs(store=store, keep_runs=1)
+            self.assertEqual(report["removedRuns"], 0)
+            for idx in range(5):
+                self.assertEqual((external / f"run-{idx}/evidence.txt").read_text(), f"keep-{idx}")
+
+    def test_auto_rotation_refuses_symlinked_store_and_nested_symlinks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            external_store = root / "external-store"
+            for idx in range(5):
+                slot = external_store / "runs" / f"run-{idx}"
+                slot.mkdir(parents=True)
+                (slot / "evidence.txt").write_text(f"keep-{idx}")
+            sha_blob = external_store / "sha256/aa/bb"
+            sha_blob.parent.mkdir(parents=True)
+            sha_blob.write_text("external-blob")
+            symlink_store = root / ".artifacts"
+            symlink_store.symlink_to(external_store, target_is_directory=True)
+            with ExitStack() as active, self.assertRaisesRegex(RuntimeError, "symlink"):
+                pins.create_artifact_directory(symlink_store / "runs/new-run", active, store=symlink_store)
+            with ExitStack() as active, self.assertRaisesRegex(RuntimeError, "symlink"):
+                with pins.web_app_publication(active, store=symlink_store):
+                    pass
+            for idx in range(5):
+                self.assertEqual((external_store / "runs" / f"run-{idx}/evidence.txt").read_text(), f"keep-{idx}")
+            self.assertEqual(sha_blob.read_text(), "external-blob")
+            # Symlinked web-app/release.json and symlinked .active must not be followed.
+            real_store = root / "real-store"
+            web_run = real_store / "runs/web-app-100-1"
+            (web_run / "web-app").mkdir(parents=True)
+            outside_release = root / "outside-release.json"
+            outside_release.write_text("{}")
+            (web_run / "web-app/release.json").symlink_to(outside_release)
+            outside_lock = root / "outside.lock"
+            outside_lock.write_text("locked")
+            with outside_lock.open("rb") as held:
+                import fcntl
+                fcntl.flock(held, fcntl.LOCK_EX)
+                (web_run / ".active").symlink_to(outside_lock)
+                self.assertFalse(pins.directory_is_active(web_run))
+                report = pins.prune_runs(store=real_store, keep_runs=3)
+            self.assertEqual(report["removedRuns"], 1)
+            self.assertFalse(web_run.exists())
+            self.assertEqual(outside_release.read_text(), "{}")
+            self.assertEqual(outside_lock.read_text(), "locked")
+            # Symlinked runs collection must NOT fall through to plain mkdir in create_artifact_directory.
+            sym_runs_store = root / "sym-runs-store"
+            sym_runs_store.mkdir()
+            ext_runs = root / "ext-runs-target"
+            ext_runs.mkdir()
+            (sym_runs_store / "runs").symlink_to(ext_runs, target_is_directory=True)
+            with ExitStack() as active, self.assertRaisesRegex(RuntimeError, "symlink"):
+                pins.create_artifact_directory(sym_runs_store / "runs/escaped", active, store=sym_runs_store)
+            self.assertFalse((ext_runs / "escaped").exists())
+            # hold_run must refuse a symlinked .active marker without writing or locking the target.
+            hold_store = root / "hold-store"
+            hold_slot = hold_store / "runs/slot-1"
+            hold_slot.mkdir(parents=True)
+            ext_active = root / "ext-active.txt"
+            ext_active.write_text("untouched")
+            (hold_slot / ".active").symlink_to(ext_active)
+            with ExitStack() as active, self.assertRaisesRegex(RuntimeError, "symlink"):
+                pins.hold_run(hold_slot / "sub", active, store=hold_store)
+            self.assertEqual(ext_active.read_text(), "untouched")
+            # pin_artifact must refuse a symlinked sha256 directory.
+            sym_sha_store = root / "sym-sha-store"
+            sym_sha_store.mkdir()
+            ext_sha = root / "ext-sha"
+            ext_sha.mkdir()
+            (sym_sha_store / "sha256").symlink_to(ext_sha, target_is_directory=True)
+            src = root / "payload.bin"
+            src.write_bytes(b"payload")
+            with self.assertRaisesRegex(RuntimeError, "symlink"):
+                pins.pin_artifact(src, sym_sha_store / "runs/r1/payload.bin", store=sym_sha_store, min_free=0)
+            self.assertEqual(list(ext_sha.iterdir()), [])
+            # Symlinked destination slot in pin_artifact must fail BEFORE rotating any valid shared/web runs.
+            slot_store = root / "slot-store"
+            s1 = slot_store / "runs/shared-1"
+            s2 = slot_store / "runs/shared-2"
+            w1 = slot_store / "runs/web-app-100-1/web-app"
+            w2 = slot_store / "runs/web-app-200-1/web-app"
+            for d in (s1, s2, w1, w2):
+                d.mkdir(parents=True)
+            (s1 / "bin").write_bytes(b"s1")
+            (s2 / "bin").write_bytes(b"s2")
+            (w1 / "release.json").write_text("{}")
+            (w2 / "release.json").write_text("{}")
+            ext_slot = root / "ext-slot"
+            ext_slot.mkdir()
+            (slot_store / "runs/slot-x").symlink_to(ext_slot, target_is_directory=True)
+            with self.assertRaisesRegex(RuntimeError, "symlink"):
+                pins.pin_artifact(src, slot_store / "runs/slot-x/app", store=slot_store, min_free=0, keep_runs=1)
+            self.assertTrue(s1.is_dir() and s2.is_dir())
+            self.assertTrue(w1.is_dir() and w2.is_dir())
+            # Non-regular .active / .pin.lock (directory) must raise cleanly without double-closing fds.
+            bad_lock_store = root / "bad-lock-store"
+            (bad_lock_store / ".pin.lock").mkdir(parents=True)
+            with self.assertRaisesRegex(RuntimeError, "regular file"):
+                pins._open_lock_nofollow(bad_lock_store, ".pin.lock")
+            bad_active_store = root / "bad-active-store"
+            (bad_active_store / "runs/s1/.active").mkdir(parents=True)
+            with ExitStack() as active, self.assertRaisesRegex(RuntimeError, "regular file"):
+                pins.hold_run(bad_active_store / "runs/s1/sub", active, store=bad_active_store)
+
 
 if __name__ == "__main__":
     unittest.main()

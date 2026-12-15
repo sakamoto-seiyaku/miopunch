@@ -339,10 +339,19 @@ allocation is still over budget. It lists removed keys in
 checked, `sccacheDeferred` means to wait for server shutdown and rerun
 `prune`. Neither command removes the socket or the cache directory.
 
-`prune --keep-versions 3` keeps at most the 3 newest linked executables per
-profile and prunes superseded crate library/incremental versions outside the
-active 48-hour fingerprint window while preserving active dependency `.rlib`/`.rmeta`
-graphs. Incremental cleanup removes only top-level compiler IR caches and refuses while
+`prune` keeps at most the 3 newest linked executables (including `deps/*.wasm`),
+receipts and artifact runs per family (`--keep-versions 3`), removes dead
+`release/incremental` directories inside managed or previously built Cargo target
+layouts (release builds disable incremental compilation), bounds `debug/incremental`
+to 1 session per crate family (`--keep-incremental 1`, or `0` to remove all), and
+prunes superseded crate compilation units (`.rlib`/`.rmeta`/`.dll`/`.dll.a` paired
+by unit hash) beyond `--keep-libs 2` outside the active 48-hour window
+(`--protect-hours 48`). Every managed Cargo build entry point (`cargo_cache.py`,
+`build_nsh_windows.py`, `build_browser_client.py`, `frozen_build.py`) records both
+fresh and rebuilt `deps/` unit hashes and target names in
+`<lane>/.miocube-active-units.json`, so recently reused `fresh: true` dependency
+closures remain protected even when their `.fingerprint` was compiled earlier.
+Incremental cleanup removes only top-level compiler IR caches and refuses while
 this repository has live Cargo/rustc processes. It retains executable artifacts,
 libraries, dependency information, toolchains and proof files. Do not run blanket
 `cargo clean`, delete all `deps`, strip accepted originals, or delete another

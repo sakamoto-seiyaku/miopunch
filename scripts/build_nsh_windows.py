@@ -22,7 +22,9 @@ from cargo_cache import (
     cargo_artifacts,
     cargo_command,
     disk_state,
+    emitted_executable_paths,
     ensure_worktree_allowed,
+    record_used_artifact_units,
     summarize_failure_tail,
 )
 from pin_artifact import create_artifact_directory, pin_artifact, sha256
@@ -70,12 +72,11 @@ def main() -> int:
         if args.output is None:
             output = allocate_receipt_directory(label=f"win-nsh-{args.mode}", active=active)
         else:
-            output = args.output.resolve()
-            create_artifact_directory(output, active)
+            output = create_artifact_directory(args.output, active)
         return build(args, target, output)
 
 
-def run_phase(name, cargo_args, target, output, env, receipt):
+def run_phase(name, cargo_args, target, output, env, receipt, *, collected_artifacts=None):
     started = time.monotonic()
     log = output / f"{name}.jsonl"
     with log.open("w") as out, (output / f"{name}.stderr.log").open("w") as err:
@@ -84,7 +85,11 @@ def run_phase(name, cargo_args, target, output, env, receipt):
     phase = {"exit": proc.returncode, "seconds": elapsed, "freshArtifacts": 0, "rebuiltArtifacts": 0}
     receipt["phases"][name] = phase
     receipt["exit"] = proc.returncode or 1
-    for artifact in cargo_artifacts(log):
+    artifacts = list(cargo_artifacts(log))
+    record_used_artifact_units(target, artifacts)
+    if collected_artifacts is not None:
+        collected_artifacts.extend(artifacts)
+    for artifact in artifacts:
         key = "freshArtifacts" if artifact["fresh"] else "rebuiltArtifacts"
         phase[key] += 1
     return proc.returncode
@@ -173,16 +178,18 @@ def build(args, target, output):
         with cache_lease(target, max_cache=max_cache) as before:
             receipt["diskBefore"] = before
             runtime = media_runtime_files() if subcommand == "build" else ()
-            code = run_phase("cargo", cargo_args, target, output, env, receipt)
+            built_artifacts = []
+            code = run_phase("cargo", cargo_args, target, output, env, receipt, collected_artifacts=built_artifacts)
             if code == 0 and subcommand == "build":
                 receipt["binaryBytes"] = exe.stat().st_size
                 receipt["binarySha256"] = sha256(exe)
             if code == 0:
                 last_phase = "cli"
-                code = run_phase(last_phase, cli_args, target, output, env, receipt)
+                code = run_phase(last_phase, cli_args, target, output, env, receipt, collected_artifacts=built_artifacts)
                 if code == 0 and subcommand == "build":
+                    protected = [*emitted_executable_paths(built_artifacts), exe, cli]
                     bound_profile_executables(
-                        target, keep_versions=DEFAULT_KEEP_VERSIONS, protected_paths=[exe, cli],
+                        target, keep_versions=DEFAULT_KEEP_VERSIONS, protected_paths=protected,
                     )
             if code == 0 and args.with_share_shell:
                 last_phase = "share-shell"

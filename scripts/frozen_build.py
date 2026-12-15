@@ -9,7 +9,7 @@ import tarfile
 import time
 import tomllib
 
-from cargo_cache import cache_lease, cargo_command, disk_state
+from cargo_cache import cache_lease, cargo_artifacts, cargo_command, disk_state, record_used_artifact_units
 from pin_artifact import create_artifact_directory, regular_file, sha256
 
 RUSTC_VERSION = "rustc 1.98.1 "
@@ -124,8 +124,8 @@ def run_cargo(root, output, arguments, environment, report):
     with log.open("w") as stdout, (output / "cargo.stderr.log").open("w") as stderr:
         result = subprocess.run(command, cwd=root, env=environment, stdout=stdout, stderr=stderr)
         report.update(cargoExit=result.returncode, seconds=time.monotonic() - started)
-    artifacts = [json.loads(line) for line in log.read_text().splitlines()]
-    artifacts = [entry for entry in artifacts if entry.get("reason") == "compiler-artifact"]
+    artifacts = list(cargo_artifacts(log))
+    record_used_artifact_units(root / "target", artifacts)
     report.update(freshArtifacts=sum(entry["fresh"] for entry in artifacts),
                   rebuiltArtifacts=sum(not entry["fresh"] for entry in artifacts))
     if result.returncode:
@@ -146,7 +146,7 @@ def frozen_receipt(root, output, expected, report):
     target = root / "target"
     report.update(cargoExit=None, exit=1)
     with ExitStack() as active:
-        create_artifact_directory(output, active, store=root / ".artifacts")
+        output = create_artifact_directory(output, active, store=root / ".artifacts")
         try:
             (output / "inputs.json").write_text(json.dumps(expected, indent=2) + "\n")
             report["inputsSHA256"] = sha256(output / "inputs.json")

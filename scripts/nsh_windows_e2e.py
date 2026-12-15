@@ -51,10 +51,13 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 import fcntl
+import fnmatch
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -62,7 +65,14 @@ import time
 import uuid
 
 from cargo_cache import ARTIFACTS
-from pin_artifact import create_active_directory, directory_is_active
+from pin_artifact import (
+    _ensure_dir_nofollow,
+    _hold_slot_fd,
+    _open_dir_nofollow,
+    _open_lock_nofollow,
+    directory_is_active,
+    rmtree_dir_fd,
+)
 from nsh_windows_ops import (
     _service_prefix_ps,
     DEFAULT_PAIRS_FILE,
@@ -1139,35 +1149,53 @@ def allocate_run_dir(
     keep: int = DEFAULT_KEEP_RUNS,
     active: ExitStack | None = None,
 ) -> Path:
-    root = (runs_root or (ARTIFACTS / "runs")).resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    lock_parent = root.parent if root.name == "runs" else root
+    raw_root = Path(runs_root) if runs_root is not None else (ARTIFACTS / "runs")
+    if raw_root.is_symlink():
+        raise RuntimeError(f"artifact collection must not be a symlink: {raw_root}")
+    lock_parent = raw_root.parent if raw_root.name == "runs" else raw_root
+    if lock_parent.is_symlink():
+        raise RuntimeError(f"artifact store root must not be a symlink: {lock_parent}")
     lock_parent.mkdir(parents=True, exist_ok=True)
-    with (lock_parent / ".pin.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        run_dir = root / f"win-e2e-{stamp}-{uuid.uuid4().hex[:6]}"
-        while run_dir.exists():
-            run_dir = root / f"win-e2e-{stamp}-{uuid.uuid4().hex[:6]}"
-        if active is not None:
-            create_active_directory(run_dir, root, active)
-        else:
-            run_dir.mkdir(parents=True, exist_ok=False)
-        others = sorted(
-            (
-                p
-                for p in root.iterdir()
-                if p.is_dir()
-                and p.name.startswith("win-e2e-")
-                and p != run_dir
-                and not directory_is_active(p)
-            ),
-            key=lambda p: p.stat().st_mtime_ns,
-            reverse=True,
-        )
-        for stale in others[max(0, max(1, keep) - 1) :]:
-            shutil.rmtree(stale, ignore_errors=True)
-        return run_dir
+    lock_parent_fd = _open_dir_nofollow(lock_parent)
+    try:
+        runs_fd = _ensure_dir_nofollow(lock_parent_fd, "runs") if raw_root.name == "runs" else os.dup(lock_parent_fd)
+        try:
+            with _open_lock_nofollow(lock_parent, ".pin.lock") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                while True:
+                    name = f"win-e2e-{stamp}-{uuid.uuid4().hex[:6]}"
+                    try:
+                        os.mkdir(name, dir_fd=runs_fd)
+                        break
+                    except FileExistsError:
+                        continue
+                if active is not None:
+                    _hold_slot_fd(runs_fd, name, active)
+                others: list[tuple[int, str]] = []
+                for entry in os.listdir(runs_fd):
+                    if not entry.startswith("win-e2e-") or entry == name:
+                        continue
+                    try:
+                        st = os.stat(entry, dir_fd=runs_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISDIR(st.st_mode):
+                        continue
+                    if directory_is_active(entry, dir_fd=runs_fd):
+                        continue
+                    others.append((st.st_mtime_ns, entry))
+                others.sort(key=lambda item: item[0], reverse=True)
+                for _, stale_name in others[max(0, max(1, keep) - 1) :]:
+                    try:
+                        rmtree_dir_fd(runs_fd, stale_name)
+                    except OSError:
+                        pass
+                return (raw_root / name).resolve()
+        finally:
+            os.close(runs_fd)
+    finally:
+        os.close(lock_parent_fd)
 
 
 def _host_computer_names(bindings: list[HostBinding]) -> dict[str, str]:
@@ -4103,10 +4131,31 @@ def _cold_install(args, bindings, run_dir, evidence):
         with ExitStack() as reading:
             source = args.service_bundle
             if source is None:
-                lock = reading.enter_context((ARTIFACTS / ".pin.lock").open("a"))
+                if ARTIFACTS.is_symlink():
+                    raise RuntimeError(f"artifact store root must not be a symlink: {ARTIFACTS}")
+                lock = reading.enter_context(_open_lock_nofollow(ARTIFACTS, ".pin.lock"))
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                releases = sorted((ARTIFACTS / "runs").glob(f"win-nsh-{args.mode}-*"), reverse=True)
-                source = next((p for p in releases if p.is_dir() and not directory_is_active(p)), None)
+                runs_dir = ARTIFACTS / "runs"
+                if runs_dir.is_symlink():
+                    raise RuntimeError(f"artifact collection must not be a symlink: {runs_dir}")
+                if runs_dir.exists():
+                    runs_fd = _open_dir_nofollow(runs_dir)
+                    try:
+                        pattern = f"win-nsh-{args.mode}-*"
+                        for entry in sorted(os.listdir(runs_fd), reverse=True):
+                            if not fnmatch.fnmatchcase(entry, pattern):
+                                continue
+                            try:
+                                st = os.stat(entry, dir_fd=runs_fd, follow_symlinks=False)
+                            except FileNotFoundError:
+                                continue
+                            if stat.S_ISDIR(st.st_mode) and not directory_is_active(
+                                entry, dir_fd=runs_fd
+                            ):
+                                source = (runs_dir / entry).resolve()
+                                break
+                    finally:
+                        os.close(runs_fd)
                 if source is None:
                     raise FileNotFoundError(f"no published {args.mode} service bundle; provide --service-bundle")
             for path in service_bundle_files(source):

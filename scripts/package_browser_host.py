@@ -265,8 +265,9 @@ def main():
                     args.wasm_receipt.resolve(), plan
                 )
             else:
-                pkg = (args.pkg or (ROOT / "browser-probe/pkg")).resolve()
-                hold_run(pkg, active, store=ROOT / ".artifacts")
+                raw_pkg = args.pkg or (ROOT / "browser-probe/pkg")
+                hold_run(raw_pkg, active, store=ROOT / ".artifacts")
+                pkg = raw_pkg.resolve()
                 inputs, store_cap, archive_budget, stage, revalidate = prepare_from_package(
                     pkg,
                     args.wasm_bindgen.resolve(),
@@ -274,8 +275,7 @@ def main():
                     args.release,
                 )
 
-            output = (args.output or default_output()).resolve()
-            create_artifact_directory(output, active, store=ROOT / ".artifacts")
+            output = create_artifact_directory(args.output or default_output(), active, store=ROOT / ".artifacts")
             staging = Path(active.enter_context(TemporaryDirectory(dir=output)))
             site = staging / "site"
             site.mkdir()

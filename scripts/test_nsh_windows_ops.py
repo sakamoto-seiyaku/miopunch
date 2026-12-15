@@ -418,6 +418,30 @@ class NshWindowsOpsTests(unittest.TestCase):
             e2e.allocate_run_dir(root, keep=1)
             self.assertFalse(active.exists())
 
+    def test_allocate_run_dir_rejects_symlinked_root_and_never_deletes_symlink_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            outside = base / "outside"
+            outside.mkdir()
+            (outside / "keep.txt").write_text("safe")
+            symlinked_root = base / "artifacts" / "runs"
+            symlinked_root.parent.mkdir(parents=True)
+            symlinked_root.symlink_to(outside)
+            with self.assertRaises(RuntimeError):
+                e2e.allocate_run_dir(symlinked_root, keep=1)
+            self.assertTrue((outside / "keep.txt").exists())
+
+            real_runs = base / "real_artifacts" / "runs"
+            real_runs.mkdir(parents=True)
+            sneaky = real_runs / "win-e2e-99999999T000000Z-sym000"
+            sneaky.symlink_to(outside)
+            first = e2e.allocate_run_dir(real_runs, keep=1)
+            second = e2e.allocate_run_dir(real_runs, keep=1)
+            self.assertTrue(second.exists())
+            self.assertFalse(first.exists())
+            self.assertTrue(sneaky.is_symlink())
+            self.assertTrue((outside / "keep.txt").exists())
+
     def test_remote_deploy_only_removes_its_own_stage_zip(self):
         target = ops.WindowsTarget("laptop", "ssh", "laptop")
         with tempfile.TemporaryDirectory() as tmp:

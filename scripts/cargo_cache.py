@@ -6,6 +6,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -21,8 +22,9 @@ import tomllib
 import xml.etree.ElementTree as ET
 
 from pin_artifact import (
-    artifact_bytes, create_active_directory, create_artifact_directory, directory_is_active,
-    pin_artifact, prune_runs,
+    _ensure_dir_nofollow, _hold_slot_fd, _mkdir_chain_nofollow, _open_dir_nofollow,
+    _open_lock_nofollow, artifact_bytes,
+    create_artifact_directory, directory_is_active, pin_artifact, prune_runs, rmtree_dir_fd,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +38,19 @@ SCCACHE_TIMEOUT = 2
 LANES = ("nsh", "win", "wasm", "rtc")
 BUILD_TARGET = ContextVar("build_target", default=None)
 DEFAULT_KEEP_VERSIONS = 3
+DEFAULT_KEEP_LIBS = 2
+DEFAULT_KEEP_INCREMENTAL = 1
+DEFAULT_FINGERPRINT_PROTECT_HOURS = 48
+ACTIVE_UNITS_FILE = ".miocube-active-units.json"
+ACTIVE_UNITS_INCOMPLETE_FILE = ".miocube-active-units.incomplete"
+MANAGED_TARGET_TRIPLES = frozenset({
+    "x86_64-pc-windows-gnu",
+    "wasm32-unknown-unknown",
+    "aarch64-linux-android",
+})
+_COMPOUND_DEPS_SUFFIXES = (".dll.a", ".dll.lib", ".dll.exp")
+_IGNORED_DEPS_SUFFIXES = (".d", ".pdb", ".o", ".rcgu.o")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
 class CacheError(RuntimeError):
@@ -360,45 +375,100 @@ def fast_disk_state(target, *, ttl_seconds=CACHE_SIZE_TTL_SECONDS):
         return state
 
 
-def _prune_receipts_unlocked(receipts_root, keep):
-    existing = sorted(
-        (p for p in receipts_root.iterdir() if p.is_dir() and not directory_is_active(p)),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    stale = existing[max(0, keep):]
-    for path in stale:
-        shutil.rmtree(path)
-    return len(stale)
+def _prune_receipts_unlocked(receipts_root, keep, *, artifacts_fd=None):
+    try:
+        if artifacts_fd is not None:
+            receipts_fd = _open_dir_nofollow("receipts", dir_fd=artifacts_fd)
+        else:
+            receipts_fd = _open_dir_nofollow(receipts_root)
+    except OSError:
+        return 0
+    try:
+        candidates = []
+        with os.scandir(receipts_fd) as entries:
+            for entry in entries:
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    continue
+                if directory_is_active(entry.name, dir_fd=receipts_fd):
+                    continue
+                st = os.stat(entry.name, dir_fd=receipts_fd, follow_symlinks=False)
+                candidates.append((st.st_mtime_ns, entry.name))
+        candidates.sort(reverse=True)
+        stale = [name for _, name in candidates[max(0, keep):]]
+        for name in stale:
+            rmtree_dir_fd(receipts_fd, name)
+        return len(stale)
+    finally:
+        os.close(receipts_fd)
 
 
 def allocate_receipt_directory(label="run", artifacts=ARTIFACTS, keep=DEFAULT_KEEP_VERSIONS, *, active=None):
     """Select a rotating slot, creating and leasing it if an ExitStack is supplied."""
-    artifacts = Path(artifacts).resolve()
-    receipts_root = artifacts / "receipts"
-    receipts_root.mkdir(parents=True, exist_ok=True)
-    with (artifacts / ".receipts.lock").open("a") as lock:
+    raw_artifacts = Path(artifacts)
+    if raw_artifacts.is_symlink():
+        raise CacheError(f"artifact store must not be a symlink: {raw_artifacts}")
+    if (raw_artifacts / "receipts").is_symlink():
+        raise CacheError(f"receipts directory must not be a symlink: {raw_artifacts / 'receipts'}")
+    raw_artifacts.mkdir(parents=True, exist_ok=True)
+    try:
+        lock = _open_lock_nofollow(raw_artifacts, ".receipts.lock")
+    except (OSError, RuntimeError) as error:
+        raise CacheError(str(error)) from error
+    with lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        stamp = f"{int(time.time() * 1000)}-{os.getpid()}-{label}"
-        chosen = receipts_root / stamp
-        suffix = 0
-        while chosen.exists():
-            suffix += 1
-            chosen = receipts_root / f"{stamp}-{suffix}"
-        _prune_receipts_unlocked(receipts_root, keep - 1)
-        if active is not None:
-            create_active_directory(chosen, receipts_root, active)
-        return chosen
+        if raw_artifacts.is_symlink() or (raw_artifacts / "receipts").is_symlink():
+            raise CacheError(f"receipts directory must not be a symlink: {raw_artifacts / 'receipts'}")
+        try:
+            artifacts_fd = _open_dir_nofollow(raw_artifacts)
+        except OSError as error:
+            raise CacheError(f"artifact store must not be a symlink: {raw_artifacts}") from error
+        try:
+            receipts_fd = _ensure_dir_nofollow(artifacts_fd, "receipts")
+            try:
+                _prune_receipts_unlocked(raw_artifacts / "receipts", keep - 1, artifacts_fd=artifacts_fd)
+                stamp = f"{int(time.time() * 1000)}-{os.getpid()}-{label}"
+                slot_name = stamp
+                suffix = 0
+                while True:
+                    try:
+                        os.stat(slot_name, dir_fd=receipts_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        break
+                    suffix += 1
+                    slot_name = f"{stamp}-{suffix}"
+                if active is not None:
+                    leaf_fd = _mkdir_chain_nofollow(receipts_fd, (slot_name,), exist_ok=False)
+                    os.close(leaf_fd)
+                    _hold_slot_fd(receipts_fd, slot_name, active)
+            finally:
+                os.close(receipts_fd)
+        except RuntimeError as error:
+            raise CacheError(str(error)) from error
+        finally:
+            os.close(artifacts_fd)
+        return raw_artifacts.resolve() / "receipts" / slot_name
 
 
 def prune_receipts(artifacts=ARTIFACTS, keep=DEFAULT_KEEP_VERSIONS):
-    artifacts = Path(artifacts)
-    receipts_root = artifacts / "receipts"
-    if not receipts_root.is_dir():
+    raw_artifacts = Path(artifacts)
+    if raw_artifacts.is_symlink() or (raw_artifacts / "receipts").is_symlink():
         return 0
-    with (artifacts / ".receipts.lock").open("a") as lock:
+    if not (raw_artifacts / "receipts").is_dir():
+        return 0
+    try:
+        lock = _open_lock_nofollow(raw_artifacts, ".receipts.lock")
+    except (OSError, RuntimeError):
+        return 0
+    with lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _prune_receipts_unlocked(receipts_root, keep)
+        try:
+            artifacts_fd = _open_dir_nofollow(raw_artifacts)
+        except OSError:
+            return 0
+        try:
+            return _prune_receipts_unlocked(raw_artifacts / "receipts", keep, artifacts_fd=artifacts_fd)
+        finally:
+            os.close(artifacts_fd)
 
 
 def run_with_deadline(command, *, timeout, **kwargs):
@@ -425,25 +495,32 @@ def cache_limit():
 
 
 @contextmanager
-def cache_lease(target, min_free=MIN_FREE, max_cache=None, *, allow_cached_size=True, read_only=False):
-    if max_cache is None:
-        max_cache = cache_limit()
+def _build_lock(target, *, read_only=False):
+    target = Path(target)
     target.mkdir(parents=True, exist_ok=True)
     with (target / ".miocube-build.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         root = cache_root(target)
+        token = BUILD_TARGET.set(target)
+        try:
+            yield root
+        finally:
+            BUILD_TARGET.reset(token)
+            if not read_only:
+                _invalidate_cache_size_stamp(root)
+
+
+@contextmanager
+def cache_lease(target, min_free=MIN_FREE, max_cache=None, *, allow_cached_size=True, read_only=False):
+    if max_cache is None:
+        max_cache = cache_limit()
+    with _build_lock(target, read_only=read_only) as root:
         state = fast_disk_state(root) if allow_cached_size else disk_state(root)
         if state["freeBytes"] < min_free:
             raise CacheError(f"only {state['freeBytes'] / GIB:.2f} GiB free; need {min_free / GIB:.2f} GiB before compiling")
         if state["cacheBytes"] > max_cache:
             raise CacheError(f"cache is {state['cacheBytes'] / GIB:.2f} GiB; limit is {max_cache / GIB:.2f} GiB; inspect before cleanup")
-        token = BUILD_TARGET.set(target)
-        try:
-            yield state
-        finally:
-            BUILD_TARGET.reset(token)
-            if not read_only:
-                _invalidate_cache_size_stamp(root)
+        yield state
 
 
 def cache_targets(target):
@@ -478,11 +555,59 @@ def maintenance_targets(target):
         yield targets
 
 
-def incremental_directories(target):
+def _profile_has_cargo_lock(prof):
+    if prof.is_symlink() or not prof.is_dir():
+        return False
+    lock = prof / ".cargo-lock"
+    return lock.is_file() and not lock.is_symlink()
+
+
+def _is_managed_target_dir(entry, known_targets=()):
+    if not entry.is_dir() or entry.is_symlink() or entry.name.startswith("."):
+        return False
+    if entry.name in ("debug", "release", "lanes"):
+        return False
+    if entry.name in MANAGED_TARGET_TRIPLES or entry.name in known_targets:
+        return True
+    return any(_profile_has_cargo_lock(entry / profile) for profile in ("debug", "release"))
+
+
+def _is_deps_executable(path, st):
+    return path.suffix in (".exe", ".wasm") or (path.suffix == "" and bool(st.st_mode & 0o111))
+
+
+def _parse_deps_unit(filename):
+    """Return (family, unit_hash, base_stem) for a deps/ artifact, handling .dll.a/.dll.lib."""
+    ext = ""
+    for compound in _COMPOUND_DEPS_SUFFIXES:
+        if filename.endswith(compound):
+            ext = compound
+            break
+    if not ext:
+        ext = Path(filename).suffix
+    base = filename[:-len(ext)] if ext else filename
+    if "-" in base:
+        prefix, unit_hash = base.rsplit("-", 1)
+        family = prefix[3:] if (prefix.startswith("lib") and ext != ".dll") else prefix
+        return family, unit_hash, base
+    return base, "", base
+
+
+def _is_ignored_deps_artifact(filename):
+    return any(filename.endswith(suffix) for suffix in _IGNORED_DEPS_SUFFIXES)
+
+
+def incremental_directories(target, known_targets=None):
+    if known_targets is None:
+        _, known_targets = _read_active_units(Path(target) / ACTIVE_UNITS_FILE, strict=False)
     candidates = [target / profile / "incremental" for profile in ("debug", "release")]
     for triple in target.iterdir() if target.exists() else ():
-        if triple.name not in ("lanes", ".sccache") and triple.is_dir() and not triple.is_symlink():
-            candidates += [triple / profile / "incremental" for profile in ("debug", "release")]
+        if _is_managed_target_dir(triple, known_targets):
+            known = triple.name in MANAGED_TARGET_TRIPLES or triple.name in known_targets
+            for profile in ("debug", "release"):
+                prof = triple / profile
+                if known or _profile_has_cargo_lock(prof):
+                    candidates.append(prof / "incremental")
     owned = []
     for path in candidates:
         relative = path.relative_to(target)
@@ -509,12 +634,17 @@ def active_compilers(root):
     return found
 
 
-def profile_directories(target):
+def profile_directories(target, known_targets=None):
+    if known_targets is None:
+        _, known_targets = _read_active_units(Path(target) / ACTIVE_UNITS_FILE, strict=False)
     profiles = [target / p for p in ("debug", "release")]
     for entry in sorted(target.iterdir()) if target.exists() else ():
-        if entry.is_dir() and not entry.is_symlink() and not entry.name.startswith("."):
-            if entry.name not in ("debug", "release", "lanes"):
-                profiles.extend([entry / "debug", entry / "release"])
+        if _is_managed_target_dir(entry, known_targets):
+            known = entry.name in MANAGED_TARGET_TRIPLES or entry.name in known_targets
+            for profile in ("debug", "release"):
+                prof = entry / profile
+                if known or _profile_has_cargo_lock(prof):
+                    profiles.append(prof)
     return [prof for prof in profiles if (prof / "deps").is_dir() and not prof.is_symlink()
             and not (prof / "deps").is_symlink()]
 
@@ -536,7 +666,19 @@ def bound_profile_executables(target, keep_versions=DEFAULT_KEEP_VERSIONS, prote
 
 
 def _bound_executables(profiles, keep_versions, protected_paths=()):
-    protected = {Path(p).resolve() for p in protected_paths if p}
+    protected = set()
+    protected_inodes = set()
+    for raw_path in protected_paths:
+        if not raw_path:
+            continue
+        path = Path(raw_path)
+        protected.add(path.resolve())
+        try:
+            st = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            protected_inodes.add((st.st_dev, st.st_ino))
     removed = 0
     for prof in profiles:
         deps = prof / "deps"
@@ -545,11 +687,13 @@ def _bound_executables(profiles, keep_versions, protected_paths=()):
             if p.is_file() and not p.is_symlink():
                 st = p.lstat()
                 if p.suffix in (".exe", ".wasm") or (p.suffix == "" and (st.st_mode & 0o111) and not p.name.startswith(".")):
-                    top_families.setdefault(p.stem, []).append((st.st_mtime, p))
+                    top_families.setdefault(p.stem, []).append((st.st_mtime, st, p))
         for items in top_families.values():
-            items.sort(reverse=True)
-            for _, p in items[keep_versions:]:
-                if p.resolve() in protected:
+            items.sort(key=lambda item: (item[0], item[2]), reverse=True)
+            for _, st, _ in items[:keep_versions]:
+                protected_inodes.add((st.st_dev, st.st_ino))
+            for _, st, p in items[keep_versions:]:
+                if p.resolve() in protected or (st.st_dev, st.st_ino) in protected_inodes:
                     continue
                 p.unlink(missing_ok=True)
                 (prof / f"{p.name}.d").unlink(missing_ok=True)
@@ -558,16 +702,16 @@ def _bound_executables(profiles, keep_versions, protected_paths=()):
                 removed += 1
         exec_families = {}
         for p in deps.iterdir():
-            if not p.is_file() or p.is_symlink() or p.suffix in (".d", ".pdb", ".o", ".rcgu.o"):
+            if not p.is_file() or p.is_symlink() or _is_ignored_deps_artifact(p.name):
                 continue
             st = p.lstat()
-            if (p.suffix == ".exe") or (p.suffix == "" and bool(st.st_mode & 0o111)):
+            if _is_deps_executable(p, st):
                 prefix = p.stem.rsplit("-", 1)[0] if "-" in p.stem else p.stem
-                exec_families.setdefault((prefix, p.suffix), []).append((st.st_mtime, p))
+                exec_families.setdefault((prefix, p.suffix), []).append((st.st_mtime, st, p))
         for items in exec_families.values():
-            items.sort(reverse=True)
-            for _, p in items[keep_versions:]:
-                if p.resolve() in protected:
+            items.sort(key=lambda item: (item[0], item[2]), reverse=True)
+            for _, st, p in items[keep_versions:]:
+                if p.resolve() in protected or (st.st_dev, st.st_ino) in protected_inodes:
                     continue
                 stem = p.stem
                 p.unlink(missing_ok=True)
@@ -636,57 +780,290 @@ def prune_sccache(target, state, limit):
     return removed
 
 
-def prune_stale_outputs(target, root=ROOT, keep_versions=DEFAULT_KEEP_VERSIONS, artifacts=None):
-    """Bound compiled binaries, old hashed crate versions, receipts, and artifact runs."""
+def _mark_active_units_incomplete(lane, now=None):
+    marker = Path(lane) / ACTIVE_UNITS_INCOMPLETE_FILE
+    if marker.is_symlink():
+        raise CacheError(f"active-units incomplete marker must not be a symlink: {marker}")
+    timestamp = time.time() if now is None else float(now)
+    marker.write_text(json.dumps({"ts": timestamp}) + "\n", encoding="utf-8")
+
+
+def _check_active_units_incomplete(lane, protect_seconds, now):
+    marker = Path(lane) / ACTIVE_UNITS_INCOMPLETE_FILE
+    if marker.is_symlink():
+        raise CacheError(f"active-units incomplete marker must not be a symlink: {marker}")
+    if not marker.exists():
+        return
+    try:
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+        ts = float(payload["ts"])
+        if not math.isfinite(ts):
+            raise ValueError("non-finite timestamp")
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+        raise CacheError(
+            f"unreadable active-units incomplete marker {marker}; refusing library prune: {error}"
+        ) from error
+    if protect_seconds > 0 and (now - ts) <= protect_seconds:
+        raise CacheError(
+            f"active-units index is incomplete within the protection window ({marker}); refusing library prune"
+        )
+    marker.unlink(missing_ok=True)
+
+
+def _write_active_units_atomic(stamp_path, profiles, targets, *, now=None):
+    if stamp_path.is_symlink():
+        raise CacheError(f"active-units index must not be a symlink: {stamp_path}")
+    marker = stamp_path.parent / ACTIVE_UNITS_INCOMPLETE_FILE
+    if marker.is_symlink():
+        raise CacheError(f"active-units incomplete marker must not be a symlink: {marker}")
+    preexisting_incomplete = marker.exists()
+    tmp_path = None
+    try:
+        if not preexisting_incomplete:
+            _mark_active_units_incomplete(stamp_path.parent, now=now)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=stamp_path.parent,
+            prefix=".miocube-active-units-",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            payload = {"version": 1, "profiles": profiles, "targets": sorted(targets)}
+            json.dump(payload, handle, sort_keys=True)
+            handle.flush()
+        os.replace(tmp_path, stamp_path)
+    except OSError as error:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        try:
+            _mark_active_units_incomplete(stamp_path.parent, now=now)
+        except OSError:
+            pass
+        raise CacheError(f"failed to update active-units index {stamp_path}: {error}") from error
+    if not preexisting_incomplete:
+        marker.unlink(missing_ok=True)
+
+
+def _read_active_units(stamp_path, *, strict=False):
+    if stamp_path.is_symlink():
+        if strict:
+            raise CacheError(f"active-units index must not be a symlink: {stamp_path}")
+        return {}, set()
+    if not stamp_path.exists():
+        return {}, set()
+    if not stamp_path.is_file():
+        if strict:
+            raise CacheError(f"active-units index is not a regular file: {stamp_path}")
+        return {}, set()
+    try:
+        raw = json.loads(stamp_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        if strict:
+            raise CacheError(f"unreadable active-units index {stamp_path}; refusing library prune: {error}") from error
+        return {}, set()
+    if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("profiles"), dict):
+        if strict:
+            raise CacheError(f"malformed active-units index {stamp_path}; refusing library prune")
+        return {}, set()
+    cleaned = {}
+    for prof_key, hashes in raw["profiles"].items():
+        if not isinstance(prof_key, str) or not isinstance(hashes, dict):
+            if strict:
+                raise CacheError(f"malformed active-units profile entry in {stamp_path}; refusing library prune")
+            continue
+        cleaned[prof_key] = {}
+        for h, ts in hashes.items():
+            if not isinstance(h, str) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+                if strict:
+                    raise CacheError(f"malformed active-units timestamp in {stamp_path}; refusing library prune")
+                continue
+            cleaned[prof_key][h] = float(ts)
+    raw_targets = raw.get("targets", ())
+    if not isinstance(raw_targets, (list, tuple)):
+        if strict:
+            raise CacheError(f"malformed active-units targets list in {stamp_path}; refusing library prune")
+        raw_targets = ()
+    targets = {item for item in raw_targets if isinstance(item, str) and item and not item.startswith(".")}
+    return cleaned, targets
+
+
+def record_used_artifact_units(target, artifacts, now=None):
+    """Record every fresh or rebuilt deps/ unit hash and target triple touched by a Cargo build."""
+    if not artifacts:
+        return
+    target = Path(target)
+    if target.is_symlink():
+        raise CacheError(f"target directory must not be a symlink: {target}")
+    if not target.is_dir():
+        return
+    resolved_target = target.resolve()
+    stamp_path = target / ACTIVE_UNITS_FILE
+    if stamp_path.is_symlink():
+        raise CacheError(f"active-units index must not be a symlink: {stamp_path}")
+    timestamp = time.time() if now is None else float(now)
+    updates = {}
+    seen_targets = set()
+    for entry in artifacts:
+        for raw_path in entry.get("filenames") or ():
+            path = Path(raw_path)
+            if _is_ignored_deps_artifact(path.name):
+                continue
+            try:
+                rel = path.resolve(strict=False).relative_to(resolved_target)
+            except ValueError:
+                continue
+            if len(rel.parts) < 3 or rel.parts[-2] != "deps":
+                continue
+            _, unit_hash, _ = _parse_deps_unit(path.name)
+            if not unit_hash:
+                continue
+            profile_parts = rel.parts[:-2]
+            if len(profile_parts) == 2 and profile_parts[1] in ("debug", "release"):
+                seen_targets.add(profile_parts[0])
+            profile_key = Path(*profile_parts).as_posix()
+            updates.setdefault(profile_key, {})[unit_hash] = timestamp
+    if not updates:
+        return
+    profiles, targets = _read_active_units(stamp_path, strict=True)
+    for profile_key, hashes in updates.items():
+        profiles.setdefault(profile_key, {}).update(hashes)
+    targets.update(seen_targets)
+    _write_active_units_atomic(stamp_path, profiles, targets, now=timestamp)
+
+
+def load_recent_used_units(lane, protect_seconds, now, *, prune_expired=False):
+    """Load deps/ unit hashes actually used within protect_seconds and known Cargo targets for a lane."""
+    _check_active_units_incomplete(lane, protect_seconds, now)
+    stamp_path = Path(lane) / ACTIVE_UNITS_FILE
+    profiles, targets = _read_active_units(stamp_path, strict=True)
+    if not profiles and not targets:
+        return {}, targets
+    recent = {}
+    retained = {}
+    for profile_key, hashes in profiles.items():
+        if protect_seconds > 0:
+            active_hashes = {h: ts for h, ts in hashes.items() if (now - ts) <= protect_seconds}
+            if active_hashes:
+                recent[profile_key] = set(active_hashes)
+                retained[profile_key] = active_hashes
+    if prune_expired and stamp_path.exists():
+        if retained or targets:
+            if retained != profiles:
+                _write_active_units_atomic(stamp_path, retained, targets, now=now)
+        else:
+            stamp_path.unlink(missing_ok=True)
+    return recent, targets
+
+
+def emitted_executable_paths(artifacts):
+    """Collect every executable and .wasm/.exe filename produced or reused by a Cargo build."""
+    protected = []
+    for entry in artifacts:
+        executable = entry.get("executable")
+        if executable:
+            protected.append(executable)
+        for raw_path in entry.get("filenames") or ():
+            if Path(raw_path).suffix in (".exe", ".wasm"):
+                protected.append(raw_path)
+    return protected
+
+
+def prune_stale_outputs(
+    target,
+    root=ROOT,
+    keep_versions=DEFAULT_KEEP_VERSIONS,
+    artifacts=None,
+    keep_libs=DEFAULT_KEEP_LIBS,
+    keep_incremental=DEFAULT_KEEP_INCREMENTAL,
+    protect_hours=DEFAULT_FINGERPRINT_PROTECT_HOURS,
+):
+    """Bound compiled binaries, old hashed crate units, incremental IR, receipts, and artifact runs."""
     if keep_versions < 1:
         raise CacheError("keep_versions must be at least 1")
+    if keep_libs < 1:
+        raise CacheError("keep_libs must be at least 1")
+    if keep_incremental < 0:
+        raise CacheError("keep_incremental must be at least 0")
+    if not math.isfinite(protect_hours) or protect_hours < 0:
+        raise CacheError("protect_hours must be a non-negative finite number")
     limit = cache_limit()
+    protect_seconds = protect_hours * 3600
     with maintenance_targets(target) as targets:
         if active_compilers(root):
             raise CacheError("wait for this repository's Cargo/rustc processes to end before pruning caches")
         now = time.time()
         before = cache_inventory(target, artifacts)
-        profiles = [prof for lane in targets for prof in profile_directories(lane)]
+        used_by_lane = {}
+        known_targets_by_lane = {}
+        for lane in targets:
+            used_by_lane[lane], known_targets_by_lane[lane] = load_recent_used_units(
+                lane, protect_seconds, now, prune_expired=True
+            )
+        lane_profiles = [
+            (lane, prof)
+            for lane in targets
+            for prof in profile_directories(lane, known_targets=known_targets_by_lane[lane])
+        ]
+        profiles = [prof for _, prof in lane_profiles]
         removed_files = _bound_executables(profiles, keep_versions)
-        for prof in profiles:
+        removed_incremental_dirs = 0
+        for lane, prof in lane_profiles:
             deps = prof / "deps"
-            protected_hashes = set()
+            profile_key = prof.relative_to(lane).as_posix()
+            protected_hashes = set(used_by_lane.get(lane, {}).get(profile_key, ()))
             fp_dir = prof / ".fingerprint"
-            if fp_dir.is_dir():
+            if protect_seconds > 0 and fp_dir.is_dir() and not fp_dir.is_symlink():
                 for fp in fp_dir.iterdir():
-                    if fp.is_dir():
+                    if fp.is_dir() and not fp.is_symlink():
                         ts = fp / "invoked.timestamp"
-                        mtime = ts.stat().st_mtime if ts.exists() else fp.stat().st_mtime
-                        if (now - mtime) <= 48 * 3600 and "-" in fp.name:
+                        mtime = ts.stat().st_mtime if ts.exists() else fp.lstat().st_mtime
+                        if (now - mtime) <= protect_seconds and "-" in fp.name:
                             protected_hashes.add(fp.name.rsplit("-", 1)[1])
-            lib_families = {}
+            lib_units = {}
             for p in deps.iterdir():
-                if not p.is_file() or p.is_symlink() or p.suffix in (".d", ".pdb", ".o", ".rcgu.o"):
+                if not p.is_file() or p.is_symlink() or _is_ignored_deps_artifact(p.name):
                     continue
                 st = p.lstat()
-                is_exec = (p.suffix == ".exe") or (p.suffix == "" and bool(st.st_mode & 0o111))
-                if not is_exec:
-                    prefix = p.stem.rsplit("-", 1)[0] if "-" in p.stem else p.stem
-                    lib_families.setdefault((prefix, p.suffix), []).append((st.st_mtime, p))
-            for items in lib_families.values():
-                items.sort(reverse=True)
-                for idx, (_, p) in enumerate(items):
-                    h = p.stem.rsplit("-", 1)[1] if "-" in p.stem else ""
-                    if idx >= keep_versions and h not in protected_hashes:
-                        p.unlink(missing_ok=True)
-                        (deps / f"{p.stem}.d").unlink(missing_ok=True)
-                        removed_files += 1
-            inc = prof / "incremental"
-            if inc.is_dir() and not inc.is_symlink():
+                if not _is_deps_executable(p, st):
+                    family, unit_hash, base = _parse_deps_unit(p.name)
+                    unit_key = unit_hash if unit_hash else p.name
+                    unit = lib_units.setdefault(family, {}).setdefault(
+                        unit_key, {"mtime": st.st_mtime, "hash": unit_hash, "entries": []}
+                    )
+                    if st.st_mtime > unit["mtime"]:
+                        unit["mtime"] = st.st_mtime
+                    unit["entries"].append((p, base))
+            for units in lib_units.values():
+                ranked = sorted(units.values(), key=lambda item: item["mtime"], reverse=True)
+                for idx, unit in enumerate(ranked):
+                    if idx >= keep_libs and unit["hash"] not in protected_hashes:
+                        bases = set()
+                        for p, base in unit["entries"]:
+                            p.unlink(missing_ok=True)
+                            bases.add(base)
+                            removed_files += 1
+                        for base in bases:
+                            (deps / f"{base}.d").unlink(missing_ok=True)
+                            stripped = base.removeprefix("lib")
+                            if stripped != base:
+                                (deps / f"{stripped}.d").unlink(missing_ok=True)
+        for lane in targets:
+            for inc in incremental_directories(lane, known_targets=known_targets_by_lane[lane]):
+                if inc.parent.name == "release" or keep_incremental == 0:
+                    shutil.rmtree(inc)
+                    removed_incremental_dirs += 1
+                    continue
                 inc_fams = {}
                 for d in inc.iterdir():
-                    if d.is_dir():
+                    if d.is_dir() and not d.is_symlink():
                         prefix = d.name.rsplit("-", 1)[0] if "-" in d.name else d.name
-                        inc_fams.setdefault(prefix, []).append((d.stat().st_mtime, d))
+                        inc_fams.setdefault(prefix, []).append((d.lstat().st_mtime, d))
                 for items in inc_fams.values():
                     items.sort(reverse=True)
-                    for _, d in items[keep_versions:]:
-                        shutil.rmtree(d, ignore_errors=True)
+                    for _, d in items[keep_incremental:]:
+                        shutil.rmtree(d)
+                        removed_incremental_dirs += 1
         artifact_gc = None
         if artifacts is not None:
             removed_receipts = prune_receipts(artifacts, keep=keep_versions)
@@ -697,7 +1074,12 @@ def prune_stale_outputs(target, root=ROOT, keep_versions=DEFAULT_KEEP_VERSIONS, 
         if removed:
             removed_files += len(removed)
             after = cache_inventory(target, artifacts)
-        report = {"removedFiles": removed_files, "diskBefore": before, "diskAfter": after}
+        report = {
+            "removedFiles": removed_files,
+            "removedIncrementalDirs": removed_incremental_dirs,
+            "diskBefore": before,
+            "diskAfter": after,
+        }
         if removed is None:
             report["sccacheDeferred"] = "server active or socket unavailable; prune after it is idle"
         elif removed:
@@ -843,8 +1225,7 @@ def run_cargo(
         if output is None:
             output = allocate_receipt_directory(label=label, active=active)
         else:
-            output = Path(output).resolve()
-            create_artifact_directory(output, active, store=ARTIFACTS)
+            output = create_artifact_directory(output, active, store=ARTIFACTS)
         report = {"command": command, "targetDirectory": str(target), "isolationReason": isolation_reason,
                   "incremental": not is_release, "exit": None}
         try:
@@ -863,7 +1244,8 @@ def run_cargo(
                         print(report["failure"], file=stderr)
                     report.update(exit=code, cargoExit=code, cargoSeconds=time.monotonic() - started)
                 artifacts = list(cargo_artifacts(output / "cargo.jsonl"))
-                emitted_executables = [entry["executable"] for entry in artifacts if entry.get("executable")]
+                record_used_artifact_units(target, artifacts)
+                emitted_executables = emitted_executable_paths(artifacts)
                 if command[3] in ("build", "test", "rustc"):
                     bound_profile_executables(target, keep_versions=DEFAULT_KEEP_VERSIONS, protected_paths=emitted_executables)
                 rebuilt_count = sum(entry["fresh"] is False for entry in artifacts)
@@ -1048,7 +1430,7 @@ def fast_test_commands(args, nextest):
         else:
             base = [*cargo, "test", *selection]
             build = [*base, "--no-run", "--message-format=json-render-diagnostics"]
-            run = [*base, "--no-fail-fast", "--"]
+            run = [*base, "--no-fail-fast", "--color=never", "--"]
             if args.jobs:
                 run.append(f"--test-threads={args.jobs}")
             run.extend(extra)
@@ -1215,9 +1597,10 @@ def build_suite(output, name, build, env, target, jobs):
     log = output / f"{name}.build.stdout"
     if log.is_file():
         artifacts = list(cargo_artifacts(log))
+        record_used_artifact_units(target, artifacts)
         result["freshArtifacts"] = sum(item["fresh"] for item in artifacts)
         result["rebuiltArtifacts"] = len(artifacts) - result["freshArtifacts"]
-        protected = [item["executable"] for item in artifacts if item.get("executable")]
+        protected = emitted_executable_paths(artifacts)
         if protected:
             bound_profile_executables(target, protected_paths=protected)
     return result
@@ -1232,7 +1615,7 @@ def build_test_lane(output, target, commands, nextest, jobs, test_locks):
                 env["NEXTEST_EXPERIMENTAL_LIBTEST_JSON"] = "1"
             with cache_lease(target):
                 result = build_suite(output, name, build, env, target, jobs)
-                test = (run, env) if run and not result["exit"] else None
+                test = (run, env, target) if run and not result["exit"] else None
                 if test:
                     # Protect waiting binaries before relinquishing the build lease.
                     marker = test_locks.enter_context((target / ".miocube-tests.lock").open("a"))
@@ -1317,9 +1700,15 @@ def run_fast_test(args, target):
 
         # All build leases are released. Only one Rust scheduler runs at a time.
         parse = nextest_results if nextest else libtest_results
-        for name, (run, env) in tests.items():
+        for name, (run, env, run_target) in tests.items():
             env.setdefault("TOKIO_WORKER_THREADS", "2")
             groups[name] = fast_test_step(output, name, run, env, parse)
+            stderr_log = output / f"{name}.test.stderr"
+            if stderr_log.is_file():
+                stderr_text = _ANSI_ESCAPE_RE.sub("", stderr_log.read_text(encoding="utf-8", errors="replace"))
+                if re.search(r"^\s*Compiling\s+", stderr_text, re.MULTILINE):
+                    with _build_lock(run_target):
+                        _mark_active_units_incomplete(run_target)
         return report_suites(args.action, output, started, builds, groups, rust_commands.keys())
 
 
@@ -1512,8 +1901,15 @@ def main():
 
     sub.add_parser("inspect", help="report free disk, target/ including sccache, and .artifacts/ size")
     sub.add_parser("cleanup-incremental", help="remove incremental IR directories when idle")
-    prune = sub.add_parser("prune", help="bound executables, stale crates, idle sccache, receipts, and runs")
-    prune.add_argument("--keep-versions", type=int, default=DEFAULT_KEEP_VERSIONS)
+    prune = sub.add_parser("prune", help="bound executables, stale crates, incremental IR, idle sccache, receipts, and runs")
+    prune.add_argument("--keep-versions", type=int, default=DEFAULT_KEEP_VERSIONS,
+                       help="linked executables, receipts, and artifact runs to keep per family")
+    prune.add_argument("--keep-libs", type=int, default=DEFAULT_KEEP_LIBS,
+                       help="superseded crate library versions to keep outside the active fingerprint window")
+    prune.add_argument("--keep-incremental", type=int, default=DEFAULT_KEEP_INCREMENTAL,
+                       help="debug incremental directories to keep per crate family (0 removes all)")
+    prune.add_argument("--protect-hours", type=float, default=DEFAULT_FINGERPRINT_PROTECT_HOURS,
+                       help="hours to protect recently fingerprinted library hashes from pruning")
 
     args = parser.parse_args()
     try:
@@ -1525,12 +1921,10 @@ def main():
                 parser.error("disk limits must be nonnegative/free and positive/cache")
             arguments = args.cargo[1:] if args.cargo[:1] == ["--"] else args.cargo
             max_cache = None if args.max_cache_gib is None else int(args.max_cache_gib * GIB)
-            out = args.output.resolve() if args.output is not None else None
-            return run_cargo(arguments, target, out, int(args.min_free_gib * GIB), max_cache, args.isolation_reason,
+            return run_cargo(arguments, target, args.output, int(args.min_free_gib * GIB), max_cache, args.isolation_reason,
                              cdylib_pin=args.pin_cdylib)
         if args.action == "quick":
-            out = args.output.resolve() if args.output is not None else None
-            return run_cargo(quick_arguments(args), lane_target_directory(target, quick_lane(args)), out, label="quick")
+            return run_cargo(quick_arguments(args), lane_target_directory(target, quick_lane(args)), args.output, label="quick")
         if args.action in ("fast-test", "cross-check"):
             if args.action == "fast-test" and args.jobs is not None and args.jobs < 1:
                 parser.error("--jobs must be positive")
@@ -1538,7 +1932,14 @@ def main():
         if args.action == "gate":
             return run_gate(target, with_windows=args.with_windows)
         if args.action == "prune":
-            report = prune_stale_outputs(target, keep_versions=args.keep_versions, artifacts=ARTIFACTS)
+            report = prune_stale_outputs(
+                target,
+                keep_versions=args.keep_versions,
+                artifacts=ARTIFACTS,
+                keep_libs=args.keep_libs,
+                keep_incremental=args.keep_incremental,
+                protect_hours=args.protect_hours,
+            )
         elif args.action == "inspect":
             report = cache_inventory(target, artifacts=ARTIFACTS)
         else:

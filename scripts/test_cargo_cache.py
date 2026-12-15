@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Barrier, Event
+import time
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -188,9 +189,11 @@ class CargoCacheTests(unittest.TestCase):
                     self.assertTrue((profiles[1] / 'deps/suite-1.exe').exists())
                     self.assertTrue((lane / marker).exists())
             self.assertFalse((profiles[2] / 'deps/suite-1.exe').exists())
-            cache.prune_stale_outputs(target, root, keep_versions=1)
+            prune_report = cache.prune_stale_outputs(target, root, keep_versions=1, keep_libs=1)
+            self.assertEqual(prune_report['removedIncrementalDirs'], 1)
+            self.assertFalse((profiles[2] / 'incremental').exists())
             report = cache.cleanup_incremental(target, root)
-            self.assertEqual(len(report['removedIncrementalCaches']), len(profiles))
+            self.assertEqual(len(report['removedIncrementalCaches']), 2)
             for profile in profiles:
                 self.assertFalse((profile / 'incremental').exists())
                 self.assertEqual(sorted(p.name for p in (profile / 'deps').iterdir()), ['libx-2.rlib', 'suite-2.exe'])
@@ -288,31 +291,335 @@ class CargoCacheTests(unittest.TestCase):
             root = Path(directory)
             target = root / 'target'
             deps = target / 'debug/deps'
-            fp = target / 'debug/.fingerprint/libfoo-keepold'
+            now = time.time()
+            fp_recent = target / 'debug/.fingerprint/libfoo-keepold'
+            fp_stale = target / 'debug/.fingerprint/libfoo-stale50h'
+            fp_fresh_used = target / 'debug/.fingerprint/libfoo-freshused100h'
             deps.mkdir(parents=True)
-            fp.mkdir(parents=True)
-            (fp / 'invoked.timestamp').write_text('recent')
+            for fp_dir, age_hours in ((fp_recent, 11), (fp_stale, 50), (fp_fresh_used, 100)):
+                fp_dir.mkdir(parents=True)
+                ts = fp_dir / 'invoked.timestamp'
+                ts.write_text('stamp')
+                os.utime(ts, (now - age_hours * 3600, now - age_hours * 3600))
             protected = deps / 'libfoo-keepold.rlib'
             protected.write_bytes(b'protected')
             os.utime(protected, (100, 100))
-            for idx in range(4):
-                lib = deps / f'libfoo-v{idx}.rlib'
-                lib.write_bytes(b'x')
-                os.utime(lib, (1000 + idx, 1000 + idx))
+            expired = deps / 'libfoo-stale50h.rlib'
+            expired.write_bytes(b'expired')
+            os.utime(expired, (200, 200))
+            # A unit compiled 100h ago but recently reused as fresh: true must stay protected as an atomic pair.
+            fresh_rlib = deps / 'libfoo-freshused100h.rlib'
+            fresh_rmeta = deps / 'libfoo-freshused100h.rmeta'
+            fresh_rlib.write_bytes(b'fresh-rlib')
+            fresh_rmeta.write_bytes(b'fresh-rmeta')
+            os.utime(fresh_rlib, (50, 50))
+            os.utime(fresh_rmeta, (50, 50))
+            cache.record_used_artifact_units(
+                target,
+                [{'reason': 'compiler-artifact', 'fresh': True, 'filenames': [str(fresh_rlib), str(fresh_rmeta)]}],
+                now=now - 60,
+            )
+            # Mismatched rlib/rmeta mtimes: v1 has oldest rlib (500) but newest rmeta (5000).
+            # Atomic per-unit grouping ranks v1 (5000) and v3 (3000) ahead of v2 (2000) and v0 (1000),
+            # whereas per-suffix ranking would have deleted v1.rlib while keeping v1.rmeta.
+            unit_mtimes = [
+                (0, 1000, 1000),
+                (1, 500, 5000),
+                (2, 2000, 2000),
+                (3, 3000, 3000),
+            ]
+            for idx, rlib_ts, rmeta_ts in unit_mtimes:
+                rlib = deps / f'libfoo-v{idx}.rlib'
+                rmeta = deps / f'libfoo-v{idx}.rmeta'
+                rlib.write_bytes(b'x')
+                rmeta.write_bytes(b'm')
+                os.utime(rlib, (rlib_ts, rlib_ts))
+                os.utime(rmeta, (rmeta_ts, rmeta_ts))
                 exe = deps / f'mytest-v{idx}'
                 exe.write_bytes(b'e')
                 exe.chmod(0o755)
                 os.utime(exe, (2000 + idx, 2000 + idx))
+            # Windows .dll and lib*.dll.a share one compilation unit hash and protect together.
+            for h, ts in (('140520cf35d2b2b1', 100), ('2222222222222222', 2000), ('3333333333333333', 3000)):
+                dll = deps / f'iroh-{h}.dll'
+                imp = deps / f'libiroh-{h}.dll.a'
+                dll.write_bytes(b'd')
+                imp.write_bytes(b'a')
+                os.utime(dll, (ts, ts))
+                os.utime(imp, (ts, ts))
+            cache.record_used_artifact_units(
+                target,
+                [{
+                    'reason': 'compiler-artifact',
+                    'fresh': True,
+                    'filenames': [str(deps / 'libiroh-140520cf35d2b2b1.dll.a')],
+                }],
+                now=now - 60,
+            )
+            # Unprotected opposite-order .dll + lib*.dll.a: aaaa has oldest .dll (100) and newest .dll.a (9000).
+            # Shared family+unit ranking keeps aaaa (9000) and cccc (3000) intact and prunes bbbb (2000) atomically.
+            for h, dll_ts, imp_ts in (
+                ('aaaa111111111111', 100, 9000),
+                ('bbbb222222222222', 2000, 2000),
+                ('cccc333333333333', 3000, 3000),
+            ):
+                dll = deps / f'ring-{h}.dll'
+                imp = deps / f'libring-{h}.dll.a'
+                dll.write_bytes(b'd')
+                imp.write_bytes(b'a')
+                os.utime(dll, (dll_ts, dll_ts))
+                os.utime(imp, (imp_ts, imp_ts))
+            # deps/*.wasm follows keep_versions (executable quota), not keep_libs.
+            for idx in range(5):
+                wasm = deps / f'miocube_browser-v{idx}.wasm'
+                wasm.write_bytes(b'wasm')
+                os.utime(wasm, (3000 + idx, 3000 + idx))
             with patch.object(cache, 'active_compilers', return_value=[]):
-                report = cache.prune_stale_outputs(target, root, keep_versions=2)
-            self.assertGreaterEqual(report['removedFiles'], 4)
+                report = cache.prune_stale_outputs(target, root, keep_versions=3, keep_libs=2)
+            self.assertGreaterEqual(report['removedFiles'], 9)
             self.assertTrue(protected.exists())
-            self.assertFalse((deps / 'libfoo-v0.rlib').exists())
-            self.assertFalse((deps / 'libfoo-v1.rlib').exists())
-            self.assertTrue((deps / 'libfoo-v2.rlib').exists())
-            self.assertTrue((deps / 'libfoo-v3.rlib').exists())
+            self.assertTrue(fresh_rlib.exists())
+            self.assertTrue(fresh_rmeta.exists())
+            self.assertFalse(expired.exists())
+            for stale_idx in (0, 2):
+                self.assertFalse((deps / f'libfoo-v{stale_idx}.rlib').exists())
+                self.assertFalse((deps / f'libfoo-v{stale_idx}.rmeta').exists())
+            for kept_idx in (1, 3):
+                self.assertTrue((deps / f'libfoo-v{kept_idx}.rlib').exists())
+                self.assertTrue((deps / f'libfoo-v{kept_idx}.rmeta').exists())
+            # Both .dll and .dll.a for the recorded hash stay protected together.
+            self.assertTrue((deps / 'iroh-140520cf35d2b2b1.dll').exists())
+            self.assertTrue((deps / 'libiroh-140520cf35d2b2b1.dll.a').exists())
+            # Unprotected opposite-order ring .dll + .dll.a prune/keep strictly by unit.
+            self.assertTrue((deps / 'ring-aaaa111111111111.dll').exists())
+            self.assertTrue((deps / 'libring-aaaa111111111111.dll.a').exists())
+            self.assertFalse((deps / 'ring-bbbb222222222222.dll').exists())
+            self.assertFalse((deps / 'libring-bbbb222222222222.dll.a').exists())
+            self.assertTrue((deps / 'ring-cccc333333333333.dll').exists())
+            self.assertTrue((deps / 'libring-cccc333333333333.dll.a').exists())
             self.assertFalse((deps / 'mytest-v0').exists())
+            self.assertTrue((deps / 'mytest-v1').exists())
             self.assertTrue((deps / 'mytest-v3').exists())
+            self.assertFalse((deps / 'miocube_browser-v0.wasm').exists())
+            self.assertFalse((deps / 'miocube_browser-v1.wasm').exists())
+            for kept_wasm in (2, 3, 4):
+                self.assertTrue((deps / f'miocube_browser-v{kept_wasm}.wasm').exists())
+            # Post-build bound_profile_executables protects fresh .wasm emitted only in filenames (executable=None).
+            older_fresh_wasm = deps / 'miocube_browser-freshonly.wasm'
+            older_fresh_wasm.write_bytes(b'fresh-wasm')
+            os.utime(older_fresh_wasm, (100, 100))
+            emitted = cache.emitted_executable_paths([{
+                'reason': 'compiler-artifact',
+                'fresh': True,
+                'executable': None,
+                'filenames': [str(older_fresh_wasm)],
+            }])
+            cache.bound_profile_executables(target, keep_versions=3, protected_paths=emitted)
+            self.assertTrue(older_fresh_wasm.exists())
+            # Hardlinked top-level .exe protects its older deps/*.exe and depfile via inode identity.
+            old_dep_exe = deps / 'MioCube_Onboarding-oldhash.exe'
+            old_dep_d = deps / 'MioCube_Onboarding-oldhash.d'
+            old_dep_exe.write_bytes(b'pe-old')
+            old_dep_d.write_text('deps')
+            os.utime(old_dep_exe, (100, 100))
+            top_exe = target / 'debug/MioCube-Onboarding.exe'
+            os.link(old_dep_exe, top_exe)
+            for idx in range(3):
+                newer_exe = deps / f'MioCube_Onboarding-new{idx}.exe'
+                newer_exe.write_bytes(b'pe-new')
+                os.utime(newer_exe, (4000 + idx, 4000 + idx))
+            cache.bound_profile_executables(target, keep_versions=3, protected_paths=[top_exe])
+            self.assertTrue(top_exe.exists())
+            self.assertTrue(old_dep_exe.exists())
+            self.assertTrue(old_dep_d.exists())
+            # Even with protected_paths=(), kept top-level executables protect their hardlinked deps/*.exe.
+            cache.bound_profile_executables(target, keep_versions=3, protected_paths=())
+            self.assertTrue(top_exe.exists())
+            self.assertTrue(old_dep_exe.exists())
+            self.assertTrue(old_dep_d.exists())
+
+    def test_prune_removes_release_incremental_bounds_debug_incremental_and_validates_args(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / 'target'
+            debug_inc = target / 'debug/incremental'
+            debug_inc.mkdir(parents=True)
+            for idx in range(3):
+                session = debug_inc / f'miocube_native-s{idx}'
+                session.mkdir()
+                (session / 'dep-graph.bin').write_bytes(b'ir')
+                os.utime(session, (1000 + idx, 1000 + idx))
+            external_dir = root / 'external-inc'
+            external_dir.mkdir()
+            (external_dir / 'keep').write_text('do not delete')
+            (debug_inc / 'miocube_native-symlinked').symlink_to(external_dir, target_is_directory=True)
+            # Dead release/incremental inside a managed target triple without deps/ is cleaned up.
+            dead_rel = target / 'x86_64-pc-windows-gnu/release/incremental'
+            dead_rel.mkdir(parents=True)
+            (dead_rel / 'old-session').write_bytes(b'legacy')
+            # Recorded non-default targets (2-segment and dotted triples) are cleaned up too.
+            wasi_rel = target / 'wasm32-wasip1/release/incremental'
+            wasi_rel.mkdir(parents=True)
+            (wasi_rel / 'old-wasi').write_bytes(b'wasi')
+            thumb_rel = target / 'thumbv8m.main-none-eabi/release/incremental'
+            thumb_rel.mkdir(parents=True)
+            (thumb_rel / 'old-thumb').write_bytes(b'thumb')
+            cache.record_used_artifact_units(
+                target,
+                [{
+                    'reason': 'compiler-artifact',
+                    'fresh': True,
+                    'filenames': [
+                        str(target / 'wasm32-wasip1/release/deps/liba-1111111111111111.rlib'),
+                        str(target / 'thumbv8m.main-none-eabi/release/deps/libb-2222222222222222.rlib'),
+                    ],
+                }],
+            )
+            # Three-segment non-Cargo directory under target/ (even with empty deps/ and .fingerprint/)
+            # must NEVER be deleted without Cargo ownership metadata (.cargo-lock).
+            unrelated_rel = target / 'old-build-backup/release/incremental'
+            unrelated_rel.mkdir(parents=True)
+            (unrelated_rel / 'keep.txt').write_text('unrelated')
+            (target / 'old-build-backup/release/deps').mkdir(parents=True)
+            (target / 'old-build-backup/release/.fingerprint').mkdir(parents=True)
+            sym_rel = target / 'release'
+            sym_rel.mkdir(parents=True)
+            (sym_rel / 'incremental').symlink_to(external_dir, target_is_directory=True)
+            # Explicit keep_libs=1 with paired rlib+rmeta keeps only the newest unit.
+            deps = target / 'debug/deps'
+            deps.mkdir(parents=True)
+            for idx in range(3):
+                lib = deps / f'libbar-v{idx}.rlib'
+                meta = deps / f'libbar-v{idx}.rmeta'
+                depfile = deps / f'bar-v{idx}.d'
+                lib.write_bytes(b'b')
+                meta.write_bytes(b'm')
+                depfile.write_text('d')
+                os.utime(lib, (1000 + idx, 1000 + idx))
+                os.utime(meta, (1000 + idx, 1000 + idx))
+                os.utime(depfile, (1000 + idx, 1000 + idx))
+            with patch.object(cache, 'active_compilers', return_value=[]):
+                report = cache.prune_stale_outputs(target, root, keep_versions=3, keep_libs=1, keep_incremental=1)
+                self.assertEqual(report['removedIncrementalDirs'], 5)
+                self.assertFalse(dead_rel.exists())
+                self.assertFalse(wasi_rel.exists())
+                self.assertFalse(thumb_rel.exists())
+                self.assertTrue((unrelated_rel / 'keep.txt').exists())
+                self.assertTrue((external_dir / 'keep').exists())
+                self.assertTrue((debug_inc / 'miocube_native-symlinked').is_symlink())
+                self.assertFalse((debug_inc / 'miocube_native-s0').exists())
+                self.assertFalse((debug_inc / 'miocube_native-s1').exists())
+                self.assertTrue((debug_inc / 'miocube_native-s2').exists())
+                self.assertFalse((deps / 'libbar-v0.rlib').exists())
+                self.assertFalse((deps / 'libbar-v0.rmeta').exists())
+                self.assertFalse((deps / 'bar-v0.d').exists())
+                self.assertFalse((deps / 'libbar-v1.rlib').exists())
+                self.assertFalse((deps / 'libbar-v1.rmeta').exists())
+                self.assertFalse((deps / 'bar-v1.d').exists())
+                self.assertTrue((deps / 'libbar-v2.rlib').exists())
+                self.assertTrue((deps / 'libbar-v2.rmeta').exists())
+                self.assertTrue((deps / 'bar-v2.d').exists())
+                # keep_incremental=0 clears the remaining debug/incremental directory.
+                (debug_inc / 'miocube_native-symlinked').unlink()
+                zero_report = cache.prune_stale_outputs(target, root, keep_incremental=0)
+                self.assertEqual(zero_report['removedIncrementalDirs'], 1)
+                self.assertFalse(debug_inc.exists())
+                # Corrupt active-units index must refuse both overwrite and library pruning.
+                (target / cache.ACTIVE_UNITS_FILE).write_text('{corrupt-json')
+                with self.assertRaises(cache.CacheError):
+                    cache.record_used_artifact_units(
+                        target,
+                        [{'reason': 'compiler-artifact', 'fresh': True, 'filenames': [str(deps / 'libbar-v2.rlib')]}],
+                    )
+                with self.assertRaises(cache.CacheError):
+                    cache.prune_stale_outputs(target, root)
+                self.assertTrue((deps / 'libbar-v2.rlib').exists())
+                # Failed atomic replace leaves .incomplete marker so subsequent prune refuses eviction.
+                (target / cache.ACTIVE_UNITS_FILE).unlink()
+                with patch.object(os, 'replace', side_effect=OSError('ENOSPC')):
+                    with self.assertRaises(cache.CacheError):
+                        cache.record_used_artifact_units(
+                            target,
+                            [{'reason': 'compiler-artifact', 'fresh': True, 'filenames': [str(deps / 'libbar-v2.rlib')]}],
+                        )
+                self.assertTrue((target / cache.ACTIVE_UNITS_INCOMPLETE_FILE).is_file())
+                # A subsequent successful build must NOT erase a pre-existing incomplete marker.
+                cache.record_used_artifact_units(
+                    target,
+                    [{'reason': 'compiler-artifact', 'fresh': True, 'filenames': [str(deps / 'libbar-v2.rlib')]}],
+                )
+                self.assertTrue((target / cache.ACTIVE_UNITS_INCOMPLETE_FILE).is_file())
+                with self.assertRaises(cache.CacheError):
+                    cache.prune_stale_outputs(target, root)
+                (target / cache.ACTIVE_UNITS_INCOMPLETE_FILE).unlink()
+                # Symlinked active-units index must fail loudly on update.
+                (target / cache.ACTIVE_UNITS_FILE).unlink(missing_ok=True)
+                (target / cache.ACTIVE_UNITS_FILE).symlink_to(root / 'outside-index.json')
+                with self.assertRaises(cache.CacheError):
+                    cache.record_used_artifact_units(
+                        target,
+                        [{'reason': 'compiler-artifact', 'fresh': True, 'filenames': [str(deps / 'libbar-v2.rlib')]}],
+                    )
+                (target / cache.ACTIVE_UNITS_FILE).unlink()
+                # An expired incomplete marker (> protect_hours) clears cleanly instead of deadlocking forever.
+                cache._mark_active_units_incomplete(target, now=time.time() - 72 * 3600)
+                expired_marker_report = cache.prune_stale_outputs(target, root, protect_hours=48)
+                self.assertFalse((target / cache.ACTIVE_UNITS_INCOMPLETE_FILE).exists())
+                self.assertIn('removedFiles', expired_marker_report)
+                for bad in (
+                    {'keep_versions': 0},
+                    {'keep_libs': 0},
+                    {'keep_incremental': -1},
+                    {'protect_hours': -0.5},
+                    {'protect_hours': float('nan')},
+                    {'protect_hours': float('inf')},
+                ):
+                    with self.subTest(bad=bad), self.assertRaises(cache.CacheError):
+                        cache.prune_stale_outputs(target, root, **bad)
+
+    def test_prune_receipts_refuses_symlinked_root_and_children(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            external = root / 'external-receipts'
+            for idx in range(5):
+                slot = external / f'r-{idx}'
+                slot.mkdir(parents=True)
+                (slot / 'keep.txt').write_text(f'keep-{idx}')
+            artifacts = root / '.artifacts'
+            artifacts.mkdir()
+            (artifacts / 'receipts').symlink_to(external, target_is_directory=True)
+            self.assertEqual(cache.prune_receipts(artifacts=artifacts, keep=1), 0)
+            with self.assertRaises(cache.CacheError):
+                cache.allocate_receipt_directory('test', artifacts=artifacts, keep=1)
+            for idx in range(5):
+                self.assertEqual((external / f'r-{idx}/keep.txt').read_text(), f'keep-{idx}')
+            # Symlinked child inside a real receipts directory must never be removed.
+            (artifacts / 'receipts').unlink()
+            (artifacts / 'receipts').mkdir()
+            (artifacts / 'receipts/sym-child').symlink_to(external / 'r-0', target_is_directory=True)
+            for idx in range(2):
+                slot = artifacts / f'receipts/real-{idx}'
+                slot.mkdir()
+                os.utime(slot, (1000 + idx, 1000 + idx))
+            self.assertEqual(cache.prune_receipts(artifacts=artifacts, keep=1), 1)
+            self.assertTrue((artifacts / 'receipts/sym-child').is_symlink())
+            self.assertEqual((external / 'r-0/keep.txt').read_text(), 'keep-0')
+            # allocate_receipt_directory must refuse a symlinked .receipts.lock without touching target.
+            lock_store = root / 'lock-store'
+            lock_store.mkdir()
+            ext_lock = root / 'ext-receipts.lock'
+            (lock_store / '.receipts.lock').symlink_to(ext_lock)
+            with self.assertRaises(cache.CacheError):
+                cache.allocate_receipt_directory('test', artifacts=lock_store)
+            self.assertFalse(ext_lock.exists())
+            # run_cargo must reject unresolved output pointing through a symlinked receipts collection.
+            sym_artifacts = root / 'sym-artifacts'
+            sym_artifacts.mkdir()
+            (sym_artifacts / 'receipts').symlink_to(external, target_is_directory=True)
+            with patch.object(cache, 'ARTIFACTS', sym_artifacts):
+                with self.assertRaisesRegex(RuntimeError, 'symlink'):
+                    cache.run_cargo(['check'], root / 'target', sym_artifacts / 'receipts/escaped')
+            self.assertFalse((external / 'escaped').exists())
 
     def test_rotating_receipts_keep_at_most_three_directories(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -824,6 +1131,7 @@ class FastTestTests(unittest.TestCase):
             code = cache.main()
         report = json.loads((output / "summary.json").read_text())
         self.assertEqual(code, report["exit"])
+        self.last_target = target
         self.calls = calls
         self.targets = targets
         self.stdout = out.getvalue()
@@ -913,6 +1221,42 @@ class FastTestTests(unittest.TestCase):
         report = self.run_fast("--rust-only", cpus=64)
         for group in report["groups"].values():
             self.assertIn("--test-threads=20", group["command"])
+
+    def test_fast_test_run_phase_compile_marks_incomplete_even_when_over_budget(self):
+        # Even if cache exceeds MAX_CACHE after compilation, the run-phase ANSI-colored Compiling
+        # warning must still write .miocube-active-units.incomplete and finish writing summary.json.
+        over_budget = {"freeBytes": cache.MIN_FREE, "cacheBytes": 0}
+        def dynamic_disk_state(_root):
+            return dict(over_budget)
+        def trigger_over_budget_on_run(command, *, cwd, env, stdout, stderr):
+            name, phase, _ = Path(stdout.name).name.split(".")
+            if phase == "test" and name == "workspace":
+                over_budget["cacheBytes"] = cache.MAX_CACHE + cache.GIB
+                stdout.write('{"type":"test","event":"ok","name":"ok"}\n')
+                stderr.write("\x1b[1;32m   Compiling\x1b[0m miocube-core v0.1.0\n")
+                return subprocess.CompletedProcess(command, 0)
+            if phase == "test":
+                stdout.write('{"type":"test","event":"ok","name":"ok"}\n')
+            return subprocess.CompletedProcess(command, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            target = output / "target"
+            with patch.object(sys, "argv", ["cargo_cache.py", "fast-test", "--rust-only", "--no-nsh"]), \
+                    patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True), \
+                    patch.object(cache, "allocate_receipt_directory", return_value=output), \
+                    patch.object(cache, "target_directory", return_value=target), \
+                    patch.object(cache, "fast_disk_state", side_effect=dynamic_disk_state), \
+                    patch.object(cache.shutil, "which", return_value="cargo-nextest"), \
+                    patch.object(cache, "resolve_sccache", return_value=None), \
+                    patch.object(cache.subprocess, "run", side_effect=trigger_over_budget_on_run), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = cache.main()
+            self.assertEqual(code, 0)
+            self.assertTrue((output / "summary.json").is_file())
+            self.assertTrue((target / cache.ACTIVE_UNITS_INCOMPLETE_FILE).is_file())
+            with patch.object(cache, "active_compilers", return_value=[]):
+                with self.assertRaises(cache.CacheError):
+                    cache.prune_stale_outputs(target, output)
 
     def test_host_inventory_and_fast_test_propagate_browser_library_failure(self):
         packages = workspace_host_packages()
@@ -1102,7 +1446,7 @@ class FastTestTests(unittest.TestCase):
         command = workspace["command"]
         self.assertIn("--lib", command)
         self.assertNotIn("--tests", command)
-        self.assertEqual(command[-4:], ["--no-fail-fast", "--", "--test-threads=3", "sync"])
+        self.assertEqual(command[-5:], ["--no-fail-fast", "--color=never", "--", "--test-threads=3", "sync"])
 
     def test_failure_reports_keep_individual_names_and_diagnostics(self):
         rust = ("running 2 tests\ntest a ... FAILED\ntest b ... FAILED\nfailures:\n"

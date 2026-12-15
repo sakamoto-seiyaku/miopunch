@@ -24,11 +24,12 @@ from cargo_cache import (
     cargo_artifacts,
     cargo_command,
     ensure_worktree_allowed,
+    record_used_artifact_units,
     summarize_failure_tail,
 )
 
 import frozen_build
-from pin_artifact import create_artifact_directory, pin_artifact, web_app_publication
+from pin_artifact import _lexical_collection_rel, create_artifact_directory, pin_artifact, web_app_publication
 
 WASM_BINDGEN_VERSION = "0.2.129"
 WASM_BINDGEN = ROOT / ".artifacts/tools/wasm-bindgen" / WASM_BINDGEN_VERSION / "wasm-bindgen"
@@ -86,9 +87,10 @@ def build_frozen(args):
         print(json.dumps({"validatedInputs": len(expected), "toolchain": toolchain,
                           "bindgen": version, "cargoInvoked": False}))
         return
-    output = args.output.resolve()
-    if not output.is_relative_to(ROOT / ".artifacts/runs"):
+    match = _lexical_collection_rel(args.output, ROOT / ".artifacts")
+    if match is None or match[0] != "runs":
         raise RuntimeError("browser receipts and pins require the persistent shared artifact filesystem")
+    output = (ROOT / ".artifacts" / match[0]).joinpath(*match[1])
     target = ROOT / "target"
     report = {"platform": WASM_TARGET, "profile": "dev", "features": list(DELIVERY_FEATURES),
               "toolchain": toolchain, "bindgen": version, "bindgenSHA256": args.wasm_bindgen_sha}
@@ -331,8 +333,7 @@ def build_incremental(args):
         digest, version, bindgen_sha = build_identity(bindgen, args.wasm_bindgen_sha, features=features)
         with ExitStack() as active:
             if args.output:
-                output = args.output.resolve()
-                create_artifact_directory(output, active, store=ROOT / ".artifacts")
+                output = create_artifact_directory(args.output, active, store=ROOT / ".artifacts")
             else:
                 output = allocate_receipt_directory(label="browser-wasm", active=active)
             receipt = output / "build-report.json"
@@ -344,7 +345,9 @@ def build_incremental(args):
                 with (output / "cargo.jsonl").open("w") as out, (output / "cargo.stderr.log").open("w") as err:
                     result = subprocess.run(command, cwd=ROOT, env=env, stdout=out, stderr=err)
                 report.update(cargoExit=result.returncode, exit=result.returncode or 1)
-                for artifact in cargo_artifacts(output / "cargo.jsonl"):
+                artifacts = list(cargo_artifacts(output / "cargo.jsonl"))
+                record_used_artifact_units(target, artifacts)
+                for artifact in artifacts:
                     key = "freshArtifacts" if artifact["fresh"] else "rebuiltArtifacts"
                     report[key] += 1
                 if result.returncode:
@@ -503,8 +506,7 @@ def build_web_app(args):
     maximum = None if args.max_cache_gib is None else int(args.max_cache_gib * GIB)
     with cache_lease(target, max_cache=maximum), ExitStack() as active:
         if args.output:
-            output = args.output.resolve()
-            create_artifact_directory(output, active, store=ROOT / ".artifacts")
+            output = create_artifact_directory(args.output, active, store=ROOT / ".artifacts")
         else:
             output = allocate_receipt_directory(label="web-app", active=active)
         expected = {name: sha(ROOT / name) for name in sorted(web_inputs())}

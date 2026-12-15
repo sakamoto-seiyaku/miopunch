@@ -127,8 +127,7 @@ def build(output: Path | None = None, runtime_dir: Path | None = None) -> dict:
         if auto_receipt:
             receipt_dir = allocate_receipt_directory("win-media-bridge", active=active)
         else:
-            receipt_dir = output.resolve()
-            create_artifact_directory(receipt_dir, active, store=ARTIFACTS)
+            receipt_dir = create_artifact_directory(output, active, store=ARTIFACTS)
         runtime = (
             (runtime_dir.resolve() if runtime_dir is not None else DEFAULT_RUNTIME_DIR)
             if auto_receipt

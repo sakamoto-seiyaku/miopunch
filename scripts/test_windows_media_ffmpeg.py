@@ -166,6 +166,28 @@ class WindowsMediaFfmpegGateTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "DLL digest mismatch"):
                 prep.verify_existing_sdk(sdk, check_live_pe=False)
 
+    def test_windows_media_backend_rejects_symlinked_receipt_output(self):
+        import build_windows_media_backend as backend
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifacts = root / ".artifacts"
+            outside = root / "outside"
+            outside.mkdir()
+            sdk = root / "sdk"
+            sdk.mkdir()
+            (sdk / "receipt.json").write_text("{}", encoding="utf-8")
+            (artifacts / "receipts").parent.mkdir(parents=True, exist_ok=True)
+            (artifacts / "receipts").symlink_to(outside)
+            with mock.patch.object(backend, "SDK", sdk), \
+                 mock.patch.object(backend, "ARTIFACTS", artifacts), \
+                 mock.patch.object(backend, "prepare", return_value={"version": "v"}), \
+                 mock.patch.object(backend, "require_mingw_tools"):
+                with self.assertRaises(RuntimeError):
+                    backend.build(output=artifacts / "receipts/custom")
+            self.assertEqual(list(outside.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()
