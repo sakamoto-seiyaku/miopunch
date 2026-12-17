@@ -176,7 +176,8 @@ impl ServiceConfig {
             PipeRole::UserCompanion
             | PipeRole::UserViewer
             | PipeRole::UserCollab
-            | PipeRole::UserFileData => self.user_pipe_name(),
+            | PipeRole::UserFileData
+            | PipeRole::UserElevatedControl => self.user_pipe_name(),
         }
     }
 

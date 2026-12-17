@@ -223,6 +223,14 @@ fn pending_activation() -> ClientError {
     LocalApiError::new(Code::SavedApplyPending, SAVED_APPLY_PENDING).into()
 }
 
+fn permission_denied_message(elevatable: bool) -> &'static str {
+    if elevatable {
+        "需要管理员授权才能执行此操作，请在系统 UAC 确认框中点击“是”，或以管理员身份运行后重试。"
+    } else {
+        "当前 Windows 账户尚未获得 MioCube 操作员权限。请联系管理员或运行 miocube set --operator 授权。"
+    }
+}
+
 async fn rpc(
     control: &dyn HostControl,
     request: UserControlRequest,
@@ -235,21 +243,86 @@ async fn rpc(
             | UserControlRequest::ListGuests
             | UserControlRequest::RevokeGuest { .. }
     );
-    let response = control
+    #[cfg(feature = "host-runtime")]
+    let elevatable =
+        miocube_native::windows_service::elevated_control::is_elevatable_request(&request);
+    #[cfg(not(feature = "host-runtime"))]
+    let elevatable = false;
+    #[cfg(all(windows, feature = "host-runtime"))]
+    let elevated_retry = if elevatable && control.elevated_service_name().is_some() {
+        Some(request.clone())
+    } else {
+        None
+    };
+
+    let mut response = control
         .call(request)
         .await
         .map_err(|error| error.to_string())?;
+
+    #[cfg(all(windows, feature = "host-runtime"))]
+    if response.local_api_error_code() == Some(Code::PermissionDenied)
+        && let (Some(service_name), Some(retry_request)) =
+            (control.elevated_service_name(), elevated_retry)
+    {
+        use miocube_native::windows_service::elevated_control::{
+            ElevatedControlError, run_elevated_control_request,
+        };
+        match run_elevated_control_request(service_name, retry_request).await {
+            Ok(elevated_response) => response = elevated_response,
+            Err(ElevatedControlError::Cancelled) => {
+                return Err(LocalApiError::new(
+                    Code::Cancelled,
+                    ElevatedControlError::Cancelled.to_string(),
+                )
+                .into());
+            }
+            Err(ElevatedControlError::Rejected {
+                code: Some(code),
+                message,
+            }) => {
+                response = UserControlResponse::CodedError { code, message };
+            }
+            Err(ElevatedControlError::Rejected {
+                code: None,
+                message,
+            }) => {
+                response = UserControlResponse::Error { message };
+            }
+            Err(ElevatedControlError::Failed(detail)) => {
+                return Err(LocalApiError::new(
+                    Code::PermissionDenied,
+                    format!("管理员授权未完成：{detail}"),
+                )
+                .into());
+            }
+        }
+    }
+
     let api_code = response.local_api_error_code();
     match response {
         UserControlResponse::Error { message } => Err(message.into()),
         UserControlResponse::CodedError { code, message } => match api_code {
             Some(Code::SavedApplyPending) => Err(pending_activation()),
             Some(Code::Conflict) if editing_acl => Err(acl_conflict()),
+            Some(Code::PermissionDenied) => Err(LocalApiError::new(
+                Code::PermissionDenied,
+                permission_denied_message(elevatable),
+            )
+            .into()),
             Some(kind) if guest || precode_page => Err(LocalApiError::new(kind, message).into()),
             _ => Err(format!("{code}: {message}").into()),
         },
         response => Ok(response),
     }
+}
+
+fn parse_wire_error_code(code: &str) -> Option<miocube_types::host_ipc::LocalApiErrorCode> {
+    miocube_types::host_ipc::UserControlResponse::CodedError {
+        code: code.to_owned(),
+        message: String::new(),
+    }
+    .local_api_error_code()
 }
 
 fn acl_conflict() -> ClientError {
@@ -519,7 +592,19 @@ impl crate::desktop_input::Action {
         self,
         client: &dyn miocube_types::host_ipc::HostControl,
     ) -> Result<(), ClientError> {
-        use miocube_types::host_ipc::{PlacementDto, UserControlRequest, UserControlResponse};
+        use miocube_types::host_ipc::{
+            LocalApiErrorCode as Code, PlacementDto, UserControlRequest, UserControlResponse,
+        };
+        let map_coded = |code: String, message: String| -> ClientError {
+            match parse_wire_error_code(&code) {
+                Some(Code::PermissionDenied) => {
+                    LocalApiError::new(Code::PermissionDenied, permission_denied_message(false))
+                        .into()
+                }
+                Some(kind) => LocalApiError::new(kind, message).into(),
+                None => format!("{code}: {message}").into(),
+            }
+        };
         match self {
             Self::Enable(enabled) => {
                 match client
@@ -529,6 +614,9 @@ impl crate::desktop_input::Action {
                 {
                     UserControlResponse::Ok => Ok(()),
                     UserControlResponse::Error { message } => Err(message.into()),
+                    UserControlResponse::CodedError { code, message } => {
+                        Err(map_coded(code, message))
+                    }
                     _ => Err("后台服务返回了意外的键鼠响应".into()),
                 }
             }
@@ -536,8 +624,15 @@ impl crate::desktop_input::Action {
                 let response = client
                     .call(UserControlRequest::ForceReleaseDesktopInput)
                     .await?;
-                require_control_ack(response)?;
-                Ok(())
+                match response {
+                    UserControlResponse::CodedError { code, message } => {
+                        Err(map_coded(code, message))
+                    }
+                    other => {
+                        require_control_ack(other)?;
+                        Ok(())
+                    }
+                }
             }
             Self::Arrange { peer, edge, offset } => {
                 match client
@@ -547,6 +642,9 @@ impl crate::desktop_input::Action {
                 {
                     UserControlResponse::Ok => Ok(()),
                     UserControlResponse::Error { message } => Err(message.into()),
+                    UserControlResponse::CodedError { code, message } => {
+                        Err(map_coded(code, message))
+                    }
                     _ => Err("后台服务返回了意外的键鼠响应".into()),
                 }
             }
@@ -558,6 +656,9 @@ impl crate::desktop_input::Action {
                 {
                     UserControlResponse::Ok => Ok(()),
                     UserControlResponse::Error { message } => Err(message.into()),
+                    UserControlResponse::CodedError { code, message } => {
+                        Err(map_coded(code, message))
+                    }
                     _ => Err("后台服务返回了意外的键鼠响应".into()),
                 }
             }
@@ -587,6 +688,9 @@ impl crate::desktop_input::Action {
                             .map(|parsed| (rev, parsed))
                             .map_err(|err: _| format!("invalid layout version key: {err}")),
                         Ok(UserControlResponse::Error { message }) => Err(message),
+                        Ok(UserControlResponse::CodedError { code, message }) => {
+                            Err(map_coded(code, message).to_string())
+                        }
                         Ok(_) => Err("后台服务返回了意外的布局保存响应".into()),
                         Err(err) => Err(err),
                     };
@@ -1456,16 +1560,79 @@ impl JobHost {
         use miocube_native::protocol_types::endpoint_id;
 
         match self {
-            Self::Service(control) => match control
-                .session(SessionRequest::Device { run_id, action })
-                .await?
-            {
-                SessionReply::Device {
-                    run_id: current,
-                    view,
-                } if current == run_id => Ok(view),
-                _ => Err("节点已变化，请刷新待确认操作。".into()),
-            },
+            Self::Service(control) => {
+                use miocube_native::windows_service::user_bridge::ControlAckError;
+                use miocube_types::host_ipc::LocalApiErrorCode as Code;
+                let session_request = SessionRequest::Device { run_id, action };
+                let reply = match control.session(session_request.clone()).await {
+                    Ok(reply) => reply,
+                    Err(err) => {
+                        let is_denied = matches!(
+                            &err,
+                            ControlAckError::Rejected { code, .. }
+                                if parse_wire_error_code(code) == Some(Code::PermissionDenied)
+                        );
+                        if !is_denied {
+                            return Err(err.into());
+                        }
+                        #[cfg(all(windows, feature = "host-runtime"))]
+                        {
+                            use miocube_native::windows_service::elevated_control::{
+                                ElevatedControlError, run_elevated_session_request,
+                            };
+                            match run_elevated_session_request(
+                                control.service_name(),
+                                session_request,
+                            )
+                            .await
+                            {
+                                Ok(reply) => reply,
+                                Err(ElevatedControlError::Cancelled) => {
+                                    return Err(LocalApiError::new(
+                                        Code::Cancelled,
+                                        ElevatedControlError::Cancelled.to_string(),
+                                    )
+                                    .into());
+                                }
+                                Err(ElevatedControlError::Rejected {
+                                    code: Some(code),
+                                    message,
+                                }) => {
+                                    return Err(ControlAckError::Rejected { code, message }.into());
+                                }
+                                Err(ElevatedControlError::Rejected {
+                                    code: None,
+                                    message,
+                                }) => {
+                                    return Err(ControlAckError::Failed(message).into());
+                                }
+                                Err(ElevatedControlError::Failed(detail)) => {
+                                    return Err(LocalApiError::new(
+                                        Code::PermissionDenied,
+                                        format!("管理员授权未完成：{detail}"),
+                                    )
+                                    .into());
+                                }
+                            }
+                        }
+                        #[cfg(not(all(windows, feature = "host-runtime")))]
+                        {
+                            return Err(LocalApiError::new(
+                                Code::PermissionDenied,
+                                permission_denied_message(true),
+                            )
+                            .into());
+                        }
+                    }
+                };
+                match reply {
+                    SessionReply::Device {
+                        run_id: current,
+                        view,
+                    } if current == run_id => Ok(view),
+                    _ => Err("节点已变化，请刷新待确认操作。".into()),
+                }
+            }
             Self::Standalone(client, _) => match action {
                 DeviceConfirmation::List => client.device_operations().await,
                 DeviceConfirmation::Confirm { operation } => {

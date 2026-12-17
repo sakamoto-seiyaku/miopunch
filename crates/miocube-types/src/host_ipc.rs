@@ -522,6 +522,12 @@ pub trait HostControl: Send + Sync {
 
     /// Attempts an emergency release without waiting behind ordinary requests.
     fn try_force_release_desktop_input(&self) -> bool;
+
+    /// Returns the Windows service name when this control handle can retry
+    /// rejected admin operations through a one-shot UAC helper.
+    fn elevated_service_name(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Control-plane RPC responses sent over Conn #1 (`PipeRole::UserCompanion`).

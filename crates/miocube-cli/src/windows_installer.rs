@@ -145,6 +145,23 @@ fn encode_process_path(mut path: Vec<u16>, kind: ProcessPathKind) -> Result<Vec<
 }
 
 #[cfg(any(windows, test))]
+fn is_auto_grantable_interactive_sid(sid: &str) -> bool {
+    miocube_types::host_ipc::operator_sid(sid).is_ok() && sid.starts_with("S-1-5-21-")
+}
+
+#[cfg(any(windows, test))]
+fn should_seed_initial_operator(
+    mode: &InstallMode,
+    effective: &miocube_native::windows_service::config::EffectiveOperator,
+) -> bool {
+    matches!(mode, InstallMode::FreshInstall)
+        && matches!(
+            effective,
+            miocube_native::windows_service::config::EffectiveOperator::ConfigFallback(None)
+        )
+}
+
+#[cfg(any(windows, test))]
 fn machine_path(raw: &str, target: &str, owned: bool, remove: bool) -> (String, bool) {
     let mut parts: Vec<_> = raw.split(';').collect();
     let matches = |s: &&str| {
@@ -421,10 +438,10 @@ mod machine {
         ptr::{null, null_mut},
     };
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND},
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND, LocalFree},
         Security::{
-            GetTokenInformation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
-            TOKEN_QUERY, TokenElevation,
+            Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_ASSIGN_PRIMARY,
+            TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
         },
         Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW},
         System::Threading::{
@@ -2373,6 +2390,7 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
         .map_err(|e| Error::other(format!("check installer paths: {e}")))?;
         let mut journal = prior(&paths, id, payload.as_ref().map(|(_, m)| m.clone()), purge)
             .map_err(|e| Error::other(format!("inspect installed release: {e}")))?;
+        let mut selected_mode = None;
         if let Some((_, release)) = &payload {
             let mode = install_mode(
                 journal
@@ -2394,6 +2412,7 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
             if !quiet {
                 eprintln!("MioCube {:?}: {}", mode, release.version);
             }
+            selected_mode = Some(mode);
         }
         *failure = 4;
         paths
@@ -2417,7 +2436,114 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
             *failure = 1;
             result?;
         }
+        if let Some(mode) = selected_mode {
+            seed_initial_interactive_operator(&paths, mode);
+        }
         Ok(if reboot { 3010 } else { code })
+    }
+
+    /// Grants the interactive desktop user initial `Operator` access on a fresh
+    /// install when no operator policy has been configured or explicitly cleared
+    /// yet. Upgrades, repairs, reinstalls over existing data, and headless
+    /// Session-0 installs leave operator policy untouched.
+    fn seed_initial_interactive_operator(paths: &Paths, mode: InstallMode) {
+        let Ok(effective) =
+            miocube_native::windows_service::config::resolve_effective_operator_sid(&paths.data)
+        else {
+            return;
+        };
+        if !should_seed_initial_operator(&mode, &effective) {
+            return;
+        }
+        let Ok(Some(sid)) = interactive_shell_user_sid() else {
+            return;
+        };
+        let mut command = Command::new(paths.target.join(CLI));
+        command.args([
+            "--service-name",
+            DEFAULT_SERVICE_NAME,
+            "set",
+            "--operator",
+            &sid,
+        ]);
+        match paths.commands.output(
+            &command,
+            "seed initial operator",
+            Instant::now() + Duration::from_secs(15),
+            Effect::Read,
+        ) {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => {
+                let detail = String::from_utf8_lossy(&output.stderr);
+                eprintln!(
+                    "MioCube initial operator setup failed (exit {:?}): {}",
+                    output.status.code(),
+                    detail.trim()
+                );
+            }
+            Err(error) => {
+                eprintln!("MioCube initial operator setup skipped: {error}");
+            }
+        }
+    }
+
+    fn interactive_shell_user_sid() -> Result<Option<String>> {
+        // SAFETY: queries only the interactive Explorer shell process's user SID;
+        // every owned handle and LocalAlloc buffer is released before returning.
+        unsafe {
+            let shell = GetShellWindow();
+            if shell.is_null() {
+                return Ok(None);
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(shell, &mut pid);
+            if pid == 0 {
+                return Ok(None);
+            }
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                return Err(Error::last_os_error());
+            }
+            let _process = File::from_raw_handle(process);
+            let mut token = null_mut();
+            if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+                return Err(Error::last_os_error());
+            }
+            let _token = File::from_raw_handle(token);
+            let mut needed = 0u32;
+            GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
+            if (needed as usize) < size_of::<TOKEN_USER>() {
+                return Err(Error::last_os_error());
+            }
+            let mut buf = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+            let buf_bytes = (buf.len() * size_of::<usize>()) as u32;
+            if GetTokenInformation(
+                token,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                buf_bytes,
+                &mut needed,
+            ) == 0
+                || (needed as usize) < size_of::<TOKEN_USER>()
+            {
+                return Err(Error::last_os_error());
+            }
+            let user = &*(buf.as_ptr().cast::<TOKEN_USER>());
+            let mut sid_ptr = null_mut();
+            if ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr) == 0 || sid_ptr.is_null() {
+                return Err(Error::last_os_error());
+            }
+            let mut len = 0usize;
+            while *sid_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
+            LocalFree(sid_ptr.cast());
+            if !is_auto_grantable_interactive_sid(&sid) {
+                return Ok(None);
+            }
+            Ok(Some(sid))
+        }
     }
 
     #[cfg(test)]
@@ -2873,6 +2999,46 @@ mod tests {
     use super::*;
     use clap::Parser;
     use serde_json::json;
+
+    #[test]
+    fn initial_operator_seeding_respects_existing_and_cleared_policies() {
+        use miocube_native::windows_service::config::EffectiveOperator;
+
+        assert!(should_seed_initial_operator(
+            &InstallMode::FreshInstall,
+            &EffectiveOperator::ConfigFallback(None),
+        ));
+        for mode in [
+            InstallMode::Upgrade {
+                from_version: "0.0.9".into(),
+            },
+            InstallMode::RepairSameVersion,
+            InstallMode::ReinstallKeepingData,
+        ] {
+            assert!(
+                !should_seed_initial_operator(&mode, &EffectiveOperator::ConfigFallback(None)),
+                "{mode:?} must not overwrite pre-policy operator settings"
+            );
+        }
+        assert!(!should_seed_initial_operator(
+            &InstallMode::FreshInstall,
+            &EffectiveOperator::ConfigFallback(Some("S-1-5-21-1-2-3-1001".into())),
+        ));
+        assert!(!should_seed_initial_operator(
+            &InstallMode::FreshInstall,
+            &EffectiveOperator::Delegated("S-1-5-21-1-2-3-1001".into()),
+        ));
+        assert!(!should_seed_initial_operator(
+            &InstallMode::FreshInstall,
+            &EffectiveOperator::ExplicitlyCleared,
+        ));
+
+        assert!(is_auto_grantable_interactive_sid("S-1-5-21-1-2-3-1001"));
+        assert!(!is_auto_grantable_interactive_sid("S-1-5-18"));
+        assert!(!is_auto_grantable_interactive_sid("S-1-5-19"));
+        assert!(!is_auto_grantable_interactive_sid("S-1-5-32-544"));
+        assert!(!is_auto_grantable_interactive_sid("not-a-sid"));
+    }
 
     #[test]
     fn process_paths_use_plain_drive_letter_form() {

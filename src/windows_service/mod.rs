@@ -21,6 +21,7 @@ pub mod collab_proto;
 #[cfg(test)]
 mod collab_tests;
 pub mod config;
+pub mod elevated_control;
 pub mod ipc;
 pub mod leases;
 mod media_mux;

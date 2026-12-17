@@ -1556,6 +1556,9 @@ fn apply_tray_menu(ui: Ui, background_controls: bool, paused: bool, can_quit: bo
     } else {
         "MioCube"
     };
+    // Windows tray loads executable resource ID 1 (`miocube.ico`, generated from
+    // ADR 0033 light/{16,24,master}.svg with crisp 16/24/32/48/256px frames) via
+    // `LoadIconW(instance, 1)` because `nsh-core` intentionally disables `svg`/resvg.
     set_tray(
         tray()
             .tooltip(tooltip)
@@ -2178,3 +2181,33 @@ mod android {
 nsh::ui_sets!(vec![ui_registry()]);
 #[cfg(target_os = "android")]
 nsh::main!(root());
+
+#[cfg(test)]
+mod icon_tests {
+    #[test]
+    fn windows_exe_ico_contains_all_adr_0033_frames() {
+        let bytes = include_bytes!("../windows/miocube.ico");
+        assert!(bytes.len() > 6, "miocube.ico header missing");
+        let reserved = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let kind = u16::from_le_bytes([bytes[2], bytes[3]]);
+        let count = u16::from_le_bytes([bytes[4], bytes[5]]);
+        assert_eq!((reserved, kind, count), (0, 1, 5));
+        let mut sizes = Vec::new();
+        for idx in 0..count as usize {
+            let entry = &bytes[6 + idx * 16..6 + (idx + 1) * 16];
+            let width = if entry[0] == 0 {
+                256u32
+            } else {
+                entry[0] as u32
+            };
+            let height = if entry[1] == 0 {
+                256u32
+            } else {
+                entry[1] as u32
+            };
+            assert_eq!(width, height);
+            sizes.push(width);
+        }
+        assert_eq!(sizes, vec![16, 24, 32, 48, 256]);
+    }
+}

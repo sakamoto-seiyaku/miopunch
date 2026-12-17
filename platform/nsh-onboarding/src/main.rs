@@ -144,8 +144,40 @@ fn report_share_error(error: &str) {
 
 #[cfg(windows)]
 fn run_non_ui_mode(launch: &miocube_onboarding::launch::LaunchConfig) -> std::process::ExitCode {
-    use miocube_native::windows_service::{config::install_plan::InstallOutcome, scm};
+    use miocube_native::windows_service::{
+        config::install_plan::InstallOutcome, elevated_control, scm,
+    };
     use miocube_onboarding::launch::LaunchMode;
+
+    if launch.mode == LaunchMode::ElevatedControl {
+        let (Some(token), Some(parent_pid), Some(parent_ctime)) = (
+            launch.elevated_control_token.as_deref(),
+            launch.elevated_parent_pid,
+            launch.elevated_parent_ctime,
+        ) else {
+            report_startup_error(
+                "elevated-control",
+                "missing elevated control token or parent identity",
+            );
+            return std::process::ExitCode::FAILURE;
+        };
+        let service_name = launch
+            .service_name
+            .as_deref()
+            .unwrap_or(miocube_native::windows_service::DEFAULT_SERVICE_NAME);
+        return match elevated_control::run_elevated_control_helper(
+            token,
+            service_name,
+            parent_pid,
+            parent_ctime,
+        ) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                report_startup_error("elevated-control", &error);
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
 
     // SCM owns durable machine logging after verifying the service directory.
     let service_config = match launch.to_service_config() {

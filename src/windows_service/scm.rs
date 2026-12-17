@@ -2767,7 +2767,7 @@ async fn run_user_pipe_accept_loop(
                             session_cancel,
                             current_active_console_session,
                             Some(permit),
-                            super::ipc::authenticate_companion_sid,
+                            super::ipc::authenticate_user_pipe_role,
                         )
                         .await
                     {

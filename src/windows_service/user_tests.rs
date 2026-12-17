@@ -492,7 +492,7 @@ fn spawn_hub_connection_with_identity(
                 session_cancel,
                 || Some(1),
                 None,
-                |_, _| Ok(identity()),
+                |_, _, _| Ok(identity()),
             )
             .await;
     });
@@ -730,6 +730,121 @@ async fn conn1_reloads_the_operator_policy_on_an_existing_connection() {
 }
 
 #[tokio::test]
+async fn elevated_control_executes_admin_request_without_evicting_companion_lease() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent = new_test_agent_hub();
+    let backend = MockControlBackend::new(agent.clone(), temp.path().into());
+    let cfg =
+        ServiceConfig::new(Some("MioCubeElevatedTest".into()), Some(temp.path().into())).unwrap();
+    let hub = UserBridgeHub::new(
+        cfg,
+        agent,
+        LeaseRegistry::new(),
+        ServiceLinkLog::Inactive,
+        backend.clone(),
+        Arc::new(MockViewerOpener {
+            pending: Mutex::new(None),
+        }),
+    );
+    let cancel = CancellationToken::new();
+
+    // 1. Attach an ordinary non-elevated ReadOnly UserCompanion Conn #1.
+    let (companion_io, companion_task) =
+        spawn_hub_connection_with_identity(&hub, 3001, 1, cancel.clone(), || {
+            AuthenticatedCompanion::for_duplex(
+                "S-1-5-21-1-2-3-1001",
+                CliPrivilegeTier::ReadOnlyUser,
+            )
+        });
+    let companion = UserControlClient::connect_stream(companion_io, 3001, 1)
+        .await
+        .unwrap();
+    assert!(matches!(
+        companion
+            .call(UserControlRequest::AcknowledgeRecoverySaved)
+            .await
+            .unwrap(),
+        UserControlResponse::CodedError { code, .. } if code == "permission_denied"
+    ));
+
+    // 2. Non-admin caller on UserElevatedControl must be rejected at handshake.
+    let (unpriv_io, unpriv_task) =
+        spawn_hub_connection_with_identity(&hub, 3002, 1, cancel.clone(), || {
+            AuthenticatedCompanion::for_duplex(
+                "S-1-5-21-1-2-3-1001",
+                CliPrivilegeTier::AuthorizedOperator,
+            )
+        });
+    let unpriv_err = UserControlClient::call_elevated_once_stream(
+        unpriv_io,
+        3002,
+        1,
+        None,
+        UserControlRequest::AcknowledgeRecoverySaved,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(unpriv_err, IpcError::UnauthorizedClient(_)),
+        "expected UnauthorizedClient, got {unpriv_err:?}"
+    );
+    unpriv_task.await.unwrap();
+
+    // 3. Elevated Admin caller runs an allowlisted Admin action without evicting Conn #1.
+    let (admin_io, admin_task) =
+        spawn_hub_connection_with_identity(&hub, 3003, 1, cancel.clone(), || {
+            AuthenticatedCompanion::for_duplex("S-1-5-21-1-2-3-1001", CliPrivilegeTier::Admin)
+        });
+    let resp = UserControlClient::call_elevated_once_stream(
+        admin_io,
+        3003,
+        1,
+        None,
+        UserControlRequest::AcknowledgeRecoverySaved,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(resp, UserControlResponse::Ok));
+    admin_task.await.unwrap();
+    assert_eq!(backend.request_count.load(Ordering::Acquire), 1);
+
+    // 4. Elevated Admin caller attempting a disallowed non-elevatable request gets permission_denied.
+    let (admin_bad_io, admin_bad_task) =
+        spawn_hub_connection_with_identity(&hub, 3004, 1, cancel.clone(), || {
+            AuthenticatedCompanion::for_duplex("S-1-5-21-1-2-3-1001", CliPrivilegeTier::Admin)
+        });
+    let bad_resp = UserControlClient::call_elevated_once_stream(
+        admin_bad_io,
+        3004,
+        1,
+        None,
+        UserControlRequest::PauseNetwork,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        bad_resp,
+        UserControlResponse::CodedError { code, .. } if code == "permission_denied"
+    ));
+    admin_bad_task.await.unwrap();
+
+    // 5. The original non-elevated Conn #1 companion must STILL be alive and healthy.
+    assert!(!companion.is_closed());
+    assert!(matches!(
+        companion
+            .call(UserControlRequest::GetUiSnapshot)
+            .await
+            .unwrap(),
+        UserControlResponse::UiSnapshot { .. }
+    ));
+    assert_eq!(backend.request_count.load(Ordering::Acquire), 2);
+
+    companion.disconnect();
+    cancel.cancel();
+    companion_task.await.unwrap();
+}
+
+#[tokio::test]
 async fn file_data_requires_the_authenticated_control_sid_before_welcome() {
     use crate::windows_service::ipc::{
         ControlMessage, FrameReader, IPC_VERSION, IpcError, IpcFrame, PipeRole, WRITE_TIMEOUT,
@@ -761,7 +876,7 @@ async fn file_data_requires_the_authenticated_control_sid_before_welcome() {
                 CancellationToken::new(),
                 || Some(1),
                 None,
-                |_, _| {
+                |_, _, _| {
                     Err(IpcError::UnauthorizedClient(
                         "not the active console user SID".into(),
                     ))
@@ -813,7 +928,7 @@ async fn file_data_requires_the_authenticated_control_sid_before_welcome() {
                     CancellationToken::new(),
                     || Some(1),
                     None,
-                    |_, _| {
+                    |_, _, _| {
                         Ok(AuthenticatedCompanion::for_duplex(
                             sid,
                             CliPrivilegeTier::Admin,

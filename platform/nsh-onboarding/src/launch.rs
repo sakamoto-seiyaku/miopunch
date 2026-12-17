@@ -42,6 +42,7 @@ pub enum LaunchMode {
     InstallUser,
     RepairUser,
     UninstallUser,
+    ElevatedControl,
 }
 
 impl LaunchMode {
@@ -56,9 +57,12 @@ impl LaunchMode {
             Self::InstallUser => Some((Install, User)),
             Self::RepairUser => Some((Repair, User)),
             Self::UninstallUser => Some((Uninstall, User)),
-            Self::Default | Self::Standalone | Self::Tray | Self::Service | Self::DesktopAgent => {
-                None
-            }
+            Self::Default
+            | Self::Standalone
+            | Self::Tray
+            | Self::Service
+            | Self::DesktopAgent
+            | Self::ElevatedControl => None,
         }
     }
 
@@ -74,6 +78,9 @@ pub struct LaunchConfig {
     pub profile: Option<ProfileDir>,
     pub host_only: bool,
     pub share_paths: Vec<PathBuf>,
+    pub elevated_control_token: Option<String>,
+    pub elevated_parent_pid: Option<u32>,
+    pub elevated_parent_ctime: Option<u64>,
 }
 
 impl LaunchConfig {
@@ -124,6 +131,62 @@ impl LaunchConfig {
                 collecting_share = false;
                 set_mode(&mut config, &mut explicit_mode, LaunchMode::DesktopAgent)?;
                 index += 1;
+                continue;
+            }
+            if arg == "--elevated-control" {
+                collecting_share = false;
+                let Some(raw) = args.get(index + 1) else {
+                    return Err("缺少 --elevated-control 令牌参数".into());
+                };
+                let Some(token) = raw.to_str() else {
+                    return Err("无效的 --elevated-control 令牌".into());
+                };
+                if token.len() != 32
+                    || !token
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                {
+                    return Err("无效的 --elevated-control 令牌".into());
+                }
+                set_mode(&mut config, &mut explicit_mode, LaunchMode::ElevatedControl)?;
+                config.elevated_control_token = Some(token.to_owned());
+                index += 2;
+                continue;
+            }
+            if arg == "--parent-pid" {
+                collecting_share = false;
+                let Some(raw) = args.get(index + 1).and_then(|value| value.to_str()) else {
+                    return Err("缺少有效的 --parent-pid 参数".into());
+                };
+                if config.elevated_parent_pid.is_some() {
+                    return Err("重复指定了 --parent-pid".into());
+                }
+                let pid: u32 = raw
+                    .parse()
+                    .map_err(|_| "无效的 --parent-pid 参数".to_owned())?;
+                if pid == 0 {
+                    return Err("无效的 --parent-pid 参数".into());
+                }
+                config.elevated_parent_pid = Some(pid);
+                index += 2;
+                continue;
+            }
+            if arg == "--parent-ctime" {
+                collecting_share = false;
+                let Some(raw) = args.get(index + 1).and_then(|value| value.to_str()) else {
+                    return Err("缺少有效的 --parent-ctime 参数".into());
+                };
+                if config.elevated_parent_ctime.is_some() {
+                    return Err("重复指定了 --parent-ctime".into());
+                }
+                let ctime: u64 = raw
+                    .parse()
+                    .map_err(|_| "无效的 --parent-ctime 参数".to_owned())?;
+                if ctime == 0 {
+                    return Err("无效的 --parent-ctime 参数".into());
+                }
+                config.elevated_parent_ctime = Some(ctime);
+                index += 2;
                 continue;
             }
             let setup = match arg.to_str() {
@@ -193,6 +256,20 @@ impl LaunchConfig {
         ) && (config.service_name.is_some() || raw_data_dir.is_some())
         {
             return Err("用户外壳注册不接受 --service-name 或 --data-dir".into());
+        }
+        if config.mode == LaunchMode::ElevatedControl {
+            if raw_data_dir.is_some() {
+                return Err("--elevated-control 不接受 --data-dir".into());
+            }
+            if config.elevated_parent_pid.is_none() || config.elevated_parent_ctime.is_none() {
+                return Err(
+                    "--elevated-control 必须同时指定 --parent-pid 与 --parent-ctime".into(),
+                );
+            }
+        } else if config.elevated_parent_pid.is_some() || config.elevated_parent_ctime.is_some() {
+            return Err(
+                "--parent-pid 与 --parent-ctime 仅允许与 --elevated-control 同时使用".into(),
+            );
         }
         if let Some(path) = raw_data_dir {
             let profile = if config.mode.is_ui_mode() {
@@ -500,6 +577,69 @@ mod tests {
         assert!(LaunchConfig::parse(["--standalone", "--data-dir", spaced_dir]).is_err());
         // Service modes still reject relative paths.
         assert!(LaunchConfig::parse(["--service", "--data-dir", "relative dir"]).is_err());
+    }
+
+    #[test]
+    fn elevated_control_mode_parses_strict_hex_token_only() {
+        let token = "0123456789abcdef0123456789abcdef";
+        let cfg = LaunchConfig::parse([
+            "--elevated-control",
+            token,
+            "--service-name",
+            "MioCubeHostService",
+            "--parent-pid",
+            "4242",
+            "--parent-ctime",
+            "13370001",
+        ])
+        .unwrap();
+        assert_eq!(cfg.mode, LaunchMode::ElevatedControl);
+        assert!(!cfg.mode.is_ui_mode());
+        assert_eq!(cfg.elevated_control_token.as_deref(), Some(token));
+        assert_eq!(cfg.elevated_parent_pid, Some(4242));
+        assert_eq!(cfg.elevated_parent_ctime, Some(13370001));
+        assert_eq!(cfg.service_name.as_deref(), Some("MioCubeHostService"));
+
+        assert!(LaunchConfig::parse(["--elevated-control"]).is_err());
+        assert!(LaunchConfig::parse(["--elevated-control", "not-hex"]).is_err());
+        assert!(LaunchConfig::parse(["--elevated-control", token]).is_err());
+        assert!(
+            LaunchConfig::parse([
+                "--elevated-control",
+                token,
+                "--parent-pid",
+                "0",
+                "--parent-ctime",
+                "1",
+            ])
+            .is_err()
+        );
+        assert!(LaunchConfig::parse(["--parent-pid", "42", "--parent-ctime", "1"]).is_err());
+        assert!(
+            LaunchConfig::parse([
+                "--elevated-control",
+                token,
+                "--parent-pid",
+                "42",
+                "--parent-ctime",
+                "1",
+                "--data-dir",
+                "/tmp/a",
+            ])
+            .is_err()
+        );
+        assert!(
+            LaunchConfig::parse([
+                "--elevated-control",
+                token,
+                "--parent-pid",
+                "42",
+                "--parent-ctime",
+                "1",
+                "--service",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

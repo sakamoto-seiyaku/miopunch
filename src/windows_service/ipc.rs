@@ -129,6 +129,10 @@ pub enum PipeRole {
     /// Active console User companion dedicated File Data Plane (Conn #4).
     /// Requires a matching active UserCompanion Conn #1.
     UserFileData,
+    /// Ephemeral one-shot elevated Admin control helper spawned via UAC from
+    /// an interactive desktop companion; never acquires or evicts
+    /// `LeaseKind::UserCompanion`.
+    UserElevatedControl,
 }
 
 impl PipeRole {
@@ -137,9 +141,11 @@ impl PipeRole {
         match self {
             Self::Agent => AGENT_PIPE_SDDL,
             Self::Cli => CLI_PIPE_SDDL,
-            Self::UserCompanion | Self::UserViewer | Self::UserCollab | Self::UserFileData => {
-                USER_COMPANION_PIPE_SDDL
-            }
+            Self::UserCompanion
+            | Self::UserViewer
+            | Self::UserCollab
+            | Self::UserFileData
+            | Self::UserElevatedControl => USER_COMPANION_PIPE_SDDL,
         }
     }
 }
@@ -494,7 +500,8 @@ pub fn check_pipe_client_session(
         PipeRole::UserCompanion
         | PipeRole::UserViewer
         | PipeRole::UserCollab
-        | PipeRole::UserFileData => {
+        | PipeRole::UserFileData
+        | PipeRole::UserElevatedControl => {
             let Some(active) = active_console_session else {
                 return Err(IpcError::UnauthorizedClient(format!(
                     "rejecting {role:?} pid={client_pid} session={client_session_id}: no active console session"
@@ -894,6 +901,7 @@ where
                     | PipeRole::UserViewer
                     | PipeRole::UserCollab
                     | PipeRole::UserFileData
+                    | PipeRole::UserElevatedControl
             ) {
                 let reason = format!(
                     "Hello role mismatch on user pipe: expected UserCompanion, UserViewer, UserCollab, or UserFileData, got {role:?}"
@@ -1790,6 +1798,81 @@ mod win_pipe {
         }
     }
 
+    /// Authenticates a User Pipe connection according to its requested `PipeRole`.
+    ///
+    /// - `UserCompanion` / `UserCollab` / `UserFileData`: requires the caller's
+    ///   impersonation token SID to match the active console user's logon SID.
+    /// - `UserElevatedControl`: requires the caller to be in the active console
+    ///   session AND hold an elevated local Administrator token (`CliPrivilegeTier::Admin`),
+    ///   supporting both split-token admins and Over-the-Shoulder (OTS) UAC for
+    ///   standard desktop users.
+    pub(crate) fn authenticate_user_pipe_role(
+        pipe: &NamedPipeServer,
+        client: ValidatedPipeClient,
+        role: PipeRole,
+    ) -> Result<AuthenticatedCompanion, IpcError> {
+        match role {
+            PipeRole::UserElevatedControl => authenticate_elevated_control_sid(pipe, client),
+            _ => authenticate_companion_sid(pipe, client),
+        }
+    }
+
+    fn authenticate_elevated_control_sid(
+        pipe: &NamedPipeServer,
+        client: ValidatedPipeClient,
+    ) -> Result<AuthenticatedCompanion, IpcError> {
+        let (handle, sid) = active_elevated_admin_token(pipe.as_handle(), client)?;
+        if classify_pipe_token(&handle, &sid, client.session_id, None)? != CliPrivilegeTier::Admin {
+            return Err(IpcError::UnauthorizedClient(
+                "elevated control role requires an elevated administrator token".into(),
+            ));
+        }
+        let pipe = pipe.as_handle().try_clone_to_owned()?;
+        let expected_sid = sid.clone();
+        Ok(AuthenticatedCompanion {
+            sid,
+            request_privilege: Box::new(move |operator_sid| {
+                let (handle, sid) = active_elevated_admin_token(pipe.as_handle(), client)?;
+                if sid != expected_sid {
+                    return Err(IpcError::UnauthorizedClient(
+                        "elevated control request token SID changed".into(),
+                    ));
+                }
+                let tier = classify_pipe_token(&handle, &sid, client.session_id, operator_sid)?;
+                if tier != CliPrivilegeTier::Admin {
+                    return Err(IpcError::UnauthorizedClient(
+                        "elevated control caller is no longer an elevated administrator".into(),
+                    ));
+                }
+                Ok(tier)
+            }),
+        })
+    }
+
+    fn active_elevated_admin_token(
+        pipe: BorrowedHandle<'_>,
+        client: ValidatedPipeClient,
+    ) -> Result<(OwnedHandle, String), IpcError> {
+        let handle = client_token(pipe)?;
+        let token = HANDLE(handle.as_raw_handle());
+        // SAFETY: TokenSessionId writes a u32.
+        let token_session: u32 = unsafe { fixed_token_info(token, TokenSessionId) }?;
+        // SAFETY: the session query takes no parameters.
+        let active = normalize_console_session(unsafe { WTSGetActiveConsoleSessionId() });
+        if active != Some(client.session_id) || token_session != client.session_id {
+            return Err(IpcError::UnauthorizedClient(
+                "not the active console token session".into(),
+            ));
+        }
+        let sid = token_user_sid(token)?;
+        if normalize_console_session(unsafe { WTSGetActiveConsoleSessionId() }) != active {
+            return Err(IpcError::UnauthorizedClient(
+                "active console session changed during authentication".into(),
+            ));
+        }
+        Ok((handle, sid))
+    }
+
     /// Reads the token of the client that wrote Hello, and binds subsequent
     /// request authentication to that console SID.
     pub(crate) fn authenticate_companion_sid(
@@ -2142,7 +2225,7 @@ mod win_pipe {
 }
 
 #[cfg(windows)]
-pub(crate) use win_pipe::authenticate_companion_sid;
+pub(crate) use win_pipe::authenticate_user_pipe_role;
 
 #[cfg(windows)]
 pub use win_pipe::{

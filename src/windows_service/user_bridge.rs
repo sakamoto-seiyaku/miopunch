@@ -28,7 +28,7 @@ use std::{
 
 use miocube_core::connection_coordinator::connection_diagnostic::LinkLogStatus;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt},
     sync::{Notify, Semaphore, mpsc, oneshot, watch},
 };
 use tokio_util::sync::CancellationToken;
@@ -1246,6 +1246,10 @@ pub struct ServiceNodeHost {
     /// One 64 MiB Argon2 job across all companion connections, including jobs
     /// still running after their initiating connection has disconnected.
     recovery_export_permits: Arc<Semaphore>,
+    /// Exact 128-bit export origin issued by an Admin `ExportRecoveryCard` call
+    /// on the current active client so the interactive companion can commit
+    /// `MarkRecoveryExported` after writing the file without a second UAC prompt.
+    issued_recovery_export_origin: Mutex<Option<RecoveryExportOrigin>>,
 }
 
 impl ServiceNodeHost {
@@ -1307,6 +1311,7 @@ impl ServiceNodeHost {
             active_client: Mutex::new(None),
             desktop_hosts: Default::default(),
             recovery_export_permits: Arc::new(Semaphore::new(1)),
+            issued_recovery_export_origin: Mutex::new(None),
         });
         host.collab_hub.register_handler(host.clipboard.clone());
         host.collab_hub
@@ -1513,6 +1518,14 @@ impl ServiceNodeHost {
             .clone()
     }
 
+    pub(crate) fn has_issued_recovery_export_origin(&self, origin: RecoveryExportOrigin) -> bool {
+        *self
+            .issued_recovery_export_origin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            == Some(origin)
+    }
+
     async fn record_recovery_delivery(
         &self,
         client: &Arc<NativeClient>,
@@ -1527,7 +1540,17 @@ impl ServiceNodeHost {
         if !active.as_ref().is_some_and(|c| Arc::ptr_eq(c, client)) {
             return Err(RecoverySaveConflict::StaleOrigin.into());
         }
-        runtime.record_recovery_file_delivery(&node, origin)
+        let outcome = runtime.record_recovery_file_delivery(&node, origin);
+        if outcome.is_ok() {
+            let mut issued = self
+                .issued_recovery_export_origin
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *issued == Some(origin) {
+                *issued = None;
+            }
+        }
+        outcome
     }
 
     fn begin_onboarding_op(
@@ -3665,6 +3688,10 @@ impl UserControlBackend for ServiceNodeHost {
                     .await;
                     match result {
                         Ok(Ok((card_text, origin))) => {
+                            *self
+                                .issued_recovery_export_origin
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = Some(origin);
                             UserControlResponse::RecoveryCard { card_text, origin }
                         }
                         Ok(Err(err)) => UserControlResponse::Error {
@@ -4675,7 +4702,7 @@ impl UserBridgeHub {
             session_cancel,
             verify_active_session,
             handshake_permit,
-            |_, _| {
+            |_, _, _| {
                 Ok(AuthenticatedCompanion::for_duplex(
                     "S-1-5-21-1-2-3-1000",
                     CliPrivilegeTier::Admin,
@@ -4693,7 +4720,11 @@ impl UserBridgeHub {
         session_cancel: CancellationToken,
         mut verify_active_session: F,
         handshake_permit: Option<tokio::sync::OwnedSemaphorePermit>,
-        authenticate: impl Fn(&S, ValidatedPipeClient) -> Result<AuthenticatedCompanion, IpcError>
+        authenticate: impl Fn(
+            &S,
+            ValidatedPipeClient,
+            PipeRole,
+        ) -> Result<AuthenticatedCompanion, IpcError>
         + Send
         + Sync,
     ) -> Result<(), IpcError>
@@ -4726,13 +4757,25 @@ impl UserBridgeHub {
             &mut verify_active_session,
             |stream, role| match role {
                 PipeRole::UserCompanion => {
-                    let identity = authenticate(stream, client)?;
+                    let identity = authenticate(stream, client, role)?;
+                    let sid = identity.sid.clone();
+                    control_identity = Some(identity);
+                    Ok(Some(sid))
+                }
+                PipeRole::UserElevatedControl => {
+                    let identity = authenticate(stream, client, role)?;
+                    if (identity.request_privilege)(None)? != CliPrivilegeTier::Admin {
+                        return Err(IpcError::UnauthorizedClient(
+                            "elevated control role requires an elevated administrator token"
+                                .to_owned(),
+                        ));
+                    }
                     let sid = identity.sid.clone();
                     control_identity = Some(identity);
                     Ok(Some(sid))
                 }
                 PipeRole::UserFileData | PipeRole::UserCollab => {
-                    authenticate(stream, client).map(|identity| Some(identity.sid))
+                    authenticate(stream, client, role).map(|identity| Some(identity.sid))
                 }
                 _ => Ok(None),
             },
@@ -4810,6 +4853,17 @@ impl UserBridgeHub {
                             IpcError::UnauthorizedClient(error.description().to_owned())
                         })?;
                     file_binding = Some((companion_cancel, lease));
+                    Ok(())
+                }
+                PipeRole::UserElevatedControl => {
+                    let permit = Arc::clone(&self.control_permits)
+                        .try_acquire_owned()
+                        .map_err(|_| {
+                            IpcError::UnauthorizedClient(
+                                "control admission capacity reached".to_owned(),
+                            )
+                        })?;
+                    control_permit = Some(permit);
                     Ok(())
                 }
                 PipeRole::Agent => Err(IpcError::ProtocolViolation(
@@ -4933,6 +4987,21 @@ impl UserBridgeHub {
                     result = &mut run => result,
                 }
             }
+            PipeRole::UserElevatedControl => {
+                drop(handshake_permit);
+                drop(lease_guard);
+                self.serve_elevated_control_connection(
+                    stream,
+                    reader,
+                    client,
+                    control_identity.expect("elevated handshake authenticated the admin caller"),
+                    control_permit,
+                    shutdown,
+                    session_cancel,
+                    verify_active_session,
+                )
+                .await
+            }
             PipeRole::Agent => Err(IpcError::ProtocolViolation(
                 "unexpected Agent role on user pipe".to_owned(),
             )),
@@ -4940,6 +5009,149 @@ impl UserBridgeHub {
                 "CLI role requires the separate CLI pipe".to_owned(),
             )),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_elevated_control_connection<S, F>(
+        self: &Arc<Self>,
+        mut stream: S,
+        mut reader: FrameReader,
+        client: ValidatedPipeClient,
+        identity: AuthenticatedCompanion,
+        _control_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        shutdown: CancellationToken,
+        session_cancel: CancellationToken,
+        mut verify_active_session: F,
+    ) -> Result<(), IpcError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: FnMut() -> Option<u32>,
+    {
+        let raw = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return Ok(()),
+            _ = session_cancel.cancelled() => return Ok(()),
+            res = tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                reader.read_zeroizing_frame_with_limit(&mut stream, MAX_FRAME_BYTES),
+            ) => match res {
+                Ok(Ok(frame)) => frame,
+                Ok(Err(IpcError::Io(ref err))) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Ok(());
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(_) => return Err(IpcError::Timeout("elevated control request")),
+            },
+        };
+        let (kind, payload) = raw;
+        if kind != FrameKind::ControlJson {
+            return Err(IpcError::ProtocolViolation(
+                "binary frame not allowed on UserElevatedControl".to_owned(),
+            ));
+        }
+        let envelope = match serde_json::from_slice::<UserControlEnvelope>(&payload) {
+            Ok(env) => ControlWrite::Standard(env),
+            Err(_) => {
+                let session =
+                    serde_json::from_slice::<SessionEnvelope>(&payload).map_err(|_| {
+                        IpcError::ProtocolViolation(
+                            "malformed UserElevatedControl request".to_owned(),
+                        )
+                    })?;
+                ControlWrite::Session(session)
+            }
+        };
+        drop(payload);
+
+        check_pipe_client_session(
+            PipeRole::UserElevatedControl,
+            client.pid,
+            client.session_id,
+            verify_active_session(),
+        )?;
+
+        let is_admin = (identity.request_privilege)(None)? == CliPrivilegeTier::Admin;
+        let (_, mut empty_urgent) = mpsc::channel::<UserControlServerMessage>(1);
+        match envelope {
+            ControlWrite::Standard(envelope) => {
+                let result = if !is_admin
+                    || !super::elevated_control::is_elevatable_request(&envelope.request)
+                {
+                    local_api::error(
+                        LocalApiErrorCode::PermissionDenied,
+                        "this operation is not permitted for the authenticated caller",
+                    )
+                    .into()
+                } else {
+                    let conn_cancel = session_cancel.child_token();
+                    let (out_tx, _out_rx) = mpsc::channel::<UserControlServerMessage>(1);
+                    let runtime = self.runtime_snapshot();
+                    self.control_backend
+                        .handle_request_at_tier(
+                            envelope.request,
+                            LocalApiAccessTier::Admin,
+                            runtime,
+                            out_tx,
+                            conn_cancel,
+                        )
+                        .await
+                };
+                let msg = UserControlServerMessage::Response {
+                    request_id: envelope.request_id,
+                    result,
+                };
+                write_control_reply(&mut stream, msg, &mut empty_urgent).await?;
+            }
+            ControlWrite::Session(envelope) => {
+                if !is_admin
+                    || !super::elevated_control::is_elevatable_session_request(&envelope.session)
+                {
+                    let msg = UserControlServerMessage::Response {
+                        request_id: envelope.request_id,
+                        result: local_api::error(
+                            LocalApiErrorCode::PermissionDenied,
+                            "this operation is not permitted for the authenticated caller",
+                        )
+                        .into(),
+                    };
+                    write_control_reply(&mut stream, msg, &mut empty_urgent).await?;
+                } else if let Some(host) = self.service_node_host().cloned() {
+                    let mut runtime = self.runtime_snapshot();
+                    runtime.caller_access_tier = Some(LocalApiAccessTier::Admin);
+                    let pings = Arc::new(PingSessions::default());
+                    let conn_cancel = session_cancel.child_token();
+                    match host
+                        .session_request(envelope.session, runtime, pings, conn_cancel)
+                        .await
+                    {
+                        Ok(session) => {
+                            let reply = SessionResponse {
+                                request_id: envelope.request_id,
+                                session,
+                            };
+                            write_json_frame_with_timeout(&mut stream, &reply, WRITE_TIMEOUT)
+                                .await?;
+                        }
+                        Err(error) => {
+                            let msg = UserControlServerMessage::Response {
+                                request_id: envelope.request_id,
+                                result: error.into(),
+                            };
+                            write_control_reply(&mut stream, msg, &mut empty_urgent).await?;
+                        }
+                    }
+                } else {
+                    let msg = UserControlServerMessage::Response {
+                        request_id: envelope.request_id,
+                        result: local_api::error(LocalApiErrorCode::Unsupported, "no service node")
+                            .into(),
+                    };
+                    write_control_reply(&mut stream, msg, &mut empty_urgent).await?;
+                }
+            }
+        }
+        let _ = stream.flush().await;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5096,7 +5308,18 @@ impl UserBridgeHub {
                 Ok(tier) => {
                     let tier = LocalApiAccessTier::from(tier);
                     let permitted = match &envelope {
-                        ControlWrite::Standard(env) => permits_control_request(tier, &env.request),
+                        ControlWrite::Standard(env) => {
+                            permits_control_request(tier, &env.request)
+                                || matches!(
+                                    &env.request,
+                                    UserControlRequest::MarkRecoveryExported { origin }
+                                        if self
+                                            .service_node_host()
+                                            .is_some_and(|host| {
+                                                host.has_issued_recovery_export_origin(*origin)
+                                            })
+                                )
+                        }
                         ControlWrite::Session(env) => {
                             super::ipc::access_tier_allows(tier, env.session.required_tier())
                         }
@@ -6551,6 +6774,10 @@ impl miocube_types::host_ipc::HostControl for UserControlClient {
     fn supports_encrypted_recovery_export(&self) -> bool {
         self.encrypted_recovery_export
     }
+
+    fn elevated_service_name(&self) -> Option<&str> {
+        Some(&self.service_name)
+    }
 }
 
 impl UserControlClient {
@@ -6807,6 +7034,311 @@ impl UserControlClient {
         )
         .await
         .map_err(|_| IpcError::Timeout("control pipe handshake"))?
+    }
+
+    /// Dispatches a single allowlisted Admin request over an already-connected
+    /// `PipeRole::UserElevatedControl` stream without evicting any active
+    /// `UserCompanion` Conn #1 session.
+    pub async fn call_elevated_once_stream<S>(
+        mut stream: S,
+        pid: u32,
+        session_id: u32,
+        expected_service: Option<(&str, u32)>,
+        request: UserControlRequest,
+    ) -> Result<UserControlResponse, IpcError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let hello = ControlMessage::Hello {
+            role: PipeRole::UserElevatedControl,
+            pid,
+            session_id,
+            protocol_version: IPC_VERSION,
+        };
+        write_control_with_timeout(&mut stream, &hello, WRITE_TIMEOUT).await?;
+
+        let mut reader = FrameReader::new();
+        let (kind, payload) = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            reader.read_zeroizing_frame_with_limit(&mut stream, MAX_HELLO_FRAME_BYTES),
+        )
+        .await
+        .map_err(|_| IpcError::Timeout("UserElevatedControl Welcome handshake"))??;
+        if kind != FrameKind::ControlJson {
+            return Err(IpcError::UnknownFrameKind(kind as u8));
+        }
+        let UserCompanionWelcome { control, .. } = serde_json::from_slice(&payload)?;
+        drop(payload);
+        match control {
+            ControlMessage::Welcome {
+                service_name,
+                service_pid,
+                protocol_version,
+                ..
+            } => {
+                if protocol_version != IPC_VERSION {
+                    return Err(IpcError::UnsupportedVersion(protocol_version));
+                }
+                if let Some((expected_name, expected_pid)) = expected_service
+                    && (service_name != expected_name || service_pid != expected_pid)
+                {
+                    return Err(IpcError::UnauthorizedClient(format!(
+                        "pipe Welcome identity mismatch: got ({service_name}, pid={service_pid}), expected ({expected_name}, pid={expected_pid})"
+                    )));
+                }
+            }
+            ControlMessage::Shutdown { reason } => {
+                return Err(IpcError::UnauthorizedClient(
+                    reason.unwrap_or_else(|| "rejected by service".to_owned()),
+                ));
+            }
+            other => {
+                return Err(IpcError::ProtocolViolation(format!(
+                    "expected Welcome, got {other:?}"
+                )));
+            }
+        }
+
+        let env = ControlWrite::Standard(UserControlEnvelope {
+            request_id: 1,
+            request,
+        });
+        write_json_frame_with_timeout(&mut stream, &env, WRITE_TIMEOUT).await?;
+
+        let mut download: Option<archive::Receiver> = None;
+        loop {
+            let (kind, payload) = tokio::time::timeout(
+                super::elevated_control::ELEVATED_RPC_TIMEOUT,
+                reader.read_zeroizing_frame_with_limit(&mut stream, MAX_FRAME_BYTES),
+            )
+            .await
+            .map_err(|_| IpcError::Timeout("UserElevatedControl response"))??;
+            match kind {
+                FrameKind::BinaryPayload => {
+                    let Some(receiver) = &mut download else {
+                        return Err(IpcError::ProtocolViolation(
+                            "unexpected binary frame on UserElevatedControl".to_owned(),
+                        ));
+                    };
+                    if let Some(envelope) = receiver.push(&payload).map_err(|err| {
+                        IpcError::ProtocolViolation(format!("invalid archive frame: {err}"))
+                    })? {
+                        return Ok(UserControlResponse::EncryptedBackup { envelope });
+                    }
+                }
+                FrameKind::ControlJson => {
+                    let msg: UserControlServerMessage = serde_json::from_slice(&payload)?;
+                    match msg {
+                        UserControlServerMessage::Response {
+                            request_id: 1,
+                            result: UserControlResponse::ArchiveReady { length },
+                        } => {
+                            if download.is_some() {
+                                return Err(IpcError::ProtocolViolation(
+                                    "duplicate archive start on UserElevatedControl".to_owned(),
+                                ));
+                            }
+                            download = Some(archive::Receiver::new(length).map_err(|err| {
+                                IpcError::ProtocolViolation(format!("invalid archive start: {err}"))
+                            })?);
+                        }
+                        UserControlServerMessage::Response {
+                            request_id: 1,
+                            result,
+                        } => return Ok(result),
+                        other => {
+                            return Err(IpcError::ProtocolViolation(format!(
+                                "unexpected UserElevatedControl reply: {other:?}"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Production Windows Named Pipe one-shot elevated Admin call.
+    #[cfg(windows)]
+    pub async fn call_elevated_once_named_pipe(
+        service_name: &str,
+        request: UserControlRequest,
+    ) -> Result<UserControlResponse, IpcError> {
+        use super::ipc::{ServicePipeConnectError, connect_verified_service_pipe};
+
+        super::config::validate_service_name(service_name).map_err(IpcError::ProtocolViolation)?;
+        let pipe_name = miocube_types::host_ipc::ServicePipe::User.path(service_name);
+        let timeout = Duration::from_secs(5);
+        let (pipe, expected_pid) = connect_verified_service_pipe(service_name, &pipe_name, timeout)
+            .await
+            .map_err(|error| match error {
+                ServicePipeConnectError::NotRunning(status) => IpcError::UnauthorizedClient(format!(
+                    "service {service_name} is not active in SCM ({status:?}); refusing unauthenticated pipe"
+                )),
+                ServicePipeConnectError::Pipe(err) => err,
+                ServicePipeConnectError::Changed {
+                    expected_pid,
+                    status,
+                } => IpcError::UnauthorizedClient(format!(
+                    "service {service_name} state changed during pipe connect (expected Running pid={expected_pid}, now {status:?})"
+                )),
+            })?;
+        let pid = std::process::id();
+        let session_id = current_windows_session_id().unwrap_or(0);
+        Self::call_elevated_once_stream(
+            pipe,
+            pid,
+            session_id,
+            Some((service_name, expected_pid)),
+            request,
+        )
+        .await
+    }
+
+    /// Dispatches a single allowlisted Admin `SessionRequest` (`Device`) over
+    /// `PipeRole::UserElevatedControl` without evicting Conn #1.
+    pub async fn call_elevated_session_once_stream<S>(
+        mut stream: S,
+        pid: u32,
+        session_id: u32,
+        expected_service: Option<(&str, u32)>,
+        session: SessionRequest,
+    ) -> Result<SessionReply, ControlAckError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let hello = ControlMessage::Hello {
+            role: PipeRole::UserElevatedControl,
+            pid,
+            session_id,
+            protocol_version: IPC_VERSION,
+        };
+        write_control_with_timeout(&mut stream, &hello, WRITE_TIMEOUT).await?;
+
+        let mut reader = FrameReader::new();
+        let (kind, payload) = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            reader.read_zeroizing_frame_with_limit(&mut stream, MAX_HELLO_FRAME_BYTES),
+        )
+        .await
+        .map_err(|_| IpcError::Timeout("UserElevatedControl Welcome handshake"))??;
+        if kind != FrameKind::ControlJson {
+            return Err(IpcError::ProtocolViolation(
+                "expected ControlJson Welcome on UserElevatedControl".to_owned(),
+            )
+            .into());
+        }
+        let UserCompanionWelcome { control, .. } =
+            serde_json::from_slice(&payload).map_err(IpcError::from)?;
+        drop(payload);
+        match control {
+            ControlMessage::Welcome {
+                service_name,
+                service_pid,
+                protocol_version,
+                ..
+            } => {
+                if protocol_version != IPC_VERSION {
+                    return Err(IpcError::UnsupportedVersion(protocol_version).into());
+                }
+                if let Some((expected_name, expected_pid)) = expected_service
+                    && (service_name != expected_name || service_pid != expected_pid)
+                {
+                    return Err(IpcError::UnauthorizedClient(format!(
+                        "pipe Welcome identity mismatch: got ({service_name}, pid={service_pid}), expected ({expected_name}, pid={expected_pid})"
+                    ))
+                    .into());
+                }
+            }
+            ControlMessage::Shutdown { reason } => {
+                return Err(IpcError::UnauthorizedClient(
+                    reason.unwrap_or_else(|| "rejected by service".to_owned()),
+                )
+                .into());
+            }
+            other => {
+                return Err(IpcError::ProtocolViolation(format!(
+                    "expected Welcome, got {other:?}"
+                ))
+                .into());
+            }
+        }
+
+        let env = ControlWrite::Session(SessionEnvelope {
+            request_id: 1,
+            session,
+        });
+        write_json_frame_with_timeout(&mut stream, &env, WRITE_TIMEOUT).await?;
+
+        let (kind, payload) = tokio::time::timeout(
+            super::elevated_control::ELEVATED_RPC_TIMEOUT,
+            reader.read_zeroizing_frame_with_limit(&mut stream, MAX_FRAME_BYTES),
+        )
+        .await
+        .map_err(|_| IpcError::Timeout("UserElevatedControl session response"))??;
+        if kind != FrameKind::ControlJson {
+            return Err(IpcError::ProtocolViolation(
+                "unexpected binary frame on UserElevatedControl session".to_owned(),
+            )
+            .into());
+        }
+        if let Ok(reply) = serde_json::from_slice::<SessionResponse>(&payload) {
+            if reply.request_id == 1 {
+                return Ok(reply.session);
+            }
+        }
+        let msg: UserControlServerMessage =
+            serde_json::from_slice(&payload).map_err(IpcError::from)?;
+        match msg {
+            UserControlServerMessage::Response {
+                request_id: 1,
+                result: UserControlResponse::CodedError { code, message },
+            } => Err(ControlAckError::Rejected { code, message }),
+            UserControlServerMessage::Response {
+                request_id: 1,
+                result: UserControlResponse::Error { message },
+            } => Err(ControlAckError::Failed(message)),
+            other => Err(IpcError::ProtocolViolation(format!(
+                "unexpected UserElevatedControl session reply: {other:?}"
+            ))
+            .into()),
+        }
+    }
+
+    /// Production Windows Named Pipe one-shot elevated `SessionRequest` call.
+    #[cfg(windows)]
+    pub async fn call_elevated_session_once_named_pipe(
+        service_name: &str,
+        session: SessionRequest,
+    ) -> Result<SessionReply, ControlAckError> {
+        use super::ipc::{ServicePipeConnectError, connect_verified_service_pipe};
+
+        super::config::validate_service_name(service_name).map_err(IpcError::ProtocolViolation)?;
+        let pipe_name = miocube_types::host_ipc::ServicePipe::User.path(service_name);
+        let timeout = Duration::from_secs(5);
+        let (pipe, expected_pid) = connect_verified_service_pipe(service_name, &pipe_name, timeout)
+            .await
+            .map_err(|error| match error {
+                ServicePipeConnectError::NotRunning(status) => IpcError::UnauthorizedClient(format!(
+                    "service {service_name} is not active in SCM ({status:?}); refusing unauthenticated pipe"
+                )),
+                ServicePipeConnectError::Pipe(err) => err,
+                ServicePipeConnectError::Changed {
+                    expected_pid,
+                    status,
+                } => IpcError::UnauthorizedClient(format!(
+                    "service {service_name} state changed during pipe connect (expected Running pid={expected_pid}, now {status:?})"
+                )),
+            })?;
+        let pid = std::process::id();
+        let session_id = current_windows_session_id().unwrap_or(0);
+        Self::call_elevated_session_once_stream(
+            pipe,
+            pid,
+            session_id,
+            Some((service_name, expected_pid)),
+            session,
+        )
+        .await
     }
 
     pub fn service_name(&self) -> &str {
