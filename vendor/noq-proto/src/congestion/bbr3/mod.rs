@@ -25,7 +25,9 @@ const EXTRA_ACKED_FILTER_LEN: usize = 10;
 const ROUND_COUNT_WINDOW: u64 = 10;
 
 /// the minimum for the maximum datagram size <https://datatracker.ietf.org/doc/html/rfc9000#section-14>
-const MIN_MAX_DATAGRAM_SIZE: u16 = 1200;
+/// Minimum datagram size supported by BBR3, aligned with RFC 8899 `SUB_BASE_PLPMTU_FLOOR`
+/// so low-MTU authenticated 1-RTT paths do not clamp SMSS back up to 1200B.
+const MIN_MAX_DATAGRAM_SIZE: u16 = crate::config::SUB_BASE_PLPMTU_FLOOR;
 
 /// the maximum for the maximum datagram size <https://datatracker.ietf.org/doc/html/rfc9000#section-18.2>
 const MAX_DATAGRAM_SIZE: u64 = 65527;

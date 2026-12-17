@@ -173,6 +173,19 @@ impl QuicTransportConfigBuilder {
         cfg.max_concurrent_multipath_paths(MAX_MULTIPATH_PATHS);
         cfg.max_remote_nat_traversal_addresses(MAX_QNT_ADDRESSES);
         cfg.server_handshake_migration(true);
+        cfg.allow_sub_base_plpmtu(true);
+        #[cfg(not(wasm_browser))]
+        cfg.egress_udp_payload_cap(Some(Arc::new(|tuple: noq::FourTuple| {
+            let crate::socket::mapped_addrs::MultipathMappedAddr::Ip(remote) =
+                crate::socket::mapped_addrs::MultipathMappedAddr::from(tuple.remote())
+            else {
+                return noq_proto::EgressMtuHint::NotApplicable;
+            };
+            match netwatch::egress_udp_payload_cap(remote, tuple.local_ip()) {
+                Some(cap) => noq_proto::EgressMtuHint::Known(cap),
+                None => noq_proto::EgressMtuHint::Unknown,
+            }
+        })));
         Self(cfg)
     }
 

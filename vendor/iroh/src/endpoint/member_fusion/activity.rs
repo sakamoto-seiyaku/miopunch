@@ -45,6 +45,8 @@ pub(in crate::endpoint) struct Activity {
     business: watch::Sender<bool>,
     concurrent_business: watch::Sender<bool>,
     #[cfg(not(wasm_browser))]
+    connection_id: usize,
+    #[cfg(not(wasm_browser))]
     planner: Arc<udp::Planner>,
     standby: Option<(Arc<StandbyPool>, usize, Connection)>,
     path_activity: watch::Sender<bool>,
@@ -87,6 +89,7 @@ struct ChannelHolders {
 
 impl Activity {
     pub(super) fn new(
+        #[cfg(not(wasm_browser))] connection_id: usize,
         #[cfg(not(wasm_browser))] planner: Arc<udp::Planner>,
         standby: Option<(Arc<StandbyPool>, usize, Connection)>,
     ) -> Self {
@@ -104,6 +107,8 @@ impl Activity {
             }),
             business: watch::Sender::default(),
             concurrent_business: watch::Sender::default(),
+            #[cfg(not(wasm_browser))]
+            connection_id,
             #[cfg(not(wasm_browser))]
             planner,
             standby,
@@ -174,7 +179,7 @@ impl Activity {
                 state.idle_since = if active { None } else { Some(Instant::now()) };
             }
             #[cfg(not(wasm_browser))]
-            self.planner.business_changed(active);
+            self.planner.business_changed(self.connection_id, active);
             self.business.send_replace(active);
             // The standby pool owns path eligibility while its sessions are idle.
             if !state.ended && (active || self.standby.is_none()) {

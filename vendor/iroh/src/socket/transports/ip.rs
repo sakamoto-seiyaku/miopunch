@@ -173,9 +173,25 @@ impl From<Config> for SocketAddr {
 
 impl IpTransport {
     pub(crate) fn bind(config: Config, metrics: Arc<SocketMetrics>) -> io::Result<Self> {
+        Self::bind_with_options(config, metrics, netwatch::BindOptions::default())
+    }
+
+    pub(crate) fn bind_pool(config: Config, metrics: Arc<SocketMetrics>) -> io::Result<Self> {
+        Self::bind_with_options(
+            config,
+            metrics,
+            netwatch::BindOptions::new().buffer_size(netwatch::POOL_SOCKET_BUFFER_SIZE),
+        )
+    }
+
+    fn bind_with_options(
+        config: Config,
+        metrics: Arc<SocketMetrics>,
+        opts: netwatch::BindOptions,
+    ) -> io::Result<Self> {
         let addr: SocketAddr = config.into();
         debug!(?addr, "binding");
-        let socket = netwatch::UdpSocket::bind_full(addr).inspect_err(|err| {
+        let socket = netwatch::UdpSocket::bind_with(addr, opts).inspect_err(|err| {
             debug!(%addr, "failed to bind: {err:#}");
         })?;
         let local_addr = socket.local_addr()?;
@@ -190,6 +206,10 @@ impl IpTransport {
             local_addr,
             metrics,
         })
+    }
+
+    pub(super) fn set_default_buffer_sizes(&self) {
+        self.socket.set_default_buffer_sizes();
     }
 
     /// NOTE: Receiving on a closed socket will return [`Poll::Pending`] indefinitely.
@@ -344,6 +364,19 @@ impl IpSender {
         self.socket.check_physical_egress(remote, source)?;
         self.socket
             .poll_send_datagram_from(cx, remote, data, ttl, source)
+    }
+
+    pub(super) fn poll_send_probe_from_dedicated(
+        &self,
+        cx: &mut Context<'_>,
+        remote: SocketAddr,
+        data: &[u8],
+        ttl: u8,
+        source: Option<IpAddr>,
+    ) -> Poll<io::Result<bool>> {
+        self.socket.check_physical_egress(remote, source)?;
+        self.socket
+            .poll_send_datagram_from_dedicated(cx, remote, data, ttl, source)
     }
 
     /// Creates a canonical socket address.

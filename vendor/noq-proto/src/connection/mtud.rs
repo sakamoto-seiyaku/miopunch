@@ -1,5 +1,5 @@
 use super::SpaceKind;
-use crate::{Instant, MAX_UDP_PAYLOAD, MtuDiscoveryConfig};
+use crate::{Instant, MAX_UDP_PAYLOAD, MtuDiscoveryConfig, config::step_down_sub_base_mtu};
 use alloc::vec::Vec;
 use core::cmp;
 use tracing::trace;
@@ -15,6 +15,8 @@ pub(crate) struct MtuDiscovery {
     state: Option<EnabledMtuDiscovery>,
     /// The state of the black hole detector
     black_hole_detector: BlackHoleDetector,
+    /// Optional RFC 8899 `MIN_PLPMTU < BASE_PLPMTU` floor for authenticated 1-RTT paths
+    sub_base_floor: Option<u16>,
 }
 
 impl MtuDiscovery {
@@ -55,6 +57,142 @@ impl MtuDiscovery {
             current_mtu,
             state,
             black_hole_detector: BlackHoleDetector::new(min_mtu),
+            sub_base_floor: None,
+        }
+    }
+
+    /// Enables RFC 8899 `MIN_PLPMTU < BASE_PLPMTU` adaptation on this path.
+    pub(crate) fn enable_sub_base_plpmtu(&mut self, floor_mtu: u16) {
+        self.sub_base_floor = Some(floor_mtu);
+        if floor_mtu < self.black_hole_detector.min_mtu {
+            self.black_hole_detector.min_mtu = floor_mtu;
+            self.black_hole_detector.acked_mtu = self.black_hole_detector.acked_mtu.min(self.current_mtu);
+        }
+    }
+
+    /// Applies a `< BASE_PLPMTU` initial capacity hint (from local egress MTU or peer
+    /// `< 1200B` path validation packet) before the first search round runs.
+    pub(crate) fn set_initial_cap(&mut self, cap: u16, floor_mtu: u16, cap_initial_upper: bool) -> bool {
+        self.enable_sub_base_plpmtu(floor_mtu);
+        let target = cap.max(floor_mtu).min(self.current_mtu);
+        if target >= self.current_mtu {
+            return false;
+        }
+        self.current_mtu = target;
+        self.black_hole_detector.acked_mtu = target;
+        self.black_hole_detector.suspicious_loss_bursts.clear();
+        if let Some(state) = self.state.as_mut() {
+            if cap_initial_upper {
+                state.initial_upper_bound = Some(target);
+            }
+            if let Phase::Searching(search) = &mut state.phase {
+                search.lower_bound = target;
+                search.last_probed_mtu = target;
+                search.in_flight_probe = None;
+                search.lost_probe_count = 0;
+                if cap_initial_upper {
+                    search.upper_bound = search.upper_bound.min(target);
+                }
+            }
+        }
+        true
+    }
+
+    /// Handles synchronous local `EMSGSIZE` / `WSAEMSGSIZE` feedback for a single datagram of
+    /// `failed_len` bytes on this path.
+    ///
+    /// Returns `Some(new_mtu)` when `current_mtu` was reduced.
+    pub(crate) fn on_msg_too_big(
+        &mut self,
+        now: Instant,
+        failed_len: u16,
+        floor_mtu: Option<u16>,
+    ) -> Option<u16> {
+        if failed_len > self.current_mtu {
+            if let Some(state) = self.state.as_mut()
+                && let Phase::Searching(search) = &mut state.phase
+            {
+                let tight_upper = failed_len.saturating_sub(1).max(search.lower_bound);
+                search.upper_bound = search.upper_bound.min(tight_upper);
+                if search.last_probed_mtu >= failed_len {
+                    search.in_flight_probe = None;
+                    search.lost_probe_count = 0;
+                    search.last_probed_mtu = search.lower_bound;
+                }
+                // Avoid degenerating into a 1-byte linear walk of `upper_bound` when
+                // the midpoint can no longer advance by `minimum_change`.
+                if search.upper_bound.saturating_sub(search.lower_bound) / 2
+                    < search.minimum_change
+                {
+                    state.phase = Phase::Complete(now + state.config.interval);
+                }
+            }
+            return None;
+        }
+
+        let floor = floor_mtu
+            .or(self.sub_base_floor)
+            .unwrap_or(self.black_hole_detector.min_mtu);
+        if floor_mtu.is_some() {
+            self.enable_sub_base_plpmtu(floor);
+        }
+        // Standard `> MIN_INITIAL_SIZE` datagrams (e.g. 1452B) step down to `MIN_INITIAL_SIZE`
+        // (1200B) first so normal `>= 1200B` paths never jump directly below BASE_PLPMTU.
+        let base_mtu = crate::MIN_INITIAL_SIZE.max(floor);
+        let target = if failed_len > base_mtu && self.current_mtu > base_mtu {
+            base_mtu
+        } else {
+            step_down_sub_base_mtu(failed_len).max(floor)
+        };
+        if target >= self.current_mtu {
+            return None;
+        }
+        let upper_cap = failed_len.saturating_sub(1).max(target);
+        self.apply_sub_base_fallback(now, target, floor, Some(upper_cap));
+        Some(target)
+    }
+
+    /// Lowers `current_mtu` below `BASE_PLPMTU` due to silent path validation loss or peer
+    /// `< 1200B` implicit mirroring, while keeping DPLPMTUD searching upward from the new floor.
+    pub(crate) fn on_low_mtu_fallback(
+        &mut self,
+        now: Instant,
+        target_mtu: u16,
+        floor_mtu: u16,
+        upper_cap: Option<u16>,
+    ) -> bool {
+        self.enable_sub_base_plpmtu(floor_mtu);
+        let target = target_mtu.max(floor_mtu).min(self.current_mtu);
+        if target >= self.current_mtu {
+            return false;
+        }
+        self.apply_sub_base_fallback(now, target, floor_mtu, upper_cap);
+        true
+    }
+
+    fn apply_sub_base_fallback(
+        &mut self,
+        _now: Instant,
+        target: u16,
+        floor_mtu: u16,
+        upper_cap: Option<u16>,
+    ) {
+        self.current_mtu = target;
+        self.black_hole_detector.min_mtu = self.black_hole_detector.min_mtu.min(floor_mtu);
+        self.black_hole_detector.acked_mtu = target;
+        self.black_hole_detector.suspicious_loss_bursts.clear();
+        self.black_hole_detector.current_loss_burst = None;
+        if let Some(state) = self.state.as_mut() {
+            let mut search = SearchState::new(
+                target,
+                state.peer_max_udp_payload_size,
+                &state.config,
+            );
+            if let Some(upper) = upper_cap {
+                search.upper_bound = search.upper_bound.min(upper).max(target);
+            }
+            state.initial_upper_bound = None;
+            state.phase = Phase::Searching(search);
         }
     }
 
@@ -153,7 +291,19 @@ impl MtuDiscovery {
             return false;
         }
 
-        self.current_mtu = self.black_hole_detector.min_mtu;
+        self.current_mtu = if let Some(floor) = self.sub_base_floor {
+            let base_mtu = crate::MIN_INITIAL_SIZE.max(floor);
+            if self.current_mtu > base_mtu {
+                // Standard `> 1200B` paths reset to `MIN_INITIAL_SIZE` (1200B) first before ever
+                // stepping into sub-base PLPMTU territory.
+                base_mtu
+            } else {
+                step_down_sub_base_mtu(self.current_mtu).max(floor)
+            }
+        } else {
+            self.black_hole_detector.min_mtu
+        };
+        self.black_hole_detector.acked_mtu = self.current_mtu;
 
         if let Some(state) = &mut self.state {
             state.on_black_hole_detected(now);
@@ -169,6 +319,9 @@ struct EnabledMtuDiscovery {
     phase: Phase,
     peer_max_udp_payload_size: u16,
     config: MtuDiscoveryConfig,
+    /// Optional first-round upper bound hint (e.g. local egress MTU cap). Cleared after the
+    /// initial search starts so later `interval` refreshes can detect MTU increases.
+    initial_upper_bound: Option<u16>,
 }
 
 impl EnabledMtuDiscovery {
@@ -177,6 +330,7 @@ impl EnabledMtuDiscovery {
             phase: Phase::Initial,
             peer_max_udp_payload_size: MAX_UDP_PAYLOAD,
             config,
+            initial_upper_bound: None,
         }
     }
 
@@ -191,11 +345,15 @@ impl EnabledMtuDiscovery {
     fn poll_transmit(&mut self, now: Instant, current_mtu: u16, next_pn: u64) -> Option<u16> {
         if let Phase::Initial = &self.phase {
             // Start the first search
-            self.phase = Phase::Searching(SearchState::new(
+            let mut search = SearchState::new(
                 current_mtu,
                 self.peer_max_udp_payload_size,
                 &self.config,
-            ));
+            );
+            if let Some(upper_hint) = self.initial_upper_bound.take() {
+                search.upper_bound = search.upper_bound.min(upper_hint).max(search.lower_bound);
+            }
+            self.phase = Phase::Searching(search);
         } else if let Phase::Complete(next_mtud_activation) = &self.phase {
             if now < *next_mtud_activation {
                 return None;
@@ -1053,5 +1211,97 @@ mod tests {
             bhd.black_hole_detected(),
             "losses following the latest 1452-byte delivery must still detect a real black hole"
         );
+    }
+
+    #[test]
+    fn sub_base_emsgsize_steps_down_and_binary_searches_up_to_1186() {
+        let now = Instant::now();
+        let mut mtud = MtuDiscovery::new(1200, 1200, Some(1452), MtuDiscoveryConfig::default());
+        mtud.enable_sub_base_plpmtu(crate::config::SUB_BASE_PLPMTU_FLOOR);
+
+        // 1200B fails locally with EMSGSIZE on a 1214-byte IPv4 VPN (max UDP payload 1186B).
+        assert_eq!(
+            mtud.on_msg_too_big(now, 1200, Some(crate::config::SUB_BASE_PLPMTU_FLOOR)),
+            Some(1024)
+        );
+        assert_eq!(mtud.current_mtu(), 1024);
+
+        // DPLPMTUD searches upward within [1024, 1199] and converges near 1186B.
+        let mut pn = 10;
+        while let Some(probe_size) = mtud.poll_transmit(now, pn) {
+            if probe_size <= 1186 {
+                assert!(mtud.on_acked(SpaceKind::Data, pn, probe_size));
+            } else {
+                // Synchronous EMSGSIZE tightens upper_bound immediately without 3 PTO retries.
+                assert_eq!(
+                    mtud.on_msg_too_big(now, probe_size, Some(crate::config::SUB_BASE_PLPMTU_FLOOR)),
+                    None
+                );
+            }
+            pn += 1;
+            assert!(pn < 30, "binary search must converge quickly");
+        }
+        assert!(
+            (1165..=1186).contains(&mtud.current_mtu()),
+            "expected converged sub-base MTU near 1186, got {}",
+            mtud.current_mtu()
+        );
+    }
+
+    #[test]
+    fn sub_base_initial_cap_and_stepped_black_hole_recovery() {
+        let now = Instant::now();
+        let mut mtud = MtuDiscovery::new(1200, 1200, Some(1452), MtuDiscoveryConfig::default());
+        assert!(mtud.set_initial_cap(1186, crate::config::SUB_BASE_PLPMTU_FLOOR, true));
+        assert_eq!(mtud.current_mtu(), 1186);
+        // First round respects local NIC cap (no wasted probes above 1186B).
+        assert_eq!(mtud.poll_transmit(now, 1), None);
+
+        // Mid-session black hole at 1186B steps down conservatively to 1024B (not straight to 548B).
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            mtud.on_non_probe_lost(10 + i as u64 * 2, 1186);
+        }
+        assert!(
+            mtud.black_hole_detected(now) && mtud.current_mtu() == 1024
+        );
+    }
+
+    #[test]
+    fn emsgsize_does_not_linear_walk_upper_bound() {
+        let now = Instant::now();
+        let mut mtud = MtuDiscovery::new(1200, 1200, Some(1452), MtuDiscoveryConfig::default());
+        mtud.enable_sub_base_plpmtu(crate::config::SUB_BASE_PLPMTU_FLOOR);
+        assert!(mtud.set_initial_cap(1186, crate::config::SUB_BASE_PLPMTU_FLOOR, false));
+        let mut probes = 0u64;
+        while let Some(probe_size) = mtud.poll_transmit(now, probes + 1) {
+            probes += 1;
+            assert!(
+                probes <= 5,
+                "EMSGSIZE search must stop cleanly without 1-byte walk (probes={probes}, last={probe_size})"
+            );
+            assert_eq!(
+                mtud.on_msg_too_big(now, probe_size, Some(crate::config::SUB_BASE_PLPMTU_FLOOR)),
+                None
+            );
+        }
+        assert_eq!(mtud.current_mtu(), 1186);
+    }
+
+    #[test]
+    fn standard_path_steps_to_1200_before_sub_base() {
+        let now = Instant::now();
+        let mut mtud = MtuDiscovery::new(1452, 1200, Some(1452), MtuDiscoveryConfig::default());
+        mtud.enable_sub_base_plpmtu(crate::config::SUB_BASE_PLPMTU_FLOOR);
+        assert_eq!(
+            mtud.on_msg_too_big(now, 1452, Some(crate::config::SUB_BASE_PLPMTU_FLOOR)),
+            Some(1200)
+        );
+        assert_eq!(mtud.current_mtu(), 1200);
+        // Only a subsequent failure at <= 1200B steps below BASE_PLPMTU.
+        assert_eq!(
+            mtud.on_msg_too_big(now, 1200, Some(crate::config::SUB_BASE_PLPMTU_FLOOR)),
+            Some(1024)
+        );
+        assert_eq!(mtud.current_mtu(), 1024);
     }
 }

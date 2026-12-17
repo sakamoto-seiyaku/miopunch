@@ -1,7 +1,18 @@
 //! MioCube's connection-local extensions, kept separate from upstream protocol machinery.
 
 use super::*;
+use crate::config::{SUB_BASE_PLPMTU_FLOOR, SUB_BASE_PLPMTU_STEPS, step_down_sub_base_mtu};
 use core::ops::Bound::{Excluded, Unbounded};
+
+const MAX_LOW_MTU_TUPLES: usize = 32;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct LowMtuTupleState {
+    /// Known sub-1200B UDP payload cap (from local egress hint, EMSGSIZE, or peer `<1200B` packet).
+    pub(super) cap: Option<u16>,
+    /// Number of off-path `PATH_RESPONSE` datagrams sent to this 4-tuple.
+    pub(super) off_path_responses_sent: u8,
+}
 
 pub(crate) struct MiocubeConnFields {
     pub(super) application_data_permit: Option<Arc<dyn Fn(FourTuple) -> bool + Send + Sync>>,
@@ -16,6 +27,8 @@ pub(crate) struct MiocubeConnFields {
     pub(super) nat_traversal_probe_gate: Option<Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>>,
     pub(super) retained_nat_mappings: FxHashMap<FourTuple, usize>,
     pub(super) nat_traversal_probes_permitted: bool,
+    pub(super) low_mtu_tuples: VecDeque<(FourTuple, LowMtuTupleState)>,
+    pub(super) last_off_path_response: Option<(PathId, FourTuple, u64)>,
 }
 
 impl Default for MiocubeConnFields {
@@ -33,6 +46,8 @@ impl Default for MiocubeConnFields {
             nat_traversal_probe_gate: None,
             retained_nat_mappings: FxHashMap::default(),
             nat_traversal_probes_permitted: true,
+            low_mtu_tuples: VecDeque::new(),
+            last_off_path_response: None,
         }
     }
 }
@@ -463,6 +478,257 @@ impl Connection {
             self.qlog.with_time(now),
         );
     }
+    pub(super) fn is_sub_base_plpmtu_eligible(&self, network_path: FourTuple) -> bool {
+        if !self.config.allow_sub_base_plpmtu {
+            return false;
+        }
+        !matches!(
+            self.config
+                .egress_udp_payload_cap
+                .as_ref()
+                .map(|resolver| resolver(network_path)),
+            Some(crate::config::EgressMtuHint::NotApplicable)
+        )
+    }
+
+    pub(super) fn query_local_egress_cap(&self, network_path: FourTuple) -> Option<u16> {
+        if !self.config.allow_sub_base_plpmtu {
+            return None;
+        }
+        match self
+            .config
+            .egress_udp_payload_cap
+            .as_ref()
+            .map(|resolver| resolver(network_path))
+        {
+            Some(crate::config::EgressMtuHint::Known(cap)) if cap < MIN_INITIAL_SIZE => {
+                Some(cap.max(SUB_BASE_PLPMTU_FLOOR))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn low_mtu_tuple_entry(
+        &mut self,
+        network_path: FourTuple,
+    ) -> &mut LowMtuTupleState {
+        let key = Self::canonical_nat_mapping(network_path);
+        if let Some(pos) = self
+            .miocube
+            .low_mtu_tuples
+            .iter()
+            .position(|(tuple, _)| *tuple == key)
+        {
+            if let Some(entry) = self.miocube.low_mtu_tuples.remove(pos) {
+                self.miocube.low_mtu_tuples.push_back(entry);
+            }
+        } else {
+            if self.miocube.low_mtu_tuples.len() >= MAX_LOW_MTU_TUPLES {
+                self.miocube.low_mtu_tuples.pop_front();
+            }
+            self.miocube
+                .low_mtu_tuples
+                .push_back((key, LowMtuTupleState::default()));
+        }
+        &mut self
+            .miocube
+            .low_mtu_tuples
+            .back_mut()
+            .expect("entry just pushed")
+            .1
+    }
+
+    pub(super) fn record_low_mtu_cap(&mut self, network_path: FourTuple, cap: u16) {
+        if !self.config.allow_sub_base_plpmtu || cap >= MIN_INITIAL_SIZE {
+            return;
+        }
+        let clamped = cap.max(SUB_BASE_PLPMTU_FLOOR);
+        let state = self.low_mtu_tuple_entry(network_path);
+        state.cap = Some(state.cap.map_or(clamped, |prev| prev.min(clamped)));
+    }
+
+    pub(super) fn known_low_mtu_cap(&self, network_path: FourTuple) -> Option<u16> {
+        let key = Self::canonical_nat_mapping(network_path);
+        self.miocube
+            .low_mtu_tuples
+            .iter()
+            .find(|(tuple, _)| *tuple == key)
+            .and_then(|(_, state)| state.cap)
+    }
+
+    /// Select the padding target for an off-path `PATH_RESPONSE` to `network_path`.
+    ///
+    /// Keeps normal `>= 1200B` paths at `MIN_INITIAL_SIZE` (1200B) on first response, while
+    /// using the 0-RTT local egress cap if `< 1200B`, or stepping down along RFC 8899
+    /// `MIN_PLPMTU` steps on duplicate challenges / prior `EMSGSIZE`.
+    pub(super) fn next_off_path_response_pad_size(&mut self, network_path: FourTuple) -> u16 {
+        if !self.config.allow_sub_base_plpmtu
+            || !self.state.is_established()
+            || !self.is_sub_base_plpmtu_eligible(network_path)
+        {
+            return MIN_INITIAL_SIZE;
+        }
+        let local_cap = self.query_local_egress_cap(network_path);
+        if let Some(cap) = local_cap {
+            self.record_low_mtu_cap(network_path, cap);
+        }
+        let state = self.low_mtu_tuple_entry(network_path);
+        let prev_sent = state.off_path_responses_sent;
+        state.off_path_responses_sent = prev_sent.saturating_add(1);
+        if let Some(cap) = state.cap {
+            return cap.max(SUB_BASE_PLPMTU_FLOOR).min(MIN_INITIAL_SIZE);
+        }
+        if prev_sent == 0 {
+            MIN_INITIAL_SIZE
+        } else {
+            let idx = usize::from(prev_sent - 1).min(SUB_BASE_PLPMTU_STEPS.len() - 1);
+            SUB_BASE_PLPMTU_STEPS[idx]
+        }
+    }
+
+    /// Validation padding target for on-path `PATH_CHALLENGE` / `PATH_RESPONSE` /
+    /// `ReturnConfirmation` on `path_id`. Never reduces `Initial` or pre-established paths.
+    pub(super) fn effective_validation_pad_size(&self, path_id: PathId) -> u16 {
+        if !self.config.allow_sub_base_plpmtu
+            || !self.state.is_established()
+            || path_id == PathId::ZERO
+        {
+            return MIN_INITIAL_SIZE;
+        }
+        self.path(path_id)
+            .map_or(MIN_INITIAL_SIZE, |p| p.current_mtu())
+            .min(MIN_INITIAL_SIZE)
+            .max(SUB_BASE_PLPMTU_FLOOR)
+    }
+
+    /// Synchronous feedback from the UDP driver when a datagram send returned
+    /// `EMSGSIZE` / `WSAEMSGSIZE` with `DF=1`.
+    ///
+    /// Tightens active DPLPMTUD probe upper bounds when `failed_len > current_mtu`, or steps
+    /// down authenticated 1-RTT non-zero paths / off-path `PATH_RESPONSE` padding so the next
+    /// `poll_transmit` immediately re-emits at a smaller payload size (0ms recovery).
+    pub fn on_transmit_msg_too_big(
+        &mut self,
+        now: Instant,
+        network_path: FourTuple,
+        failed_len: u16,
+    ) {
+        if failed_len == 0 {
+            return;
+        }
+        let allow_sub_base = self.config.allow_sub_base_plpmtu
+            && self.state.is_established()
+            && self.is_sub_base_plpmtu_eligible(network_path);
+        let canonical = Self::canonical_nat_mapping(network_path);
+
+        if allow_sub_base
+            && let Some((resp_path_id, resp_tuple, token)) = self.miocube.last_off_path_response
+            && Self::canonical_nat_mapping(resp_tuple) == canonical
+        {
+            self.miocube.last_off_path_response = None;
+            let new_cap = step_down_sub_base_mtu(failed_len);
+            self.record_low_mtu_cap(resp_tuple, new_cap);
+            if failed_len > SUB_BASE_PLPMTU_FLOOR
+                && self.paths.contains_key(&resp_path_id)
+                && !self.abandoned_paths.contains(&resp_path_id)
+            {
+                self.spaces[SpaceKind::Data]
+                    .for_path(resp_path_id)
+                    .pending_path_responses
+                    .push(now, 0, token, resp_tuple);
+            }
+            debug!(
+                %resp_path_id,
+                ?resp_tuple,
+                failed_len,
+                new_cap,
+                "EMSGSIZE on off-path PATH_RESPONSE; re-queued at reduced MTU"
+            );
+        }
+
+        let mut updated_any = false;
+        let mut lowered_cap: Option<u16> = None;
+        for (&path_id, path_state) in &mut self.paths {
+            if self.abandoned_paths.contains(&path_id) {
+                continue;
+            }
+            if Self::canonical_nat_mapping(path_state.data.network_path) != canonical {
+                continue;
+            }
+            let floor = (allow_sub_base && path_id != PathId::ZERO).then_some(SUB_BASE_PLPMTU_FLOOR);
+            if let Some(new_mtu) = path_state.data.mtud.on_msg_too_big(now, failed_len, floor) {
+                path_state.data.congestion.on_mtu_update(new_mtu);
+                if !path_state.data.validated {
+                    path_state.data.pending_challenge = true;
+                }
+                updated_any = true;
+                lowered_cap = Some(lowered_cap.map_or(new_mtu, |c| c.min(new_mtu)));
+                debug!(
+                    %path_id,
+                    ?network_path,
+                    failed_len,
+                    new_mtu,
+                    validated = path_state.data.validated,
+                    "EMSGSIZE reduced path PLPMTU"
+                );
+            }
+        }
+        if let Some(cap) = lowered_cap {
+            self.record_low_mtu_cap(network_path, cap);
+        }
+        if updated_any {
+            self.reconcile_datagram_budget();
+        }
+    }
+
+    /// Mirrors a peer's implicit `< 1200B` sub-base PLPMTU signal (padded `PATH_CHALLENGE` or
+    /// `PATH_RESPONSE` in `[SUB_BASE_PLPMTU_FLOOR, MIN_INITIAL_SIZE)`) only on paths eligible for
+    /// sub-base PLPMTU adaptation (`EgressMtuHint` != `NotApplicable`).
+    pub(super) fn mirror_peer_sub_base_plpmtu(
+        &mut self,
+        now: Instant,
+        path_id: PathId,
+        network_path: FourTuple,
+        packet_wire_len: u16,
+        record_only: bool,
+    ) {
+        if !self.config.allow_sub_base_plpmtu
+            || !self.state.is_established()
+            || !self.is_sub_base_plpmtu_eligible(network_path)
+            || !(SUB_BASE_PLPMTU_FLOOR..MIN_INITIAL_SIZE).contains(&packet_wire_len)
+        {
+            return;
+        }
+        self.record_low_mtu_cap(network_path, packet_wire_len);
+        if record_only || path_id == PathId::ZERO {
+            return;
+        }
+        let mut mirrored = false;
+        if let Some(path) = self.path_mut(path_id)
+            && network_path.remote == path.network_path.remote
+            && path.mtud.on_low_mtu_fallback(
+                now,
+                packet_wire_len,
+                SUB_BASE_PLPMTU_FLOOR,
+                None,
+            )
+        {
+            let new_mtu = path.mtud.current_mtu();
+            path.congestion.on_mtu_update(new_mtu);
+            mirrored = true;
+            debug!(
+                %path_id,
+                ?network_path,
+                packet_wire_len,
+                new_mtu,
+                "mirrored peer sub-base PLPMTU"
+            );
+        }
+        if mirrored {
+            self.reconcile_datagram_budget();
+        }
+    }
+
     pub(super) fn can_answer_without_probe_budget(&self, binding: FourTuple) -> bool {
         self.miocube.nat_traversal_probe_gate.is_none()
             || self
@@ -1026,7 +1292,6 @@ impl Connection {
                             |candidate| {
                                 let remote = candidate.remote.ip().to_canonical();
                                 !self.can_answer_without_probe_budget(candidate)
-                                    && !self.nat_traversal_probes_paused(remote.is_ipv6())
                                     && permits(SocketAddr::new(remote, candidate.remote.port()))
                             },
                         )

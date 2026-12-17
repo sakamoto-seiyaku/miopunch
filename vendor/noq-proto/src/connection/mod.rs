@@ -23,6 +23,20 @@ use rand::{RngExt, SeedableRng, rngs::StdRng};
 use thiserror::Error;
 use tracing::{debug, error, trace, trace_span, warn};
 
+fn peer_trace_enabled(is_v6: bool) -> bool {
+    static TRACE_PEER_IPV6: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static TRACE_PEER_UDP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let trace_v6 = *TRACE_PEER_IPV6
+        .get_or_init(|| std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some());
+    if is_v6 {
+        trace_v6
+    } else {
+        trace_v6
+            || *TRACE_PEER_UDP
+                .get_or_init(|| std::env::var_os("MIOCUBE_TRACE_PEER_UDP").is_some())
+    }
+}
+
 use crate::{
     Dir, Duration, EndpointConfig, FourTuple, Frame, FxHashMap, INITIAL_MTU, Instant, MAX_CID_SIZE,
     MAX_STREAM_COUNT, MIN_INITIAL_SIZE, Side, StreamId, TIMER_GRANULARITY, TokenStore, Transmit,
@@ -1041,6 +1055,16 @@ impl Connection {
         let valid_path = self.find_validated_path_on_network_path(network_path);
         let validated = valid_path.is_some();
         let initial_rtt = valid_path.map(|(_, path)| path.data.rtt.conservative());
+        let sub_base_eligible =
+            path_id != PathId::ZERO && self.is_sub_base_plpmtu_eligible(network_path);
+        let (local_cap, known_cap) = if sub_base_eligible {
+            (
+                self.query_local_egress_cap(network_path),
+                self.known_low_mtu_cap(network_path),
+            )
+        } else {
+            (None, None)
+        };
         let vacant_entry = match self.paths.entry(path_id) {
             btree_map::Entry::Vacant(vacant_entry) => vacant_entry,
             btree_map::Entry::Occupied(occupied_entry) => {
@@ -1066,6 +1090,33 @@ impl Connection {
             now,
             &self.config,
         );
+        if sub_base_eligible {
+            data.mtud
+                .enable_sub_base_plpmtu(crate::config::SUB_BASE_PLPMTU_FLOOR);
+            let initial_cap = match (local_cap, known_cap) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            if let Some(cap) = initial_cap
+                && cap < MIN_INITIAL_SIZE
+                && data.mtud.set_initial_cap(
+                    cap,
+                    crate::config::SUB_BASE_PLPMTU_FLOOR,
+                    true,
+                )
+            {
+                let new_mtu = data.mtud.current_mtu();
+                data.congestion.on_mtu_update(new_mtu);
+                debug!(
+                    %path_id,
+                    ?network_path,
+                    new_mtu,
+                    ?local_cap,
+                    ?known_cap,
+                    "initialized new path below BASE_PLPMTU from low-MTU hint"
+                );
+            }
+        }
 
         data.validated = validated;
         if let Some(initial_rtt) = initial_rtt {
@@ -1800,7 +1851,11 @@ impl Connection {
                 "SendableFrames was {can_send:?}, but only ACKs have been written"
             );
             if builder.sent_frames().requires_padding {
-                pad_datagram |= PadDatagram::ToMinMtu;
+                pad_datagram |= if space_id == SpaceId::Data && self.config.allow_sub_base_plpmtu {
+                    PadDatagram::ToSize(self.effective_validation_pad_size(path_id))
+                } else {
+                    PadDatagram::ToMinMtu
+                };
             }
 
             for path_id in builder.sent_frames().largest_acked.keys() {
@@ -2092,10 +2147,11 @@ impl Connection {
         builder.write_frame_with_log_msg(challenge, stats, Some("validating previous path"));
 
         // An endpoint MUST expand datagrams that contain a PATH_CHALLENGE frame
-        // to at least the smallest allowed maximum datagram size of 1200 bytes,
+        // to at least the smallest allowed maximum datagram size of 1200 bytes
+        // (or the adapted sub-base PLPMTU on authenticated low-MTU 1-RTT paths),
         // unless the anti-amplification limit for the path does not permit
         // sending a datagram of this size
-        builder.pad_to(MIN_INITIAL_SIZE);
+        builder.pad_to(self.effective_validation_pad_size(path_id));
 
         builder.finish(self, now);
         self.path_stats
@@ -2139,9 +2195,6 @@ impl Connection {
                 path_options(*response_path).is_some()
                     && (self.can_answer_without_probe_budget(*response_path)
                         || (self.miocube.nat_traversal_probes_permitted
-                            && !self.nat_traversal_probes_paused(
-                                response_path.remote.ip().to_canonical().is_ipv6(),
-                            )
                             && self.miocube.nat_traversal_probe_gate.as_ref().is_some_and(
                                 |permit| {
                                     permit(SocketAddr::new(
@@ -2157,11 +2210,12 @@ impl Connection {
 
         // TODO: make off-path probes unlinkable.
         let cid = cid_queue.active();
+        let pad_target = self.next_off_path_response_pad_size(network_path);
 
         // PATH_RESPONSE (off-path)
         let frame = frame::PathResponse(token);
 
-        let buf = &mut TransmitBuf::new(buf, NonZeroUsize::MIN, MIN_INITIAL_SIZE.into());
+        let buf = &mut TransmitBuf::new(buf, NonZeroUsize::MIN, pad_target.into());
         buf.start_new_datagram();
 
         let mut builder = PacketBuilder::new(now, SpaceId::Data, path_id, cid, buf, self)?;
@@ -2197,8 +2251,9 @@ impl Connection {
 
         // Off-path: not tracked in congestion control. The packet is sent to a
         // different destination than path_id's network path.
-        builder.pad_to(MIN_INITIAL_SIZE);
+        builder.pad_to(pad_target);
         builder.finish(self, now);
+        self.miocube.last_off_path_response = Some((path_id, network_path, token));
 
         let size = buf.len();
         self.path_stats.get_mut(path_id).udp_tx.on_sent(1, size);
@@ -2279,11 +2334,11 @@ impl Connection {
         let destination: SocketAddr = remote.into();
         #[cfg(feature = "miocube-test-hooks")]
         crate::packet_witness::trace_traversal_probe("scheduled", path_id, destination, cid);
-        if destination.ip().to_canonical().is_ipv6()
-            && std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some()
-        {
+        let is_v6 = destination.ip().to_canonical().is_ipv6();
+        if peer_trace_enabled(is_v6) {
+            let tag = if is_v6 { "PEER_IPV6" } else { "PEER_UDP" };
             eprintln!(
-                "PEER_IPV6 qnt-probe-encoded stable_id={:?} side={:?} path_id={path_id} target={destination} bytes={size}",
+                "{tag} qnt-probe-encoded stable_id={:?} side={:?} path_id={path_id} target={destination} bytes={size}",
                 crate::packet_witness::connection_stable_id(),
                 self.side.side(),
             );
@@ -2727,15 +2782,50 @@ impl Connection {
                             }
                         }
                         PathTimer::PathChallengeLost => {
+                            let allow_sub_base = self.state.is_established()
+                                && path_id != PathId::ZERO
+                                && self.paths.get(&path_id).is_some_and(|p| {
+                                    self.is_sub_base_plpmtu_eligible(p.data.network_path)
+                                });
+                            let mut lowered: Option<(FourTuple, u16)> = None;
                             let Some(path) = self.paths.get_mut(&path_id) else {
                                 continue;
                             };
                             trace!(?path.data.lost_challenge_count, "path challenge deemed lost");
                             path.data.pending_challenge = true;
+                            let prior_losses = path.data.lost_challenge_count;
                             path.data.lost_challenge_count += 1;
+                            if allow_sub_base && matches!(prior_losses, 0 | 2 | 4) {
+                                let cur = path.data.mtud.current_mtu();
+                                let next = crate::config::step_down_sub_base_mtu(cur);
+                                if next < cur
+                                    && path.data.mtud.on_low_mtu_fallback(
+                                        now,
+                                        next,
+                                        crate::config::SUB_BASE_PLPMTU_FLOOR,
+                                        Some(cur.saturating_sub(1)),
+                                    )
+                                {
+                                    let new_mtu = path.data.mtud.current_mtu();
+                                    path.data.congestion.on_mtu_update(new_mtu);
+                                    lowered = Some((path.data.network_path, new_mtu));
+                                    debug!(
+                                        %path_id,
+                                        prior_losses,
+                                        old_mtu = cur,
+                                        new_mtu,
+                                        "on-path PATH_CHALLENGE lost; stepping down PLPMTU for retry"
+                                    );
+                                }
+                            }
+                            let next_pto = path.data.on_path_challenge_pto();
+                            if let Some((tuple, new_mtu)) = lowered {
+                                self.record_low_mtu_cap(tuple, new_mtu);
+                                self.reconcile_datagram_budget();
+                            }
                             self.timers.set(
                                 Timer::PerPath(path_id, PathTimer::PathChallengeLost),
-                                now + path.data.on_path_challenge_pto(),
+                                now + next_pto,
                                 self.qlog.with_time(now),
                             );
                         }
@@ -5336,6 +5426,10 @@ impl Connection {
         let mut is_probing_packet = true;
         let mut close = None;
         let payload_len = payload.len();
+        let packet_wire_len = u16::try_from(
+            packet.header_data.len() + payload_len + self.tag_len_1rtt(),
+        )
+        .unwrap_or(u16::MAX);
         let mut ack_eliciting = false;
         // if this packet triggers a path migration and includes a observed address frame, it's
         // stored here
@@ -5455,15 +5549,25 @@ impl Connection {
                     close = Some(reason);
                 }
                 Frame::PathChallenge(challenge) => {
-                    if network_path.remote.ip().to_canonical().is_ipv6()
-                        && std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some()
-                    {
+                    let is_v6 = network_path.remote.ip().to_canonical().is_ipv6();
+                    if peer_trace_enabled(is_v6) {
+                        let tag = if is_v6 { "PEER_IPV6" } else { "PEER_UDP" };
                         eprintln!(
-                            "PEER_IPV6 path-challenge-received stable_id={:?} side={:?} path_id={path_id} binding={network_path:?}",
+                            "{tag} path-challenge-received stable_id={:?} side={:?} path_id={path_id} bytes={packet_wire_len} binding={network_path:?}",
                             crate::packet_witness::connection_stable_id(),
                             self.side.side(),
                         );
                     }
+                    // Implicit <1200B mirroring: a padded on-path PATH_CHALLENGE in
+                    // [SUB_BASE_PLPMTU_FLOOR, MIN_INITIAL_SIZE) signals the peer adapted down
+                    // for a low-MTU path (distinct from unpadded ~40B QNT probes).
+                    self.mirror_peer_sub_base_plpmtu(
+                        now,
+                        path_id,
+                        network_path,
+                        packet_wire_len,
+                        false,
+                    );
                     self.spaces[SpaceKind::Data]
                         .for_path(path_id)
                         .pending_path_responses
@@ -5491,15 +5595,24 @@ impl Connection {
                     }
                 }
                 Frame::PathResponse(response) => {
+                    // Record <1200B peer response length BEFORE `open_nat_traversed_paths`
+                    // so newly opened paths start directly at the peer's sub-base MTU (0 PTO).
+                    self.mirror_peer_sub_base_plpmtu(
+                        now,
+                        path_id,
+                        network_path,
+                        packet_wire_len,
+                        true,
+                    );
                     // First try to see if this is a NAT probe response.
                     let qnt_matched = self
                         .n0_nat_traversal
                         .handle_path_response(network_path, response.0);
-                    if network_path.remote.ip().to_canonical().is_ipv6()
-                        && std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some()
-                    {
+                    let is_v6 = network_path.remote.ip().to_canonical().is_ipv6();
+                    if peer_trace_enabled(is_v6) {
+                        let tag = if is_v6 { "PEER_IPV6" } else { "PEER_UDP" };
                         eprintln!(
-                            "PEER_IPV6 path-response-received stable_id={:?} side={:?} path_id={path_id} qnt_matched={qnt_matched} binding={network_path:?}",
+                            "{tag} path-response-received stable_id={:?} side={:?} path_id={path_id} bytes={packet_wire_len} qnt_matched={qnt_matched} binding={network_path:?}",
                             crate::packet_witness::connection_stable_id(),
                             self.side.side(),
                         );
@@ -5507,6 +5620,13 @@ impl Connection {
                     if qnt_matched {
                         self.open_nat_traversed_paths(now);
                     } else {
+                        self.mirror_peer_sub_base_plpmtu(
+                            now,
+                            path_id,
+                            network_path,
+                            packet_wire_len,
+                            false,
+                        );
                         // Try to see if this is a response to an on-path PATH_CHALLENGE.
                         self.handle_path_response_on_path(now, response, path_id, network_path);
                     }
@@ -6219,11 +6339,11 @@ impl Connection {
             .and_then(|s| s.pop_pending_path_open())
         {
             let result = self.open_path_ensure(network_path, PathStatus::Backup, now);
-            if network_path.remote().ip().to_canonical().is_ipv6()
-                && std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some()
-            {
+            let is_v6 = network_path.remote().ip().to_canonical().is_ipv6();
+            if peer_trace_enabled(is_v6) {
+                let tag = if is_v6 { "PEER_IPV6" } else { "PEER_UDP" };
                 eprintln!(
-                    "PEER_IPV6 qnt-path-open stable_id={:?} binding={network_path:?} result={result:?}",
+                    "{tag} qnt-path-open stable_id={:?} binding={network_path:?} result={result:?}",
                     crate::packet_witness::connection_stable_id(),
                 );
             }
@@ -6736,13 +6856,24 @@ impl Connection {
             );
         }
 
+        let validation_pad_size = if self.config.allow_sub_base_plpmtu
+            && self.state.is_established()
+            && path_id != PathId::ZERO
+        {
+            path.current_mtu()
+                .min(MIN_INITIAL_SIZE)
+                .max(crate::config::SUB_BASE_PLPMTU_FLOOR)
+        } else {
+            MIN_INITIAL_SIZE
+        };
+
         if space_id == SpaceId::Data
             && !scheduling_info.is_abandoned
             && !self.state.is_closed()
             && let Some(paths::ReturnConfirmation::Queued { deadline }) = path.return_confirmation
             && now < deadline
             && builder.frame_space_remaining() > frame::PathChallenge::SIZE_BOUND
-            && builder.buf.segment_size() >= usize::from(MIN_INITIAL_SIZE)
+            && builder.buf.segment_size() >= usize::from(validation_pad_size)
         {
             let token = self.rng.random();
             path.return_confirmation = Some(paths::ReturnConfirmation::Sent { token, deadline });
@@ -6758,8 +6889,8 @@ impl Connection {
             && !self.state.is_closed()
             && builder.frame_space_remaining() > frame::PathChallenge::SIZE_BOUND
             // An on-path PATH_CHALLENGE must be part of datagrams expanded to the
-            // MIN_INITIAL_SIZE (1200 bytes).
-            && builder.buf.segment_size() >= usize::from(MIN_INITIAL_SIZE)
+            // MIN_INITIAL_SIZE (1200 bytes) or the adapted sub-base PLPMTU.
+            && builder.buf.segment_size() >= usize::from(validation_pad_size)
         {
             path.pending_challenge = false;
 
@@ -6798,8 +6929,8 @@ impl Connection {
             && space_id == SpaceId::Data
             && builder.frame_space_remaining() > frame::PathResponse::SIZE_BOUND
             // An on-path PATH_RESPONSE must be part of datagrams expanded to the
-            // MIN_INITIAL_SIZE (1200 bytes).
-            && builder.buf.segment_size() >= usize::from(MIN_INITIAL_SIZE)
+            // MIN_INITIAL_SIZE (1200 bytes) or the adapted sub-base PLPMTU.
+            && builder.buf.segment_size() >= usize::from(validation_pad_size)
             && let Some(token) = space.for_path(path_id).pending_path_responses.pop_on_path(path.network_path)
         {
             let response = frame::PathResponse(token);

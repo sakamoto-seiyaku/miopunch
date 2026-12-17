@@ -123,8 +123,8 @@ fn is_loopback_only_endpoint(control: &ControlSession) -> bool {
 enum CandidateBucket {
     PrivateLan = 0,
     Public = 1,
-    CrossSubnetBridge = 2,
-    Overlay = 3,
+    Overlay = 2,
+    CrossSubnetBridge = 3,
 }
 
 impl CandidateBucket {
@@ -193,8 +193,8 @@ impl CandidateProgress {
 
 const BUCKET_PRIVATE_LAN: usize = 0;
 const BUCKET_PUBLIC: usize = 1;
-const BUCKET_CROSS_SUBNET_BRIDGE: usize = 2;
-const BUCKET_OVERLAY: usize = 3;
+const BUCKET_OVERLAY: usize = 2;
+const BUCKET_CROSS_SUBNET_BRIDGE: usize = 3;
 const BUCKET_COUNT: usize = 4;
 
 fn ip_net_contains(net: &netwatch::interfaces::IpNet, ip: IpAddr) -> bool {
@@ -213,8 +213,8 @@ fn ip_net_contains(net: &netwatch::interfaces::IpNet, ip: IpAddr) -> bool {
 /// Classify a candidate IP into the 4 strict probing buckets:
 /// `0 = PrivateLan (physical or peer-same-subnet bridge)`,
 /// `1 = Public`,
-/// `2 = Cross-subnet local virtual bridge`,
-/// `3 = Overlay`.
+/// `2 = Overlay`,
+/// `3 = Cross-subnet virtual bridge / off-subnet private`.
 /// Returns `None` for any non-advertisable / forbidden address (discarded).
 #[cfg(test)]
 fn classify_candidate_bucket(
@@ -286,7 +286,9 @@ fn classify_candidate_bucket_for(
                     }
                 }
             }
-            if matched_bridge && !matched_physical && !bridge_matches_peer_subnet {
+            if (matched_bridge && !matched_physical && !bridge_matches_peer_subnet)
+                || (!matched_physical && !matched_bridge)
+            {
                 Some(BUCKET_CROSS_SUBNET_BRIDGE)
             } else {
                 Some(BUCKET_PRIVATE_LAN)
@@ -1000,6 +1002,7 @@ mod tests {
         let lan_other = SocketAddr::from((Ipv4Addr::new(10, 20, 0, 5), 5000));
         let public = SocketAddr::from((Ipv4Addr::new(93, 184, 216, 9), 5000));
         let bridge = SocketAddr::from((Ipv4Addr::new(172, 17, 0, 1), 5000));
+        let remote_off_subnet_private = SocketAddr::from((Ipv4Addr::new(172, 23, 224, 1), 5000));
         let overlay_cgnat = SocketAddr::from((Ipv4Addr::new(100, 64, 0, 5), 5000));
         let overlay_tun = SocketAddr::from((Ipv4Addr::new(10, 99, 0, 2), 5000));
         let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 5000));
@@ -1008,6 +1011,7 @@ mod tests {
 
         let input = vec![
             overlay_cgnat,
+            remote_off_subnet_private,
             bridge,
             public,
             lan_other,
@@ -1018,7 +1022,7 @@ mod tests {
             fake_ip,
         ];
 
-        // Without same-subnet peer context: PrivateLan (default -> other) -> Public -> cross-subnet bridge -> Overlay.
+        // Without same-subnet peer context: PrivateLan (default -> other) -> Public -> Overlay -> cross-subnet bridge / off-subnet private.
         // Forbidden addresses are dropped. Subsequent rounds never interleave across buckets.
         let mut cursor = CandidateCursor::default();
         let round1: Vec<SocketAddr> = cursor
@@ -1031,9 +1035,10 @@ mod tests {
                 lan_default,
                 lan_other,
                 public,
-                bridge,
                 overlay_tun,
                 overlay_cgnat,
+                remote_off_subnet_private,
+                bridge,
             ]
         );
         let round2: Vec<SocketAddr> = cursor
@@ -1104,7 +1109,7 @@ mod tests {
             Some(CandidateBucket::Public),
             BUCKET_PRIVATE_LAN
         ));
-        // 2. Existing cross-subnet bridge path MUST allow probing both PrivateLan and Public.
+        // 2. Existing cross-subnet bridge path MUST allow probing PrivateLan, Public, and Overlay.
         assert!(should_probe_candidates(
             Some(CandidateBucket::CrossSubnetBridge),
             &BTreeSet::from([public]),
@@ -1115,44 +1120,50 @@ mod tests {
             &BTreeSet::from([lan]),
             &state
         ));
-        assert!(!should_probe_candidates(
+        assert!(should_probe_candidates(
             Some(CandidateBucket::CrossSubnetBridge),
             &BTreeSet::from([bridge, overlay]),
             &state
         ));
+        assert!(!should_probe_candidates(
+            Some(CandidateBucket::CrossSubnetBridge),
+            &BTreeSet::from([bridge]),
+            &state
+        ));
         assert!(!should_stop_probing_group(
             Some(CandidateBucket::CrossSubnetBridge),
-            BUCKET_PUBLIC
+            BUCKET_OVERLAY
         ));
         assert!(should_stop_probing_group(
             Some(CandidateBucket::CrossSubnetBridge),
             BUCKET_CROSS_SUBNET_BRIDGE
         ));
-        // 3. Existing Overlay path probes cross-subnet bridge candidates when offered.
-        assert!(should_probe_candidates(
+        // 3. Existing Overlay path stops before cross-subnet virtual bridges, while still
+        //    allowing PrivateLan and Public upgrades.
+        assert!(!should_probe_candidates(
             Some(CandidateBucket::Overlay),
             &BTreeSet::from([bridge]),
             &state
         ));
+        assert!(should_probe_candidates(
+            Some(CandidateBucket::Overlay),
+            &BTreeSet::from([public]),
+            &state
+        ));
 
-        // select_best_ip_path strictly prefers PrivateLan < Public < CrossSubnetBridge < Overlay.
+        // select_best_ip_path strictly prefers PrivateLan < Public < Overlay < CrossSubnetBridge.
         let best = select_best_ip_path(
             [(1u8, overlay), (2u8, bridge), (3u8, public), (4u8, lan)],
             &state,
         )
         .expect("best path");
         assert_eq!(best, (4u8, lan, CandidateBucket::PrivateLan));
+        let best_no_lan_pub = select_best_ip_path([(1u8, overlay), (2u8, bridge)], &state)
+            .expect("best overlay over cross-subnet bridge");
+        assert_eq!(best_no_lan_pub, (1u8, overlay, CandidateBucket::Overlay));
 
         let best_no_lan = select_best_ip_path([(1u8, overlay), (2u8, bridge), (3u8, public)], &state)
             .expect("best path without LAN");
         assert_eq!(best_no_lan, (3u8, public, CandidateBucket::Public));
-
-        let best_bridge_over_overlay =
-            select_best_ip_path([(1u8, overlay), (2u8, bridge)], &state)
-                .expect("best path bridge vs overlay");
-        assert_eq!(
-            best_bridge_over_overlay,
-            (2u8, bridge, CandidateBucket::CrossSubnetBridge)
-        );
     }
 }

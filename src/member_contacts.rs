@@ -187,7 +187,9 @@ impl MemberContacts {
     }
     fn permitted(&self, route: &TransportAddr) -> bool {
         match route {
-            TransportAddr::Ip(_) => !self.config.udp_direct_disabled,
+            TransportAddr::Ip(addr) => {
+                !self.config.udp_direct_disabled && self.config.allows_direct_socket_addr(addr)
+            }
             TransportAddr::Relay(url) => self
                 .config
                 .allows(url.as_str(), crate::resources::ResourceUse::DataRelay),

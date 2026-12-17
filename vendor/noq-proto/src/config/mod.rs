@@ -31,7 +31,12 @@ mod transport;
 
 #[cfg(feature = "qlog")]
 pub use qlog::{QlogConfig, QlogFactory, QlogFileFactory};
-pub use transport::{AckFrequencyConfig, IdleTimeout, MtuDiscoveryConfig, TransportConfig};
+pub use transport::{
+    AckFrequencyConfig, EgressMtuHint, IdleTimeout, MtuDiscoveryConfig, TransportConfig,
+};
+pub(crate) use transport::{
+    SUB_BASE_PLPMTU_FLOOR, SUB_BASE_PLPMTU_STEPS, step_down_sub_base_mtu,
+};
 
 /// Global configuration for the endpoint, affecting all connections
 ///

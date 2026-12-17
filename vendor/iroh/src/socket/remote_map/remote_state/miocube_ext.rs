@@ -5,7 +5,7 @@ use netwatch::interfaces::is_excluded_virtual_ip;
 #[cfg(not(wasm_browser))]
 use netwatch::interfaces::virtual_network_exclusion_epoch;
 
-fn sampling_window(interval: Duration, business: bool) -> Duration {
+pub(super) fn sampling_window(interval: Duration, business: bool) -> Duration {
     // Keep the active deadline. Standby may skip one tick only while
     // authenticated return evidence is still inside the selector's horizon.
     if business {
@@ -24,6 +24,15 @@ fn standby_sampling_stays_inside_health_and_keepalive_deadlines() {
         sampling_window(5 * tick, false),
         crate::socket::HEARTBEAT_INTERVAL
     );
+    // An idle path whose previous ping skipped one tick at `sampling_window - eps`
+    // and is re-evaluated one `interval` later must still stay inside `fresh_ack_window`.
+    for interval in [tick, 5 * tick] {
+        let worst_idle_age = sampling_window(interval, false) + interval;
+        assert!(
+            fresh_ack_window(interval, Duration::from_millis(100)) > worst_idle_age,
+            "fresh_ack_window must strictly cover standby sampling phase for {interval:?}"
+        );
+    }
 }
 
 fn excluded_remote_path(path: &transports::PathBinding) -> bool {
@@ -796,6 +805,15 @@ impl RemoteStateActor {
                 });
                 self.member_activity.push(Box::pin(events));
             }
+            #[cfg(not(wasm_browser))]
+            if let Some(work) = &policy.enhanced {
+                let mut rx = work.unpaused.subscribe();
+                let events = n0_future::stream::unfold(rx, move |mut rx| async move {
+                    rx.changed().await.ok()?;
+                    Some((conn_id, rx))
+                });
+                self.member_activity.push(Box::pin(events));
+            }
             if let Some(paths) = &mut state.member_paths {
                 paths.policy = policy;
                 paths.refresh_idle(Instant::now());
@@ -1094,7 +1112,8 @@ impl RemoteStateActor {
             update_qnt_candidates(&conn, &advertise, interfaces.as_ref(), peer_ip);
             return;
         }
-        if trace_ipv6 {
+        let trace_udp = trace_ipv6 || std::env::var_os("MIOCUBE_TRACE_PEER_UDP").is_some();
+        if trace_udp {
             let local_ipv6: Vec<_> = local_candidates
                 .iter()
                 .filter(|addr| addr.is_ipv6())
@@ -1105,10 +1124,29 @@ impl RemoteStateActor {
                 .flatten()
                 .filter(|addr| addr.is_ipv6())
                 .collect();
+            if trace_ipv6 {
+                eprintln!(
+                    "PEER_IPV6 member-candidates stable_id={} side={:?} ipv4_paused={ipv4_paused} local={local_ipv6:?} known={known_ipv6:?} peer_announced={peer_ipv6:?} verified={verified:?}",
+                    id.0,
+                    conn.side(),
+                );
+            }
+            let local_ipv4: Vec<_> = local_candidates
+                .iter()
+                .filter(|addr| addr.is_ipv4())
+                .collect();
+            let known_ipv4: Vec<_> = known.iter().filter(|addr| addr.is_ipv4()).collect();
+            let peer_ipv4: Vec<_> = advertised_remote
+                .iter()
+                .flatten()
+                .filter(|addr| addr.is_ipv4())
+                .collect();
             eprintln!(
-                "PEER_IPV6 member-candidates stable_id={} side={:?} ipv4_paused={ipv4_paused} local={local_ipv6:?} known={known_ipv6:?} peer_announced={peer_ipv6:?} verified={verified:?}",
+                "PEER_UDP member-candidates stable_id={} side={:?} ipv4_paused={ipv4_paused} healthy_tcp={} tcp_scope={:?} local={local_ipv4:?} known={known_ipv4:?} peer_announced={peer_ipv4:?} verified={verified:?}",
                 id.0,
                 conn.side(),
+                direct.healthy_tcp,
+                direct.best_tcp_scope,
             );
         }
         for remote in member
@@ -1119,9 +1157,14 @@ impl RemoteStateActor {
                 && member.allow_probes(&conn, self.state.endpoint_id)
                 && conn.probe_known_nat_traversal_address(remote).is_ok()
             {
-                if trace_ipv6 {
+                if trace_ipv6 && remote.is_ipv6() {
                     eprintln!(
                         "PEER_IPV6 member-known-probe stable_id={} address={remote} at={now:?}",
+                        id.0,
+                    );
+                } else if trace_udp && remote.is_ipv4() {
+                    eprintln!(
+                        "PEER_UDP member-known-probe stable_id={} address={remote} at={now:?}",
                         id.0,
                     );
                 }
@@ -1184,6 +1227,11 @@ impl RemoteStateActor {
             if trace_ipv6 && ipv6 {
                 eprintln!(
                     "PEER_IPV6 member-qnt-exchange stable_id={} result={exchange:?} at={now:?}",
+                    id.0
+                );
+            } else if trace_udp && !ipv6 {
+                eprintln!(
+                    "PEER_UDP member-qnt-exchange stable_id={} result={exchange:?} at={now:?}",
                     id.0
                 );
             }
@@ -1598,8 +1646,11 @@ impl ConnectionState {
         let mut good_direct = false;
         let mut good_private_lan_udp = false;
         let mut healthy_direct = Vec::new();
+        let mut primary_scope = None;
+        let mut selected_primary_scope = None;
         let mut verified = BTreeSet::new();
         let mut healthy_tcp = false;
+        let mut best_tcp_scope: Option<netwatch::AddressScope> = None;
         for (path_id, binding) in &self.paths {
             let udp = match &binding.address {
                 transports::FourTuple::Ip { local, remote } => Some((*local, *remote)),
@@ -1624,13 +1675,39 @@ impl ConnectionState {
                 verified.insert(remote);
                 let is_good = healthy && stats.rtt <= GOOD_ENOUGH_LATENCY;
                 good_direct |= is_good;
-                if member_udp::scope_with_state(local, remote.ip(), interfaces)
-                    == Some(netwatch::AddressScope::PrivateLan)
-                {
+                let scope = member_udp::scope_with_state(local, remote.ip(), interfaces);
+                if scope == Some(netwatch::AddressScope::PrivateLan) {
                     good_private_lan_udp |= is_good;
+                }
+                if healthy {
+                    if self.path_state.selected_id() == Some(*path_id) {
+                        selected_primary_scope = scope;
+                    } else if primary_scope.is_none() {
+                        primary_scope = scope;
+                    }
                 }
             } else {
                 healthy_tcp |= healthy;
+                if healthy
+                    && let transports::FourTuple::Custom { remote, local } = &binding.address
+                    && let Some(decoder) = &member.policy.custom_socket_addr
+                    && let Some(remote_sa) = decoder(remote)
+                {
+                    let local_ip = local.as_ref().and_then(|l| decoder(l)).map(|sa| sa.ip());
+                    if let Some(scope) =
+                        member_udp::scope_with_state(local_ip, remote_sa.ip(), interfaces)
+                    {
+                        best_tcp_scope = Some(match best_tcp_scope {
+                            Some(prev)
+                                if member_udp::scope_tier_rank(prev)
+                                    <= member_udp::scope_tier_rank(scope) =>
+                            {
+                                prev
+                            }
+                            _ => scope,
+                        });
+                    }
+                }
             }
             if healthy {
                 match healthy_direct
@@ -1647,10 +1724,12 @@ impl ConnectionState {
         }
         DirectPaths {
             ready: healthy_direct.into_iter().map(|(id, _)| id).collect(),
+            primary_scope: selected_primary_scope.or(primary_scope),
             verified,
             good_udp: good_direct,
             good_private_lan_udp,
             healthy_tcp,
+            best_tcp_scope,
         }
     }
 
@@ -2101,6 +2180,9 @@ pub(crate) struct MemberPathPolicy {
     #[cfg(not(wasm_browser))]
     pub(super) enhanced: Option<Arc<MemberUdpPathWork>>,
     #[debug(skip)]
+    pub(super) custom_socket_addr:
+        Option<Arc<dyn Fn(&iroh_base::CustomAddr) -> Option<SocketAddr> + Send + Sync>>,
+    #[debug(skip)]
     pub(super) permit: Arc<dyn Fn(&TransportAddr) -> bool + Send + Sync>,
 }
 
@@ -2123,8 +2205,18 @@ impl MemberPathPolicy {
             building: None,
             physical_endpoint: Default::default(),
             enhanced: None,
+            custom_socket_addr: None,
             permit: Arc::new(permit),
         }
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn with_custom_socket_addr(
+        mut self,
+        decoder: Arc<dyn Fn(&iroh_base::CustomAddr) -> Option<SocketAddr> + Send + Sync>,
+    ) -> Self {
+        self.custom_socket_addr = Some(decoder);
+        self
     }
 
     #[cfg(not(wasm_browser))]
@@ -2262,6 +2354,7 @@ impl MemberPathPolicy {
 pub(crate) struct MemberUdpPathWork {
     pub(crate) needed: [watch::Sender<bool>; 2],
     pub(crate) running: [std::sync::Mutex<usize>; 2],
+    pub(crate) unpaused: watch::Sender<u64>,
 }
 
 #[derive(Debug)]
@@ -3238,6 +3331,14 @@ impl RemoteStateActor {
                 continue;
             };
             let selected_for_conn = routing.selected;
+            let selected_scope = selected_for_conn
+                .and_then(|sel| conn_state.paths.get(&sel))
+                .and_then(|binding| match &binding.address {
+                    transports::FourTuple::Ip { local, remote } => {
+                        member_udp::scope_with_state(*local, remote.ip(), interfaces.as_ref())
+                    }
+                    _ => None,
+                });
             let handoff = routing.handoff(conn_state);
             let mut activated = false;
             // Closed paths stay registered until QUIC reports abandonment.
@@ -3327,6 +3428,25 @@ impl RemoteStateActor {
                                 remaining_ip_paths -= 1;
                                 if healthy {
                                     healthy_ip_paths -= 1;
+                                }
+                                if let transports::FourTuple::Ip { local, remote } =
+                                    &path_fourtuple.address
+                                    && let Some(member) = &mut conn_state.member_paths
+                                {
+                                    let closed_scope = member_udp::scope_with_state(
+                                        *local,
+                                        remote.ip(),
+                                        interfaces.as_ref(),
+                                    );
+                                    let scope_mismatch = closed_scope
+                                        == Some(netwatch::AddressScope::Overlay)
+                                        || (selected_scope.is_some()
+                                            && closed_scope != selected_scope);
+                                    member.udp_probes.secondary_closed(
+                                        *remote,
+                                        scope_mismatch,
+                                        now,
+                                    );
                                 }
                             }
                         }
@@ -3507,7 +3627,8 @@ impl<'a> PathSelectionContext<'a> {
                                     && self.health_window.is_some_and(|(now, interval)| {
                                         conn.path(*id).is_some_and(|path| {
                                             let stats = path.stats();
-                                            let window = 2 * interval.max(stats.probe_timeout);
+                                            let window =
+                                                fresh_ack_window(interval, stats.probe_timeout);
                                             let proof = if needs_response {
                                                 path.return_evidence()
                                             } else {
@@ -3524,15 +3645,28 @@ impl<'a> PathSelectionContext<'a> {
                                                 })
                                         })
                                     });
+                                let path_stats = conn.path_stats(*id);
+                                // An already-selected, non-suspect primary TCP path that holds an
+                                // ACK from the current network epoch must not be evicted purely
+                                // because it was idle between keepalive pings; real stalls mark
+                                // the path `suspect` and fail over immediately.
+                                let current_tcp_healthy_idle = current
+                                    && !suspect
+                                    && state.requires_path_ack(addr)
+                                    && path_stats.as_ref().is_some_and(|stats| {
+                                        stats.acknowledgment.is_some()
+                                            && member.has_current_ack(*id, stats)
+                                    });
                                 if (needs_response && !confirmed)
                                     || (suspect && !confirmed)
                                     || (addr.is_ip() && !member.ip_ack_survives_change(*id, &conn))
                                     || (!confirmed
+                                        && !current_tcp_healthy_idle
                                         && (state.requires_path_ack(addr)
                                             || (!current && (current_suspect || addr.is_ip())))
-                                        && !conn
-                                            .path_stats(*id)
-                                            .is_some_and(|stats| self.has_fresh_ack(&stats)))
+                                        && !path_stats
+                                            .as_ref()
+                                            .is_some_and(|stats| self.has_fresh_ack(stats)))
                                 {
                                     return None;
                                 }

@@ -587,6 +587,21 @@ pub(crate) fn is_virtual_bridge_interface_name(
     false
 }
 
+/// Returns `true` when an IPv6 link-local source (`fe80::/10`) was selected for a non-link-local
+/// IPv6 destination (for example, when a VPN virtual adapter injects an IPv6 leak-prevention
+/// blackhole route).
+///
+/// Link-local-to-link-local LAN/mDNS communication (`fe80:: <-> fe80::`), NAT66 ULA (`fc00::/7`),
+/// and loopback (`::1`) all return `false`.
+pub fn is_link_local_ipv6_route_mismatch(source: IpAddr, destination: IpAddr) -> bool {
+    match (source.to_canonical(), destination.to_canonical()) {
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            src.is_unicast_link_local() && !dst.is_unicast_link_local()
+        }
+        _ => false,
+    }
+}
+
 /// Computes the canonical scope rank for a [`SocketAddr`] (optionally consulting a local
 /// interface [`State`] to detect tunnel subnets and local interface tier priorities).
 ///
@@ -601,6 +616,28 @@ pub fn socket_addr_scope_rank(
     }
     let rank = AddressScope::option_rank(classify_ip_scope(addr.ip()));
     (rank, 1, 1, addr)
+}
+
+/// Canonical candidate priority key aligned with `docs/specs/network/paths.md`:
+/// `PrivateLan (same-subnet / physical) -> Public (IPv6 first) -> Overlay -> off-subnet VirtualBridge / off-subnet private -> other`.
+pub fn candidate_priority_key(
+    addr: SocketAddr,
+    state: Option<&State>,
+    peer_ip: Option<IpAddr>,
+) -> (u8, u8, u8, u8, SocketAddr) {
+    let (scope_rank, same_subnet_rank, tier_rank, _) = socket_addr_scope_rank(addr, state, peer_ip);
+    let off_subnet_private = scope_rank == 0
+        && ((tier_rank >= 2 && same_subnet_rank > 0)
+            || state.is_some_and(|s| !s.is_local_private_lan_subnet(addr.ip(), peer_ip)));
+    let bucket = match scope_rank {
+        0 if off_subnet_private => 3,
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 4,
+    };
+    let family_rank = u8::from(!addr.ip().to_canonical().is_ipv6());
+    (bucket, same_subnet_rank, tier_rank, family_rank, addr)
 }
 
 /// Sorts a slice of [`SocketAddr`]s in canonical `PrivateLan -> Public -> Overlay` order,
@@ -857,6 +894,32 @@ impl State {
             }
         }
         (scope_rank, best_same_subnet, best_tier.unwrap_or(1), addr)
+    }
+
+    /// Returns `true` when `ip` belongs to any up local non-tunnel interface subnet
+    /// (excluding non-default virtual bridges unless `peer_ip` shares that bridge subnet).
+    pub fn is_local_private_lan_subnet(&self, ip: IpAddr, peer_ip: Option<IpAddr>) -> bool {
+        let ip = ip.to_canonical();
+        let peer_ip = peer_ip.map(|p| p.to_canonical());
+        for iface in self
+            .interfaces
+            .values()
+            .filter(|i| i.is_up() && !i.is_tunnel() && !is_excluded_virtual_interface(i))
+        {
+            let is_non_default_bridge =
+                iface.is_virtual_bridge() && !self.is_default_route_interface(iface);
+            for net in iface.addrs() {
+                if net.addr().to_canonical() == ip || ip_net_contains(&net, ip) {
+                    if !is_non_default_bridge {
+                        return true;
+                    }
+                    if peer_ip.is_some_and(|peer| ip_net_contains(&net, peer)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn best_interface_tier_for_ip(&self, ip: IpAddr) -> Option<u8> {
@@ -1526,5 +1589,81 @@ mod tests {
                 "expected virtual bridge: {name} / {friendly:?} / {desc:?}"
             );
         }
+    }
+
+    #[test]
+    fn link_local_ipv6_route_mismatch_preserves_lan_and_nat66() {
+        let ll_a: IpAddr = "fe80::37ce:9a67:d3a:b053".parse().unwrap();
+        let ll_b: IpAddr = "fe80::1".parse().unwrap();
+        let gua: IpAddr = "2408:8409:1823:b0c:1c4e:c6f3:8d8b:cf84".parse().unwrap();
+        let relay_v6: IpAddr = "2a01:4ff:2f0:29c1::1".parse().unwrap();
+        let ula: IpAddr = "fd00:1234::1".parse().unwrap();
+        let lo_v6: IpAddr = "::1".parse().unwrap();
+        let v4: IpAddr = "192.168.1.6".parse().unwrap();
+
+        assert!(is_link_local_ipv6_route_mismatch(ll_a, relay_v6));
+        assert!(is_link_local_ipv6_route_mismatch(ll_a, gua));
+        assert!(is_link_local_ipv6_route_mismatch(ll_a, ula));
+        assert!(!is_link_local_ipv6_route_mismatch(ll_a, ll_b));
+        assert!(!is_link_local_ipv6_route_mismatch(ula, relay_v6));
+        assert!(!is_link_local_ipv6_route_mismatch(gua, relay_v6));
+        assert!(!is_link_local_ipv6_route_mismatch(lo_v6, lo_v6));
+        assert!(!is_link_local_ipv6_route_mismatch(v4, "1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn candidate_priority_key_orders_lan_public_v6_overlay_bridge_and_remote_private() {
+        let mk = |name: &str, index: u32, kind: InterfaceKind, is_default_route: bool, v4: Ipv4Addr, prefix: u8| {
+            Interface::from_spec(InterfaceSpec {
+                name: name.into(),
+                friendly_name: None,
+                description: None,
+                index,
+                kind,
+                is_up: true,
+                is_default_route,
+                mac_addr: None,
+                addrs: vec![IpNet::V4(Ipv4Net::new(v4, prefix).unwrap())],
+            })
+        };
+        let state = State::from_interfaces(
+            vec![
+                mk("eth0", 1, InterfaceKind::Regular, true, Ipv4Addr::new(192, 168, 1, 6), 24),
+                mk("docker0", 2, InterfaceKind::VirtualBridge, false, Ipv4Addr::new(172, 18, 0, 1), 16),
+                mk("tailscale0", 3, InterfaceKind::Tunnel, false, Ipv4Addr::new(100, 64, 10, 8), 32),
+                mk("vpn0", 4, InterfaceKind::Tunnel, false, Ipv4Addr::new(172, 29, 195, 110), 16),
+            ],
+            Some("eth0".into()),
+        );
+        let lan: SocketAddr = "192.168.1.89:4000".parse().unwrap();
+        let pub_v6: SocketAddr = "[2408:8409:1823:b0c::1]:4000".parse().unwrap();
+        let pub_v4: SocketAddr = "114.254.0.148:4000".parse().unwrap();
+        let vpn_overlay: SocketAddr = "172.29.211.72:4000".parse().unwrap();
+        let ts_overlay: SocketAddr = "100.64.10.9:4000".parse().unwrap();
+        let bridge: SocketAddr = "172.18.0.1:4000".parse().unwrap();
+        let remote_bridge: SocketAddr = "172.23.224.1:4000".parse().unwrap();
+
+        let mut addrs = vec![
+            remote_bridge,
+            bridge,
+            ts_overlay,
+            vpn_overlay,
+            pub_v4,
+            pub_v6,
+            lan,
+        ];
+        addrs.sort_by_key(|addr| candidate_priority_key(*addr, Some(&state), None));
+        assert_eq!(addrs[0], lan);
+        assert_eq!(addrs[1], pub_v6);
+        assert_eq!(addrs[2], pub_v4);
+        assert!(addrs[3..5].contains(&vpn_overlay) && addrs[3..5].contains(&ts_overlay));
+        assert!(addrs[5..7].contains(&bridge) && addrs[5..7].contains(&remote_bridge));
+
+        // Same-subnet bridge peer promotes bridge back into PrivateLan ahead of Public.
+        let mut same_subnet = vec![pub_v6, bridge];
+        same_subnet.sort_by_key(|addr| {
+            candidate_priority_key(*addr, Some(&state), Some("172.18.0.2".parse().unwrap()))
+        });
+        assert_eq!(same_subnet, vec![bridge, pub_v6]);
     }
 }

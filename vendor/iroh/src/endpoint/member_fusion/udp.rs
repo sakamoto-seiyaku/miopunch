@@ -223,14 +223,14 @@ impl Planner {
         self.slot.foreground()
     }
 
-    pub(super) fn business_changed(&self, active: bool) {
+    pub(super) fn business_changed(&self, connection: usize, active: bool) {
         let mut slots = self.slots.lock().expect("UDP interface slots");
-        let business = self.slot.business_changed(active);
+        let business = self.slot.business_changed(connection, active);
         slots.retain(|_, slot| {
             let Some(slot) = slot.upgrade() else {
                 return false;
             };
-            slot.set_business(business);
+            slot.set_business(business.clone());
             true
         });
     }
@@ -243,7 +243,7 @@ impl Planner {
         // Reservations own the strong reference; never replace a live slot.
         slots.retain(|_, slot| slot.strong_count() != 0);
         let slot = Arc::new(Slot::default());
-        slot.set_business(self.slot.business_count());
+        slot.set_business(self.slot.business_snapshot());
         slots.insert(exit, Arc::downgrade(&slot));
         slot
     }
@@ -608,8 +608,6 @@ impl FamilyPlanning {
                     StreamKind::UdpMaintenance,
                 )
             } else {
-                automatic_at = Instant::now() + interval;
-                last_check = request;
                 (
                     eligible.then_some(active_at),
                     Instant::now() + self.config.round_timeout,
@@ -642,11 +640,19 @@ impl FamilyPlanning {
                     }
                 } else {
                     active_at = Instant::now() + interval;
-                    let inactive = active.wait_for(|active| !*active);
-                    tokio::select! { biased;
-                        _ = inactive => {},
-                        _ = self.initiate(deadline, &cancel, kind) => {},
+                    // Cancel only when path eligibility ends (`IdleTimeout` / `Standby(0)` / close),
+                    // never merely because a short business stream closed while `Standby` stays active.
+                    let disallowed = permitted.wait_for(|allowed| !*allowed);
+                    let result = tokio::select! { biased;
+                        _ = disallowed => Err(io::ErrorKind::WouldBlock.into()),
+                        result = self.initiate(deadline, &cancel, kind) => result,
+                    };
+                    match result {
+                        Ok(_) => failures = 0,
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(_) => failures = (failures + 1).min(5),
                     }
+                    active_at = Instant::now() + interval.max(self.retry_base * (1 << failures));
                 }
                 continue;
             }
@@ -998,17 +1004,16 @@ impl FamilyPlanning {
             hello.check(&scope)?;
             let mut deadline = deadline.min(started + hello.budget);
             if priority == Priority::Maintenance {
-                let since = activity.and_then(Activity::idle_since).ok_or_else(busy)?;
                 match self.retention {
                     super::MemberRetention::IdleTimeout(timeout) => {
-                        deadline = deadline.min(since + timeout)
+                        let since = activity.and_then(Activity::idle_since).ok_or_else(busy)?;
+                        deadline = deadline.min(since + timeout);
                     }
-                    super::MemberRetention::Standby(_)
-                        if !activity.is_some_and(Activity::permits_path_work) =>
-                    {
-                        return Err(busy());
+                    super::MemberRetention::Standby(_) => {
+                        if !activity.is_some_and(Activity::permits_path_work) {
+                            return Err(busy());
+                        }
                     }
-                    _ => {}
                 }
             }
             let needed = || {
@@ -1383,7 +1388,9 @@ impl FamilyPlanning {
                 StdInstant::now(),
             ),
         };
-        wire.assisted = endpoint.inner.udp_local_candidates(self.family);
+        wire.assisted = endpoint
+            .inner
+            .udp_local_candidates_for_binding(self.family, scope.binding);
         wire.validate()?;
         trace.samples(sequence.as_ref());
         tracing::debug!(
@@ -1417,6 +1424,9 @@ impl Drop for RunningPath<'_> {
         if *running == 0 {
             self.connection
                 .set_nat_traversal_probes_paused(self.family, false);
+            self.work
+                .unpaused
+                .send_modify(|rev| *rev = rev.wrapping_add(1));
         }
     }
 }
@@ -1518,11 +1528,11 @@ fn live_interface_slot_survives_pruning() {
     )
     .unwrap();
     let slot = planner.slot_for(scope.clone());
-    planner.business_changed(true);
+    planner.business_changed(1, true);
     assert_eq!(slot.business_count(), 1);
     assert!(Arc::ptr_eq(&slot, &planner.slot_for(scope)));
     drop(slot);
-    planner.business_changed(false);
+    planner.business_changed(1, false);
     assert!(planner.slots.lock().unwrap().is_empty());
 }
 

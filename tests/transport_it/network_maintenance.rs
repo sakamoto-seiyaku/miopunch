@@ -567,9 +567,37 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
     } else {
         Ipv4Addr::LOCALHOST.into()
     };
-    let (observer, listener, mut sources) =
-        tcp_binding_observer::tcp_binding_observer_on(loopback, None, usize::from(retry) * 2).await;
-    for node in [&consumer, &provider] {
+    let gate_replies = !matches!(scenario, TcpRound::StandbyRetry(_));
+    let (observer0, listener0, mut sources0) =
+        tcp_binding_observer::tcp_binding_observer_gated(loopback, None, usize::from(retry), gate_replies)
+            .await;
+    let (observer1, listener1, mut sources1) =
+        tcp_binding_observer::tcp_binding_observer_gated(loopback, None, usize::from(retry), gate_replies)
+            .await;
+    let observers = [observer0, observer1];
+    let (merged_tx, mut sources) = tokio::sync::mpsc::unbounded_channel();
+    let merge0 = {
+        let tx = merged_tx.clone();
+        tokio::spawn(async move {
+            while let Some((peer, release)) = sources0.recv().await {
+                if tx.send((0usize, peer, release)).is_err() {
+                    break;
+                }
+            }
+        })
+    };
+    let merge1 = {
+        let tx = merged_tx;
+        tokio::spawn(async move {
+            while let Some((peer, release)) = sources1.recv().await {
+                if tx.send((1usize, peer, release)).is_err() {
+                    break;
+                }
+            }
+        })
+    };
+    for (side, node) in [&consumer, &provider].into_iter().enumerate() {
+        let observer = observers[side];
         let mut config = node.resource_configuration().unwrap();
         config.replacement = Some(vec![
             Resource {
@@ -580,7 +608,7 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
             Resource {
                 url: format!("stun+tcp://{observer}/"),
                 uses: [ResourceUse::Observation].into(),
-                limitation: "owned TCP observer of the retained port".into(),
+                limitation: "owned TCP observer of the per-round punch listener".into(),
             },
         ]);
         if matches!(scenario, TcpRound::Commit) && !ipv6 {
@@ -659,7 +687,7 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
         announced.iter().all(|addr| !addr.ip().is_unspecified()),
         "{announced:?}"
     );
-    let observed = announced.map(|addr| std::net::SocketAddr::from((loopback, addr.port())));
+    let announced_loopback = announced.map(|addr| std::net::SocketAddr::from((loopback, addr.port())));
     let relay_path = TransportAddr::Relay(relay_url.clone());
     let (out, entrance) = tokio::join!(
         consumer
@@ -682,9 +710,25 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
     );
     if let TcpRound::StandbyRetry(_) = scenario {
         timeout(Duration::from_secs(6), async {
-            for _ in 0..2 { assert!(observed.contains(&sources.recv().await.unwrap())); }
+            let mut first = [None; 2];
+            for _ in 0..2 {
+                let (side, addr, _) = sources.recv().await.unwrap();
+                assert_eq!(addr.ip(), loopback);
+                assert_ne!(addr.port(), 0);
+                assert_ne!(addr.port(), announced[side].port());
+                first[side] = Some(addr);
+            }
+            let first = first.map(Option::unwrap);
             let failed = Instant::now();
-            for _ in 0..2 { assert!(observed.contains(&sources.recv().await.unwrap())); }
+            let mut second = [None; 2];
+            for _ in 0..2 {
+                let (side, addr, _) = sources.recv().await.unwrap();
+                assert_eq!(addr.ip(), loopback);
+                assert_ne!(addr.port(), 0);
+                assert_ne!(addr.port(), announced[side].port());
+                assert_ne!(addr.port(), first[side].port(), "retry round must use a fresh punch listener port");
+                second[side] = Some(addr);
+            }
             assert!(failed.elapsed() >= retry_interval * 2 - Duration::from_millis(80));
             while !originals.iter().all(|conn| conn.paths().iter().any(|p|
                 p.is_selected() && matches!(p.remote_addr(), TransportAddr::Custom(addr) if addr.id() == miocube_native::tcp_transport::DATA_TRANSPORT_ID) && p.stats().acknowledgment.is_some())) {
@@ -694,7 +738,10 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
             echo(&mut a.unwrap(), &mut b.unwrap(), 158).await;
         }).await.expect("standby TCP retries without stream traffic or ping");
         tokio::join!(consumer.close(), provider.close());
-        listener.abort();
+        listener0.abort();
+        listener1.abort();
+        merge0.abort();
+        merge1.abort();
         relay.shutdown().await.unwrap();
         return;
     }
@@ -702,17 +749,9 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
     let client_side = usize::from(!originals[0].side().is_client());
     let ready = matches!(scenario, TcpRound::LoseSourceBeforeReady)
         .then(|| originals[1 - client_side].test_delay_tcp_ready());
-    let peer_routes = observed.map(TcpTransport::address);
     let endpoints = [consumer.endpoint(), provider.endpoint()];
     let generations =
         [consumer.endpoint(), provider.endpoint()].map(|e| e.udp_network_generation());
-    for (side, owner) in originals.iter().enumerate() {
-        owner.test_suppress_custom_acks(
-            endpoints[side],
-            &peer_routes[1 - side],
-            suppressed.clone(),
-        );
-    }
     let started = Instant::now();
     // The accepting side's real business can trigger the client-controlled TCP round.
     let mut a = originals[1].open_bi().await.unwrap();
@@ -733,7 +772,7 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
         assert!(dialer.test_tcp_reservation_held(ipv6));
         let old_routes = [0, 1].map(|side| {
             endpoints[side]
-                .binding_route_generation(observed[side], observer)
+                .binding_route_generation(announced_loopback[side], observers[side])
                 .unwrap()
         });
         let v4 = originals
@@ -781,32 +820,44 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
         // Fall through to the same two fresh listener observations, path ACK
         // and original stream checks as the normal successful round.
     }
-    let mut cooldown_source = None;
+    let mut failed_round: Option<[std::net::SocketAddr; 2]> = None;
+    let mut cooldown_obs = None;
     if retry {
         let first = timeout(Duration::from_secs(4), async {
             [sources.recv().await.unwrap(), sources.recv().await.unwrap()]
         })
         .await
         .expect("the original member connection must perform both initial TCP observations");
-        assert_ne!(first[0], first[1]);
-        assert!(first.into_iter().all(|source| observed.contains(&source)));
+        assert_ne!(first[0].0, first[1].0);
+        let mut by_side = [None; 2];
+        for (side, addr, release) in first {
+            assert!(release.is_none());
+            assert_eq!(addr.ip(), loopback);
+            assert_ne!(addr.port(), 0);
+            assert_ne!(addr.port(), announced[side].port());
+            by_side[side] = Some(addr);
+        }
+        let by_side = by_side.map(Option::unwrap);
+        assert_ne!(by_side[0], by_side[1]);
+        let failed_routes = by_side.map(TcpTransport::address);
+        failed_round = Some(by_side);
         assert!(
             originals.iter().enumerate().all(|(side, member)| !member
                 .paths()
                 .iter()
                 .any(|path| path.remote_addr()
-                    == &TransportAddr::Custom(peer_routes[1 - side].clone())))
+                    == &TransportAddr::Custom(failed_routes[1 - side].clone())))
         );
         echo(&mut a, &mut b, 10).await;
         if cooldown_retry {
             let first_round = Instant::now();
-            let (source, request_count) = timeout(Duration::from_secs(4), async {
+            let (obs, request_count) = timeout(Duration::from_secs(4), async {
                 let mut business = tokio::time::interval(Duration::from_millis(25));
                 let mut sequence = 11;
                 loop {
                     tokio::select! {
                         biased;
-                        source = sources.recv() => break (source.unwrap(), sequence - 11),
+                        obs = sources.recv() => break (obs.unwrap(), sequence - 11),
                         _ = business.tick() => {
                             echo(&mut a, &mut b, sequence).await;
                             sequence += 1;
@@ -825,7 +876,7 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
             );
             assert!(request_count >= 2);
             assert!(generations.iter().all(|generation| generation.is_current()));
-            cooldown_source = Some(source);
+            cooldown_obs = Some(obs);
             eprintln!("MIO155 TCP cooldown={elapsed:?} sameGenerationRequests={request_count}");
         } else {
             for endpoint in [provider.endpoint(), consumer.endpoint()] {
@@ -841,16 +892,40 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
             }
         }
     }
-    let path_id = timeout(Duration::from_secs(5), async {
-        let first = match cooldown_source {
-            Some(source) => source,
+    let (observed, path_id) = timeout(Duration::from_secs(5), async {
+        let first = match cooldown_obs {
+            Some(obs) => obs,
             None => sources.recv().await.unwrap(),
         };
-        let mut actual = [first, sources.recv().await.unwrap()];
-        actual.sort();
-        let mut expected = observed;
-        expected.sort();
-        assert_eq!(actual, expected, "observations use actual listener ports");
+        let second = sources.recv().await.unwrap();
+        assert_ne!(first.0, second.0, "both sides must observe their per-round punch listeners");
+        let mut by_side = [None; 2];
+        let mut releases = Vec::with_capacity(2);
+        for (side, addr, release) in [first, second] {
+            assert_eq!(addr.ip(), loopback);
+            assert_ne!(addr.port(), 0);
+            assert_ne!(addr.port(), announced[side].port(), "punch round must not reuse global listener port");
+            if let Some(prev) = failed_round {
+                assert_ne!(addr.port(), prev[side].port(), "retry round must use a fresh punch listener port");
+            }
+            by_side[side] = Some(addr);
+            if let Some(rel) = release {
+                releases.push(rel);
+            }
+        }
+        let observed = by_side.map(Option::unwrap);
+        assert_ne!(observed[0], observed[1]);
+        let peer_routes = observed.map(TcpTransport::address);
+        for (side, owner) in originals.iter().enumerate() {
+            owner.test_suppress_custom_acks(
+                endpoints[side],
+                &peer_routes[1 - side],
+                suppressed.clone(),
+            );
+        }
+        for rel in releases {
+            let _ = rel.send(());
+        }
         loop {
             if let Some(id) = originals[0]
                 .paths()
@@ -863,7 +938,7 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
                 })
                 .map(|p| p.id())
             {
-                break id;
+                break (observed, id);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -983,11 +1058,25 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
             assert!(relay_bytes.into_iter().all(|received| received.confirm()));
 
             let replacement = timeout(Duration::from_secs(5), async {
-                let mut actual = [sources.recv().await.unwrap(), sources.recv().await.unwrap()];
-                actual.sort();
-                let mut expected = observed;
-                expected.sort();
-                assert_eq!(actual, expected, "observe both real listeners again");
+                let first = sources.recv().await.unwrap();
+                let second = sources.recv().await.unwrap();
+                assert_ne!(first.0, second.0, "observe both fresh round listeners again");
+                let mut by_side = [None; 2];
+                for (side, addr, release) in [first, second] {
+                    assert_eq!(addr.ip(), loopback);
+                    assert_ne!(addr.port(), 0);
+                    assert_ne!(addr.port(), announced[side].port());
+                    assert_ne!(
+                        addr.port(),
+                        observed[side].port(),
+                        "requalification must bind a fresh per-round punch listener port"
+                    );
+                    by_side[side] = Some(addr);
+                    if let Some(rel) = release {
+                        let _ = rel.send(());
+                    }
+                }
+                let replacement_routes = by_side.map(Option::unwrap).map(TcpTransport::address);
                 suppressed.store(false, Relaxed);
                 loop {
                     let ids = std::array::from_fn(|side| {
@@ -998,7 +1087,9 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
                                 p.id() != path_id
                                     && p.is_selected()
                                     && p.remote_addr()
-                                        == &TransportAddr::Custom(peer_routes[1 - side].clone())
+                                        == &TransportAddr::Custom(
+                                            replacement_routes[1 - side].clone(),
+                                        )
                                     && p.stats()
                                         .acknowledgment
                                         .is_some_and(|ack| ack.sent_at >= retired.into_std())
@@ -1038,7 +1129,10 @@ async fn observed_tcp_on_application_members_family(scenario: TcpRound, ipv6: bo
     assert_eq!(originals.each_ref().map(MemberConnection::stable_id), ids);
     assert_eq!(dials.each_ref().map(|d| d.0.load(Relaxed)), initial_dials);
     assert!(sources.try_recv().is_err());
-    listener.abort();
+    listener0.abort();
+    listener1.abort();
+    merge0.abort();
+    merge1.abort();
     tokio::join!(consumer.close(), provider.close());
     relay.shutdown().await.unwrap();
 }

@@ -1,6 +1,7 @@
 //! One interface's enhanced UDP slot. A protected offer may yield before it does work.
 
 use std::{
+    collections::HashSet,
     io,
     sync::{Arc, Mutex},
 };
@@ -19,7 +20,11 @@ pub(super) struct Slot(Arc<Mutex<State>>, tokio::sync::watch::Sender<bool>);
 #[derive(Debug, Default)]
 struct State {
     active: Option<Active>,
-    business: usize,
+    business: Arc<HashSet<usize>>,
+}
+
+fn has_other_business(business: &HashSet<usize>, connection: usize) -> bool {
+    business.iter().any(|&id| id != connection)
 }
 
 #[derive(Debug)]
@@ -49,37 +54,44 @@ impl Slot {
         self.1.subscribe()
     }
 
-    pub(super) fn business_changed(&self, active: bool) -> usize {
+    pub(super) fn business_changed(&self, connection: usize, active: bool) -> Arc<HashSet<usize>> {
         let mut state = self.0.lock().expect("member UDP slot");
-        let business = if active {
-            state.business + 1
+        let mut next = (*state.business).clone();
+        if active {
+            next.insert(connection);
         } else {
-            state.business - 1
-        };
-        self.update_business(&mut state, business);
+            next.remove(&connection);
+        }
+        let business = Arc::new(next);
+        self.update_business(&mut state, business.clone());
         business
     }
 
-    pub(super) fn business_count(&self) -> usize {
-        self.0.lock().expect("member UDP slot").business
+    pub(super) fn business_snapshot(&self) -> Arc<HashSet<usize>> {
+        self.0.lock().expect("member UDP slot").business.clone()
     }
 
-    pub(super) fn set_business(&self, business: usize) {
+    #[cfg(test)]
+    pub(super) fn business_count(&self) -> usize {
+        self.0.lock().expect("member UDP slot").business.len()
+    }
+
+    pub(super) fn set_business(&self, business: Arc<HashSet<usize>>) {
         let mut state = self.0.lock().expect("member UDP slot");
         self.update_business(&mut state, business);
     }
 
-    fn update_business(&self, state: &mut State, business: usize) {
+    fn update_business(&self, state: &mut State, business: Arc<HashSet<usize>>) {
         state.business = business;
-        if business != 0
-            && state.active.as_ref().is_some_and(|active| {
-                !active.committed && active.holder.priority == Priority::Maintenance
-            })
-        {
+        if state.active.as_ref().is_some_and(|active| {
+            !active.committed
+                && active.holder.priority == Priority::Maintenance
+                && has_other_business(&state.business, active.holder.connection)
+        }) {
             Self::yield_active(state);
         }
+        let active = !state.business.is_empty();
         self.1.send_if_modified(|previous| {
-            let active = business != 0;
             let changed = *previous != active;
             *previous = active;
             changed
@@ -108,7 +120,7 @@ impl Slot {
     ) -> io::Result<Reservation> {
         let mut state = self.0.lock().expect("member UDP slot");
         remaining(deadline)?;
-        if priority == Priority::Maintenance && state.business != 0 {
+        if priority == Priority::Maintenance && has_other_business(&state.business, connection) {
             return Err(busy());
         }
         if let Some(active) = &state.active {
@@ -200,16 +212,27 @@ mod tests {
     #[test]
     fn maintenance_stays_blocked_until_all_foreground_work_leaves() {
         let global = Slot::default();
-        assert_eq!(global.business_changed(true), 1);
-        assert_eq!(global.business_changed(true), 2);
+        assert_eq!(global.business_changed(1, true).len(), 1);
+        assert_eq!(global.business_changed(2, true).len(), 2);
 
         let exit = Slot::default();
-        exit.set_business(global.business_count());
+        exit.set_business(global.business_snapshot());
         assert_eq!(exit.business_count(), 2);
 
-        exit.set_business(global.business_changed(false));
+        exit.set_business(global.business_changed(1, false));
         assert!(*exit.foreground().borrow());
-        exit.set_business(global.business_changed(false));
+        exit.set_business(global.business_changed(2, false));
         assert!(!*exit.foreground().borrow());
+    }
+
+    #[test]
+    fn same_connection_business_does_not_yield_own_uncommitted_maintenance() {
+        let mut business = HashSet::new();
+        assert!(!has_other_business(&business, 10));
+        business.insert(10);
+        assert!(!has_other_business(&business, 10));
+        assert!(has_other_business(&business, 20));
+        business.insert(20);
+        assert!(has_other_business(&business, 10));
     }
 }

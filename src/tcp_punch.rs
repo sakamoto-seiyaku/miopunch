@@ -835,30 +835,37 @@ impl TcpPunch {
                     }),
                 );
                 let sample = async {
+                    let destination = connection
+                        .resolve_observation_addr(observer, family, 3478)
+                        .await?;
+                    let round_listener = self.transport.bind_punch_listener(destination)?;
+                    let listener = round_listener.local_addr();
                     if physical_required {
-                        let destination = connection
-                            .resolve_observation_addr(observer, family, 3478)
-                            .await?;
-                        let listener = self.transport.bound_socket_addr_for(destination)?;
                         if let Some(previous) = acquired_physical.take() {
                             previous.finish();
                         }
                         let permit = connection.try_member_punching(listener, destination, true)?;
                         let source = permit.binding().expect("TCP physical source");
                         acquired_physical = Some(permit);
-                        crate::tcp_observation::observe_from(
-                            connection,
-                            &self.transport,
-                            observer,
-                            source,
-                        )
-                        .await
-                    } else {
-                        crate::tcp_observation::observe_for_family(
+                        crate::tcp_observation::observe_on_listener(
                             connection,
                             &self.transport,
                             observer,
                             family,
+                            destination,
+                            round_listener,
+                            Some(source),
+                        )
+                        .await
+                    } else {
+                        crate::tcp_observation::observe_on_listener(
+                            connection,
+                            &self.transport,
+                            observer,
+                            family,
+                            destination,
+                            round_listener,
+                            None,
                         )
                         .await
                     }
@@ -874,7 +881,22 @@ impl TcpPunch {
                         observation = Some(result);
                         break;
                     }
-                    _ => {
+                    Ok(_) => {
+                        tracing::debug!(
+                            family = if ipv6 { "ipv6" } else { "ipv4" },
+                            observer = %observer,
+                            "TCP observation result rejected by freshness/family/physical check"
+                        );
+                        phase.finish("failed");
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            family = if ipv6 { "ipv6" } else { "ipv4" },
+                            observer = %observer,
+                            error = %err,
+                            raw_os_error = ?err.raw_os_error(),
+                            "TCP observation attempt failed"
+                        );
                         phase.finish("failed");
                     }
                 }

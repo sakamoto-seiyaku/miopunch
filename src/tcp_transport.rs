@@ -110,11 +110,21 @@ async fn write_checked_batch(
 fn check_tcp_route(local: SocketAddr, remote: SocketAddr) -> io::Result<()> {
     reject_excluded_address(local)?;
     reject_excluded_address(remote)?;
-    if local.ip().is_unspecified() {
+    let source_ip = if local.ip().is_unspecified() {
         // A UDP connect obtains the kernel's source choice without sending.
         let route = std::net::UdpSocket::bind(SocketAddr::new(local.ip(), 0))?;
         route.connect(remote)?;
-        reject_excluded_address(route.local_addr()?)?;
+        let selected = route.local_addr()?;
+        reject_excluded_address(selected)?;
+        selected.ip()
+    } else {
+        local.ip()
+    };
+    if iroh::address_scope::is_link_local_ipv6_route_mismatch(source_ip, remote.ip()) {
+        return Err(io::Error::new(
+            io::ErrorKind::NetworkUnreachable,
+            "link-local IPv6 source cannot route to non-link-local TCP destination",
+        ));
     }
     Ok(())
 }
@@ -338,6 +348,82 @@ impl TcpTransport {
         Ok((mapped, stream))
     }
 
+    pub(crate) fn bind_punch_listener(&self, target: SocketAddr) -> io::Result<TcpRoundListener> {
+        let shared = self
+            .shared
+            .lock()
+            .unwrap()
+            .upgrade()
+            .ok_or_else(|| io::Error::other("TCP endpoint unavailable"))?;
+        if !shared.punching || !shared.reuse_local_port {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "TCP punching requires retained transport port reuse",
+            ));
+        }
+        let template = shared.local_for(target)?;
+        let listener = bind_listener(SocketAddr::new(template.ip(), 0), true)?;
+        let local_addr = listener.local_addr()?;
+        let (stop, mut stop_rx) = tokio::sync::watch::channel(false);
+        let weak = Arc::downgrade(&shared);
+        let mut accept_shutdown = shared.shutdown.subscribe();
+        let advertised_port = Some(local_addr.port());
+        let task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    accepted = listener.accept() => accepted,
+                    _ = accept_shutdown.changed() => break,
+                    _ = stop_rx.changed() => break,
+                };
+                let (stream, _) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        if *accept_shutdown.borrow()
+                            || *stop_rx.borrow()
+                            || weak.upgrade().is_none()
+                        {
+                            break;
+                        }
+                        if is_transient_accept_error(&err) {
+                            tracing::warn!(
+                                %err,
+                                "transient TCP punch listener accept error; backing off"
+                            );
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                _ = accept_shutdown.changed() => break,
+                                _ = stop_rx.changed() => break,
+                            }
+                            continue;
+                        }
+                        tracing::error!(
+                            %err,
+                            "fatal TCP punch listener accept error; stopping accept loop"
+                        );
+                        break;
+                    }
+                };
+                let Some(shared) = weak.upgrade() else { break };
+                if let Ok(permit) = shared.inbound_limit.clone().try_acquire_owned() {
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        run_stream(shared, stream, None, advertised_port).await;
+                    });
+                } else {
+                    shared
+                        .traffic
+                        .failed_circuits
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        Ok(TcpRoundListener {
+            local_addr,
+            stop,
+            task,
+        })
+    }
+
     pub(crate) fn prime(&self, peer: SocketAddr) -> io::Result<TcpCircuitLease> {
         reject_excluded_address(peer)?;
         let shared = self
@@ -352,7 +438,8 @@ impl TcpTransport {
                 "TCP punching unavailable",
             ));
         }
-        let channel = ensure_channel(&shared, peer)?;
+        let source = shared.local_for(peer)?;
+        let channel = ensure_channel_from(&shared, peer, Some(source))?;
         {
             let mut guard = channel.lock().unwrap();
             guard.owners += 1;
@@ -419,21 +506,8 @@ impl TcpTransport {
         register_pending_route(
             &shared.pending_paths,
             connection_id,
-            local_opens,
+            peer,
             iroh::endpoint::WeakControlConnection::is_open,
-            || {
-                original
-                    .paths()
-                    .iter()
-                    .filter_map(|path| {
-                        if let iroh::TransportAddr::Custom(address) = path.remote_addr() {
-                            decode_custom(address).ok()
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            },
             || original.weak_handle(),
         );
         Ok(PendingTcpPath {
@@ -441,6 +515,7 @@ impl TcpTransport {
             connection_id,
             peer,
             local_opens,
+            committed: false,
         })
     }
 
@@ -619,6 +694,7 @@ struct Channel {
     established_data: bool,
     quic_associated: bool,
     abandon_requested: bool,
+    from_punch_listener: bool,
 }
 
 #[derive(Debug)]
@@ -706,23 +782,28 @@ pub(crate) struct PendingTcpPath {
     connection_id: usize,
     peer: SocketAddr,
     local_opens: bool,
+    committed: bool,
 }
 
 impl PendingTcpPath {
-    pub(crate) fn commit(self) {
+    pub(crate) fn commit(mut self) {
+        self.committed = true;
         commit_pending_route(&self.shared.pending_paths, self.connection_id, self.peer);
     }
 }
 
 impl Drop for PendingTcpPath {
     fn drop(&mut self) {
-        // The opener can retire its exact allocation once all parallel
-        // pending attempts on this connection have finished. The receiver may
-        // still see a late peer probe, so keep its per-M allowlist. A failed
-        // address adds no state and remains validation-only.
+        if self.committed {
+            return;
+        }
+        // Release this uncommitted punch target. On the responder side, keep
+        // only this failed target in `rejected_peers` so late peer probes stay
+        // validation-only without blocking unrelated ordinary TCP candidates.
         drop_pending_route(
             &self.shared.pending_paths,
             self.connection_id,
+            self.peer,
             self.local_opens,
         );
     }
@@ -825,13 +906,35 @@ fn channel(
         established_data: false,
         quic_associated: false,
         abandon_requested: false,
+        from_punch_listener: false,
     }))
+}
+
+#[derive(Debug)]
+pub(crate) struct TcpRoundListener {
+    local_addr: SocketAddr,
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TcpRoundListener {
+    pub(crate) fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+}
+
+impl Drop for TcpRoundListener {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+        self.task.abort();
+    }
 }
 
 #[derive(Debug)]
 struct OutboundCircuit {
     peer: SocketAddr,
     channel: Arc<Mutex<Channel>>,
+    advertised_port: Option<u16>,
     _dial_guard: DialInFlightGuard,
 }
 
@@ -925,14 +1028,12 @@ struct Shared {
 #[derive(Debug)]
 struct PendingPaths<C = iroh::endpoint::WeakControlConnection> {
     routes: HashMap<usize, ActiveTcpRoutes<C>>,
-    generation: u64,
 }
 
 impl<C> Default for PendingPaths<C> {
     fn default() -> Self {
         Self {
             routes: HashMap::new(),
-            generation: 0,
         }
     }
 }
@@ -940,41 +1041,34 @@ impl<C> Default for PendingPaths<C> {
 #[derive(Debug)]
 struct ActiveTcpRoutes<C = iroh::endpoint::WeakControlConnection> {
     original: C,
-    qualified: BTreeSet<SocketAddr>,
-    pending_openers: usize,
+    /// In-flight punch target addresses and their active reference counts.
+    active_peers: HashMap<SocketAddr, usize>,
+    /// Punch targets explicitly committed on this connection.
+    committed_peers: BTreeSet<SocketAddr>,
+    /// Uncommitted responder-side punch targets retained as validation-only
+    /// against late peer probes, scoped strictly to those failed targets.
+    rejected_peers: BTreeSet<SocketAddr>,
 }
 
 fn register_pending_route<C>(
     pending_paths: &Mutex<PendingPaths<C>>,
     connection_id: usize,
-    local_opens: bool,
+    peer: SocketAddr,
     is_open: impl Fn(&C) -> bool,
-    mut snapshot_open_routes: impl FnMut() -> BTreeSet<SocketAddr>,
     make_original: impl FnOnce() -> C,
 ) {
-    let mut make_original = Some(make_original);
-    loop {
-        let snapshot_gen = pending_paths.lock().unwrap().generation;
-        let open_routes = snapshot_open_routes();
-        let mut paths = pending_paths.lock().unwrap();
-        if paths.generation != snapshot_gen {
-            continue;
-        }
-        paths.routes.retain(|_, state| is_open(&state.original));
-        let state = paths
-            .routes
-            .entry(connection_id)
-            .and_modify(|state| state.qualified.retain(|route| open_routes.contains(route)))
-            .or_insert_with(|| ActiveTcpRoutes {
-                original: make_original.take().expect("created once")(),
-                qualified: open_routes,
-                pending_openers: 0,
-            });
-        if local_opens {
-            state.pending_openers += 1;
-        }
-        break;
-    }
+    let mut paths = pending_paths.lock().unwrap();
+    paths.routes.retain(|_, state| is_open(&state.original));
+    let state = paths
+        .routes
+        .entry(connection_id)
+        .or_insert_with(|| ActiveTcpRoutes {
+            original: make_original(),
+            active_peers: HashMap::new(),
+            committed_peers: BTreeSet::new(),
+            rejected_peers: BTreeSet::new(),
+        });
+    *state.active_peers.entry(peer).or_insert(0) += 1;
 }
 
 fn commit_pending_route<C>(
@@ -984,25 +1078,70 @@ fn commit_pending_route<C>(
 ) {
     let mut paths = pending_paths.lock().unwrap();
     if let Some(state) = paths.routes.get_mut(&connection_id) {
-        state.qualified.insert(peer);
-        paths.generation = paths.generation.wrapping_add(1);
+        if let Some(count) = state.active_peers.get_mut(&peer) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.active_peers.remove(&peer);
+            }
+        }
+        state.rejected_peers.remove(&peer);
+        state.committed_peers.insert(peer);
     }
 }
 
 fn drop_pending_route<C>(
     pending_paths: &Mutex<PendingPaths<C>>,
     connection_id: usize,
+    peer: SocketAddr,
     local_opens: bool,
 ) {
-    if local_opens {
-        let mut paths = pending_paths.lock().unwrap();
-        if let Some(state) = paths.routes.get_mut(&connection_id) {
-            state.pending_openers = state.pending_openers.saturating_sub(1);
-            if state.pending_openers == 0 {
-                paths.routes.remove(&connection_id);
-                paths.generation = paths.generation.wrapping_add(1);
+    let mut paths = pending_paths.lock().unwrap();
+    if let Some(state) = paths.routes.get_mut(&connection_id) {
+        if let Some(count) = state.active_peers.get_mut(&peer) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.active_peers.remove(&peer);
             }
         }
+        if !local_opens
+            && !state.active_peers.contains_key(&peer)
+            && !state.committed_peers.contains(&peer)
+        {
+            state.rejected_peers.insert(peer);
+        }
+        if state.active_peers.is_empty()
+            && state.rejected_peers.is_empty()
+            && state.committed_peers.is_empty()
+        {
+            paths.routes.remove(&connection_id);
+        }
+    }
+}
+
+fn qualify_pending_path<C>(
+    from_punch_listener: bool,
+    route_state: Option<&ActiveTcpRoutes<C>>,
+    peer: SocketAddr,
+) -> CustomPathQualification {
+    if from_punch_listener {
+        let committed = route_state.is_some_and(|state| {
+            state.committed_peers.contains(&peer) && !state.active_peers.contains_key(&peer)
+        });
+        return if committed {
+            CustomPathQualification::QualifiedShared
+        } else {
+            CustomPathQualification::ValidationOnly
+        };
+    }
+    let Some(state) = route_state else {
+        return CustomPathQualification::Unguarded;
+    };
+    if state.active_peers.contains_key(&peer)
+        || (state.rejected_peers.contains(&peer) && !state.committed_peers.contains(&peer))
+    {
+        CustomPathQualification::ValidationOnly
+    } else {
+        CustomPathQualification::QualifiedShared
     }
 }
 
@@ -1011,6 +1150,14 @@ impl Shared {
         let channel = self.channels.lock().unwrap().get(&peer)?.clone();
         channel.lock().unwrap().local_addr
     }
+
+    fn channel_from_punch_listener(&self, peer: SocketAddr) -> bool {
+        let Some(channel) = self.channels.lock().unwrap().get(&peer).cloned() else {
+            return false;
+        };
+        channel.lock().unwrap().from_punch_listener
+    }
+
     fn local_for(&self, peer: SocketAddr) -> io::Result<SocketAddr> {
         self.locals
             .iter()
@@ -1042,27 +1189,15 @@ impl Shared {
         if !self.punching || addr.id() != DATA_TRANSPORT_ID {
             return CustomPathQualification::Unguarded;
         }
-        let paths = self.pending_paths.lock().unwrap();
-        if paths.routes.is_empty() {
-            return CustomPathQualification::Unguarded;
-        }
         let Ok(peer) = decode_custom(addr) else {
             return CustomPathQualification::Forbidden;
         };
-        // A pending punch restricts only its original connection. Other
-        // connections retain ordinary TCP use, never an exclusive lease.
-        let qualified = paths
-            .routes
-            .get(&connection_id)
-            .is_none_or(|state| state.qualified.contains(&peer));
-        drop(paths);
         if !self.can_send_to(peer) {
-            CustomPathQualification::Forbidden
-        } else if qualified {
-            CustomPathQualification::QualifiedShared
-        } else {
-            CustomPathQualification::ValidationOnly
+            return CustomPathQualification::Forbidden;
         }
+        let from_punch_listener = self.channel_from_punch_listener(peer);
+        let paths = self.pending_paths.lock().unwrap();
+        qualify_pending_path(from_punch_listener, paths.routes.get(&connection_id), peer)
     }
 
     fn associate_peer(&self, peer: SocketAddr) {
@@ -1400,7 +1535,7 @@ impl CustomTransport for TcpTransport {
                         if let Ok(permit) = shared.inbound_limit.clone().try_acquire_owned() {
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                run_stream(shared, stream, None).await;
+                                run_stream(shared, stream, None, None).await;
                             });
                         } else {
                             shared
@@ -1959,8 +2094,14 @@ fn ensure_channel_from(
                     let dial_guard = dial_guard;
                     let connecting=tokio::time::timeout(std::time::Duration::from_secs(5), async {
                         reject_excluded_address(target)?;
-                        if shared.reuse_local_port {
-                            connect_from_listener(source.unwrap_or(shared.local_for(target)?), target).await
+                        if let Some(local) = source {
+                            if !shared.reuse_local_port {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::Unsupported,
+                                    "TCP source binding requires retained transport port reuse",
+                                ));
+                            }
+                            connect_from_listener(local, target).await
                         } else {
                             let wildcard = if target.is_ipv4() {
                                 SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))
@@ -1987,8 +2128,10 @@ fn ensure_channel_from(
                                 Some(OutboundCircuit {
                                     peer: target,
                                     channel: task_channel,
+                                    advertised_port: source.map(|addr| addr.port()),
                                     _dial_guard: dial_guard,
                                 }),
+                                None,
                             )
                             .await
                         }
@@ -2268,7 +2411,12 @@ async fn read_framed_packets<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option<OutboundCircuit>) {
+async fn run_stream(
+    shared: Arc<Shared>,
+    mut stream: TcpStream,
+    outbound: Option<OutboundCircuit>,
+    inbound_listener_port: Option<u16>,
+) {
     let outbound_cleanup = outbound
         .as_ref()
         .map(|circuit| (circuit.peer, circuit.channel.clone()));
@@ -2307,7 +2455,12 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
             channel.lock().unwrap().retain_handshake(&handshake);
         }
         let local = shared.local_for(socket_local)?;
-        let advertised = SocketAddr::new(socket_local.ip(), local.port());
+        let advertised_port = outbound
+            .as_ref()
+            .and_then(|circuit| circuit.advertised_port)
+            .or(inbound_listener_port)
+            .unwrap_or_else(|| local.port());
+        let advertised = SocketAddr::new(socket_local.ip(), advertised_port);
         let mut preface = vec![0; if local.is_ipv4() { 6 } else { 18 }];
         tokio::select! {
             result = async {
@@ -2387,6 +2540,9 @@ async fn run_stream(shared: Arc<Shared>, mut stream: TcpStream, outbound: Option
             channel.readiness.send_replace(());
             channel.inbound_preface = is_inbound.then_some(remote);
             channel.local_addr = Some(socket_local);
+            if inbound_listener_port.is_some() {
+                channel.from_punch_listener = true;
+            }
             if !is_inbound || socket_peer == peer {
                 channel.dial_in_flight = false;
                 channel.dial_cancel.send_replace(true);
@@ -3816,62 +3972,99 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_pending_path_commit_is_not_clobbered_by_stale_snapshot() {
+    fn concurrent_pending_path_commit_and_isolation_preserve_ordinary_routes() {
         let pending_paths: Mutex<PendingPaths<bool>> = Mutex::new(PendingPaths::default());
         let conn_id = 42;
         let peer_a = SocketAddr::from(([127, 0, 0, 1], 4100));
         let peer_b = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 4101));
+        let ordinary_vpn = SocketAddr::from(([172, 29, 195, 110], 65151));
 
-        // Opener A registers first with no open routes yet.
-        register_pending_route(
-            &pending_paths,
-            conn_id,
-            true,
-            |open| *open,
-            BTreeSet::new,
-            || true,
-        );
+        // Opener A and B register concurrently on the same connection.
+        register_pending_route(&pending_paths, conn_id, peer_a, |open| *open, || true);
+        register_pending_route(&pending_paths, conn_id, peer_b, |open| *open, || true);
+        {
+            let paths = pending_paths.lock().unwrap();
+            let state = paths.routes.get(&conn_id).expect("entry present");
+            assert!(state.active_peers.contains_key(&peer_a));
+            assert!(state.active_peers.contains_key(&peer_b));
+            assert!(!state.active_peers.contains_key(&ordinary_vpn));
+        }
 
-        // Opener B snapshots open_routes before A commits; A commits before B takes the lock.
-        // The generation check must force B to re-snapshot so A's qualification is preserved.
-        let mut snapshot_calls = 0usize;
-        register_pending_route(
-            &pending_paths,
-            conn_id,
-            true,
-            |open| *open,
-            || {
-                snapshot_calls += 1;
-                if snapshot_calls == 1 {
-                    commit_pending_route(&pending_paths, conn_id, peer_a);
-                    BTreeSet::new()
-                } else {
-                    BTreeSet::from([peer_a])
-                }
-            },
-            || true,
-        );
-        assert_eq!(snapshot_calls, 2);
+        // Committing A promotes A without disturbing B or blocking unrelated ordinary routes.
+        commit_pending_route(&pending_paths, conn_id, peer_a);
         {
             let paths = pending_paths.lock().unwrap();
             let state = paths.routes.get(&conn_id).expect("entry preserved");
-            assert!(state.qualified.contains(&peer_a));
-            assert_eq!(state.pending_openers, 2);
+            assert!(!state.active_peers.contains_key(&peer_a));
+            assert!(state.committed_peers.contains(&peer_a));
+            assert!(state.active_peers.contains_key(&peer_b));
         }
 
-        // Dropping opener A while B is still pending must keep the entry and peer_a.
-        drop_pending_route(&pending_paths, conn_id, true);
+        // Responder-side drop of uncommitted B rejects ONLY peer_b, never poisoning ordinary routes.
+        drop_pending_route(&pending_paths, conn_id, peer_b, false);
         {
             let paths = pending_paths.lock().unwrap();
-            let state = paths.routes.get(&conn_id).expect("entry kept for B");
-            assert!(state.qualified.contains(&peer_a));
-            assert_eq!(state.pending_openers, 1);
+            let state = paths.routes.get(&conn_id).expect("entry kept for peer_b");
+            assert!(state.rejected_peers.contains(&peer_b));
+            assert!(!state.rejected_peers.contains(&ordinary_vpn));
+            assert!(state.committed_peers.contains(&peer_a));
         }
 
-        // Dropping opener B (the last opener) removes the entry cleanly.
-        commit_pending_route(&pending_paths, conn_id, peer_b);
-        drop_pending_route(&pending_paths, conn_id, true);
-        assert!(!pending_paths.lock().unwrap().routes.contains_key(&conn_id));
+        // Opener-side failed attempt with no committed or rejected peers cleans up cleanly.
+        let conn_id_2 = 99;
+        register_pending_route(&pending_paths, conn_id_2, peer_a, |open| *open, || true);
+        drop_pending_route(&pending_paths, conn_id_2, peer_a, true);
+        assert!(!pending_paths.lock().unwrap().routes.contains_key(&conn_id_2));
+    }
+
+    #[test]
+    fn concurrent_punch_and_responder_failure_do_not_block_ordinary_tcp_or_leak_punch_listener() {
+        let pending_paths: Mutex<PendingPaths<bool>> = Mutex::new(PendingPaths::default());
+        let conn_id = 777;
+        let punch_peer = SocketAddr::from(([127, 0, 0, 1], 45001));
+        let ordinary_peer = SocketAddr::from(([127, 0, 0, 1], 45002));
+        let rewritten_nat_peer = SocketAddr::from(([127, 0, 0, 1], 45003));
+
+        let qualify = |peer, from_punch_listener| {
+            let paths = pending_paths.lock().unwrap();
+            qualify_pending_path(from_punch_listener, paths.routes.get(&conn_id), peer)
+        };
+
+        // 1. Register an in-flight punch on conn_id.
+        register_pending_route(&pending_paths, conn_id, punch_peer, |open| *open, || true);
+        assert_eq!(
+            qualify(punch_peer, false),
+            CustomPathQualification::ValidationOnly
+        );
+        // Unrelated ordinary direct TCP candidate on the same connection must stay qualified.
+        assert_eq!(
+            qualify(ordinary_peer, false),
+            CustomPathQualification::QualifiedShared
+        );
+
+        // 2. Responder drops uncommitted punch_peer: punch_peer stays ValidationOnly against late
+        // probes, while ordinary_peer remains QualifiedShared (no server-side poisoning).
+        drop_pending_route(&pending_paths, conn_id, punch_peer, false);
+        assert_eq!(
+            qualify(punch_peer, false),
+            CustomPathQualification::ValidationOnly
+        );
+        assert_eq!(
+            qualify(ordinary_peer, false),
+            CustomPathQualification::QualifiedShared
+        );
+
+        // 3. Inbound channel accepted on a round punch listener with a NAT-rewritten source port
+        // must remain ValidationOnly until explicitly committed.
+        assert_eq!(
+            qualify(rewritten_nat_peer, true),
+            CustomPathQualification::ValidationOnly
+        );
+        commit_pending_route(&pending_paths, conn_id, rewritten_nat_peer);
+        assert_eq!(
+            qualify(rewritten_nat_peer, true),
+            CustomPathQualification::QualifiedShared
+        );
     }
 
     #[tokio::test]
@@ -4057,5 +4250,79 @@ mod tests {
             "new unauthenticated inbound circuit must be keyed by its real socket_peer"
         );
         drop(rogue);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[tokio::test]
+    async fn bind_punch_listener_uses_fresh_ephemeral_ports_and_accepts_into_primed_channel() {
+        let traffic = Arc::new(Traffic::default());
+        let transport = TcpTransport::new(Ipv4Addr::LOCALHOST, traffic).with_punching();
+        let _endpoint = transport.bind().unwrap();
+        let global_addr = transport.bound_socket_addr().unwrap();
+
+        let round_one = transport.bind_punch_listener(global_addr).unwrap();
+        let round_two = transport.bind_punch_listener(global_addr).unwrap();
+        assert_ne!(round_one.local_addr().port(), global_addr.port());
+        assert_ne!(round_two.local_addr().port(), global_addr.port());
+        assert_ne!(round_one.local_addr().port(), round_two.local_addr().port());
+
+        // An inbound peer connecting to the per-round listener must attach to the
+        // channel primed from that exact per-round source and report binding_is_live.
+        let peer_socket = TcpSocket::new_v4().unwrap();
+        peer_socket
+            .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap();
+        let peer_addr = peer_socket.local_addr().unwrap();
+        let lease = transport
+            .prime_from(peer_addr, round_one.local_addr())
+            .unwrap();
+        let mut peer_stream = peer_socket.connect(round_one.local_addr()).await.unwrap();
+        let mut preface = [0; 6];
+        peer_stream.read_exact(&mut preface).await.unwrap();
+        assert_eq!(decode(&preface).unwrap(), round_one.local_addr());
+        peer_stream.write_all(&encode(peer_addr)).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !lease.binding_is_live(round_one.local_addr()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("inbound connection on per-round listener must satisfy binding_is_live");
+
+        let dropped_addr = round_two.local_addr();
+        drop(round_two);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if TcpStream::connect(dropped_addr).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropping TcpRoundListener must close its listening socket");
+
+        drop((peer_stream, lease, round_one));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[tokio::test]
+    async fn ordinary_outbound_channel_uses_ephemeral_port_instead_of_global_listener() {
+        let traffic = Arc::new(Traffic::default());
+        let transport = TcpTransport::new(Ipv4Addr::LOCALHOST, traffic).with_punching();
+        let _endpoint = transport.bind().unwrap();
+        let global_addr = transport.bound_socket_addr().unwrap();
+        let peer = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+
+        let shared = transport.shared.lock().unwrap().upgrade().unwrap();
+        let _channel = ensure_channel(&shared, peer_addr).unwrap();
+        let (_stream, source) = peer.accept().await.unwrap();
+        assert_ne!(
+            source.port(),
+            global_addr.port(),
+            "ordinary non-punch TCP dials must use an OS ephemeral port to avoid TIME_WAIT reuse collisions"
+        );
     }
 }

@@ -89,6 +89,7 @@ impl Round<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     conns: &mut QadConns,
     socket: &SocketState,
@@ -97,6 +98,7 @@ pub(super) async fn run(
     if_state: &IfStateDetails,
     do_full: bool,
     shutdown: &CancellationToken,
+    mut on_family_ready: impl FnMut(&[ProbeReport]),
 ) -> Vec<ProbeReport> {
     let Some(client) = &socket.quic_client else {
         return Vec::new();
@@ -145,39 +147,63 @@ pub(super) async fn run(
                 }
                 let operation = round.probe(relay, family);
                 let result = periodic_qad_probe(round.deadline, budget, operation).await;
-                (family, result)
+                result
             })
             .buffer_unordered(MAX_RELAYS);
-        sample_stream(probes, incremental, |(_, result)| {
-            matches!(result, Some(Ok(_)))
-        })
+        sample_stream(probes, incremental, |result| matches!(result, Some(Ok(_))))
     };
 
-    let mut pending = stream::select(
-        queue(ObservationFamily::Ipv4, need_v4),
-        queue(ObservationFamily::Ipv6, need_v6),
-    );
+    let mut v4_stream = queue(ObservationFamily::Ipv4, need_v4);
+    let mut v6_stream = queue(ObservationFamily::Ipv6, need_v6);
+    let mut v4_done = !need_v4;
+    let mut v6_done = !need_v6;
+    let mut v4_hits = 0usize;
+    let mut v6_hits = 0usize;
+    let mut partial_published = false;
     let expired = time::sleep_until(round.deadline);
     tokio::pin!(expired);
-    loop {
-        let next = tokio::select! {
+    while !v4_done || !v6_done {
+        let item = tokio::select! {
             biased;
             _ = shutdown.cancelled() => break,
             _ = &mut expired => break,
-            next = pending.next() => next,
+            next = v4_stream.next(), if !v4_done => match next {
+                Some(result) => Some((ObservationFamily::Ipv4, result)),
+                None => {
+                    v4_done = true;
+                    if !v6_done && !partial_published && v4_hits > 0 {
+                        partial_published = true;
+                        on_family_ready(&reports);
+                    }
+                    None
+                }
+            },
+            next = v6_stream.next(), if !v6_done => match next {
+                Some(result) => Some((ObservationFamily::Ipv6, result)),
+                None => {
+                    v6_done = true;
+                    if !v4_done && !partial_published && v6_hits > 0 {
+                        partial_published = true;
+                        on_family_ready(&reports);
+                    }
+                    None
+                }
+            },
         };
-        let Some((family, result)) = next else {
-            break;
+        let Some((family, result)) = item else {
+            continue;
         };
         match result {
             Some(Ok((report, conn))) => {
                 let url = report.relay.clone();
                 let slot = match family {
                     ObservationFamily::Ipv4 => {
+                        v4_hits += 1;
                         reports.push(ProbeReport::QadIpv4(report));
                         &mut conns.v4
                     }
                     ObservationFamily::Ipv6 => {
+                        v6_hits += 1;
                         reports.push(ProbeReport::QadIpv6(report));
                         &mut conns.v6
                     }

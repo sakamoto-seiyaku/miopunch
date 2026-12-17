@@ -11,4 +11,6 @@ mod udp;
 pub use self::interfaces::AddressScope;
 pub use self::ip_family::IpFamily;
 #[cfg(not(wasm_browser))]
-pub use self::udp::{BindOptions, SocketRef, UdpSender, UdpSocket};
+pub use self::udp::{
+    BindOptions, POOL_SOCKET_BUFFER_SIZE, SocketRef, UdpSender, UdpSocket, egress_udp_payload_cap,
+};

@@ -383,7 +383,7 @@ const BASELINE_UPGRADE_MIN_DIFF: Duration = Duration::from_millis(20);
 const BASELINE_UPGRADE_UP_DELAY: Duration = Duration::from_secs(5);
 const STREAM_PATH_MIN_MARGIN: Duration = Duration::from_millis(15);
 const PEER_VETO_INFLIGHT_MIN: Duration = Duration::from_millis(100);
-const PEER_VETO_INFLIGHT_MAX: Duration = Duration::from_millis(500);
+const PEER_VETO_INFLIGHT_MAX: Duration = Duration::from_millis(2000);
 const DEGRADATION_SAMPLE_MIN_INTERVAL: Duration = Duration::from_millis(800);
 const DEGRADATION_SUSTAINED_TICKS: u8 = 3;
 const DEGRADATION_MIN_TX_DATAGRAMS: u64 = 20;
@@ -500,6 +500,7 @@ struct ConnectionMemory {
     last_selected_path: Option<u32>,
     selected_since: Option<Instant>,
     prev_selected_path: Option<u32>,
+    selected_remote_status_seq: u64,
     peer_confirmed_current_avail: bool,
 }
 
@@ -515,17 +516,27 @@ impl ConnectionMemory {
             last_selected_path: None,
             selected_since: None,
             prev_selected_path: None,
+            selected_remote_status_seq: 0,
             peer_confirmed_current_avail: false,
         }
     }
 
-    fn record_selected(&mut self, path_id: u32, now: Instant, peer_avail: bool) {
+    fn record_selected(
+        &mut self,
+        path_id: u32,
+        now: Instant,
+        peer_avail: bool,
+        remote_status_seq: u64,
+    ) {
         if self.last_selected_path != Some(path_id) {
             self.prev_selected_path = self.last_selected_path;
             self.last_selected_path = Some(path_id);
             self.selected_since = Some(now);
-            self.peer_confirmed_current_avail = peer_avail;
-        } else if peer_avail {
+            self.selected_remote_status_seq = remote_status_seq;
+            // Require a fresh post-switch Available edge rather than trusting a
+            // historical Available status left over from an earlier tenure.
+            self.peer_confirmed_current_avail = false;
+        } else if peer_avail && remote_status_seq > self.selected_remote_status_seq {
             self.peer_confirmed_current_avail = true;
         }
     }
@@ -852,6 +863,7 @@ fn decide<'round>(
             current.path_id,
             now,
             current.remote_status == Some(PeerStatus::Available),
+            current.remote_status_seq,
         );
     }
     sample_path_load(conn, candidates, now);
@@ -886,8 +898,17 @@ fn decide<'round>(
                 Some(true) => {
                     // Shield against stale in-flight Backup(P) emitted by Server right
                     // before Client switched from P_prev -> P (prevents ping-pong).
+                    // Use the slower of current and previous paths because Server's
+                    // Backup frame may still be traversing a high-RTT relay.
+                    let prev_rtt = conn.prev_selected_path.and_then(|prev_id| {
+                        candidates
+                            .iter()
+                            .find(|c| c.path_id == prev_id)
+                            .map(|c| c.rtt)
+                    });
                     let in_flight_window = current
                         .rtt
+                        .max(prev_rtt.unwrap_or(Duration::ZERO))
                         .saturating_mul(2)
                         .clamp(PEER_VETO_INFLIGHT_MIN, PEER_VETO_INFLIGHT_MAX);
                     let recently_switched = conn.last_selected_path == Some(current.path_id)
@@ -1183,6 +1204,7 @@ fn decide<'round>(
             target.path_id,
             now,
             target.remote_status == Some(PeerStatus::Available),
+            target.remote_status_seq,
         );
     }
 
@@ -2034,6 +2056,81 @@ mod member_fusion_selector_tests {
             &[relay, direct_adv],
         );
         assert_eq!(d_relay.switch_to, None);
+    }
+
+    #[test]
+    fn reswitch_to_direct_shields_stale_backup_across_high_rtt_relay_and_ignores_historical_avail() {
+        let mut mem = MemberFusionMemory::default();
+        let t0 = Instant::now();
+        let overlay_ip = IpAddr::V4(Ipv4Addr::new(172, 29, 195, 110));
+
+        // 1. Client and Server initially converged on Direct TCP (path 13, 55ms),
+        //    with Relay (path 0, 780ms) as backup.
+        let mut c_tcp = make_candidate(0, 13, overlay_ip, true, 55, 55);
+        c_tcp.is_current = true;
+        c_tcp.remote_status = Some(PeerStatus::Available);
+        c_tcp.remote_status_seq = 1;
+        let mut c_relay = make_relay(1, 0, 780);
+        c_relay.remote_status = Some(PeerStatus::Backup);
+        c_relay.remote_status_seq = 1;
+        assert_eq!(
+            evaluate_member_fusion(
+                &mut mem,
+                &(91, 0),
+                Some(true),
+                false,
+                t0,
+                &[c_tcp.clone(), c_relay.clone()],
+            )
+            .switch_to,
+            None
+        );
+
+        // 2. Client briefly bounces to Relay (path 0), Server follows onto Relay (Available(0)),
+        //    while path 13 still carries its historical Available(seq=1) until Server's Backup(13) arrives.
+        c_tcp.is_current = false;
+        c_relay.is_current = true;
+        c_relay.remote_status = Some(PeerStatus::Available);
+        c_relay.remote_status_seq = 2;
+        let t1 = t0 + Duration::from_secs(1);
+        let d_back = evaluate_member_fusion(
+            &mut mem,
+            &(91, 0),
+            Some(true),
+            false,
+            t1,
+            &[c_tcp.clone(), c_relay.clone()],
+        );
+        assert_eq!(
+            d_back.switch_to,
+            Some(0),
+            "Client immediately re-selects healthy direct TCP over 780ms relay"
+        );
+
+        // 3. 700ms later (well over old 500ms cap, inside 2 * 780ms = 1560ms window),
+        //    Server's delayed in-flight Backup(13, seq=3) arrives over the slow relay while
+        //    Server is still reporting Available(0). Client must shield path 13 from 30s backoff.
+        c_tcp.is_current = true;
+        c_tcp.remote_status = Some(PeerStatus::Backup);
+        c_tcp.remote_status_seq = 3;
+        c_relay.is_current = false;
+        let t2 = t1 + Duration::from_millis(700);
+        let d_shielded = evaluate_member_fusion(
+            &mut mem,
+            &(91, 0),
+            Some(true),
+            false,
+            t2,
+            &[c_tcp, c_relay],
+        );
+        assert_eq!(
+            d_shielded.switch_to, None,
+            "stale in-flight Backup arriving over 780ms relay must not demote direct TCP"
+        );
+        assert!(
+            !mem.connections[&91].paths[&13].is_degraded(t2 + Duration::from_secs(1)),
+            "shielded direct TCP must not enter 30s..300s degradation backoff"
+        );
     }
 
     #[test]

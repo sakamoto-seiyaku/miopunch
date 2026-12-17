@@ -10,9 +10,37 @@ use core::{
 use std::path::Path;
 
 use crate::{
-    ConnectionId, Duration, INITIAL_MTU, Instant, MAX_UDP_PAYLOAD, Side, VarInt,
+    ConnectionId, Duration, FourTuple, INITIAL_MTU, Instant, MAX_UDP_PAYLOAD, Side, VarInt,
     VarIntBoundsExceeded, address_discovery, congestion, connection::qlog::QlogSink,
 };
+
+/// Result of querying the local egress interface MTU for a QUIC `FourTuple`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressMtuHint {
+    /// Non-IP mapped transport (e.g. Relay or Custom TCP): must not adapt below 1200B.
+    NotApplicable,
+    /// Real IP UDP path, but OS egress MTU is unavailable: rely on reactive RFC 8899 fallback.
+    Unknown,
+    /// Real IP UDP path with known local egress UDP payload capacity (`interface_mtu - IP/UDP hdr`).
+    Known(u16),
+}
+
+/// Minimum UDP payload size allowed for authenticated 1-RTT paths when
+/// `allow_sub_base_plpmtu` is enabled (IPv4 576B RFC 791 minimum minus 28B IP+UDP headers).
+pub(crate) const SUB_BASE_PLPMTU_FLOOR: u16 = 548;
+
+/// Conservative step-down ladder below QUIC `BASE_PLPMTU` (1200B), aligned with
+/// RFC 8899 `MIN_PLPMTU < BASE_PLPMTU`.
+pub(crate) const SUB_BASE_PLPMTU_STEPS: [u16; 3] = [1024, 768, SUB_BASE_PLPMTU_FLOOR];
+
+/// Returns the next conservative UDP payload size strictly below `from`, clamped at
+/// [`SUB_BASE_PLPMTU_FLOOR`].
+pub(crate) fn step_down_sub_base_mtu(from: u16) -> u16 {
+    SUB_BASE_PLPMTU_STEPS
+        .into_iter()
+        .find(|&step| step < from)
+        .unwrap_or(SUB_BASE_PLPMTU_FLOOR)
+}
 #[cfg(feature = "qlog")]
 use crate::{QlogFactory, QlogFileFactory};
 
@@ -43,6 +71,9 @@ pub struct TransportConfig {
     pub(crate) initial_rtt: Duration,
     pub(crate) initial_mtu: u16,
     pub(crate) min_mtu: u16,
+    pub(crate) allow_sub_base_plpmtu: bool,
+    pub(crate) egress_udp_payload_cap:
+        Option<Arc<dyn Fn(FourTuple) -> EgressMtuHint + Send + Sync>>,
     pub(crate) mtu_discovery_config: Option<MtuDiscoveryConfig>,
     pub(crate) pad_to_mtu: bool,
     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
@@ -229,6 +260,25 @@ impl TransportConfig {
     /// adapts to the network.
     pub fn min_mtu(&mut self, value: u16) -> &mut Self {
         self.min_mtu = value.max(INITIAL_MTU);
+        self
+    }
+
+    /// Allow authenticated 1-RTT non-zero paths to adapt below QUIC `BASE_PLPMTU` (1200B)
+    /// down to [`SUB_BASE_PLPMTU_FLOOR`] (548B) per RFC 8899 `MIN_PLPMTU < BASE_PLPMTU`
+    /// while keeping `Initial` packets and standard `>= 1200B` paths unchanged.
+    pub fn allow_sub_base_plpmtu(&mut self, value: bool) -> &mut Self {
+        self.allow_sub_base_plpmtu = value;
+        self
+    }
+
+    /// Optional local egress UDP payload capacity resolver used as a 0-RTT hint when
+    /// the local egress interface MTU is below 1200B (e.g. a 1214B VPN tunnel).
+    #[doc(hidden)]
+    pub fn egress_udp_payload_cap(
+        &mut self,
+        resolver: Option<Arc<dyn Fn(FourTuple) -> EgressMtuHint + Send + Sync>>,
+    ) -> &mut Self {
+        self.egress_udp_payload_cap = resolver;
         self
     }
 
@@ -617,6 +667,8 @@ impl Default for TransportConfig {
                                                       * EXPECTED_RTT */
             initial_mtu: INITIAL_MTU,
             min_mtu: INITIAL_MTU,
+            allow_sub_base_plpmtu: false,
+            egress_udp_payload_cap: None,
             mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
             pad_to_mtu: false,
             ack_frequency_config: None,
@@ -670,6 +722,8 @@ impl fmt::Debug for TransportConfig {
             initial_rtt,
             initial_mtu,
             min_mtu,
+            allow_sub_base_plpmtu,
+            egress_udp_payload_cap,
             mtu_discovery_config,
             pad_to_mtu,
             ack_frequency_config,
@@ -711,6 +765,8 @@ impl fmt::Debug for TransportConfig {
             .field("initial_rtt", initial_rtt)
             .field("initial_mtu", initial_mtu)
             .field("min_mtu", min_mtu)
+            .field("allow_sub_base_plpmtu", allow_sub_base_plpmtu)
+            .field("egress_udp_payload_cap", &egress_udp_payload_cap.is_some())
             .field("mtu_discovery_config", mtu_discovery_config)
             .field("pad_to_mtu", pad_to_mtu)
             .field("ack_frequency_config", ack_frequency_config)

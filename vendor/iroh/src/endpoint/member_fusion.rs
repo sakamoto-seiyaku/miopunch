@@ -308,6 +308,11 @@ pub trait MemberDirectPaths: std::fmt::Debug + Send + Sync {
     /// May run under the QUIC packet lock, so this must not block.
     fn permits_candidate(&self, address: &iroh_base::CustomAddr) -> bool;
 
+    /// Extract the underlying socket address for priority ordering, if applicable.
+    fn candidate_socket_addr(&self, _address: &iroh_base::CustomAddr) -> Option<std::net::SocketAddr> {
+        None
+    }
+
     /// Primary TCP listener for repair on the existing connection.
     fn binding(&self) -> Option<std::net::SocketAddr> {
         None
@@ -1247,7 +1252,11 @@ impl Fusion {
             }
             _ => None,
         };
-        Arc::new(Activity::new(self.udp_planner.clone(), standby))
+        Arc::new(Activity::new(
+            connection.stable_id(),
+            self.udp_planner.clone(),
+            standby,
+        ))
     }
 
     pub(super) fn plan_udp(
@@ -1296,6 +1305,7 @@ impl Fusion {
         let initial_direct = permit.remote.is_ip()
             || matches!(&permit.remote, TransportAddr::Custom(address) if direct_transport == Some(address.id()));
         let (direct_health, healthy_direct) = tokio::sync::watch::channel(initial_direct);
+        let custom_socket_policy = static_policy.clone();
         let member_paths = crate::socket::remote_map::MemberPathPolicy::new(
             Some(activity.path_activity()),
             move |address| {
@@ -1308,6 +1318,11 @@ impl Fusion {
                     }
             },
         )
+        .with_custom_socket_addr(Arc::new(move |addr| {
+            custom_socket_policy
+                .member_direct()
+                .and_then(|paths| paths.candidate_socket_addr(addr))
+        }))
         .with_business_activity(activity.business_activity(), activity.concurrent_business())
         .with_required_path_acks([direct_transport, member_relay], started_on_member_relay)
         .with_standby_recycle_grace(

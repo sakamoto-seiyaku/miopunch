@@ -818,7 +818,7 @@ async fn standby_udp_uses_the_round_budget_without_a_ping() {
 }
 
 #[tokio::test]
-async fn business_preempts_unspent_idle_maintenance_and_cancel_releases_the_original_round() {
+async fn standby_short_business_end_does_not_interrupt_in_flight_enhanced_round() {
     let pair = Pair::bind(
         MaintenancePolicy {
             quality_interval_ms: 30_000,
@@ -828,17 +828,61 @@ async fn business_preempts_unspent_idle_maintenance_and_cancel_releases_the_orig
     )
     .await;
     let [a, b] = &pair.connections;
-    // The pending idle worker reaches its actual reservation and waits without starting I/O.
-    let reserved = pair.endpoints[0].test_coordinate_udp_reservation(Arc::new(Barrier::new(2)));
-    maintenance(a, b, 1).await;
-    time::timeout(DEADLINE, async {
-        while !reserved.load(std::sync::atomic::Ordering::Acquire) {
-            time::sleep(Duration::from_millis(10)).await;
+    let mut stream = open_flow(a, b).await;
+    let round = time::timeout(Duration::from_secs(3), async {
+        let mut seq = 1;
+        loop {
+            exchange(&mut stream, seq).await;
+            if let [Some(left), Some(right)] = pair
+                .connections
+                .each_ref()
+                .map(MemberConnection::udp_traversal)
+                && [
+                    left.trace.probes + left.trace.responses,
+                    right.trace.probes + right.trace.responses,
+                ]
+                .into_iter()
+                .all(|packets| packets > 0)
+            {
+                assert_eq!(left.round, right.round);
+                break left.round;
+            }
+            seq += 1;
+            time::sleep(Duration::from_millis(35)).await;
         }
     })
     .await
-    .expect("the idle worker holds its actual reservation before business arrives");
-    assert_eq!(pair.requests(), [0, 0]);
+    .expect("enhanced UDP round started while business stream was open");
+    assert_eq!(pair.requests(), [2, 2]);
+    // Per docs/specs/network/session.md, ending a short business stream while Standby
+    // remains permitted must not cancel or reset the in-flight enhanced UDP round.
+    drop(stream);
+    time::sleep(Duration::from_millis(350)).await;
+    assert!(a.close_reason().is_none() && b.close_reason().is_none());
+    for conn in &pair.connections {
+        let report = conn.udp_traversal().expect("enhanced UDP report remains");
+        assert_eq!(report.round, round);
+        assert_ne!(
+            report.outcome,
+            Some(Err(ErrorKind::Interrupted)),
+            "ending a short business stream in Standby must not interrupt an in-flight round"
+        );
+    }
+    pair.close().await;
+}
+
+#[tokio::test]
+async fn ineligible_standby_cancel_releases_the_original_round() {
+    let pair = Pair::bind(
+        MaintenancePolicy {
+            quality_interval_ms: 30_000,
+            standby_member_limit: Some(0),
+            ..MaintenancePolicy::active()
+        },
+        true,
+    )
+    .await;
+    let [a, b] = &pair.connections;
     let mut stream = open_flow(a, b).await;
     let work = time::timeout(Duration::from_secs(3), async {
         let mut seq = 2;
@@ -863,7 +907,7 @@ async fn business_preempts_unspent_idle_maintenance_and_cancel_releases_the_orig
         }
     })
     .await;
-    let round = work.expect("foreground used the slot held by the idle check");
+    let round = work.expect("foreground started enhanced UDP round");
     assert_eq!(pair.requests(), [2, 2]);
     assert!(
         pair.connections
@@ -885,7 +929,7 @@ async fn business_preempts_unspent_idle_maintenance_and_cancel_releases_the_orig
         }
     })
     .await
-    .expect("dropping both real business lifetimes stops both ends before the round deadline");
+    .expect("dropping business when Standby(0) ends path eligibility stops both ends promptly");
     assert!(a.close_reason().is_none() && b.close_reason().is_none());
     let packets = pair
         .connections

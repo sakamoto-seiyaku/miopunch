@@ -776,6 +776,25 @@ impl PathIo {
                     self.buffered_transmits.insert(pending_index, pending);
                     pending_index += 1;
                 }
+                #[cfg(not(wasm_browser))]
+                Poll::Ready(Err(error)) if crate::udp::is_msg_size_err(&error) => {
+                    self.sender
+                        .as_mut()
+                        .cancel_pending(pending.transmit.network_path());
+                    let failed_len = u16::try_from(
+                        pending
+                            .transmit
+                            .transmit()
+                            .segment_size
+                            .unwrap_or(pending.transmit.transmit().size),
+                    )
+                    .unwrap_or(u16::MAX);
+                    conn.on_transmit_msg_too_big(
+                        now,
+                        pending.transmit.network_path(),
+                        failed_len,
+                    );
+                }
                 Poll::Ready(Err(error)) => {
                     self.sender
                         .as_mut()
@@ -823,6 +842,15 @@ impl PathIo {
                     transmit: t,
                     contents,
                 }),
+                #[cfg(not(wasm_browser))]
+                Poll::Ready(Err(error)) if crate::udp::is_msg_size_err(&error) => {
+                    let failed_len = u16::try_from(
+                        t.transmit().segment_size.unwrap_or(t.transmit().size),
+                    )
+                    .unwrap_or(u16::MAX);
+                    conn.on_transmit_msg_too_big(now, t.network_path(), failed_len);
+                    self.send_buffer = contents;
+                }
                 Poll::Ready(Err(error)) => return Err(error),
                 Poll::Ready(Ok(())) => self.send_buffer = contents,
             }

@@ -418,7 +418,9 @@ impl MemberFusionAdmission for Authorization {
     fn permits_data_path(&self, remote: &iroh::TransportAddr) -> bool {
         match remote {
             iroh::TransportAddr::Relay(_) => true,
-            iroh::TransportAddr::Ip(_) => self.ip_data_enabled(),
+            iroh::TransportAddr::Ip(addr) => {
+                self.ip_data_enabled() && self.resources.allows_direct_socket_addr(addr)
+            }
             iroh::TransportAddr::Custom(addr) => match addr.id() {
                 crate::tcp_transport::DATA_TRANSPORT_ID => self.resources.allows_custom(addr),
                 crate::member_transport::DATA_TRANSPORT_ID => {
@@ -514,6 +516,13 @@ impl MemberDirectPaths for Authorization {
         self.resources.allows_custom(address)
             && crate::tcp_transport::TcpTransport::socket_addr(address)
                 .is_ok_and(|addr| !addr.ip().is_unspecified())
+    }
+
+    fn candidate_socket_addr(
+        &self,
+        address: &iroh_base::CustomAddr,
+    ) -> Option<std::net::SocketAddr> {
+        crate::tcp_transport::TcpTransport::socket_addr(address).ok()
     }
 
     fn observers(&self) -> Vec<iroh::RelayUrl> {

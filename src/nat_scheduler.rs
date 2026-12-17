@@ -112,6 +112,7 @@ pub(crate) async fn run_with_trace(
         auth,
         PhaseRun {
             check,
+            allows_remote: None,
             spend: &|| budget.spend_peer_datagram(),
             trace,
             peer_sends_immediately,

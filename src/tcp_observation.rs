@@ -21,6 +21,7 @@ pub(crate) struct TcpSocketObservation {
     pub(crate) stream: TcpStream,
     pub(crate) generation: iroh::endpoint::ObservationValidity,
     pub(crate) request: tokio_util::sync::CancellationToken,
+    pub(crate) _round_listener: Option<crate::tcp_transport::TcpRoundListener>,
 }
 
 impl TcpSocketObservation {
@@ -102,7 +103,7 @@ pub(crate) async fn observe_for_family(
     observer: &iroh::RelayUrl,
     family: iroh::endpoint::ObservationFamily,
 ) -> io::Result<TcpSocketObservation> {
-    observe_with_source(endpoint, transport, observer, family, None).await
+    observe_with_source(endpoint, transport, observer, family, None, None, None).await
 }
 pub(crate) async fn observe_from(
     endpoint: &(impl ObservationEndpoint + ?Sized),
@@ -119,7 +120,29 @@ pub(crate) async fn observe_from(
         } else {
             iroh::endpoint::ObservationFamily::Ipv4
         },
+        None,
+        None,
         Some(source),
+    )
+    .await
+}
+pub(crate) async fn observe_on_listener(
+    endpoint: &(impl ObservationEndpoint + ?Sized),
+    transport: &crate::tcp_transport::TcpTransport,
+    observer: &iroh::RelayUrl,
+    family: iroh::endpoint::ObservationFamily,
+    destination: SocketAddr,
+    round_listener: crate::tcp_transport::TcpRoundListener,
+    source: Option<SocketAddr>,
+) -> io::Result<TcpSocketObservation> {
+    observe_with_source(
+        endpoint,
+        transport,
+        observer,
+        family,
+        Some(destination),
+        Some(round_listener),
+        source,
     )
     .await
 }
@@ -128,6 +151,8 @@ async fn observe_with_source(
     transport: &crate::tcp_transport::TcpTransport,
     observer: &iroh::RelayUrl,
     family: iroh::endpoint::ObservationFamily,
+    resolved_destination: Option<SocketAddr>,
+    round_listener: Option<crate::tcp_transport::TcpRoundListener>,
     source: Option<SocketAddr>,
 ) -> io::Result<TcpSocketObservation> {
     use std::time::{Duration, Instant};
@@ -139,13 +164,25 @@ async fn observe_with_source(
     // the token/socket and explicitly recheck freshness before candidate use.
     let cancel_on_drop = request.clone().drop_guard();
     let operation = async {
-        let destination = endpoint.resolve_observation_addr(observer, family).await?;
-        let listener = transport.bound_socket_addr_for(destination)?;
+        let destination = match resolved_destination {
+            Some(destination) => destination,
+            None => endpoint.resolve_observation_addr(observer, family).await?,
+        };
+        let listener = match &round_listener {
+            Some(listener) => listener.local_addr(),
+            None => transport.bound_socket_addr_for(destination)?,
+        };
         let mut source = source.unwrap_or(listener);
         if source.ip().is_unspecified() {
             let route = std::net::UdpSocket::bind((source.ip(), 0))?;
             route.connect(destination)?;
             source.set_ip(route.local_addr()?.ip());
+        }
+        if iroh::address_scope::is_link_local_ipv6_route_mismatch(source.ip(), destination.ip()) {
+            return Err(io::Error::new(
+                io::ErrorKind::NetworkUnreachable,
+                "link-local IPv6 source cannot route to non-link-local TCP STUN destination",
+            ));
         }
         let generation = endpoint.binding_route_generation(source, destination)?;
         let (mapped, stream) = tokio::select! {
@@ -177,6 +214,7 @@ async fn observe_with_source(
             stream,
             generation,
             request: request.clone(),
+            _round_listener: round_listener,
         })
     };
     let result = tokio::time::timeout(Duration::from_secs(3), async {

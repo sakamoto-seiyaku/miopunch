@@ -13,6 +13,14 @@ pub(super) fn check_physical_udp(remote: SocketAddr, source: Option<IpAddr>) -> 
             "excluded virtual UDP address",
         ));
     }
+    if source.is_some_and(|src| {
+        netwatch::interfaces::is_link_local_ipv6_route_mismatch(src, remote.ip())
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::NetworkUnreachable,
+            "link-local IPv6 source cannot route to non-link-local UDP destination",
+        ));
+    }
     Ok(())
 }
 
@@ -132,6 +140,8 @@ impl Socket {
             return;
         }
         *generation = generation.wrapping_add(1);
+        self.observation_invalidation_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         self.udp_observation.set(state).ok();
         self.net_report.set((None, why)).ok();
     }
@@ -173,6 +183,8 @@ impl Socket {
                     if addresses.len() != previous_count {
                         *generation = generation.wrapping_add(1);
                     }
+                    self.observation_invalidation_epoch
+                        .fetch_add(1, std::sync::atomic::Ordering::Release);
                     self.udp_observation
                         .set(UdpObservation::Fresh {
                             addresses,
@@ -392,7 +404,7 @@ impl EndpointInner {
         family: iroh_relay::ObservationFamily,
     ) -> Vec<SocketAddr> {
         let interfaces = self.local_interfaces_watcher.clone().get();
-        let ordered_ips = interfaces.ordered_local_ips();
+        let ordered_candidates = interfaces.ordered_local_candidates();
         let mut seen = std::collections::HashSet::new();
         let mut candidates = Vec::new();
         for addr in self
@@ -402,11 +414,12 @@ impl EndpointInner {
             .filter(|addr| family.matches(*addr) && addr.port() != 0)
         {
             if addr.ip().is_unspecified() {
-                for ip in ordered_ips.iter().copied().filter(|ip| {
-                    ip.is_ipv6() == (family == iroh_relay::ObservationFamily::Ipv6)
-                        && netwatch::interfaces::is_advertisable_ip(*ip)
+                for local in ordered_candidates.iter().filter(|local| {
+                    !(local.is_virtual_bridge && !local.is_default_route)
+                        && local.ip.is_ipv6() == (family == iroh_relay::ObservationFamily::Ipv6)
+                        && netwatch::interfaces::is_advertisable_ip(local.ip)
                 }) {
-                    let candidate = SocketAddr::new(ip, addr.port());
+                    let candidate = SocketAddr::new(local.ip, addr.port());
                     if seen.insert(candidate) {
                         candidates.push(candidate);
                     }
@@ -423,6 +436,84 @@ impl EndpointInner {
             }
         }
         candidates
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn udp_local_candidates_for_binding(
+        &self,
+        family: iroh_relay::ObservationFamily,
+        binding: SocketAddr,
+    ) -> Vec<SocketAddr> {
+        let candidates = self.udp_local_candidates(family);
+        if binding.ip().is_unspecified() {
+            return candidates;
+        }
+        let interfaces = self.local_interfaces_watcher.clone().get();
+        let binding_ip = binding.ip().to_canonical();
+        let binding_scope =
+            crate::socket::binding_scope::BindingScope::for_binding(binding, false, &interfaces)
+                .ok();
+        let filtered: Vec<SocketAddr> = candidates
+            .into_iter()
+            .filter(|addr| {
+                let ip = addr.ip().to_canonical();
+                ip == binding_ip
+                    || binding_scope.as_ref().is_some_and(|scope| {
+                        crate::socket::binding_scope::BindingScope::for_binding(
+                            *addr,
+                            false,
+                            &interfaces,
+                        )
+                        .ok()
+                        .as_ref()
+                            == Some(scope)
+                    })
+            })
+            .collect();
+        if filtered.is_empty() && netwatch::interfaces::is_advertisable_ip(binding_ip) {
+            vec![SocketAddr::new(binding_ip, binding.port())]
+        } else {
+            filtered
+        }
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn udp_target_matches_binding(
+        &self,
+        binding: SocketAddr,
+        remote: SocketAddr,
+    ) -> bool {
+        if binding.ip().is_unspecified() {
+            return true;
+        }
+        let binding_ip = binding.ip().to_canonical();
+        if remote.ip().is_loopback() && binding_ip.is_loopback() {
+            return true;
+        }
+        let unspecified = if binding.is_ipv6() {
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+        } else {
+            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+        };
+        let Ok(routed) =
+            crate::socket::binding_scope::BindingScope::route_binding(unspecified, remote)
+        else {
+            return false;
+        };
+        let routed_ip = routed.ip().to_canonical();
+        if routed_ip == binding_ip {
+            return true;
+        }
+        let interfaces = self.local_interfaces_watcher.clone().get();
+        let Ok(binding_scope) =
+            crate::socket::binding_scope::BindingScope::for_binding(binding, false, &interfaces)
+        else {
+            return false;
+        };
+        crate::socket::binding_scope::BindingScope::for_binding(routed, false, &interfaces)
+            .ok()
+            .as_ref()
+            == Some(&binding_scope)
     }
 
     #[cfg(not(wasm_browser))]

@@ -23,7 +23,7 @@ use crate::{
 };
 
 const PREFACE: &[u8] = b"iroh/member-direct/2\0";
-const MAX_CANDIDATES: usize = 2;
+const MAX_CANDIDATES: usize = 4;
 const MAX_PENDING_CANDIDATES: usize = 32;
 const MAX_ADDRESS_HISTORY: usize = 128;
 const MAX_VERIFIED_DIRECT_HINTS: usize = 16;
@@ -36,8 +36,6 @@ const TRAVERSAL_DEFERRED_RETRY_INTERVAL: Duration = Duration::from_millis(333);
 const TRAVERSAL_STATUS: ControlMessageFormat = ControlMessageFormat::Fixed { length: 1 };
 enum PeerOffer {
     Candidate(ObservationValidity, TransportAddr),
-    // Traversal support is a capability of the connection, not a local route.
-    Traversal,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -311,6 +309,38 @@ impl PathCandidates {
         }
     }
 
+    fn order_direct_candidates(&self, addrs: &mut [CustomAddr]) {
+        let Some(direct_id) = self.direct else {
+            return;
+        };
+        let Some(paths) = self
+            .endpoint
+            .inner
+            .static_config
+            .admission
+            .as_ref()
+            .and_then(|policy| policy.member_direct())
+        else {
+            return;
+        };
+        #[cfg(not(wasm_browser))]
+        let interfaces = {
+            use n0_watcher::Watcher;
+            Some(self.endpoint.inner.interface_state().get())
+        };
+        #[cfg(wasm_browser)]
+        let interfaces: Option<netwatch::interfaces::State> = None;
+        addrs.sort_by_cached_key(|addr| {
+            if addr.id() != direct_id {
+                return (1u8, None);
+            }
+            let key = paths
+                .candidate_socket_addr(addr)
+                .map(|sock| netwatch::interfaces::candidate_priority_key(sock, interfaces.as_ref(), None));
+            (0u8, key)
+        });
+    }
+
     fn local_addresses(&self, carrier: Option<u64>) -> impl Iterator<Item = CustomAddr> {
         self.endpoint
             .inner
@@ -472,27 +502,41 @@ impl PathCandidates {
         let (budget, interval) = self.traversal.ok_or(io::ErrorKind::Unsupported)?;
         let deadline = time::Instant::now() + budget;
         let generation = self.endpoint.inner.family_network_generation(ipv6);
-        let yield_standby = self.activity.wait_for_foreground_elsewhere();
         let work = async {
             let _traversal = self.traversal_priority.traversals.read().await;
             // Physical serialization and pacing happen before the member position.
             // Outgoing work waits for the existing node owner before opening
             // a stream. An incoming attempt never waits while its peer holds
             // that peer's slot, so crossed work cannot deadlock.
-            let physical = self
-                .physical_tcp(connection, incoming.is_none(), deadline, ipv6)
-                .await?;
-            time::timeout_at(deadline, async {
+            // Yield to another member's foreground work only before acquiring the
+            // physical reservation and committing `TRAVERSAL_STATUS=[1]` with the peer.
+            let physical = {
+                let yield_standby = self.activity.wait_for_foreground_elsewhere();
+                let acquire = self.physical_tcp(connection, incoming.is_none(), deadline, ipv6);
+                tokio::select! { biased;
+                    _ = yield_standby => {
+                        if let Some(exchange) = incoming {
+                            let _ = exchange.send_message(TRAVERSAL_STATUS, &[0]).await;
+                            let _ = exchange.finish_send().await;
+                        }
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    result = acquire => result?,
+                }
+            };
+            let (physical, exchange, _position) = time::timeout_at(deadline, async {
                 let paced = self.last_traversal.lock().expect("direct traversal")
                     [usize::from(ipv6)]
                 .as_ref()
-                .is_some_and(|(scope, started)| scope.is_current() && started.elapsed() < interval);
+                .is_some_and(|(scope, started)| {
+                    scope.is_current() && started.elapsed() < interval
+                });
                 if physical.is_none() || paced {
                     if let Some(exchange) = incoming {
                         exchange.send_message(TRAVERSAL_STATUS, &[0]).await?;
                         exchange.finish_send().await?;
                     }
-                    return Err(io::ErrorKind::WouldBlock.into());
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
                 }
                 let physical = physical.expect("physical TCP reservation");
                 let ready = async {
@@ -500,9 +544,16 @@ impl PathCandidates {
                         exchange.send_message(TRAVERSAL_STATUS, &[1]).await?;
                         Ok(exchange)
                     } else {
-                        let (mut send, recv) = connection.open_bi().await.map_err(io::Error::other)?;
-                        let kind = if ipv6 { StreamKind::DirectTraversalIpv6 } else { StreamKind::DirectTraversal };
-                        send.write_all(&[kind as u8]).await.map_err(io::Error::other)?;
+                        let (mut send, recv) =
+                            connection.open_bi().await.map_err(io::Error::other)?;
+                        let kind = if ipv6 {
+                            StreamKind::DirectTraversalIpv6
+                        } else {
+                            StreamKind::DirectTraversal
+                        };
+                        send.write_all(&[kind as u8])
+                            .await
+                            .map_err(io::Error::other)?;
                         let exchange = ControlExchange::from_streams(send, recv);
                         match exchange.recv_message(TRAVERSAL_STATUS).await?.as_slice() {
                             [1] => Ok(exchange),
@@ -512,7 +563,7 @@ impl PathCandidates {
                     }
                 };
                 let exchange = tokio::select! { biased;
-                    _ = physical.binding_lost_while_held(&self.endpoint) => return Err(io::ErrorKind::Interrupted.into()),
+                    _ = physical.binding_lost_while_held(&self.endpoint) => return Err(io::Error::from(io::ErrorKind::Interrupted)),
                     result = ready => result?,
                 };
                 let fusion = self
@@ -523,18 +574,16 @@ impl PathCandidates {
                     .as_ref()
                     .and_then(|policy| policy.member_fusion())
                     .expect("member fusion");
-                let _position = fusion
+                let position = fusion
                     .building
                     .try_acquire(connection.remote_id())
-                    .ok_or(io::ErrorKind::WouldBlock)?;
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
+                Ok::<_, io::Error>((physical, exchange, position))
+            })
+            .await??;
+            time::timeout_at(deadline, async {
                 let started = time::Instant::now();
-                let result = self
-                    .traverse(
-                        connection,
-                        exchange,
-                        physical,
-                    )
-                    .await;
+                let result = self.traverse(connection, exchange, physical).await;
                 if !result
                     .as_ref()
                     .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
@@ -548,7 +597,6 @@ impl PathCandidates {
         };
         tokio::select! { biased;
             _ = self.traversal_priority.wait_for_repair() => Err(io::ErrorKind::WouldBlock.into()),
-            _ = yield_standby => Err(io::ErrorKind::WouldBlock.into()),
             result = work => result,
         }
     }
@@ -802,6 +850,9 @@ async fn watch(
     // Bound pending offers from the peer; a full queue stops reading the
     // control stream until an original-connection validation slot opens.
     let (peer_offers, mut peer_receiver) = mpsc::channel(MAX_CANDIDATES);
+    // Traversal capability is signaled independently so candidate validation slots
+    // never head-of-line block simultaneous TCP traversal startup.
+    let (traversal_tx, mut traversal_rx) = watch::channel(false);
     let announce_direct = async {
         use n0_watcher::Watcher;
         if candidates.direct.is_none() {
@@ -815,10 +866,11 @@ async fn watch(
         }
         let mut previous = BTreeSet::new();
         loop {
-            let current_ordered: Vec<_> = candidates
+            let mut current_ordered: Vec<_> = candidates
                 .local_addresses(candidates.direct)
                 .filter(|address| candidates.permits(&TransportAddr::Custom(address.clone())))
                 .collect();
+            candidates.order_direct_candidates(&mut current_ordered);
             #[cfg(feature = "miocube-test-hooks")]
             let current_ordered = if candidates
                 .endpoint
@@ -856,7 +908,7 @@ async fn watch(
         let mut received_direct = false;
         while let Ok(stream) = connection.accept_uni().await {
             let generation = candidates.endpoint.udp_network_generation();
-            let Ok(Ok((addresses, traversal))) =
+            let Ok(Ok((mut addresses, traversal))) =
                 time::timeout(EXCHANGE_LIMIT, read_offer(stream)).await
             else {
                 continue;
@@ -873,6 +925,10 @@ async fn watch(
             if !candidates.dialer {
                 continue;
             }
+            if first_direct && traversal && candidates.supports_traversal() {
+                let _ = traversal_tx.send(true);
+            }
+            candidates.order_direct_candidates(&mut addresses);
             for address in addresses {
                 let accepted = (candidates.direct == Some(address.id()))
                     || (candidates.member_relay == Some(address.id())
@@ -887,13 +943,6 @@ async fn watch(
                 {
                     return;
                 }
-            }
-            if first_direct
-                && traversal
-                && candidates.supports_traversal()
-                && peer_offers.send(PeerOffer::Traversal).await.is_err()
-            {
-                return;
             }
         }
     };
@@ -938,7 +987,7 @@ async fn watch(
                 traversal_failures = 0;
                 next_traversal = traversal_interval.map(|_| now);
             }
-            let has_slot = in_flight.len() < MAX_CANDIDATES;
+            let has_slot = in_flight_addrs.len() < MAX_CANDIDATES;
             let business_reopened = business_now && !previously_business;
             let concurrent_started = concurrent_now && !previously_concurrent;
             let healthy_dropped = previously_healthy_direct && !healthy_now;
@@ -1164,6 +1213,13 @@ async fn watch(
                     }
                     continue;
                 },
+                Ok(()) = traversal_rx.changed(), if traversal_interval.is_none() => {
+                    if *traversal_rx.borrow_and_update() {
+                        traversal_interval = candidates.traversal.map(|(_, interval)| interval);
+                        next_traversal.get_or_insert(now);
+                    }
+                    continue;
+                }
                 Some(address) = peer_receiver.recv(), if has_slot => address,
                 offer = candidates.next_local(&generation), if has_slot && active => offer,
                 _ = async { time::sleep_until(wake_at.expect("scheduled direct traversal")).await }, if wake_at.is_some() => continue,
@@ -1176,11 +1232,6 @@ async fn watch(
                     hint
                 }
                 PeerOffer::Candidate(..) => continue,
-                PeerOffer::Traversal => {
-                    traversal_interval = candidates.traversal.map(|(_, interval)| interval);
-                    next_traversal.get_or_insert(now);
-                    continue;
-                }
             };
             if !in_flight_addrs.contains(&address)
                 && !relay_retries.contains_key(&address)
@@ -1310,18 +1361,15 @@ async fn process_candidate(
     }
 }
 
-async fn send_offer(
-    connection: &Connection,
-    addresses: Vec<CustomAddr>,
-    max_address: usize,
-    traversal: bool,
-) -> io::Result<()> {
-    // Keep the established per-message byte boundary and wire shape. The
-    // validation concurrency bound does not truncate the advertised set.
+fn batch_offer_addresses(addresses: Vec<CustomAddr>, max_address: usize) -> Vec<Vec<Vec<u8>>> {
     let limit = PREFACE.len() + 1 + MAX_CANDIDATES * (1 + MAX_OFFER_ADDRESS);
     let mut batches = vec![Vec::new()];
     let mut bytes = PREFACE.len() + 1;
-    for address in addresses.into_iter().collect::<BTreeSet<_>>() {
+    let mut seen = BTreeSet::new();
+    for address in addresses {
+        if !seen.insert(address.clone()) {
+            continue;
+        }
         let encoded = address.to_vec();
         if encoded.len() > max_address {
             continue;
@@ -1334,7 +1382,18 @@ async fn send_offer(
         bytes += 1 + encoded.len();
         batches.last_mut().unwrap().push(encoded);
     }
-    for batch in batches {
+    batches
+}
+
+async fn send_offer(
+    connection: &Connection,
+    addresses: Vec<CustomAddr>,
+    max_address: usize,
+    traversal: bool,
+) -> io::Result<()> {
+    // Preserve caller-supplied candidate priority order while deduplicating and
+    // framing into batches of at most MAX_CANDIDATES addresses.
+    for batch in batch_offer_addresses(addresses, max_address) {
         let mut offer = PREFACE.to_vec();
         offer.push(u8::from(traversal));
         for encoded in batch {
@@ -1651,5 +1710,24 @@ mod tests {
         assert_eq!(wake_after, None);
         assert!(!attempted.0.contains(&hint));
         assert_eq!(redial_queue.pop_front(), Some(hint));
+    }
+
+    #[test]
+    fn offer_batching_preserves_order_dedups_and_uses_four_candidate_frames() {
+        let a = iroh_base::CustomAddr::from_parts(0x6d696f746370, &[192, 168, 1, 6, 0x10, 0x00]);
+        let b = iroh_base::CustomAddr::from_parts(0x6d696f746370, &[114, 254, 0, 1, 0x10, 0x01]);
+        let c = iroh_base::CustomAddr::from_parts(0x6d696f746370, &[172, 18, 0, 1, 0x10, 0x02]);
+        let d = iroh_base::CustomAddr::from_parts(0x6d696f746370, &[100, 64, 10, 8, 0x10, 0x03]);
+        let e = iroh_base::CustomAddr::from_parts(0x6d696f746370, &[10, 0, 0, 1, 0x10, 0x04]);
+
+        // Order intentionally differs from byte/lexicographic order (a > b > c > d > e)
+        // and includes a duplicate `b`.
+        let batches = batch_offer_addresses(
+            vec![a.clone(), b.clone(), b.clone(), c.clone(), d.clone(), e.clone()],
+            MAX_DIRECT_ADDRESS,
+        );
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0], vec![a.to_vec(), b.to_vec(), c.to_vec(), d.to_vec()]);
+        assert_eq!(batches[1], vec![e.to_vec()]);
     }
 }

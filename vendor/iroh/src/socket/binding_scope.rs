@@ -18,14 +18,22 @@ impl BindingScope {
         binding: SocketAddr,
         destination: SocketAddr,
     ) -> io::Result<SocketAddr> {
-        if !binding.ip().is_unspecified() {
-            return Ok(binding);
+        let source = if !binding.ip().is_unspecified() {
+            binding
+        } else {
+            // UDP connect selects a route without transmitting or creating a mapping.
+            let socket = std::net::UdpSocket::bind(SocketAddr::new(binding.ip(), 0))?;
+            socket.connect(destination)?;
+            let mut source = socket.local_addr()?;
+            source.set_port(binding.port());
+            source
+        };
+        if netwatch::interfaces::is_link_local_ipv6_route_mismatch(source.ip(), destination.ip()) {
+            return Err(io::Error::new(
+                io::ErrorKind::NetworkUnreachable,
+                "link-local IPv6 source cannot route to non-link-local destination",
+            ));
         }
-        // UDP connect selects a route without transmitting or creating a mapping.
-        let socket = std::net::UdpSocket::bind(SocketAddr::new(binding.ip(), 0))?;
-        socket.connect(destination)?;
-        let mut source = socket.local_addr()?;
-        source.set_port(binding.port());
         Ok(source)
     }
     pub(crate) fn for_binding(

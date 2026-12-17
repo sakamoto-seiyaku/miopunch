@@ -622,14 +622,27 @@ impl Sender {
             )
         };
         if let FourTuple::Ip { remote, local } = &network_path
-            && remote.is_ipv6()
             && let Poll::Ready(result) = &sent
-            && std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some()
         {
-            eprintln!(
-                "PEER_IPV6 transport-submit target={remote} source={local:?} socket={local_socket:?} bytes={} result={result:?}",
-                transmit.contents.len(),
-            );
+            static TRACE_PEER_IPV6: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            static TRACE_PEER_UDP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let trace_v6 = *TRACE_PEER_IPV6
+                .get_or_init(|| std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some());
+            let trace_udp = trace_v6
+                || *TRACE_PEER_UDP
+                    .get_or_init(|| std::env::var_os("MIOCUBE_TRACE_PEER_UDP").is_some());
+            if remote.is_ipv6() && trace_v6 {
+                eprintln!(
+                    "PEER_IPV6 transport-submit target={remote} source={local:?} socket={local_socket:?} bytes={} result={result:?}",
+                    transmit.contents.len(),
+                );
+            } else if result.is_err() && trace_udp {
+                eprintln!(
+                    "PEER_UDP transport-submit target={remote} source={local:?} socket={local_socket:?} bytes={} segment={:?} result={result:?}",
+                    transmit.contents.len(),
+                    transmit.segment_size,
+                );
+            }
         }
         match sent {
             Poll::Ready(Ok(())) => {
@@ -640,6 +653,34 @@ impl Sender {
                     "sent transmit"
                 );
                 Poll::Ready(Ok(()))
+            }
+            #[cfg(not(wasm_browser))]
+            Poll::Ready(Err(err)) if noq_udp::is_msg_size_err(&err) => {
+                static LAST_MSG_SIZE_WARN_MS: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                let prev = LAST_MSG_SIZE_WARN_MS.load(std::sync::atomic::Ordering::Relaxed);
+                if now_ms.saturating_sub(prev) >= 5_000
+                    && LAST_MSG_SIZE_WARN_MS
+                        .compare_exchange(
+                            prev,
+                            now_ms,
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                        )
+                        .is_ok()
+                {
+                    warn!(
+                        dst = %network_path,
+                        bytes = transmit.contents.len(),
+                        segment_size = ?transmit.segment_size,
+                        error = %err,
+                        "UDP transmit exceeded local egress MTU (EMSGSIZE); feeding back to QUIC",
+                    );
+                }
+                Poll::Ready(Err(err))
             }
             Poll::Ready(Err(ref err)) => {
                 debug!(dst=%network_path, "dropped transmit: {err:#}");

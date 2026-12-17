@@ -32,6 +32,32 @@ pub async fn tcp_binding_observer_on(
     tokio::task::JoinHandle<()>,
     tokio::sync::mpsc::UnboundedReceiver<SocketAddr>,
 ) {
+    let (observer, task, mut gated) = tcp_binding_observer_gated(ip, start, reject_first, false).await;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let forward = tokio::spawn(async move {
+        while let Some((peer, release)) = gated.recv().await {
+            if let Some(release) = release {
+                let _ = release.send(());
+            }
+            if tx.send(peer).is_err() {
+                break;
+            }
+        }
+        task.abort();
+    });
+    (observer, forward, rx)
+}
+
+pub async fn tcp_binding_observer_gated(
+    ip: IpAddr,
+    start: Option<Arc<tokio::sync::Notify>>,
+    reject_first: usize,
+    gate_replies: bool,
+) -> (
+    SocketAddr,
+    tokio::task::JoinHandle<()>,
+    tokio::sync::mpsc::UnboundedReceiver<(SocketAddr, Option<tokio::sync::oneshot::Sender<()>>)>,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
     let observer = listener.local_addr().unwrap();
@@ -52,9 +78,20 @@ pub async fn tcp_binding_observer_on(
                         stream.read_exact(&mut frame).await?;
                         assert_eq!(&frame[..8], &[0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42]);
                         let reject = initial_round.try_acquire_owned().map(|permit| permit.forget()).is_ok();
-                        let _ = sources.send(peer);
                         if reject {
+                            let _ = sources.send((peer, None));
                             return Ok(());
+                        }
+                        let wait_release = if gate_replies {
+                            let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+                            let _ = sources.send((peer, Some(release_tx)));
+                            Some(release_rx)
+                        } else {
+                            let _ = sources.send((peer, None));
+                            None
+                        };
+                        if let Some(release_rx) = wait_release {
+                            let _ = release_rx.await;
                         }
                         let size = if peer.is_ipv4() { 8 } else { 20 };
                         frame[..4].copy_from_slice(&[1, 1, 0, size + 4]);

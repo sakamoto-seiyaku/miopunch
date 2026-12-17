@@ -314,6 +314,22 @@ impl Client {
         is_major: bool,
         shutdown_token: CancellationToken,
     ) -> Report {
+        self.get_report_with_updates(if_state, is_major, shutdown_token, |_| {})
+            .await
+    }
+
+    /// Generates a [`Report`], optionally delivering a partial preview once the faster
+    /// address family finishes periodic QAD while the slower family continues in the
+    /// same round and cancellation scope.
+    pub(crate) async fn get_report_with_updates(
+        &mut self,
+        if_state: IfStateDetails,
+        is_major: bool,
+        shutdown_token: CancellationToken,
+        #[cfg_attr(wasm_browser, allow(unused_mut, unused_variables))] mut on_partial: impl FnMut(
+            Report,
+        ),
+    ) -> Report {
         let now = Instant::now();
 
         let mut do_full = is_major
@@ -366,9 +382,27 @@ impl Client {
         );
 
         #[cfg(not(wasm_browser))]
-        let reports = self
-            .spawn_qad_probes(&if_state, do_full, shutdown_token.child_token())
-            .await;
+        let reports = {
+            let reports_state = &self.reports;
+            qad_round::run(
+                &mut self.qad_conns,
+                &self.socket_state,
+                &self.relay_map,
+                &self.probes,
+                &if_state,
+                do_full,
+                &shutdown_token.child_token(),
+                |partial_probes| {
+                    let mut preview = Report::default();
+                    for r in partial_probes {
+                        preview.update(r);
+                    }
+                    preview_preferred_relay(reports_state, &mut preview);
+                    on_partial(preview);
+                },
+            )
+            .await
+        };
 
         #[cfg(not(wasm_browser))]
         for r in reports {
@@ -448,7 +482,7 @@ impl Client {
         report
     }
 
-    #[cfg(not(wasm_browser))]
+    #[cfg(all(not(wasm_browser), test))]
     async fn spawn_qad_probes(
         &mut self,
         if_state: &IfStateDetails,
@@ -463,6 +497,7 @@ impl Client {
             if_state,
             do_full,
             &shutdown_token,
+            |_| {},
         )
         .await
     }
@@ -629,6 +664,44 @@ impl Client {
 
         self.reports.prev.insert(now, r.clone());
         self.reports.last = Some(r.clone());
+    }
+}
+
+/// Computes `preferred_relay` for a progressive partial report without mutating
+/// [`Reports`] history.
+#[cfg(not(wasm_browser))]
+fn preview_preferred_relay(reports: &Reports, r: &mut Report) {
+    let prev_relay = reports.last.as_ref().and_then(|last| last.preferred_relay.clone());
+    let now = Instant::now();
+    const MAX_AGE: Duration = Duration::from_secs(5 * 60);
+
+    let mut best_recent = RelayLatencies::default();
+    for (t, pr) in &reports.prev {
+        if now.duration_since(*t) <= MAX_AGE {
+            best_recent.merge(&pr.relay_latency);
+        }
+    }
+    best_recent.merge(&r.relay_latency);
+
+    let mut best_any = Duration::default();
+    let mut old_relay_cur_latency = Duration::default();
+    for (_, url, duration) in r.relay_latency.iter() {
+        if Some(url) == prev_relay.as_ref() {
+            old_relay_cur_latency = duration;
+        }
+        if let Some(best) = best_recent.get(url)
+            && (r.preferred_relay.is_none() || best < best_any)
+        {
+            best_any = best;
+            r.preferred_relay.replace(url.clone());
+        }
+    }
+    if prev_relay.is_some()
+        && r.preferred_relay != prev_relay
+        && !old_relay_cur_latency.is_zero()
+        && best_any > old_relay_cur_latency / 3 * 2
+    {
+        r.preferred_relay = prev_relay;
     }
 }
 
@@ -913,6 +986,13 @@ async fn run_probe_v6(
         .map_err(|source| e!(QadProbeError::GetRelayAddr { source }))?;
 
     if netwatch::interfaces::is_excluded_virtual_ip((*relay_addr.ip()).into()) {
+        return Err(e!(QadProbeError::ExcludedAddress));
+    }
+    if let Err(err) = crate::socket::binding_scope::BindingScope::route_binding(
+        SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
+        relay_addr.into(),
+    ) && err.kind() == std::io::ErrorKind::NetworkUnreachable
+    {
         return Err(e!(QadProbeError::ExcludedAddress));
     }
     trace!(?relay_addr, "resolved relay server address");

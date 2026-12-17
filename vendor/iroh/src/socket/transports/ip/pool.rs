@@ -92,6 +92,9 @@ impl PoolSocket {
     }
     pub(crate) fn retain(&self) {
         self.retained.store(true, Ordering::Release);
+        if let Some(io) = self.io.lock().expect("pool IO").as_ref() {
+            io.transport.set_default_buffer_sizes();
+        }
     }
     pub(crate) fn close(&self) {
         self.io.lock().expect("pool IO").take();
@@ -163,7 +166,7 @@ impl PoolSocket {
             )));
         }
         io.sender
-            .poll_send_probe_from(cx, remote, bytes, ttl, source.or(pinned))
+            .poll_send_probe_from_dedicated(cx, remote, bytes, ttl, source.or(pinned))
     }
     fn poll_send(
         &self,
@@ -196,8 +199,10 @@ impl PoolSocket {
         };
         let result = io.transport.poll_recv(cx, bufs, metas, infos);
         if let Poll::Ready(Ok(n)) = result {
+            let bound_ip = io.transport.local_addr.get().ip().to_canonical();
+            let fallback_ip = (!bound_ip.is_unspecified()).then_some(bound_ip);
             for (meta, info) in metas[..n].iter_mut().zip(&mut infos[..n]) {
-                let actual_ip = meta.dst_ip.map(|ip| ip.to_canonical());
+                let actual_ip = meta.dst_ip.map(|ip| ip.to_canonical()).or(fallback_ip);
                 let pinned = *self.pinned_ip.lock().expect("pool pinned IP");
                 if pinned.is_some() && pinned != actual_ip {
                     tracing::debug!(
@@ -212,15 +217,15 @@ impl PoolSocket {
                 }
                 // bind_full enables destination-address metadata. Keep its real
                 // interface and pass the socket ID as independent I/O metadata.
-                if let Some(ip) = meta.dst_ip {
-                    *self.real_ip.lock().expect("pool real IP") = Some(ip.to_canonical());
+                // Fall back to the explicitly bound interface IP if the OS/driver
+                // degraded IP_PKTINFO and omitted meta.dst_ip.
+                if let Some(ip) = actual_ip {
+                    *self.real_ip.lock().expect("pool real IP") = Some(ip);
                 }
                 info.ip_binding = Some(LocalSocketBinding {
                     id: self.id,
                     local_addr: SocketAddr::new(
-                        meta.dst_ip
-                            .unwrap_or(Ipv4Addr::UNSPECIFIED.into())
-                            .to_canonical(),
+                        actual_ip.unwrap_or(Ipv4Addr::UNSPECIFIED.into()),
                         self.port,
                     ),
                 });
@@ -334,7 +339,7 @@ impl SocketPool {
                 is_default: false,
             },
         };
-        let transport = IpTransport::bind(config, metrics)?;
+        let transport = IpTransport::bind_pool(config, metrics)?;
         let port = transport.local_addr.get().port();
         let sender = transport.create_sender();
         #[cfg(feature = "miocube-test-hooks")]

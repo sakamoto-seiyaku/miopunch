@@ -99,6 +99,29 @@ impl Execution {
 }
 
 impl FamilyPlanning {
+    fn filter_local_phase_for_binding(
+        &self,
+        phase: &super::PhasePlan,
+        binding: std::net::SocketAddr,
+    ) -> super::PhasePlan {
+        let mut filtered = phase.clone();
+        if let Some(policy) = self.endpoint.inner.static_config.admission.as_ref() {
+            filtered
+                .explicit
+                .retain(|remote| policy.permits_member_data_path(&TransportAddr::Ip(*remote)));
+            filtered
+                .candidates
+                .retain(|remote| policy.permits_member_data_path(&TransportAddr::Ip(*remote)));
+        }
+        if binding.ip().is_unspecified() {
+            return filtered;
+        }
+        filtered
+            .explicit
+            .retain(|remote| self.endpoint.inner.udp_target_matches_binding(binding, *remote));
+        filtered
+    }
+
     pub(in super::super) fn traversal(&self) -> Option<MemberUdpTraversalReport> {
         Some(
             self.traversal
@@ -264,13 +287,28 @@ impl FamilyPlanning {
         exchange_phase(stream, &round.message(wire::LISTENING)).await?;
         trace.step("punch");
         let packets = AtomicUsize::new(super::packet_limit(&plan.local_phase));
+        let local_phase = self.filter_local_phase_for_binding(&plan.local_phase, plan.scope.binding);
+        let binding = plan.scope.binding;
+        let allows_remote = |remote: std::net::SocketAddr| {
+            let policy_ok = self
+                .endpoint
+                .inner
+                .static_config
+                .admission
+                .as_ref()
+                .is_none_or(|policy| policy.permits_member_data_path(&TransportAddr::Ip(remote)));
+            policy_ok
+                && (binding.ip().is_unspecified()
+                    || self.endpoint.inner.udp_target_matches_binding(binding, remote))
+        };
         let (winner, mut retained) = while_peer_receives(&peer, async {
             let winner = nat_execution::run(
-                &plan.local_phase,
+                &local_phase,
                 &mut lease,
                 &auth,
                 PhaseRun {
                     check: &check,
+                    allows_remote: Some(&allows_remote),
                     spend: &|| {
                         packets
                             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {

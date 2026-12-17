@@ -33,6 +33,7 @@ impl UdpSocket {
 
     /// A per-datagram TTL and real source IP on this exact physical socket.
     /// Source selection remains in the normal Noq UDP path when TTL degrades.
+    /// Never mutates socket-level TTL options so shared QUIC traffic is unaffected.
     pub fn poll_send_datagram_from(
         &self,
         cx: &mut Context<'_>,
@@ -40,6 +41,35 @@ impl UdpSocket {
         data: &[u8],
         ttl: u8,
         source: Option<IpAddr>,
+    ) -> Poll<io::Result<bool>> {
+        self.poll_send_datagram_from_inner(cx, remote, data, ttl, source, false)
+    }
+
+    /// Sends one traversal datagram on a **dedicated** non-shared socket (such as
+    /// a temporary `PoolSocket` that carries no concurrent QUIC traffic).
+    ///
+    /// Prefers per-packet `sendmsg` TTL control messages on Linux/Android and falls
+    /// back to a scoped `setsockopt(IP_TTL / IPV6_UNICAST_HOPS)` save-send-restore
+    /// on platforms without per-packet TTL cmsg support (Windows, macOS).
+    pub fn poll_send_datagram_from_dedicated(
+        &self,
+        cx: &mut Context<'_>,
+        remote: SocketAddr,
+        data: &[u8],
+        ttl: u8,
+        source: Option<IpAddr>,
+    ) -> Poll<io::Result<bool>> {
+        self.poll_send_datagram_from_inner(cx, remote, data, ttl, source, true)
+    }
+
+    fn poll_send_datagram_from_inner(
+        &self,
+        cx: &mut Context<'_>,
+        remote: SocketAddr,
+        data: &[u8],
+        ttl: u8,
+        source: Option<IpAddr>,
+        dedicated_socket: bool,
     ) -> Poll<io::Result<bool>> {
         if let Err(error) = validate_source_family(remote, source) {
             return Poll::Ready(Err(error));
@@ -50,17 +80,11 @@ impl UdpSocket {
             let (socket, state) = guard.try_get_connected()?;
             std::task::ready!(socket.poll_send_ready(cx))?;
             let result = socket.try_io(Interest::WRITABLE, || {
-                #[cfg(all(
-                    feature = "miocube-test-hooks",
-                    any(target_os = "linux", target_os = "android")
-                ))]
+                #[cfg(feature = "miocube-test-hooks")]
                 let ttl_supported = !self
                     .ttl_unavailable
                     .load(std::sync::atomic::Ordering::Acquire);
-                #[cfg(all(
-                    not(feature = "miocube-test-hooks"),
-                    any(target_os = "linux", target_os = "android")
-                ))]
+                #[cfg(not(feature = "miocube-test-hooks"))]
                 let ttl_supported = true;
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 if ttl_supported && ttl > 0 {
@@ -74,9 +98,20 @@ impl UdpSocket {
                         Err(e) => return Err(e),
                     }
                 }
-                // Preserve upstream's best-effort behavior for the degraded send.
-                #[allow(deprecated)]
-                let result = state.send(
+                if dedicated_socket && ttl_supported && ttl > 0 {
+                    let _ttl_guard = self
+                        .dedicated_ttl_lock
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match send_with_socket_ttl(socket, state, remote, data, ttl, source) {
+                        Ok(()) => return Ok(false),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
+                        Err(_) => {
+                            // Fall through to default-TTL transmit and report degraded=true.
+                        }
+                    }
+                }
+                let result = state.try_send(
                     socket.into(),
                     &Transmit {
                         destination: remote,
@@ -94,6 +129,61 @@ impl UdpSocket {
             }
         }
     }
+}
+
+/// Temporarily overrides the socket's IPv4 `IP_TTL` or IPv6 `IPV6_UNICAST_HOPS`
+/// for a single transmit on a dedicated traversal socket, restoring the previous
+/// value unconditionally before returning.
+fn send_with_socket_ttl(
+    socket: &tokio::net::UdpSocket,
+    state: &noq_udp::UdpSocketState,
+    remote: SocketAddr,
+    data: &[u8],
+    ttl: u8,
+    source: Option<IpAddr>,
+) -> io::Result<()> {
+    struct RestoreTtl<'a> {
+        sock: socket2::SockRef<'a>,
+        ipv6: bool,
+        previous: u32,
+    }
+    impl Drop for RestoreTtl<'_> {
+        fn drop(&mut self) {
+            if self.ipv6 {
+                let _ = self.sock.set_unicast_hops_v6(self.previous);
+            } else {
+                let _ = self.sock.set_ttl_v4(self.previous);
+            }
+        }
+    }
+
+    let sock_ref = socket2::SockRef::from(socket);
+    let ipv6 = remote.is_ipv6();
+    let previous = if ipv6 {
+        sock_ref.unicast_hops_v6()?
+    } else {
+        sock_ref.ttl_v4()?
+    };
+    if ipv6 {
+        sock_ref.set_unicast_hops_v6(u32::from(ttl))?;
+    } else {
+        sock_ref.set_ttl_v4(u32::from(ttl))?;
+    }
+    let _restore = RestoreTtl {
+        sock: sock_ref,
+        ipv6,
+        previous,
+    };
+    state.try_send(
+        socket.into(),
+        &Transmit {
+            destination: remote,
+            ecn: None,
+            contents: data,
+            segment_size: None,
+            src_ip: source,
+        },
+    )
 }
 
 fn validate_source_family(remote: SocketAddr, source: Option<IpAddr>) -> io::Result<()> {
@@ -249,5 +339,33 @@ mod tests {
             .expect_err("ipv6 remote with ipv4 source must fail");
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
+    }
+
+    #[tokio::test]
+    async fn dedicated_socket_ttl_restores_original_socket_ttl() {
+        let receiver = UdpSocket::bind_local_v4(0).expect("bind receiver");
+        let dst = receiver.local_addr().expect("receiver addr");
+        let sender = UdpSocket::bind_with(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            crate::udp::BindOptions::new().buffer_size(crate::udp::POOL_SOCKET_BUFFER_SIZE),
+        )
+        .expect("bind dedicated sender");
+        let before = {
+            let guard = sender.socket.read().unwrap();
+            let (sock, _) = guard.try_get_connected().expect("connected");
+            socket2::SockRef::from(sock).ttl_v4().expect("read ttl_v4")
+        };
+        let degraded = poll_fn(|cx| {
+            sender.poll_send_datagram_from_dedicated(cx, dst, b"ttl-probe", 7, None)
+        })
+        .await
+        .expect("dedicated ttl send");
+        assert!(!degraded, "dedicated socket should honor ttl=7 without degrading");
+        let after = {
+            let guard = sender.socket.read().unwrap();
+            let (sock, _) = guard.try_get_connected().expect("connected");
+            socket2::SockRef::from(sock).ttl_v4().expect("read ttl_v4")
+        };
+        assert_eq!(before, after, "dedicated send must restore original socket TTL");
     }
 }

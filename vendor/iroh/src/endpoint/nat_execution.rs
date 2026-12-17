@@ -178,6 +178,7 @@ struct PhaseSession<'a> {
     spend: &'a (dyn Fn() -> bool + Sync),
     trace: &'a Mutex<ExecutionTrace>,
     check: &'a (dyn Fn() -> io::Result<()> + Sync),
+    allows_remote: Option<&'a (dyn Fn(SocketAddr) -> bool + Sync)>,
     outstanding: Mutex<HashMap<[u8; 16], LocalSocketId>>,
     started: std::time::Instant,
     event: &'a (dyn Fn(PhaseEvent<'_>, Duration) + Sync),
@@ -267,18 +268,38 @@ impl PhaseSession<'_> {
     }
 }
 
+/// Interval between single-socket explicit probe retries.
+const SINGLE_SOCKET_PROBE_INTERVAL: Duration = Duration::from_millis(200);
+/// Per-packet pacing across a multi-socket random listener pool (~125 pps,
+/// ~2.05s per 257-socket wave so mappings open inside `send_delay_ms = 3000`
+/// without triggering ISP/router UDP flood protection).
+const MULTI_SOCKET_PROBE_PACING: Duration = Duration::from_millis(8);
+/// Keepalive wave interval for a multi-socket random listener pool (prevents
+/// 47k-packet 200ms floods while keeping CGNAT unreplied mappings alive).
+const MULTI_SOCKET_WAVE_INTERVAL: Duration = Duration::from_secs(9);
+/// Maximum distinct remote endpoints a `Role::Sender` will reflexively probe
+/// in one round upon receiving authenticated peer requests.
+const MAX_REFLEXIVE_REMOTES: usize = 32;
+
 async fn probe_round(
     plan: &PhasePlan,
     senders: &[UdpTraversalSender],
     session: &PhaseSession<'_>,
     first: bool,
 ) -> io::Result<()> {
+    let multi_socket = senders.len() > 1;
+    let total_explicit = plan.explicit.len().saturating_mul(senders.len());
+    let mut sent = 0usize;
     // Old ordering: explicit target first, then every physical listener.
     for target in &plan.explicit {
         for sender in senders {
             session
                 .send(sender, *target, &session.auth.request(), plan.behavior.ttl)
                 .await?;
+            sent += 1;
+            if multi_socket && sent < total_explicit {
+                tokio::time::sleep(MULTI_SOCKET_PROBE_PACING).await;
+            }
         }
     }
     if first {
@@ -299,12 +320,13 @@ async fn random_probes(
     sender: &UdpTraversalSender,
     session: &PhaseSession<'_>,
 ) -> io::Result<()> {
-    let mut ips = plan
+    let mut seen_ips = HashSet::new();
+    let ips = plan
         .candidates
         .iter()
         .map(SocketAddr::ip)
+        .filter(|ip| seen_ips.insert(*ip))
         .collect::<Vec<_>>();
-    ips.dedup();
     let mut sampler = RandomPortSampler::default();
     for _ in 0..plan.behavior.ports_random {
         (session.check)()?;
@@ -340,17 +362,56 @@ async fn receive(
     plan: &PhasePlan,
     session: &PhaseSession<'_>,
 ) -> io::Result<Winner> {
-    let mut handled = HashSet::new();
+    let mut locked_socket: Option<LocalSocketId> = None;
     let mut replies = FuturesUnordered::new();
+    let mut reflexive_remotes: HashSet<SocketAddr> = HashSet::new();
+    let mut reflexive_probes = FuturesUnordered::new();
     let mut first = true;
     loop {
         tokio::select! {
             packet = lease.recv() => {
                 let packet = packet.ok_or_else(|| io::Error::other("NAT round receive stopped"))?;
                 if !session.auth.authenticate(&packet.payload) { session.reject("authentication", packet.local_socket_id); continue; }
-                if handled.contains(&packet.local_socket_id) { continue; }
                 let response = packet.payload[0] == 1;
-                if !response && plan.behavior.role == Role::Sender { continue; }
+                if !response && plan.behavior.role == Role::Sender {
+                    // Sender keeps Receiver as the sole winner arbiter (avoiding split-winner
+                    // races), but reflexively probes the authenticated peer endpoint at full
+                    // TTL so reverse-direction pinhole collisions still converge in 1 RTT.
+                    (session.check)()?;
+                    let remote_allowed = session
+                        .allows_remote
+                        .is_none_or(|allows| allows(packet.remote));
+                    if remote_allowed
+                        && reflexive_remotes.len() < MAX_REFLEXIVE_REMOTES
+                        && reflexive_remotes.insert(packet.remote)
+                        && let Some(sender) = senders.iter().find(|s| s.local_socket_id() == packet.local_socket_id)
+                    {
+                        let sender = sender.with_source_ip(packet.local_addr.ip())?;
+                        let remote = packet.remote;
+                        tracing::debug!(
+                            %remote,
+                            local_socket_id = packet.local_socket_id.get(),
+                            elapsed_ms = session.started.elapsed().as_millis() as u64,
+                            "NAT sender dispatching reflexive targeted probe"
+                        );
+                        reflexive_probes.push(async move {
+                            for i in 0..3 {
+                                let req = session.auth.request();
+                                session.send(&sender, remote, &req, 0).await?;
+                                if i < 2 {
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                }
+                            }
+                            Ok::<(), io::Error>(())
+                        });
+                    }
+                    continue;
+                }
+                if !response && locked_socket.is_some() {
+                    // Strict single-arbiter: once Receiver commits to its first matched
+                    // socket, never emit responses from a second PoolSocket.
+                    continue;
+                }
                 if response && !session.accepts_response(&packet.payload, packet.local_socket_id) { session.reject("nonce_socket", packet.local_socket_id); continue; }
                 (session.check)()?;
                 let winner = Winner { local_socket_id: packet.local_socket_id, local_addr: packet.local_addr, remote: packet.remote, response, before_probe: false };
@@ -366,7 +427,7 @@ async fn receive(
                 if response { return Ok(winner); }
                 let Some(sender) = senders.iter().find(|s| s.local_socket_id() == packet.local_socket_id) else { continue; };
                 let sender = sender.with_source_ip(packet.local_addr.ip())?;
-                handled.insert(packet.local_socket_id);
+                locked_socket = Some(packet.local_socket_id);
                 let payload = session.auth.response(&packet.payload);
                 // Independent reply futures preserve first-completed listener
                 // behavior and are dropped synchronously with the first winner.
@@ -379,6 +440,17 @@ async fn receive(
                 });
             }
             result = replies.next(), if !replies.is_empty() => return result.expect("active receiver reply"),
+            result = reflexive_probes.next(), if !reflexive_probes.is_empty() => {
+                if let Some(Err(error)) = result {
+                    // Best-effort reflexive probes must not abort waiting for in-flight
+                    // responses (e.g. if the packet budget ran out mid-burst).
+                    tracing::debug!(
+                        error = %error,
+                        elapsed_ms = session.started.elapsed().as_millis() as u64,
+                        "NAT sender reflexive targeted probe stopped early"
+                    );
+                }
+            }
         }
     }
 }
@@ -387,6 +459,9 @@ async fn receive(
 pub struct PhaseRun<'a> {
     /// Per-send permission and absolute deadline check.
     pub check: &'a (dyn Fn() -> io::Result<()> + Sync),
+    /// Optional resource/binding admission filter for dynamically discovered remotes (e.g.
+    /// reflexive targeted probes on `Role::Sender`).
+    pub allows_remote: Option<&'a (dyn Fn(SocketAddr) -> bool + Sync)>,
     /// Spend one datagram from the caller's reserved budget.
     pub spend: &'a (dyn Fn() -> bool + Sync),
     /// Both request and response submissions are recorded, even on failure.
@@ -428,6 +503,7 @@ pub async fn run(
         spend: run.spend,
         trace: run.trace,
         check: run.check,
+        allows_remote: run.allows_remote,
         outstanding: Mutex::new(HashMap::new()),
         started: std::time::Instant::now(),
         event: run.event,
@@ -484,10 +560,15 @@ pub async fn run(
             random.push(random_probes(plan, sender, &session));
         }
     }
+    let probe_interval = if senders.len() > 1 {
+        MULTI_SOCKET_WAVE_INTERVAL
+    } else {
+        SINGLE_SOCKET_PROBE_INTERVAL
+    };
     let probe = async {
         let mut ticker = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_millis(200),
-            Duration::from_millis(200),
+            tokio::time::Instant::now() + probe_interval,
+            probe_interval,
         );
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -670,6 +751,7 @@ mod tests {
             &local_auth,
             PhaseRun {
                 check: &|| Ok(()),
+                allows_remote: None,
                 spend: &|| {
                     remaining_budget
                         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
@@ -762,6 +844,7 @@ mod tests {
                         ))
                     }
                 },
+                allows_remote: None,
                 spend: &|| true,
                 trace: &trace,
                 peer_sends_immediately: false,
@@ -778,6 +861,118 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
         let _ = responder_task.await;
+        drop(lease);
+        drop(_control);
+        drop(_server_conn);
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn sender_reflexive_probe_completes_handshake_via_single_arbiter() {
+        use crate::endpoint::nat_selector::Behavior;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const MAGIC: &[u8] = b"\0MIOCUBE63";
+        let round = [0x33u8; 16];
+        let (client, server, _control, _server_conn, mut lease) =
+            loopback_traversal_lease(round).await;
+        let sender_local = lease.local_sockets()[0].local_addr;
+
+        let peer_sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind simulated receiver udp");
+        let peer_addr = peer_sock.local_addr().expect("peer local_addr");
+
+        let local_auth = PacketAuth {
+            key: [0x7Cu8; 32],
+            local: [0x44u8; 32],
+            remote: [0x55u8; 32],
+        };
+        let peer_auth = PacketAuth {
+            key: local_auth.key,
+            local: local_auth.remote,
+            remote: local_auth.local,
+        };
+
+        // Simulated Receiver proactively sends an authenticated request to Sender
+        // (mirroring a reverse-direction pinhole hit), then answers Sender's
+        // reflexive targeted request with a standard correlated response.
+        let peer_task = tokio::spawn(async move {
+            let mut header = MAGIC.to_vec();
+            header.extend_from_slice(&round);
+            let mut init_req = header.clone();
+            init_req.extend_from_slice(&peer_auth.request());
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            peer_sock
+                .send_to(&init_req, sender_local)
+                .await
+                .expect("send reverse peer request");
+
+            let mut buf = [0u8; crate::endpoint::UdpTraversalPacket::MAX_LEN];
+            while let Ok((len, src)) = peer_sock.recv_from(&mut buf).await {
+                let Some(payload) = buf[..len].strip_prefix(header.as_slice()) else {
+                    continue;
+                };
+                if peer_auth.authenticate(payload) && payload[0] == 0 {
+                    let mut reply = header;
+                    reply.extend_from_slice(&peer_auth.response(payload));
+                    let _ = peer_sock.send_to(&reply, src).await;
+                    break;
+                }
+            }
+        });
+
+        // Sender has NO explicit target pointing at peer_addr and a 3s send_delay_ms:
+        // only reflexive targeted probing can discover peer_addr and converge.
+        let plan = PhasePlan {
+            behavior: Behavior {
+                role: Role::Sender,
+                ttl: 0,
+                send_delay_ms: 3000,
+                ports_range: 0,
+                ports_random: 0,
+                listen_random: 0,
+            },
+            explicit: Vec::new(),
+            candidates: Vec::new(),
+            range: None,
+            total_budget_ms: 5000,
+            read_budget_ms: 5000,
+        };
+        let budget = AtomicUsize::new(32);
+        let trace = Mutex::new(ExecutionTrace::default());
+        let started = Instant::now();
+        let winner = run(
+            &plan,
+            &mut lease,
+            &local_auth,
+            PhaseRun {
+                check: &|| Ok(()),
+                allows_remote: None,
+                spend: &|| {
+                    budget
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                        .is_ok()
+                },
+                trace: &trace,
+                peer_sends_immediately: true,
+                receiver_wait: false,
+                event: &|_, _| {},
+            },
+        )
+        .await
+        .expect("reflexive targeted probe should converge before send_delay expires");
+
+        assert_eq!(winner.remote, peer_addr);
+        assert!(winner.response, "Sender must still win only via Receiver response");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "reflexive probe should converge well before 3s send_delay: {:?}",
+            started.elapsed()
+        );
+
+        let _ = peer_task.await;
         drop(lease);
         drop(_control);
         drop(_server_conn);

@@ -53,6 +53,24 @@ pub struct ResourceTable {
     pub resources: Vec<Resource>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DirectIpFamily {
+    #[default]
+    Dual,
+    Ipv4Only,
+    Ipv6Only,
+}
+
+impl DirectIpFamily {
+    pub fn allows_socket_addr(self, addr: &std::net::SocketAddr) -> bool {
+        match self {
+            Self::Dual => true,
+            Self::Ipv4Only => addr.is_ipv4(),
+            Self::Ipv6Only => addr.is_ipv6(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ResourceConfig {
     pub defaults: ResourceTable,
@@ -77,6 +95,15 @@ pub struct ResourceConfig {
     /// Direct peer TCP is independent of auxiliary relay permission.
     #[serde(default)]
     pub tcp_direct_disabled: bool,
+    /// Optional restriction of direct UDP/TCP transports to one IP family.
+    /// `Dual` (default) leaves standard dual-stack behavior completely untouched.
+    #[serde(default)]
+    pub direct_ip_family: DirectIpFamily,
+    /// Optional restriction of direct UDP/TCP candidate/path permission to `Public`
+    /// global-unicast addresses only (used by `miocube-netlab --public-only` to test
+    /// public NAT traversal while corporate VPN / LAN remain active).
+    #[serde(default)]
+    pub direct_public_only: bool,
     /// Forbid ordinary-member data circuits independently of signaling.
     #[serde(default)]
     pub member_data_relay_disabled: bool,
@@ -194,6 +221,8 @@ impl ResourceConfig {
             observation_quic_ports: BTreeMap::new(),
             udp_direct_disabled: false,
             tcp_direct_disabled: false,
+            direct_ip_family: DirectIpFamily::Dual,
+            direct_public_only: false,
             member_data_relay_disabled: false,
             disabled_tcp_addresses: BTreeSet::new(),
             path_selection: Default::default(),
@@ -429,13 +458,49 @@ impl ResourceConfig {
         let builder = if self.udp_direct_disabled {
             builder.clear_ip_transports()
         } else {
-            builder
+            match self.direct_ip_family {
+                DirectIpFamily::Dual => builder,
+                DirectIpFamily::Ipv4Only => builder
+                    .clear_ip_transports()
+                    .bind_addr(std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                        std::net::Ipv4Addr::UNSPECIFIED,
+                        0,
+                    )))
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?,
+                DirectIpFamily::Ipv6Only => builder
+                    .clear_ip_transports()
+                    .bind_addr(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                        std::net::Ipv6Addr::UNSPECIFIED,
+                        0,
+                        0,
+                        0,
+                    )))
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?,
+            }
         };
         let tcp = (!self.tcp_direct_disabled).then(|| {
             let traffic = std::sync::Arc::new(crate::tcp_transport::Traffic::default());
-            let mut transport = match self.tcp_listen {
-                Some(address) => crate::tcp_transport::TcpTransport::listen(address, traffic),
-                None => crate::tcp_transport::TcpTransport::dual_stack(traffic),
+            let mut transport = match (self.tcp_listen, self.direct_ip_family) {
+                (Some(address), _) => crate::tcp_transport::TcpTransport::listen(address, traffic),
+                (None, DirectIpFamily::Dual) => {
+                    crate::tcp_transport::TcpTransport::dual_stack(traffic)
+                }
+                (None, DirectIpFamily::Ipv4Only) => crate::tcp_transport::TcpTransport::listen(
+                    std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                        std::net::Ipv4Addr::UNSPECIFIED,
+                        0,
+                    )),
+                    traffic,
+                ),
+                (None, DirectIpFamily::Ipv6Only) => crate::tcp_transport::TcpTransport::listen(
+                    std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                        std::net::Ipv6Addr::UNSPECIFIED,
+                        0,
+                        0,
+                        0,
+                    )),
+                    traffic,
+                ),
             };
             if self.port_mapping == PortMapping::NatPmp {
                 transport = transport.with_nat_pmp_mapping();
@@ -489,6 +554,13 @@ impl ResourceConfig {
 
     /// Recognized TCP candidates are checked at actual fork send; unknown
     /// custom carriers retain their own auxiliary/use qualification.
+    pub fn allows_direct_socket_addr(&self, addr: &std::net::SocketAddr) -> bool {
+        self.direct_ip_family.allows_socket_addr(addr)
+            && (!self.direct_public_only
+                || iroh::address_scope::classify_ip_scope(addr.ip())
+                    == Some(iroh::address_scope::AddressScope::Public))
+    }
+
     pub fn allows_custom(&self, address: &iroh_base::CustomAddr) -> bool {
         if address.id() == crate::member_transport::DATA_TRANSPORT_ID {
             return self.allows_member_data_relay();
@@ -497,8 +569,10 @@ impl ResourceConfig {
             return true;
         }
         !self.tcp_direct_disabled
-            && crate::tcp_transport::TcpTransport::socket_addr(address)
-                .is_ok_and(|addr| !self.disabled_tcp_addresses.contains(&addr))
+            && crate::tcp_transport::TcpTransport::socket_addr(address).is_ok_and(|addr| {
+                self.allows_direct_socket_addr(&addr)
+                    && !self.disabled_tcp_addresses.contains(&addr)
+            })
     }
 
     fn allows_data_path(
@@ -507,7 +581,9 @@ impl ResourceConfig {
         relay: Option<&crate::shared_member_relay::MemberRelay>,
     ) -> bool {
         match path {
-            iroh::TransportAddr::Ip(_) => !self.udp_direct_disabled,
+            iroh::TransportAddr::Ip(addr) => {
+                !self.udp_direct_disabled && self.allows_direct_socket_addr(addr)
+            }
             iroh::TransportAddr::Relay(url) => self.allows(url.as_str(), ResourceUse::DataRelay),
             iroh::TransportAddr::Custom(address) => {
                 if address.id() == crate::member_transport::DATA_TRANSPORT_ID
@@ -979,7 +1055,9 @@ impl ResourceEndpoint {
             address.addrs.insert(iroh::TransportAddr::Ip(extra));
         }
         address.addrs.retain(|route| match route {
-            iroh::TransportAddr::Ip(_) => !self.config.udp_direct_disabled,
+            iroh::TransportAddr::Ip(addr) => {
+                !self.config.udp_direct_disabled && self.config.allows_direct_socket_addr(addr)
+            }
             iroh::TransportAddr::Relay(url) => {
                 self.config.allows(url.as_str(), ResourceUse::DataRelay)
             }
@@ -1577,8 +1655,11 @@ impl ResourceEndpoint {
             candidates.extend(
                 info.addrs()
                     .filter(|entry| {
-                        entry.addr().is_ip()
-                            && matches!(entry.usage(), iroh::endpoint::TransportAddrUsage::Active)
+                        matches!(
+                            entry.addr(),
+                            iroh::TransportAddr::Ip(addr)
+                                if self.config.allows_direct_socket_addr(addr)
+                        ) && matches!(entry.usage(), iroh::endpoint::TransportAddrUsage::Active)
                     })
                     .map(|entry| (entry.addr().clone(), MemberDialSource::Active)),
             );

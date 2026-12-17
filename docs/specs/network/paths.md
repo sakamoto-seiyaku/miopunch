@@ -1,6 +1,6 @@
 # 路径资格、维护与换路
 
-路径先满足当前许可、健康和真实回程验证，再参与比较。融合端点统一判定地址作用域（`Address scope`）：`PrivateLan`（非虚拟隧道的物理或桥接内网，其中具备默认网关的主用内网接口排在本机无默认网关虚拟网桥 `vEthernet`／`docker0`／`VMnet` 之前，后者仅在对端同子网时优先匹配）、`Public`（全球单播 IPv4／IPv6）与 `Overlay`（`100.64.0.0/10` 及系统特征为 TUN／TAP／PPP／WireGuard／Tailscale／企业 VPN 等虚拟隧道上的私有地址）；禁止对外广播未指定（`0.0.0.0`／`::`）、回环、`169.254.0.0/16` 与基准／Fake-IP 段 `198.18.0.0/15`。UDP 与 TCP 共享同一份本地接口过滤视图，候选探测按 `PrivateLan → Public → Overlay` 排序（其中与对端不同子网的本机虚拟网桥 `vEthernet`／`docker0`／`VMnet` 排在 `Public` 之后、`Overlay` 之前，避免首轮挤占公网 UDP 探测名额），且仅打通 `Overlay` 或直连 `TCP` 不会停止对物理 `PrivateLan` UDP 候选的探测。
+路径先满足当前许可、健康和真实回程验证，再参与比较。融合端点统一判定地址作用域（`Address scope`）：`PrivateLan`（非虚拟隧道的物理或桥接内网，其中具备默认网关的主用内网接口排在本机无默认网关虚拟网桥 `vEthernet`／`docker0`／`VMnet` 之前，后者仅在对端同子网时优先匹配）、`Public`（全球单播 IPv4／IPv6）与 `Overlay`（`100.64.0.0/10` 及系统特征为 TUN／TAP／PPP／WireGuard／Tailscale／企业 VPN 等虚拟隧道上的私有地址）；禁止对外广播未指定（`0.0.0.0`／`::`）、回环、`169.254.0.0/16` 与基准／Fake-IP 段 `198.18.0.0/15`。UDP 与 TCP 共享同一份本地接口过滤视图，候选探测按 `PrivateLan（本机物理/同子网） → Public → Overlay → 跨子网虚拟网桥/跨子网私网` 排序（避免无默认网关的本机或远端虚拟网桥 `vEthernet`／`docker0`／`VMnet` 挤占公网与虚拟专网候选名额），且仅打通 `Overlay` 或直连 `TCP` 不会停止对物理 `PrivateLan` UDP 候选的探测。
 
 默认 Quality 优先合格直连；原生 UDP 直连、原生 TCP 直连承载与 WebRTC 直连同属主档，成员中继与 iroh relay 同属备用档，中继向健康直连升级或直连失联向中继／健康备路回落均零冷却立即切换。直连内部先按地址作用域 `PrivateLan > Public > Overlay` 偏好；同一作用域内健康时优先原生 UDP（验证通过且稳定无丢包的物理内网 UDP 可平滑接替先建连的同作用域 TCP，无需大额基线差），同时保留 IPv6 的 3 ms 基线偏好，并在公网（`Public`）下保留直连 TCP 与原生 UDP 同档救场能力。主路与按流分路均按未满载同路径基线 `min_rtt` 比较，不因满载排队延迟波动而频繁切路；对证实劣化的具体路径施加按路径指数退避（接入网络变化或发现全新路径时立即清零，不因备用路径暂缺新鲜 ACK 而误清）。
 

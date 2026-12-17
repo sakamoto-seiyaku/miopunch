@@ -394,6 +394,11 @@ pub(crate) struct Socket {
     net_report: Watchable<(Option<Report>, UpdateReason)>,
     udp_observation: Watchable<UdpObservation>,
     observation_generation: Arc<Mutex<u64>>,
+    /// Monotonic epoch bumped only when an observation is explicitly invalidated
+    /// (`publish_observation_unavailable` or `invalidate_observation_families`), never by
+    /// normal report publication, so partial/final net-report publishes cannot race with
+    /// family-scoped invalidations.
+    observation_invalidation_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Physical socket/network epoch, independent of ordinary QAD refreshes.
     network_generation: Arc<Mutex<u64>>,
     #[cfg(not(wasm_browser))]
@@ -786,31 +791,71 @@ impl DirectAddrUpdateState {
             .set_incremental_sample(self.explicit_qad_servers && why == UpdateReason::Periodic);
         let force_full = why.is_major() || self.explicit_qad_servers;
         let generation = *sock.observation_generation.lock().expect("poisoned");
+        let invalidation_epoch = sock
+            .observation_invalidation_epoch
+            .load(Ordering::Acquire);
         let network_generation = *sock.network_generation.lock().expect("network epoch");
         task::spawn(
             async move {
+                let mut published_partial = false;
+                let partial_sock = sock.clone();
                 let fut = token.run_until_cancelled(time::timeout(
                     NET_REPORT_TIMEOUT,
-                    net_reporter.get_report(if_state, force_full, inner_token),
+                    net_reporter.get_report_with_updates(
+                        if_state,
+                        force_full,
+                        inner_token,
+                        |partial| {
+                            let network =
+                                partial_sock.network_generation.lock().expect("network epoch");
+                            let current =
+                                partial_sock.observation_generation.lock().expect("poisoned");
+                            let current_invalidation = partial_sock
+                                .observation_invalidation_epoch
+                                .load(Ordering::Acquire);
+                            if *network == network_generation
+                                && *current == generation
+                                && current_invalidation == invalidation_epoch
+                            {
+                                partial_sock.net_report.set((Some(partial), why)).ok();
+                                published_partial = true;
+                            }
+                        },
+                    ),
                 ));
 
                 match fut.await {
                     Some(Ok(report)) => {
                         let network = sock.network_generation.lock().expect("network epoch");
                         let current = sock.observation_generation.lock().expect("poisoned");
-                        if *network == network_generation && *current == generation {
+                        let current_invalidation = sock
+                            .observation_invalidation_epoch
+                            .load(Ordering::Acquire);
+                        let expected_gen = *current == generation
+                            || (published_partial && *current == generation.wrapping_add(1));
+                        if *network == network_generation
+                            && current_invalidation == invalidation_epoch
+                            && expected_gen
+                        {
                             sock.net_report.set((Some(report), why)).ok();
                         }
                     }
                     Some(Err(time::Elapsed { .. })) => {
                         warn!("net_report report timed out");
-                        let network = sock.network_generation.lock().expect("network epoch");
-                        if *network == network_generation {
-                            sock.publish_observation_unavailable(
-                                UdpObservation::Failed(UdpObservationFailure::TimedOut),
-                                why,
-                                Some(generation),
-                            );
+                        if !published_partial {
+                            let network = sock.network_generation.lock().expect("network epoch");
+                            let current_invalidation = sock
+                                .observation_invalidation_epoch
+                                .load(Ordering::Acquire);
+                            if *network == network_generation
+                                && current_invalidation == invalidation_epoch
+                            {
+                                sock.publish_observation_unavailable(
+                                    UdpObservation::Failed(UdpObservationFailure::TimedOut),
+                                    why,
+                                    Some(generation),
+                                );
+                            }
                         }
                     }
                     None => {
@@ -1072,6 +1117,7 @@ impl EndpointInner {
                 UdpObservation::Pending
             }),
             observation_generation: Arc::new(Mutex::new(0)),
+            observation_invalidation_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             network_generation: Arc::new(Mutex::new(0)),
             #[cfg(not(wasm_browser))]
             network_bindings: Mutex::new(network::Bindings::new(

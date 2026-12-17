@@ -80,6 +80,88 @@ fn check_route(
     Ok(())
 }
 
+/// Best-effort local UDP payload capacity (`interface_mtu - IP/UDP headers`) for
+/// routing packets to `dst` from optional `source`.
+///
+/// Used purely as a 0-RTT hint when the local egress interface MTU is smaller than
+/// standard QUIC `BASE_PLPMTU` (1200B), such as a 1214B VPN tunnel. Returns `None`
+/// if unavailable; callers fall back to reactive `EMSGSIZE` / RFC 8899 probing.
+pub fn egress_udp_payload_cap(
+    dst: SocketAddr,
+    source: Option<std::net::IpAddr>,
+) -> Option<u16> {
+    let canonical_ip = dst.ip().to_canonical();
+    if canonical_ip.is_loopback() || canonical_ip.is_unspecified() {
+        return None;
+    }
+    let header_overhead: u32 = if canonical_ip.is_ipv4() { 28 } else { 48 };
+    let mtu = egress_interface_mtu(SocketAddr::new(canonical_ip, dst.port()), source)?;
+    if !(576..=65_535).contains(&mtu) {
+        return None;
+    }
+    u16::try_from(mtu.saturating_sub(header_overhead)).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn egress_interface_mtu(dst: SocketAddr, source: Option<std::net::IpAddr>) -> Option<u32> {
+    let local = if dst.is_ipv4() {
+        SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+    };
+    let (_index, (name, _), _actual) =
+        udp_route(&mut RouteQuery::default(), local, dst, source).ok()?;
+    let raw = std::fs::read_to_string(format!("/sys/class/net/{name}/mtu")).ok()?;
+    raw.trim().parse::<u32>().ok()
+}
+
+#[cfg(windows)]
+fn egress_interface_mtu(dst: SocketAddr, source: Option<std::net::IpAddr>) -> Option<u32> {
+    use windows::Win32::{
+        NetworkManagement::IpHelper::{
+            GetBestRoute2, GetIpInterfaceEntry, InitializeIpInterfaceEntry, MIB_IPFORWARD_ROW2,
+            MIB_IPINTERFACE_ROW,
+        },
+        Networking::WinSock::SOCKADDR_INET,
+    };
+    let source = source
+        .map(|ip| ip.to_canonical())
+        .filter(|ip| !ip.is_unspecified() && ip.is_ipv4() == dst.is_ipv4())
+        .map(|ip| SOCKADDR_INET::from(SocketAddr::new(ip, 0)));
+    let mut route = MIB_IPFORWARD_ROW2::default();
+    let mut selected = SOCKADDR_INET::default();
+    let status = unsafe {
+        GetBestRoute2(
+            None,
+            0,
+            source.as_ref().map(std::ptr::from_ref),
+            &dst.into(),
+            0,
+            &mut route,
+            &mut selected,
+        )
+    };
+    if status.0 != 0 {
+        return None;
+    }
+    let mut iface = MIB_IPINTERFACE_ROW::default();
+    unsafe {
+        InitializeIpInterfaceEntry(&mut iface);
+        iface.Family = selected.si_family;
+    }
+    iface.InterfaceLuid = route.InterfaceLuid;
+    let status = unsafe { GetIpInterfaceEntry(&mut iface) };
+    if status.0 != 0 {
+        return None;
+    }
+    Some(iface.NlMtu)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn egress_interface_mtu(_dst: SocketAddr, _source: Option<std::net::IpAddr>) -> Option<u32> {
+    None
+}
+
 #[cfg(not(any(target_os = "linux", windows)))]
 fn check_route(
     _query: &mut RouteQuery,
@@ -272,7 +354,7 @@ fn submit_with_route(
     socket: &tokio::net::UdpSocket,
     state: &noq_udp::UdpSocketState,
     transmit: &Transmit<'_>,
-    confirmed: bool,
+    _confirmed: bool,
     query: &mut RouteQuery,
 ) -> io::Result<()> {
     socket.try_io(Interest::WRITABLE, || {
@@ -282,12 +364,7 @@ fn submit_with_route(
             transmit.destination,
             transmit.src_ip,
         )?;
-        if confirmed {
-            state.try_send(socket.into(), transmit)
-        } else {
-            #[allow(deprecated)]
-            state.send(socket.into(), transmit)
-        }
+        state.try_send(socket.into(), transmit)
     })
 }
 
@@ -299,6 +376,9 @@ pub struct UdpSocket {
     send_waker: AtomicWaker,
     /// Set to true, when an error occurred, that means we need to rebind the socket.
     is_broken: AtomicBool,
+    /// Serializes temporary socket-level `IP_TTL` / `IPV6_UNICAST_HOPS` overrides on dedicated
+    /// traversal pool sockets so concurrent callers cannot leak a reduced TTL onto each other.
+    dedicated_ttl_lock: std::sync::Mutex<()>,
     #[cfg(feature = "miocube-test-hooks")]
     ttl_unavailable: AtomicBool,
 }
@@ -369,6 +449,13 @@ impl AsSocket for SocketRef<'_> {
 /// The hook set with [`BindOptions::configure_socket`].
 type Configurator = Arc<dyn Fn(SocketRef<'_>, IpFamily) -> io::Result<()> + Send + Sync>;
 
+/// Default socket buffer size for temporary traversal pool sockets (64 KiB).
+///
+/// A single birthday-attack round can bind up to 256 temporary sockets; using the
+/// 7 MiB QUIC throughput buffer on each would request ~3.58 GiB from the kernel.
+/// Winning sockets enlarge back to [`SOCKET_BUFFER_SIZE`] on retention.
+pub const POOL_SOCKET_BUFFER_SIZE: usize = 64 * 1024;
+
 /// Options to bind a [`UdpSocket`] with.
 ///
 /// Used by [`UdpSocket::bind_with`]. The default options match what the other
@@ -377,12 +464,19 @@ type Configurator = Arc<dyn Fn(SocketRef<'_>, IpFamily) -> io::Result<()> + Send
 pub struct BindOptions {
     #[debug(skip)]
     configure: Option<Configurator>,
+    buffer_size: Option<usize>,
 }
 
 impl BindOptions {
     /// Creates the default options.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Overrides the initial `SO_RCVBUF` / `SO_SNDBUF` size requested on bind.
+    pub fn buffer_size(mut self, size: usize) -> Self {
+        self.buffer_size = Some(size);
+        self
     }
 
     /// Sets a hook to run on the socket just before it is bound.
@@ -457,16 +551,39 @@ impl UdpSocket {
 
     /// Bind to any provided [`SocketAddr`], using the given [`BindOptions`].
     pub fn bind_with(addr: impl Into<SocketAddr>, opts: BindOptions) -> io::Result<Self> {
-        let socket = SocketState::bind(addr.into(), opts.configure)?;
+        let socket = SocketState::bind(addr.into(), opts.configure, opts.buffer_size)?;
 
         Ok(UdpSocket {
             socket: RwLock::new(socket),
             recv_waker: AtomicWaker::default(),
             send_waker: AtomicWaker::default(),
             is_broken: AtomicBool::new(false),
+            dedicated_ttl_lock: std::sync::Mutex::new(()),
             #[cfg(feature = "miocube-test-hooks")]
             ttl_unavailable: AtomicBool::new(false),
         })
+    }
+
+    /// Enlarges this socket's kernel send/receive buffers to [`SOCKET_BUFFER_SIZE`].
+    ///
+    /// Used when a temporary traversal pool socket wins and is promoted to carry QUIC traffic.
+    pub fn set_default_buffer_sizes(&self) {
+        let guard = self.socket.read().unwrap();
+        if let Ok((socket, _)) = guard.try_get_connected() {
+            let sock_ref = socket2::SockRef::from(socket);
+            if let Err(err) = sock_ref.set_recv_buffer_size(SOCKET_BUFFER_SIZE) {
+                debug!(
+                    "failed to enlarge recv_buffer_size to {}: {:?}",
+                    SOCKET_BUFFER_SIZE, err
+                );
+            }
+            if let Err(err) = sock_ref.set_send_buffer_size(SOCKET_BUFFER_SIZE) {
+                debug!(
+                    "failed to enlarge send_buffer_size to {}: {:?}",
+                    SOCKET_BUFFER_SIZE, err
+                );
+            }
+        }
     }
 
     /// Is the socket broken and needs a rebind?
@@ -1146,6 +1263,7 @@ enum SocketState {
         /// The hook to rerun when rebinding, if any.
         #[debug(skip)]
         configure: Option<Configurator>,
+        buffer_size: Option<usize>,
     },
     Closed {
         /// The addr to rebind to when recovering.
@@ -1153,6 +1271,7 @@ enum SocketState {
         /// The hook to rerun when rebinding, if any.
         #[debug(skip)]
         configure: Option<Configurator>,
+        buffer_size: Option<usize>,
         last_max_gso_segments: NonZeroUsize,
         last_gro_segments: NonZeroUsize,
         last_may_fragment: bool,
@@ -1167,6 +1286,7 @@ impl SocketState {
                 state,
                 addr: _,
                 configure: _,
+                buffer_size: _,
             } => Ok((socket, state)),
             Self::Closed { .. } => {
                 warn!("socket closed");
@@ -1175,7 +1295,11 @@ impl SocketState {
         }
     }
 
-    fn bind(addr: SocketAddr, configure: Option<Configurator>) -> io::Result<Self> {
+    fn bind(
+        addr: SocketAddr,
+        configure: Option<Configurator>,
+        buffer_size: Option<usize>,
+    ) -> io::Result<Self> {
         let network = IpFamily::from(addr.ip());
         let socket = socket2::Socket::new(
             network.into(),
@@ -1183,16 +1307,17 @@ impl SocketState {
             Some(socket2::Protocol::UDP),
         )?;
 
-        if let Err(err) = socket.set_recv_buffer_size(SOCKET_BUFFER_SIZE) {
+        let requested_buf = buffer_size.unwrap_or(SOCKET_BUFFER_SIZE);
+        if let Err(err) = socket.set_recv_buffer_size(requested_buf) {
             debug!(
                 "failed to set recv_buffer_size to {}: {:?}",
-                SOCKET_BUFFER_SIZE, err
+                requested_buf, err
             );
         }
-        if let Err(err) = socket.set_send_buffer_size(SOCKET_BUFFER_SIZE) {
+        if let Err(err) = socket.set_send_buffer_size(requested_buf) {
             debug!(
                 "failed to set send_buffer_size to {}: {:?}",
-                SOCKET_BUFFER_SIZE, err
+                requested_buf, err
             );
         }
         if network == IpFamily::V6 {
@@ -1240,17 +1365,24 @@ impl SocketState {
             state: socket_state,
             addr: local_addr,
             configure,
+            buffer_size,
         })
     }
 
     fn rebind(&mut self) -> io::Result<()> {
-        let (addr, configure) = match self {
+        let (addr, configure, buffer_size) = match self {
             Self::Connected {
-                addr, configure, ..
+                addr,
+                configure,
+                buffer_size,
+                ..
             }
             | Self::Closed {
-                addr, configure, ..
-            } => (*addr, configure.clone()),
+                addr,
+                configure,
+                buffer_size,
+                ..
+            } => (*addr, configure.clone(), *buffer_size),
         };
         debug!("rebinding {}", addr);
 
@@ -1260,13 +1392,14 @@ impl SocketState {
             *self = SocketState::Closed {
                 addr,
                 configure: configure.clone(),
+                buffer_size,
                 last_max_gso_segments: state.max_gso_segments(),
                 last_gro_segments: state.gro_segments(),
                 last_may_fragment: state.may_fragment(),
             };
         }
 
-        match Self::bind(addr, configure) {
+        match Self::bind(addr, configure, buffer_size) {
             Ok(new_state) => {
                 *self = new_state;
                 Ok(())
@@ -1289,11 +1422,13 @@ impl SocketState {
                 state,
                 addr,
                 configure,
+                buffer_size,
                 ..
             } => {
                 let s = SocketState::Closed {
                     addr: *addr,
                     configure: configure.clone(),
+                    buffer_size: *buffer_size,
                     last_max_gso_segments: state.max_gso_segments(),
                     last_gro_segments: state.gro_segments(),
                     last_may_fragment: state.may_fragment(),

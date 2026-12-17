@@ -445,13 +445,18 @@ impl RemoteStateActor {
                     {
                         member.udp_probes.peer_removed(address);
                     }
-                    // REACH_OUT already drives a bootstrap server's own round.
-                    // Wake the admitted planner only for a healthy original that
-                    // must validate this newly announced peer binding.
-                    if server_added && !refresh_marked {
+                    // REACH_OUT already drives a non-member server's own round.
+                    // For member connections, also wake the planner on AddressAdded
+                    // so newly announced peer candidates (e.g. VPN/Overlay) can be
+                    // answered/probed immediately without waiting for another event.
+                    let has_member_paths = self
+                        .connections
+                        .get(&id)
+                        .is_some_and(|state| state.member_paths.is_some());
+                    if server_added && !refresh_marked && !has_member_paths {
                         continue;
                     }
-                    if self.connections.get(&id).is_some_and(|state| state.member_paths.is_some()) {
+                    if has_member_paths {
                         self.update_member_udp(id, true);
                     } else {
                         self.trigger_holepunching();
@@ -1299,10 +1304,22 @@ impl<'a> PathSelectionContext<'a> {
     }
 }
 
+pub(super) fn fresh_ack_window(interval: Duration, probe_timeout: Duration) -> Duration {
+    // Re-evaluation in standby skips a tick whenever the last probe is still
+    // inside `sampling_window(interval, false)`. The next tick fires one full
+    // `interval` later and evaluates paths immediately after queueing a new
+    // ping, so an idle healthy path's previous ACK can legitimately be up to
+    // `sampling_window + interval` old plus RTT/timer jitter.
+    let idle_phase = miocube_ext::sampling_window(interval, false)
+        .saturating_add(interval)
+        .saturating_add(interval / 2);
+    idle_phase.max(2 * interval.max(probe_timeout))
+}
+
 fn has_fresh_ack(stats: &PathStats, now: Instant, interval: Duration) -> bool {
     stats.acknowledgment.is_some_and(|ack| {
         now.saturating_duration_since(ack.received_at.into())
-            <= 2 * interval.max(stats.probe_timeout)
+            <= fresh_ack_window(interval, stats.probe_timeout)
     })
 }
 
