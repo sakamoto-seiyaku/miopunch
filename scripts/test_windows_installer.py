@@ -161,9 +161,23 @@ class WindowsInstallerTest(unittest.TestCase):
         (self.bundle / "media-runtime/avcodec-62.dll").unlink()
         result = subprocess.run([installer.MAKENSIS, "-V2", f"-DPAYLOAD={self.bundle}",
                                  f"-DOUTPUT={self.store / 'setup.exe'}", "-DVERSION=1.2.3",
+                                 f"-DICON={installer.DEFAULT_WINDOWS_ICO}",
                                  installer.SCRIPT], capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Missing FFmpeg payload: media-runtime/avcodec-62.dll", result.stdout + result.stderr)
+
+    def test_makensis_rejects_missing_icon_independently(self):
+        result = subprocess.run([installer.MAKENSIS, "-V2", f"-DPAYLOAD={self.bundle}",
+                                 f"-DOUTPUT={self.store / 'setup.exe'}", "-DVERSION=1.2.3",
+                                 installer.SCRIPT], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Missing installer icon", result.stdout + result.stderr)
+
+    def test_rejects_symlink_icon(self):
+        link = self.store / "link.ico"
+        link.symlink_to(installer.DEFAULT_WINDOWS_ICO)
+        with self.assertRaisesRegex(ValueError, "missing or unsafe icon"):
+            installer.build(self.bundle, "1.2.3", store=self.store, icon=link)
 
     def test_makensis_pe_and_receipt(self):
         receipt = installer.build(self.bundle, "1.2.3", store=self.store)
@@ -176,6 +190,10 @@ class WindowsInstallerTest(unittest.TestCase):
         self.assertIn(b"PerMonitorV2", binary)
         self.assertEqual(receipt["bytes"], len(binary))
         self.assertEqual(receipt["sha256"], hashlib.sha256(binary).hexdigest())
+        self.assertEqual(
+            receipt["iconSha256"],
+            hashlib.sha256(installer.DEFAULT_WINDOWS_ICO.read_bytes()).hexdigest(),
+        )
         self.assertTrue(receipt["makensis"].startswith("v3."))
         self.assertEqual(receipt, json.loads((setup.parent / "build.json").read_text()))
         manifest = json.loads((setup.parent / "manifest.json").read_text())

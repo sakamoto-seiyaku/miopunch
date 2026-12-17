@@ -16,6 +16,12 @@ ShowUninstDetails show
 !include "nsDialogs.nsh"
 !include "FileFunc.nsh"
 
+!if ! /FileExists "${ICON}"
+  !error "Missing installer icon: ${ICON}"
+!endif
+!define MUI_ICON "${ICON}"
+!define MUI_UNICON "${ICON}"
+
 ; Same-version required files. Read these declarations from the checked-in
 ; script, never from the incoming manifest.
 !macro RequirePayload Role Path

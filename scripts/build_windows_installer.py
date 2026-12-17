@@ -8,11 +8,13 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
 
 from build_windows_media_backend import INSTALLER_SCRIPT as SCRIPT, MEDIA_DLLS, ROOT_FILES
+from generate_app_icons import DEFAULT_WINDOWS_ICO, verify_windows_ico
 from pin_artifact import ROOT, STORE, create_artifact_directory, hold_run, pin_artifact, sha256
 from prepare_windows_media_ffmpeg import verify_media_runtime_directory
 
@@ -59,8 +61,27 @@ def release_manifest(bundle, version):
     return {"version": version, "arch": "x64", "files": files}
 
 
-def build(bundle, version, *, store=STORE):
+def _copy_regular_file_nofollow(source: Path, dest: Path) -> None:
+    if source.is_symlink():
+        raise ValueError(f"unsafe symlink icon: {source}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(source, flags)
+    except OSError as error:
+        raise ValueError(f"cannot open icon {source}: {error}") from error
+    with os.fdopen(fd, "rb") as src:
+        st = os.fstat(src.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+            raise ValueError(f"missing, empty or non-regular icon: {source}")
+        with dest.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+
+
+def build(bundle, version, *, store=STORE, icon=DEFAULT_WINDOWS_ICO):
     bundle = Path(bundle).absolute()
+    icon = Path(icon).absolute()
+    if icon.is_symlink() or not icon.is_file():
+        raise ValueError(f"missing or unsafe icon: {icon}")
     run = store / "runs" / f"win-installer-{time.time_ns()}-{os.getpid()}"
     with ExitStack() as stack:
         hold_run(bundle, stack, store=store)
@@ -82,14 +103,19 @@ def build(bundle, version, *, store=STORE):
                     if sha256(dest) != entry["sha256"]:
                         raise ValueError(f"bundle changed during packaging: {dest.name}")
                 shutil.copyfile(manifest_path, payload / "manifest.json")
+                installer_icon = Path(work) / "miocube.ico"
+                _copy_regular_file_nofollow(icon, installer_icon)
+                verify_windows_ico(installer_icon)
+                icon_sha256 = sha256(installer_icon)
                 subprocess.run([MAKENSIS, "-V2", f"-DPAYLOAD={payload}", f"-DOUTPUT={setup}",
-                                f"-DVERSION={version}", str(SCRIPT)], check=True, stdout=subprocess.PIPE,
+                                f"-DVERSION={version}", f"-DICON={installer_icon}", str(SCRIPT)],
+                               check=True, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, text=True)
                 shutil.rmtree(payload)
                 pin_artifact(setup, output, store=store)
             receipt = {**manifest, "bundle": str(bundle), "installer": str(output),
                        "sha256": sha256(output), "bytes": output.stat().st_size,
-                       "makensis": compiler}
+                       "iconSha256": icon_sha256, "makensis": compiler}
             (run / "build.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
             return receipt
         except Exception as error:
@@ -103,5 +129,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bundle", type=Path, required=True, help="win-nsh-{debug,release}-... directory")
     parser.add_argument("--version", required=True)
+    parser.add_argument("--icon", type=Path, default=DEFAULT_WINDOWS_ICO,
+                        help="Windows .ico file embedded into the NSIS installer/uninstaller")
     args = parser.parse_args()
-    print(json.dumps(build(args.bundle, args.version), indent=2))
+    print(json.dumps(build(args.bundle, args.version, icon=args.icon), indent=2))

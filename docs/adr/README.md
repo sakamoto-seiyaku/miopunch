@@ -41,6 +41,7 @@
 - [0028 · Windows 宿主采用后台服务、高权限桌面代理与用户伴随进程分离](0028-windows-service-desktop-agent-and-user-companion.md)
 - [0031 · 宿主共用类型化本地控制契约，CLI 与节点同版交付](0031-unified-local-api-and-cross-platform-cli.md)
 - [0032 · Android 原生宿主持有节点，VPN 仅作成员和子网消费端](0032-android-client-vpn-and-platform-bridges.md)
+- [0033 · 应用图标采用 F2 白昼原稿纸、D3 午夜原稿纸与 M2 单色单一真相源](0033-application-icon-system.md)
 
 ## 已取代的选型
 

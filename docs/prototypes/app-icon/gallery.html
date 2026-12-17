@@ -1,0 +1,1042 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MioCube 应用图标 · 36 方案宽谱发散画廊</title>
+<style>
+  :root {
+    --bg: #f2f4f8;
+    --surface: #ffffff;
+    --surface-sub: #f8fafc;
+    --border: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --text-1: #161d26;
+    --text-2: #52606d;
+    --text-3: #83919e;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans);
+    background: var(--bg);
+    color: var(--text-1);
+    line-height: 1.45;
+    padding-bottom: 108px;
+    -webkit-font-smoothing: antialiased;
+    transition: background 0.2s ease, color 0.2s ease;
+  }
+  body.theme-dark {
+    --bg: #0c1017;
+    --surface: #151b26;
+    --surface-sub: #1c2432;
+    --border: #273142;
+    --border-strong: #37445c;
+    --text-1: #f1f5f9;
+    --text-2: #94a3b8;
+    --text-3: #64748b;
+    --accent-soft: rgba(59, 130, 246, 0.18);
+  }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    backdrop-filter: saturate(180%) blur(14px);
+    background: color-mix(in srgb, var(--surface) 88%, transparent);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .title-left h1 {
+    font-size: 17px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .tag {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 99px;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .ver-link {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 99px;
+    background: var(--surface-sub);
+    border: 1px solid var(--border-strong);
+    color: var(--text-2);
+    text-decoration: none;
+  }
+  .ver-link:hover { border-color: var(--accent); color: var(--accent); }
+  .title-left p { font-size: 12px; color: var(--text-2); margin-top: 2px; }
+
+  .controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .seg {
+    display: inline-flex;
+    background: var(--surface-sub);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 3px;
+    gap: 2px;
+    flex-wrap: wrap;
+  }
+  .seg button {
+    border: none;
+    background: transparent;
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 5px 9px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.14s ease;
+  }
+  .seg button:hover { color: var(--text-1); }
+  .seg button.active {
+    background: var(--surface);
+    color: var(--accent);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    font-weight: 600;
+  }
+
+  .wrap {
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 20px 24px 36px;
+    display: flex;
+    flex-direction: column;
+    gap: 26px;
+  }
+
+  .cat-block { display: flex; flex-direction: column; gap: 12px; }
+  .cat-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 0 2px;
+  }
+  .cat-head h2 { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .cat-head span { font-size: 12px; color: var(--text-2); }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 1200px) { .grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+  @media (max-width: 820px) { .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 540px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+  .card {
+    background: var(--surface);
+    border: 1.5px solid var(--border);
+    border-radius: 18px;
+    padding: 16px 12px 13px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+    position: relative;
+    text-align: center;
+    transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+    user-select: none;
+  }
+  .card:hover {
+    transform: translateY(-3px);
+    border-color: var(--accent);
+    box-shadow: 0 12px 26px rgba(15, 23, 42, 0.10);
+  }
+  .card.picked {
+    border-color: #16a34a;
+    box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.18);
+  }
+  .card-num {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    font-size: 10.5px;
+    font-family: var(--font-mono);
+    font-weight: 700;
+    color: var(--text-3);
+    background: var(--surface-sub);
+    padding: 1px 6px;
+    border-radius: 6px;
+  }
+  .pick-btn {
+    position: absolute;
+    top: 9px;
+    right: 9px;
+    width: 22px;
+    height: 22px;
+    border-radius: 99px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--text-3);
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .card.picked .pick-btn {
+    background: #16a34a;
+    border-color: #16a34a;
+    color: #fff;
+  }
+
+  .icon-box {
+    width: 96px;
+    height: 96px;
+    border-radius: 22px;
+    overflow: hidden;
+    margin-top: 6px;
+    box-shadow: 0 10px 24px rgba(15, 23, 42, 0.16), 0 0 0 0.5px rgba(15, 23, 42, 0.08);
+  }
+  .icon-box svg { width: 100%; height: 100%; display: block; }
+  .card-title { font-size: 13px; font-weight: 700; color: var(--text-1); }
+  .card-note { font-size: 11px; color: var(--text-2); line-height: 1.35; }
+  .mini-sizes {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 2px;
+  }
+  .ms-32 { width: 28px; height: 28px; border-radius: 6.5px; overflow: hidden; box-shadow: 0 2px 5px rgba(15,23,42,0.14); }
+  .ms-16 { width: 16px; height: 16px; border-radius: 4px; overflow: hidden; box-shadow: 0 1px 3px rgba(15,23,42,0.14); }
+  .ms-32 svg, .ms-16 svg { width: 100%; height: 100%; display: block; }
+
+  /* Floating Shortlist Dock */
+  .dock-bar {
+    position: fixed;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 60;
+    background: color-mix(in srgb, var(--surface) 88%, transparent);
+    backdrop-filter: saturate(180%) blur(18px);
+    border: 1px solid var(--border-strong);
+    border-radius: 22px;
+    padding: 10px 18px;
+    box-shadow: 0 18px 44px rgba(15, 23, 42, 0.22);
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    max-width: calc(100vw - 32px);
+  }
+  .dock-label { font-size: 12px; font-weight: 600; color: var(--text-2); white-space: nowrap; }
+  .dock-list { display: flex; align-items: center; gap: 10px; overflow-x: auto; padding: 2px 0; }
+  .dock-slot {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .dock-slot .ds-ico {
+    width: 44px;
+    height: 44px;
+    border-radius: 11px;
+    overflow: hidden;
+    box-shadow: 0 5px 12px rgba(15, 23, 42, 0.18);
+  }
+  .dock-slot .ds-ico svg { width: 100%; height: 100%; display: block; }
+  .dock-slot span { font-size: 10px; font-family: var(--font-mono); color: var(--text-2); font-weight: 700; }
+  .dock-btn {
+    border: none;
+    background: var(--accent);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 7px 13px;
+    border-radius: 10px;
+    cursor: pointer;
+    white-space: nowrap;
+    font-family: inherit;
+  }
+  .dock-btn.ghost {
+    background: var(--surface-sub);
+    color: var(--text-2);
+    border: 1px solid var(--border-strong);
+  }
+
+  /* Inspector Modal */
+  .modal-bg {
+    position: fixed;
+    inset: 0;
+    background: rgba(10, 14, 22, 0.56);
+    backdrop-filter: blur(6px);
+    z-index: 80;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .modal-bg.open { display: flex; }
+  .modal {
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 22px;
+    padding: 24px;
+    max-width: 560px;
+    width: 100%;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.34);
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .modal-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+  .modal-top h3 { font-size: 17px; font-weight: 700; }
+  .modal-top p { font-size: 12.5px; color: var(--text-2); margin-top: 3px; }
+  .modal-close {
+    border: none;
+    background: var(--surface-sub);
+    color: var(--text-2);
+    width: 30px;
+    height: 30px;
+    border-radius: 99px;
+    font-size: 16px;
+    cursor: pointer;
+  }
+  .modal-sizes {
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    gap: 20px;
+    padding: 20px;
+    border-radius: 16px;
+    background: var(--surface-sub);
+    border: 1px solid var(--border);
+  }
+  .modal-sz { display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 11px; font-family: var(--font-mono); color: var(--text-3); }
+  .modal-sz .m-ico { overflow: hidden; box-shadow: 0 10px 26px rgba(15, 23, 42, 0.18); }
+  .modal-sz .m-ico svg { width: 100%; height: 100%; display: block; }
+  .modal-acts { display: flex; gap: 10px; justify-content: flex-end; }
+
+  .toast {
+    position: fixed;
+    top: 72px;
+    right: 24px;
+    background: #161d26;
+    color: #fff;
+    padding: 9px 14px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
+    opacity: 0;
+    transform: translateY(-6px);
+    pointer-events: none;
+    transition: all 0.2s ease;
+    z-index: 99;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="title-left">
+      <h1>
+        MioCube 图标大画廊 · 36 套全流派发散
+        <span class="tag">6 大方向 × 每组 6 枚</span>
+        <a class="ver-link" href="./index.html">v3</a>
+        <a class="ver-link" href="./v3-5.html">v3.5</a>
+        <a class="ver-link" href="./v4.html">v4</a>
+      </h1>
+      <p>彻底放开思路不钻死胡同：点击右上角「+」加入底部 Dock 栏试摆对比，点卡片放大或复制编号。</p>
+    </div>
+    <div class="controls">
+      <div class="seg" id="cat-seg">
+        <button data-cat="all" class="active">全部 36</button>
+        <button data-cat="glass">极光玻璃</button>
+        <button data-cat="cozy">日系温馨</button>
+        <button data-cat="cyber">极客光效</button>
+        <button data-cat="swiss">瑞士平面</button>
+        <button data-cat="tactile">拟物手感</button>
+        <button data-cat="wild">创意巧思</button>
+      </div>
+      <div class="seg" id="theme-seg">
+        <button data-theme="light" class="active">浅色</button>
+        <button data-theme="dark">深色</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap" id="gallery-root"></main>
+
+<div class="dock-bar" id="dock-bar">
+  <span class="dock-label" id="dock-label">已收藏备选 (0)：点卡片右上角 + 加入试摆</span>
+  <div class="dock-list" id="dock-list"></div>
+  <button class="dock-btn" id="copy-picks" style="display:none">复制选中编号</button>
+  <button class="dock-btn ghost" id="clear-picks" style="display:none">清空</button>
+</div>
+
+<div class="modal-bg" id="modal-bg">
+  <div class="modal" id="modal-box">
+    <div class="modal-top">
+      <div>
+        <h3 id="m-title"></h3>
+        <p id="m-note"></p>
+      </div>
+      <button class="modal-close" id="m-close">×</button>
+    </div>
+    <div class="modal-sizes" id="m-sizes"></div>
+    <div class="modal-acts">
+      <button class="dock-btn ghost" id="m-copy">复制 SVG 源码</button>
+      <button class="dock-btn" id="m-pick">加入底部试摆栏</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast">已复制</div>
+
+<script>
+const CATEGORIES = [
+  { id: 'glass', name: '一、极光玻璃 & 通透宝石', desc: '鲜活光感、磨砂玻璃叠层、现代系统级呼吸感' },
+  { id: 'cozy', name: '二、日系温馨 & 色彩情绪', desc: '跳出纯蓝套路，引入薄荷、晚霞、奶油、轻松可爱' },
+  { id: 'cyber', name: '三、极客光效 & 未来科技', desc: '深邃夜色、激光贯通、像素脉冲、终端与传送门' },
+  { id: 'swiss', name: '四、瑞士平面 & 几何大标', desc: '利落折纸、视错觉立方、高反差工业极简标志' },
+  { id: 'tactile', name: '五、真实材质 & 实体手感', desc: '实木、铝合金、透明亚克力、积木、键帽与迷你双屏' },
+  { id: 'wild', name: '六、创意巧思 & 趣味意象', desc: '纸飞机、磁铁、旋转魔方、猫耳、气泡与双星轨道' }
+];
+
+const ICONS = [
+  // ===== 1. GLASS =====
+  {
+    id: '01', cat: 'glass', name: '双糖暖核（1-6 灵气版）', note: '保留 1-6 的圆润灵动与清透暖木心核',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="g01-b" x1="12" y1="6" x2="116" y2="122" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#58adff"/><stop offset="100%" stop-color="#2563eb"/></linearGradient>
+        <linearGradient id="g01-c" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#ffe7be"/><stop offset="100%" stop-color="#e89a48"/></linearGradient>
+        <clipPath id="g01-cl"><rect x="27" y="27" width="47" height="47" rx="14"/></clipPath>
+        <filter id="g01-s" x="-25%" y="-25%" width="150%" height="160%"><feDropShadow dx="0" dy="6" stdDeviation="5" flood-color="#143a94" flood-opacity="0.25"/></filter>
+      </defs>
+      <rect width="128" height="128" fill="url(#g01-b)"/>
+      <circle cx="96" cy="24" r="44" fill="#93c5fd" opacity="0.22"/>
+      <g filter="url(#g01-s)">
+        <rect x="27" y="27" width="47" height="47" rx="14" fill="#ffffff" opacity="0.80"/>
+        <rect x="54" y="54" width="47" height="47" rx="14" fill="#ffffff"/>
+        <rect x="54" y="54" width="47" height="47" rx="14" fill="url(#g01-c)" clip-path="url(#g01-cl)"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: '02', cat: 'glass', name: '虹彩棱镜立方', note: '深蓝底上青紫金折光的透明棱镜魔方',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="g02-bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#1e1b4b"/><stop offset="100%" stop-color="#0f172a"/></linearGradient>
+        <linearGradient id="g02-t" x1="28" y1="22" x2="100" y2="62" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#67e8f9"/><stop offset="55%" stop-color="#818cf8"/><stop offset="100%" stop-color="#f0abfc"/></linearGradient>
+        <linearGradient id="g02-l" x1="28" y1="42" x2="64" y2="106" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#4f46e5"/></linearGradient>
+        <linearGradient id="g02-r" x1="100" y1="42" x2="64" y2="106" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fbbf24" stop-opacity="0.92"/><stop offset="100%" stop-color="#ec4899" stop-opacity="0.85"/></linearGradient>
+      </defs>
+      <rect width="128" height="128" fill="url(#g02-bg)"/>
+      <circle cx="64" cy="64" r="46" fill="#38bdf8" opacity="0.18"/>
+      <path d="M64 22 L100 43 L64 64 L28 43 Z" fill="url(#g02-t)" opacity="0.92"/>
+      <path d="M28 43 L64 64 L64 106 L28 85 Z" fill="url(#g02-l)" opacity="0.86"/>
+      <path d="M64 64 L100 43 L100 85 L64 106 Z" fill="url(#g02-r)" opacity="0.88"/>
+      <path d="M64 22 L100 43 L100 85 L64 106 L28 85 L28 43 Z M28 43 L64 64 L100 43 M64 64 L64 106" fill="none" stroke="#ffffff" stroke-opacity="0.55" stroke-width="1.6" stroke-linejoin="round"/>
+    </svg>`
+  },
+  {
+    id: '03', cat: 'glass', name: '双弧拥光核', note: '两弯清透弧光环抱一颗温暖琥珀宝石',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="g03-bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#0ea5e9"/><stop offset="100%" stop-color="#2563eb"/></linearGradient>
+        <linearGradient id="g03-core" x1="48" y1="48" x2="80" y2="80" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fef08a"/><stop offset="100%" stop-color="#f97316"/></linearGradient>
+      </defs>
+      <rect width="128" height="128" fill="url(#g03-bg)"/>
+      <path d="M 32 76 A 34 34 0 0 1 82 34" fill="none" stroke="#ffffff" stroke-width="14" stroke-linecap="round" opacity="0.95"/>
+      <path d="M 96 52 A 34 34 0 0 1 46 94" fill="none" stroke="#bae6fd" stroke-width="14" stroke-linecap="round" opacity="0.88"/>
+      <circle cx="64" cy="64" r="14" fill="url(#g03-core)" stroke="#ffffff" stroke-width="2.5"/>
+    </svg>`
+  },
+  {
+    id: '04', cat: 'glass', name: '霓虹双块光桥', note: 'M6 升级版：夜蓝底 + 冰白/暖木玻璃 + 炫光桥',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="g04-bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#172554"/><stop offset="100%" stop-color="#070d1f"/></linearGradient>
+        <radialGradient id="g04-gl" cx="50%" cy="50%" r="45%"><stop offset="0%" stop-color="#38bdf8" stop-opacity="0.55"/><stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/></radialGradient>
+        <linearGradient id="g04-w" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#fde68a"/><stop offset="100%" stop-color="#ea8c2c"/></linearGradient>
+        <linearGradient id="g04-bm" x1="18" y1="64" x2="110" y2="64" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38bdf8" stop-opacity="0.2"/><stop offset="50%" stop-color="#ffffff"/><stop offset="100%" stop-color="#38bdf8" stop-opacity="0.2"/></linearGradient>
+      </defs>
+      <rect width="128" height="128" fill="url(#g04-bg)"/>
+      <rect width="128" height="128" fill="url(#g04-gl)"/>
+      <rect x="20" y="43" width="40" height="42" rx="13" fill="#e0f2fe" opacity="0.9"/>
+      <rect x="68" y="43" width="40" height="42" rx="13" fill="url(#g04-w)"/>
+      <rect x="16" y="57" width="96" height="14" rx="7" fill="url(#g04-bm)"/>
+      <rect x="28" y="61" width="72" height="6" rx="3" fill="#ffffff"/>
+    </svg>`
+  },
+  {
+    id: '05', cat: 'glass', name: '视差玻璃双层卡', note: '空间计算风格的两层悬浮玻璃卡片',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="g05-bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#3b82f6"/><stop offset="100%" stop-color="#4338ca"/></linearGradient>
+        <linearGradient id="g05-c2" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#ffffff" stop-opacity="0.95"/><stop offset="100%" stop-color="#dbeafe" stop-opacity="0.72"/></linearGradient>
+      </defs>
+      <rect width="128" height="128" fill="url(#g05-bg)"/>
+      <g transform="translate(64 74) scale(1 0.62) rotate(45)">
+        <rect x="-32" y="-32" width="64" height="64" rx="14" fill="#fbbf24" opacity="0.9"/>
+      </g>
+      <g transform="translate(64 52) scale(1 0.62) rotate(45)">
+        <rect x="-32" y="-32" width="64" height="64" rx="14" fill="url(#g05-c2)" stroke="#ffffff" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: '06', cat: 'glass', name: '清泉双水滴', note: '青蓝清澈的液态玻璃呼吸感',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="g06-bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ecfeff"/><stop offset="100%" stop-color="#dbeafe"/></linearGradient>
+        <linearGradient id="g06-a" x1="22" y1="22" x2="82" y2="82" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#22d3ee"/><stop offset="100%" stop-color="#2563eb"/></linearGradient>
+        <linearGradient id="g06-b" x1="48" y1="48" x2="106" y2="106" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38bdf8" stop-opacity="0.88"/><stop offset="100%" stop-color="#6366f1" stop-opacity="0.92"/></linearGradient>
+      </defs>
+      <rect width="128" height="128" fill="url(#g06-bg)"/>
+      <circle cx="51" cy="51" r="27" fill="url(#g06-a)"/>
+      <circle cx="77" cy="77" r="27" fill="url(#g06-b)"/>
+      <ellipse cx="43" cy="40" rx="8" ry="4.5" transform="rotate(-32 43 40)" fill="#ffffff" opacity="0.55"/>
+      <ellipse cx="70" cy="66" rx="8" ry="4.5" transform="rotate(-32 70 66)" fill="#ffffff" opacity="0.45"/>
+    </svg>`
+  },
+
+  // ===== 2. COZY =====
+  {
+    id: '07', cat: 'cozy', name: '夏日晴空双积木', note: '清爽晴空蓝 + 白云感柔光 + 暖木双块',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="g07-bg" x1="0" y1="0" x2="0" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#60a5fa"/></linearGradient>
+        <linearGradient id="g07-w" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#fff0d4"/><stop offset="100%" stop-color="#e8aa63"/></linearGradient>
+      </defs>
+      <rect width="128" height="128" fill="url(#g07-bg)"/>
+      <circle cx="28" cy="108" r="36" fill="#ffffff" opacity="0.32"/>
+      <circle cx="72" cy="116" r="42" fill="#ffffff" opacity="0.40"/>
+      <circle cx="114" cy="106" r="32" fill="#ffffff" opacity="0.32"/>
+      <g transform="translate(46 56) rotate(-10)"><rect x="-19" y="-19" width="38" height="38" rx="10" fill="url(#g07-w)" stroke="#ffffff" stroke-width="2.5"/></g>
+      <g transform="translate(82 70) rotate(9)"><rect x="-19" y="-19" width="38" height="38" rx="10" fill="url(#g07-w)" stroke="#ffffff" stroke-width="2.5"/></g>
+    </svg>`
+  },
+  {
+    id: '08', cat: 'cozy', name: '抹茶 × 奶木方块', note: '完全跳出蓝色的日系清透薄荷鼠尾草绿',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="g08-bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#34d399"/><stop offset="100%" stop-color="#0d9488"/></linearGradient>
+        <linearGradient id="g08-w" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#fef3c7"/><stop offset="100%" stop-color="#f59e0b"/></linearGradient>
+        <clipPath id="g08-cl"><rect x="27" y="27" width="46" height="46" rx="13"/></clipPath>
+      </defs>
+      <rect width="128" height="128" fill="url(#g08-bg)"/>
+      <rect x="27" y="27" width="46" height="46" rx="13" fill="#ffffff" opacity="0.86"/>
+      <rect x="55" y="55" width="46" height="46" rx="13" fill="#ffffff"/>
+      <rect x="55" y="55" width="46" height="46" rx="13" fill="url(#g08-w)" clip-path="url(#g08-cl)"/>
+    </svg>`
+  },
+  {
+    id: '09', cat: 'cozy', name: '日落珊瑚 × 晴蓝', note: '温暖晚霞橘粉渐变底 + 极干净白蓝双块',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="g09-bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fb923c"/><stop offset="55%" stop-color="#f43f5e"/><stop offset="100%" stop-color="#db2777"/></linearGradient>
+        <clipPath id="g09-cl"><rect x="27" y="27" width="46" height="46" rx="13"/></clipPath>
+      </defs>
+      <rect width="128" height="128" fill="url(#g09-bg)"/>
+      <rect x="27" y="27" width="46" height="46" rx="13" fill="#ffffff" opacity="0.78"/>
+      <rect x="55" y="55" width="46" height="46" rx="13" fill="#ffffff"/>
+      <rect x="55" y="55" width="46" height="46" rx="13" fill="#38bdf8" clip-path="url(#g09-cl)"/>
+    </svg>`
+  },
+  {
+    id: '10', cat: 'cozy', name: '奶油手账三色块', note: '温润米白底 + 美绪蓝/蜜木/珊瑚三色积木',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <rect width="128" height="128" fill="#fdf8ef"/>
+      <rect x="25" y="25" width="38" height="38" rx="11" fill="#3b82f6"/>
+      <rect x="67" y="25" width="36" height="36" rx="11" fill="#f5b864"/>
+      <rect x="25" y="67" width="36" height="36" rx="18" fill="#fb7185"/>
+      <rect x="67" y="67" width="36" height="36" rx="11" fill="#60a5fa"/>
+    </svg>`
+  },
+  {
+    id: '11', cat: 'cozy', name: '微笑小蓝块', note: '类似 Discord/Finder 的极简亲和微笑方脸',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs><linearGradient id="g11-bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#60a5fa"/><stop offset="100%" stop-color="#2563eb"/></linearGradient></defs>
+      <rect width="128" height="128" fill="url(#g11-bg)"/>
+      <rect x="26" y="28" width="76" height="72" rx="22" fill="#ffffff"/>
+      <rect x="19" y="42" width="14" height="14" rx="4" fill="#fbbf6a"/>
+      <rect x="95" y="42" width="14" height="14" rx="4" fill="#fbbf6a"/>
+      <circle cx="50" cy="60" r="5.5" fill="#1e3a8a"/>
+      <circle cx="78" cy="60" r="5.5" fill="#1e3a8a"/>
+      <path d="M 52 75 Q 64 85 76 75" fill="none" stroke="#2563eb" stroke-width="5.5" stroke-linecap="round"/>
+    </svg>`
+  },
+  {
+    id: '12', cat: 'cozy', name: '晴蓝发带挽双块', note: '柔蓝底 + 轻盈白色丝带环 + 两枚暖木方扣',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs><linearGradient id="g12-bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#67b8ff"/><stop offset="100%" stop-color="#2b6be6"/></linearGradient></defs>
+      <rect width="128" height="128" fill="url(#g12-bg)"/>
+      <path d="M 28 74 C 42 36, 86 92, 100 54" fill="none" stroke="#ffffff" stroke-width="11" stroke-linecap="round" opacity="0.92"/>
+      <rect x="29" y="54" width="28" height="28" rx="8.5" transform="rotate(-12 43 68)" fill="#fde0a6" stroke="#ffffff" stroke-width="2.5"/>
+      <rect x="71" y="46" width="28" height="28" rx="8.5" transform="rotate(12 85 60)" fill="#fde0a6" stroke="#ffffff" stroke-width="2.5"/>
+    </svg>`
+  },
+
+  // ===== 3. CYBER =====
+  {
+    id: '13', cat: 'cyber', name: '超能激光贯通', note: '极客科幻：纯黑底 + 双块 + 爆发青白能量束',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <radialGradient id="g13-g" cx="50%" cy="50%" r="48%"><stop offset="0%" stop-color="#06b6d4" stop-opacity="0.65"/><stop offset="100%" stop-color="#06b6d4" stop-opacity="0"/></radialGradient>
+        <linearGradient id="g13-b" x1="16" y1="64" x2="112" y2="64" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#06b6d4" stop-opacity="0.1"/><stop offset="50%" stop-color="#ffffff"/><stop offset="100%" stop-color="#f59e0b" stop-opacity="0.2"/></linearGradient>
+      </defs>
+      <rect width="128" height="128" fill="#060913"/>
+      <rect width="128" height="128" fill="url(#g13-g)"/>
+      <rect x="22" y="42" width="36" height="44" rx="10" fill="none" stroke="#38bdf8" stroke-width="5"/>
+      <rect x="70" y="42" width="36" height="44" rx="10" fill="none" stroke="#fbbf24" stroke-width="5"/>
+      <rect x="14" y="58" width="100" height="12" rx="6" fill="url(#g13-b)"/>
+      <circle cx="64" cy="64" r="9" fill="#ffffff"/>
+    </svg>`
+  },
+  {
+    id: '14', cat: 'cyber', name: '像素脉冲点阵', note: '复古极客 3×3 网格，斜对角亮起蓝木脉冲',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <rect width="128" height="128" fill="#0f172a"/>
+      <g>
+        <rect x="24" y="24" width="22" height="22" rx="6" fill="#38bdf8"/>
+        <rect x="53" y="24" width="22" height="22" rx="6" fill="#1e293b"/>
+        <rect x="82" y="24" width="22" height="22" rx="6" fill="#334155"/>
+        <rect x="24" y="53" width="22" height="22" rx="6" fill="#1e293b"/>
+        <rect x="53" y="53" width="22" height="22" rx="6" fill="#ffffff"/>
+        <rect x="82" y="53" width="22" height="22" rx="6" fill="#1e293b"/>
+        <rect x="24" y="82" width="22" height="22" rx="6" fill="#334155"/>
+        <rect x="53" y="82" width="22" height="22" rx="6" fill="#1e293b"/>
+        <rect x="82" y="82" width="22" height="22" rx="6" fill="#fbbf24"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: '15', cat: 'cyber', name: '终端双括号光标', note: '程序员最爱：炭黑底 + 青蓝方括号 + 暖金光标',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <rect width="128" height="128" fill="#111827"/>
+      <path d="M 46 32 L 32 32 C 28 32, 26 34, 26 38 L 26 90 C 26 94, 28 96, 32 96 L 46 96" fill="none" stroke="#38bdf8" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M 82 32 L 96 32 C 100 32, 102 34, 102 38 L 102 90 C 102 94, 100 96, 96 96 L 82 96" fill="none" stroke="#60a5fa" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="49" y="49" width="30" height="30" rx="8" fill="#fbbf24"/>
+    </svg>`
+  },
+  {
+    id: '16', cat: 'cyber', name: '霓虹线框双立方', note: '纯黑底 + 极光渐变线框大立方内悬金核',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="g16-st" x1="24" y1="20" x2="104" y2="108" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#22d3ee"/><stop offset="50%" stop-color="#3b82f6"/><stop offset="100%" stop-color="#a855f7"/></linearGradient>
+      </defs>
+      <rect width="128" height="128" fill="#090d18"/>
+      <path d="M64 20 L102 42 L102 86 L64 108 L26 86 L26 42 Z M26 42 L64 64 L102 42 M64 64 L64 108" fill="none" stroke="url(#g16-st)" stroke-width="5.5" stroke-linejoin="round"/>
+      <path d="M64 46 L80 55 L80 73 L64 82 L48 73 L48 55 Z" fill="#fbbf24"/>
+    </svg>`
+  },
+  {
+    id: '17', cat: 'cyber', name: '虫洞跃迁方块', note: '深靛蓝同心光环中心跃出一枚亮白立方',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs><radialGradient id="g17-bg" cx="50%" cy="50%" r="60%"><stop offset="0%" stop-color="#312e81"/><stop offset="100%" stop-color="#090d1c"/></radialGradient></defs>
+      <rect width="128" height="128" fill="url(#g17-bg)"/>
+      <circle cx="64" cy="64" r="46" fill="none" stroke="#38bdf8" stroke-width="3" opacity="0.28"/>
+      <circle cx="64" cy="64" r="35" fill="none" stroke="#60a5fa" stroke-width="4.5" opacity="0.52"/>
+      <circle cx="64" cy="64" r="24" fill="none" stroke="#93c5fd" stroke-width="5.5" opacity="0.82"/>
+      <rect x="49" y="49" width="30" height="30" rx="8" transform="rotate(45 64 64)" fill="#ffffff"/>
+      <rect x="57" y="57" width="14" height="14" rx="4" transform="rotate(45 64 64)" fill="#f59e0b"/>
+    </svg>`
+  },
+  {
+    id: '18', cat: 'cyber', name: '闪电一击（MioPunch）', note: '电光闪电斜劈连接两枚锐利蓝块',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs><linearGradient id="g18-bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#1d4ed8"/><stop offset="100%" stop-color="#0f172a"/></linearGradient></defs>
+      <rect width="128" height="128" fill="url(#g18-bg)"/>
+      <rect x="24" y="28" width="34" height="34" rx="9" fill="#38bdf8" opacity="0.88"/>
+      <rect x="70" y="66" width="34" height="34" rx="9" fill="#60a5fa" opacity="0.88"/>
+      <path d="M 76 22 L 42 66 L 62 66 L 52 106 L 86 60 L 66 60 Z" fill="#fde047" stroke="#0f172a" stroke-width="3.5" stroke-linejoin="round"/>
+    </svg>`
+  },
+
+  // ===== 4. SWISS =====
+  {
+    id: '19', cat: 'swiss', name: '折纸雕塑 M', note: '深蓝底 + 三段干脆折纸带构成的现代 M',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <rect width="128" height="128" fill="#1e3a8a"/>
+      <path d="M 26 96 L 26 32 L 48 32 L 48 96 Z" fill="#60a5fa"/>
+      <path d="M 80 96 L 80 32 L 102 32 L 102 96 Z" fill="#f5b864"/>
+      <path d="M 26 32 L 48 32 L 64 56 L 80 32 L 102 32 L 64 86 Z" fill="#ffffff"/>
+    </svg>`
+  },
+  {
+    id: '20', cat: 'swiss', name: '方形无限环 ∞', note: '钴蓝底上一笔绕成的圆角方形无限符号',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <rect width="128" height="128" fill="#2563eb"/>
+      <path d="M 64 64 L 48 44 C 42 36, 26 38, 26 52 L 26 76 C 26 90, 42 92, 48 84 L 80 44 C 86 36, 102 38, 102 52 L 102 76 C 102 90, 86 92, 80 84 Z" fill="none" stroke="#ffffff" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="64" cy="64" r="6" fill="#fbbf24"/>
+    </svg>`
+  },
+  {
+    id: '21', cat: 'swiss', name: '视错觉不可能立方', note: '白底 + 蓝/青/暖木拼出的经典彭罗斯立方体',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <rect width="128" height="128" fill="#ffffff"/>
+      <path d="M64 20 L102 42 L102 56 L64 34 L40 48 L40 76 L26 84 L26 42 Z" fill="#2563eb"/>
+      <path d="M102 42 L102 86 L64 108 L52 101 L88 80 L88 50 Z" fill="#38bdf8"/>
+      <path d="M26 84 L64 108 L76 101 L40 80 L64 66 L76 73 L76 58 L64 51 L26 73 Z" fill="#f59e0b"/>
+    </svg>`
+  },
+  {
+    id: '22', cat: 'swiss', name: 'Figma 式四格模块', note: '纯黑底 + 蓝/白/木四颗严丝合缝的几何块',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <rect width="128" height="128" fill="#111318"/>
+      <rect x="28" y="28" width="34" height="34" rx="10" fill="#38bdf8"/>
+      <rect x="66" y="28" width="34" height="34" rx="17" fill="#fbbf24"/>
+      <rect x="28" y="66" width="34" height="34" rx="17" fill="#ffffff"/>
+      <rect x="66" y="66" width="34" height="34" rx="10" fill="#2563eb"/>
+    </svg>`
+  },
+  {
+    id: '23', cat: 'swiss', name: '双向对传方箭', note: '两枚利落反向折箭组成干脆对称方形直传标',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <rect width="128" height="128" fill="#2563eb"/>
+      <path d="M 32 48 L 88 48 L 72 32 M 88 48 L 72 64" fill="none" stroke="#ffffff" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M 96 80 L 40 80 L 56 64 M 40 80 L 56 96" fill="none" stroke="#fde0a6" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>`
+  },
+  {
+    id: '24', cat: 'swiss', name: 'Braun 极简黑标', note: 'Teenage Engineering / Braun 工业设计风，纯黑+白+一点橙红',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <rect width="128" height="128" fill="#141416"/>
+      <rect x="26" y="26" width="44" height="44" rx="6" fill="#ffffff"/>
+      <rect x="58" y="58" width="44" height="44" rx="6" fill="#2b2d33" stroke="#ffffff" stroke-width="5"/>
+      <circle cx="80" cy="80" r="9" fill="#ff5522"/>
+    </svg>`
+  },
+
+  // ===== 5. TACTILE =====
+  {
+    id: '25', cat: 'tactile', name: '实木嵌蓝宝石块', note: '温润榉木底板中央嵌着一枚发光蓝晶方块',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="g25-w" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#f5d1a4"/><stop offset="50%" stop-color="#dca062"/><stop offset="100%" stop-color="#b97738"/></linearGradient>
+        <linearGradient id="g25-g" x1="36" y1="36" x2="92" y2="92" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#7dd3fc"/><stop offset="100%" stop-color="#1d4ed8"/></linearGradient>
+        <filter id="g25-s" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="6" stdDeviation="5" flood-color="#5c3410" flood-opacity="0.38"/></filter>
+      </defs>
+      <rect width="128" height="128" fill="url(#g25-w)"/>
+      <path d="M 0 28 Q 64 20 128 32 M 0 98 Q 64 108 128 94" fill="none" stroke="#fff2dd" stroke-width="4" opacity="0.22"/>
+      <rect x="30" y="30" width="68" height="68" rx="18" fill="#8b511e" opacity="0.24"/>
+      <rect x="34" y="34" width="60" height="60" rx="15" fill="url(#g25-g)" stroke="#ffffff" stroke-opacity="0.6" stroke-width="2" filter="url(#g25-s)"/>
+      <rect x="46" y="46" width="36" height="36" rx="9" fill="#ffffff" opacity="0.22"/>
+    </svg>`
+  },
+  {
+    id: '26', cat: 'tactile', name: '苹果铝金属底座', note: 'Mac Studio 阳极氧化铝质感 + 发光晴蓝双块',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="g26-al" x1="0" y1="0" x2="0" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#f1f5f9"/><stop offset="50%" stop-color="#d5dde8"/><stop offset="100%" stop-color="#b4c0d0"/></linearGradient>
+        <linearGradient id="g26-b" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#2563eb"/></linearGradient>
+      </defs>
+      <rect width="128" height="128" fill="url(#g26-al)"/>
+      <rect x="20" y="20" width="88" height="88" rx="22" fill="#1e293b"/>
+      <rect x="34" y="34" width="32" height="32" rx="9" fill="url(#g26-b)"/>
+      <rect x="62" y="62" width="32" height="32" rx="9" fill="#fbbf24"/>
+      <circle cx="64" cy="64" r="7" fill="#ffffff"/>
+    </svg>`
+  },
+  {
+    id: '27', cat: 'tactile', name: '透明亚克力双积木', note: '浅灰底上两枚折射高光、带彩影的厚亚克力块',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="g27-b" x1="20" y1="20" x2="80" y2="80" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38bdf8" stop-opacity="0.82"/><stop offset="100%" stop-color="#1d4ed8" stop-opacity="0.92"/></linearGradient>
+        <linearGradient id="g27-o" x1="50" y1="50" x2="108" y2="108" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fde047" stop-opacity="0.78"/><stop offset="100%" stop-color="#f97316" stop-opacity="0.88"/></linearGradient>
+        <filter id="g27-s1"><feDropShadow dx="0" dy="8" stdDeviation="6" flood-color="#2563eb" flood-opacity="0.28"/></filter>
+        <filter id="g27-s2"><feDropShadow dx="0" dy="8" stdDeviation="6" flood-color="#ea580c" flood-opacity="0.28"/></filter>
+      </defs>
+      <rect width="128" height="128" fill="#f8fafc"/>
+      <rect x="24" y="24" width="52" height="52" rx="15" fill="url(#g27-b)" stroke="#ffffff" stroke-opacity="0.7" stroke-width="2" filter="url(#g27-s1)"/>
+      <rect x="52" y="52" width="52" height="52" rx="15" fill="url(#g27-o)" stroke="#ffffff" stroke-opacity="0.75" stroke-width="2" filter="url(#g27-s2)"/>
+    </svg>`
+  },
+  {
+    id: '28', cat: 'tactile', name: '乐高双点积木块', note: '一眼就想按下去的圆润 2×1 暖木/蓝乐高砖',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="g28-bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#3b82f6"/><stop offset="100%" stop-color="#1d4ed8"/></linearGradient>
+        <linearGradient id="g28-br" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#fde2b3"/><stop offset="100%" stop-color="#dc9346"/></linearGradient>
+      </defs>
+      <rect width="128" height="128" fill="url(#g28-bg)"/>
+      <rect x="20" y="44" width="88" height="48" rx="14" fill="#b46a24"/>
+      <rect x="20" y="38" width="88" height="48" rx="14" fill="url(#g28-br)" stroke="#fff7e6" stroke-opacity="0.5" stroke-width="1.5"/>
+      <circle cx="44" cy="62" r="11" fill="#e6a45b" stroke="#fff3db" stroke-width="2.5"/>
+      <circle cx="84" cy="62" r="11" fill="#e6a45b" stroke="#fff3db" stroke-width="2.5"/>
+    </svg>`
+  },
+  {
+    id: '29', cat: 'tactile', name: '双色机械键帽', note: '两颗温润微立体的桌面双键帽（晴蓝 × 奶木）',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <rect width="128" height="128" fill="#1e293b"/>
+      <g>
+        <rect x="18" y="34" width="44" height="60" rx="12" fill="#1d4ed8"/>
+        <rect x="22" y="38" width="36" height="46" rx="9" fill="#60a5fa"/>
+        <circle cx="40" cy="61" r="5" fill="#ffffff"/>
+      </g>
+      <g>
+        <rect x="66" y="34" width="44" height="60" rx="12" fill="#c7833d"/>
+        <rect x="70" y="38" width="36" height="46" rx="9" fill="#fde0ad"/>
+        <rect x="83" y="56" width="10" height="10" rx="3" fill="#9a5818"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: '30', cat: 'tactile', name: '跨屏双显示器', note: '直观呈现「跨屏键鼠」：左屏白、右屏蓝，光点穿越边界',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs><linearGradient id="g30-bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#2563eb"/></linearGradient></defs>
+      <rect width="128" height="128" fill="url(#g30-bg)"/>
+      <rect x="18" y="36" width="42" height="54" rx="10" fill="#ffffff"/>
+      <rect x="68" y="36" width="42" height="54" rx="10" fill="#dbeafe"/>
+      <path d="M 48 63 L 82 63 M 72 53 L 82 63 L 72 73" fill="none" stroke="#f59e0b" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>`
+  },
+
+  // ===== 6. WILD =====
+  {
+    id: '31', cat: 'wild', name: '纸飞机穿方框', note: '轻快直传：一架干脆白纸飞机穿过暖木色方框',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs><linearGradient id="g31-bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#2563eb"/></linearGradient></defs>
+      <rect width="128" height="128" fill="url(#g31-bg)"/>
+      <rect x="30" y="30" width="68" height="68" rx="18" fill="none" stroke="#fde0a6" stroke-width="10"/>
+      <path d="M 24 68 L 102 32 L 74 96 L 60 72 Z" fill="#ffffff"/>
+      <path d="M 102 32 L 60 72 L 74 96 Z" fill="#dbeafe"/>
+    </svg>`
+  },
+  {
+    id: '32', cat: 'wild', name: '磁吸双块', note: '两枚互相吸引的小方块，中间跳出温暖磁力火花',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <rect width="128" height="128" fill="#ffffff"/>
+      <rect x="20" y="42" width="36" height="44" rx="11" fill="#2563eb"/>
+      <rect x="72" y="42" width="36" height="44" rx="11" fill="#f59e0b"/>
+      <path d="M 59 50 Q 64 56 69 50 M 59 78 Q 64 72 69 78" fill="none" stroke="#38bdf8" stroke-width="4.5" stroke-linecap="round"/>
+      <circle cx="64" cy="64" r="5" fill="#f43f5e"/>
+    </svg>`
+  },
+  {
+    id: '33', cat: 'wild', name: '扭转 2×2 魔方', note: '正在轻快扭转错层的 2×2 活力四色迷你魔方',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <rect width="128" height="128" fill="#182032"/>
+      <g transform="translate(64 46) rotate(-8)">
+        <rect x="-36" y="-17" width="34" height="34" rx="8" fill="#38bdf8"/>
+        <rect x="2" y="-17" width="34" height="34" rx="8" fill="#ffffff"/>
+      </g>
+      <g transform="translate(64 82) rotate(8)">
+        <rect x="-36" y="-17" width="34" height="34" rx="8" fill="#fbbf24"/>
+        <rect x="2" y="-17" width="34" height="34" rx="8" fill="#2563eb"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: '34', cat: 'wild', name: '黑猫方盒（阪本彩蛋）', note: '《日常》阪本黑猫 + 红围巾 + 暖金双眸的极简方盒',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <rect width="128" height="128" fill="#2563eb"/>
+      <path d="M 32 54 L 32 30 L 52 44 L 76 44 L 96 30 L 96 54 L 96 86 C 96 94, 90 100, 82 100 L 46 100 C 38 100, 32 94, 32 86 Z" fill="#181b22"/>
+      <rect x="30" y="79" width="68" height="13" rx="6.5" fill="#f43f5e"/>
+      <circle cx="51" cy="63" r="6" fill="#fde047"/>
+      <circle cx="77" cy="63" r="6" fill="#fde047"/>
+    </svg>`
+  },
+  {
+    id: '35', cat: 'wild', name: '双联方气泡', note: '互相靠拢的圆角方气泡，像实时剪贴板与跨端传话',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <rect width="128" height="128" fill="#f0f7ff"/>
+      <path d="M 24 36 C 24 29, 29 24, 36 24 L 68 24 C 75 24, 80 29, 80 36 L 80 62 C 80 69, 75 74, 68 74 L 38 74 L 24 84 Z" fill="#2563eb"/>
+      <path d="M 104 62 C 104 55, 99 50, 92 50 L 60 50 C 53 50, 48 55, 48 62 L 48 86 C 48 93, 53 98, 60 98 L 90 98 L 104 106 Z" fill="#f5b864" stroke="#f0f7ff" stroke-width="4" stroke-linejoin="round"/>
+    </svg>`
+  },
+  {
+    id: '36', cat: 'wild', name: '双星方轨道', note: '深蓝星空 + 倾斜光环轨道运行着蓝、木两颗小方星',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs><radialGradient id="g36-bg" cx="50%" cy="50%" r="60%"><stop offset="0%" stop-color="#1e3a8a"/><stop offset="100%" stop-color="#090f24"/></radialGradient></defs>
+      <rect width="128" height="128" fill="url(#g36-bg)"/>
+      <ellipse cx="64" cy="64" rx="44" ry="20" transform="rotate(-28 64 64)" fill="none" stroke="#93c5fd" stroke-width="4" opacity="0.72"/>
+      <rect x="26" y="64" width="24" height="24" rx="7" transform="rotate(-14 38 76)" fill="#38bdf8" stroke="#ffffff" stroke-width="2"/>
+      <rect x="78" y="40" width="24" height="24" rx="7" transform="rotate(14 90 52)" fill="#fbbf24" stroke="#ffffff" stroke-width="2"/>
+    </svg>`
+  }
+];
+
+let activeCat = 'all';
+const picked = new Set();
+let seq = 0;
+
+function scopedSvg(raw) {
+  const n = ++seq;
+  return raw
+    .replace(/\bid="([^"]+)"/g, (_, id) => `id="${id}_${n}"`)
+    .replace(/url\(#([^)]+)\)/g, (_, id) => `url(#${id}_${n})`);
+}
+
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => t.classList.remove('show'), 1800);
+}
+
+function renderDock() {
+  const list = document.getElementById('dock-list');
+  const label = document.getElementById('dock-label');
+  const copyBtn = document.getElementById('copy-picks');
+  const clearBtn = document.getElementById('clear-picks');
+  list.innerHTML = '';
+  const arr = [...picked];
+  label.textContent = arr.length ? `已收藏试摆 (${arr.length})` : '已收藏备选 (0)：点卡片右上角 + 加入 Dock 试摆';
+  copyBtn.style.display = arr.length ? 'inline-block' : 'none';
+  clearBtn.style.display = arr.length ? 'inline-block' : 'none';
+  arr.forEach((id) => {
+    const ic = ICONS.find((x) => x.id === id);
+    if (!ic) return;
+    const slot = document.createElement('div');
+    slot.className = 'dock-slot';
+    slot.title = `点击查看 #${ic.id} ${ic.name}`;
+    slot.onclick = () => openModal(ic.id);
+    slot.innerHTML = `<div class="ds-ico">${scopedSvg(ic.svg)}</div><span>#${ic.id}</span>`;
+    list.appendChild(slot);
+  });
+}
+
+function togglePick(id, ev) {
+  if (ev) ev.stopPropagation();
+  if (picked.has(id)) picked.delete(id);
+  else picked.add(id);
+  document.querySelectorAll(`.card[data-id="${id}"]`).forEach((el) => {
+    el.classList.toggle('picked', picked.has(id));
+    el.querySelector('.pick-btn').textContent = picked.has(id) ? '✓' : '+';
+  });
+  renderDock();
+}
+
+let modalId = null;
+function openModal(id) {
+  const ic = ICONS.find((x) => x.id === id);
+  if (!ic) return;
+  modalId = id;
+  document.getElementById('m-title').textContent = `#${ic.id} · ${ic.name}`;
+  document.getElementById('m-note').textContent = ic.note;
+  document.getElementById('m-pick').textContent = picked.has(id) ? '移出试摆栏' : '加入底部试摆栏';
+  const sz = document.getElementById('m-sizes');
+  sz.innerHTML = [128, 64, 32, 16].map((n) => `
+    <div class="modal-sz">
+      <div class="m-ico" style="width:${n}px;height:${n}px;border-radius:${Math.round(n*0.23)}px">${scopedSvg(ic.svg)}</div>
+      <span>${n}px</span>
+    </div>
+  `).join('');
+  document.getElementById('modal-bg').classList.add('open');
+}
+
+function renderGallery() {
+  const root = document.getElementById('gallery-root');
+  root.innerHTML = '';
+  const cats = activeCat === 'all' ? CATEGORIES : CATEGORIES.filter((c) => c.id === activeCat);
+  cats.forEach((cat) => {
+    const sec = document.createElement('section');
+    sec.className = 'cat-block';
+    const items = ICONS.filter((x) => x.cat === cat.id);
+    sec.innerHTML = `
+      <div class="cat-head">
+        <h2>${cat.name}</h2>
+        <span>${cat.desc}</span>
+      </div>
+      <div class="grid"></div>
+    `;
+    const g = sec.querySelector('.grid');
+    items.forEach((ic) => {
+      const card = document.createElement('div');
+      card.className = 'card' + (picked.has(ic.id) ? ' picked' : '');
+      card.dataset.id = ic.id;
+      card.onclick = () => openModal(ic.id);
+      card.innerHTML = `
+        <span class="card-num">#${ic.id}</span>
+        <button class="pick-btn" title="加入试摆">${picked.has(ic.id) ? '✓' : '+'}</button>
+        <div class="icon-box">${scopedSvg(ic.svg)}</div>
+        <div class="card-title">${ic.name}</div>
+        <div class="card-note">${ic.note}</div>
+        <div class="mini-sizes" title="32px 与 16px 实缩预览">
+          <div class="ms-32">${scopedSvg(ic.svg)}</div>
+          <div class="ms-16">${scopedSvg(ic.svg)}</div>
+        </div>
+      `;
+      card.querySelector('.pick-btn').onclick = (e) => togglePick(ic.id, e);
+      g.appendChild(card);
+    });
+    root.appendChild(sec);
+  });
+}
+
+document.getElementById('cat-seg').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  document.querySelectorAll('#cat-seg button').forEach((x) => x.classList.remove('active'));
+  b.classList.add('active');
+  activeCat = b.dataset.cat;
+  renderGallery();
+});
+
+document.getElementById('theme-seg').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  document.querySelectorAll('#theme-seg button').forEach((x) => x.classList.remove('active'));
+  b.classList.add('active');
+  document.body.classList.toggle('theme-dark', b.dataset.theme === 'dark');
+});
+
+document.getElementById('copy-picks').onclick = () => {
+  const text = [...picked].map((id) => {
+    const ic = ICONS.find((x) => x.id === id);
+    return `#${ic.id} ${ic.name}`;
+  }).join('、');
+  if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => showToast('已复制：' + text));
+  else showToast(text);
+};
+document.getElementById('clear-picks').onclick = () => {
+  picked.clear();
+  renderGallery();
+  renderDock();
+};
+
+document.getElementById('m-close').onclick = () => document.getElementById('modal-bg').classList.remove('open');
+document.getElementById('modal-bg').onclick = (e) => {
+  if (e.target.id === 'modal-bg') document.getElementById('modal-bg').classList.remove('open');
+};
+document.getElementById('m-pick').onclick = () => {
+  if (!modalId) return;
+  togglePick(modalId);
+  document.getElementById('m-pick').textContent = picked.has(modalId) ? '移出试摆栏' : '加入底部试摆栏';
+};
+document.getElementById('m-copy').onclick = () => {
+  const ic = ICONS.find((x) => x.id === modalId);
+  if (!ic) return;
+  if (navigator.clipboard) navigator.clipboard.writeText(ic.svg).then(() => showToast(`已复制 #${ic.id} SVG`));
+};
+
+renderGallery();
+renderDock();
+</script>
+</body>
+</html>

@@ -1,0 +1,1459 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MioCube 应用图标 · 基于 M2 骨架的 48 套暖调《日常》× 乔布斯宝石质感大参考</title>
+<style>
+  :root {
+    --bg: #f3efe8;
+    --surface: #ffffff;
+    --surface-sub: #faf7f2;
+    --border: #e6dfd4;
+    --border-strong: #d4c9b8;
+    --text-1: #1f1b16;
+    --text-2: #5d5347;
+    --text-3: #8c8070;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+    --warm: #d97706;
+    --warm-soft: #fef3c7;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans);
+    background: var(--bg);
+    color: var(--text-1);
+    line-height: 1.45;
+    padding-bottom: 118px;
+    -webkit-font-smoothing: antialiased;
+    transition: background 0.18s ease, color 0.18s ease;
+  }
+  body.theme-dark {
+    --bg: #121110;
+    --surface: #1b1917;
+    --surface-sub: #23201d;
+    --border: #312c27;
+    --border-strong: #443d36;
+    --text-1: #f5f2ed;
+    --text-2: #b4aa9d;
+    --text-3: #7d7468;
+    --accent-soft: rgba(59, 130, 246, 0.18);
+    --warm-soft: rgba(245, 158, 11, 0.18);
+  }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    backdrop-filter: saturate(180%) blur(14px);
+    background: color-mix(in srgb, var(--surface) 88%, transparent);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 1480px;
+    margin: 0 auto;
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .title-left h1 {
+    font-size: 16.5px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .tag {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 99px;
+    background: var(--warm-soft);
+    color: var(--warm);
+  }
+  .ver-link {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 99px;
+    background: var(--surface-sub);
+    border: 1px solid var(--border-strong);
+    color: var(--text-2);
+    text-decoration: none;
+  }
+  .ver-link:hover { border-color: var(--accent); color: var(--accent); }
+  .title-left p { font-size: 12px; color: var(--text-2); margin-top: 2px; }
+
+  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .seg {
+    display: inline-flex;
+    background: var(--surface-sub);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 3px;
+    gap: 2px;
+    flex-wrap: wrap;
+  }
+  .seg button {
+    border: none;
+    background: transparent;
+    color: var(--text-2);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 5px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.14s ease;
+  }
+  .seg button:hover { color: var(--text-1); }
+  .seg button.active {
+    background: var(--surface);
+    color: var(--accent);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    font-weight: 600;
+  }
+
+  .wrap {
+    max-width: 1480px;
+    margin: 0 auto;
+    padding: 18px 24px 36px;
+    display: flex;
+    flex-direction: column;
+    gap: 26px;
+  }
+
+  /* Anchor Banner showing locked M2 mono tray & Android themed mono */
+  .anchor-banner {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 14px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 18px;
+    flex-wrap: wrap;
+  }
+  .anchor-info h2 { font-size: 13.5px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .anchor-info p { font-size: 12px; color: var(--text-2); margin-top: 3px; }
+  .anchor-swatches { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .sw-item { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--text-2); }
+  .sw-box {
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .sw-box.light { background: #f1f5f9; border: 1px solid #dbe2ea; color: #161d26; }
+  .sw-box.dark { background: #191d26; color: #f8fafc; }
+  .sw-box.themed { background: #dbeafe; border-radius: 50%; color: #1e40af; }
+  .sw-box svg { width: 21px; height: 21px; display: block; }
+
+  .group { display: flex; flex-direction: column; gap: 12px; }
+  .group-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 0 2px;
+  }
+  .group-head h2 { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .group-badge {
+    font-size: 11px;
+    font-family: var(--font-mono);
+    font-weight: 700;
+    padding: 1px 7px;
+    border-radius: 6px;
+    background: var(--warm-soft);
+    color: var(--warm);
+  }
+  .group-head p { font-size: 12px; color: var(--text-2); }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 1240px) { .grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+  @media (max-width: 860px) { .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 560px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+  .card {
+    background: var(--surface);
+    border: 1.5px solid var(--border);
+    border-radius: 18px;
+    padding: 16px 12px 13px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 9px;
+    cursor: pointer;
+    position: relative;
+    text-align: center;
+    transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+    user-select: none;
+  }
+  .card:hover {
+    transform: translateY(-3px);
+    border-color: var(--warm);
+    box-shadow: 0 12px 26px rgba(45, 30, 12, 0.10);
+  }
+  .card.picked {
+    border-color: #16a34a;
+    box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.18);
+  }
+  .card-num {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    font-size: 10.5px;
+    font-family: var(--font-mono);
+    font-weight: 700;
+    color: var(--text-2);
+    background: var(--surface-sub);
+    padding: 1px 6px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+  }
+  .pick-btn {
+    position: absolute;
+    top: 9px;
+    right: 9px;
+    width: 22px;
+    height: 22px;
+    border-radius: 99px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--text-3);
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .card.picked .pick-btn {
+    background: #16a34a;
+    border-color: #16a34a;
+    color: #fff;
+  }
+
+  .icon-box {
+    width: 98px;
+    height: 98px;
+    border-radius: 22.5px;
+    overflow: hidden;
+    margin-top: 8px;
+    box-shadow: 0 10px 24px rgba(36, 24, 12, 0.16), 0 0 0 0.5px rgba(36, 24, 12, 0.08);
+    transition: border-radius 0.18s ease;
+  }
+  body.shape-circle .icon-box { border-radius: 50%; }
+  body.shape-square .icon-box { border-radius: 10px; }
+  .icon-box svg { width: 100%; height: 100%; display: block; }
+
+  .card-title { font-size: 13px; font-weight: 700; color: var(--text-1); }
+  .card-note { font-size: 11px; color: var(--text-2); line-height: 1.35; min-height: 30px; }
+
+  .mini-bar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 5px 10px;
+    border-radius: 9px;
+    background: var(--surface-sub);
+    border: 1px solid var(--border);
+    width: 100%;
+  }
+  .ms-32 { width: 26px; height: 26px; border-radius: 6.5px; overflow: hidden; box-shadow: 0 1px 4px rgba(36,24,12,0.14); }
+  .ms-16 { width: 16px; height: 16px; border-radius: 4px; overflow: hidden; box-shadow: 0 1px 2px rgba(36,24,12,0.12); }
+  .ms-32 svg, .ms-16 svg { width: 100%; height: 100%; display: block; }
+
+  /* Floating Shortlist Dock */
+  .dock-bar {
+    position: fixed;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 60;
+    background: color-mix(in srgb, var(--surface) 92%, transparent);
+    backdrop-filter: saturate(180%) blur(18px);
+    border: 1px solid var(--border-strong);
+    border-radius: 22px;
+    padding: 10px 18px;
+    box-shadow: 0 18px 44px rgba(24, 18, 12, 0.24);
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    max-width: calc(100vw - 32px);
+  }
+  .dock-label { font-size: 12px; font-weight: 600; color: var(--text-2); white-space: nowrap; }
+  .dock-list { display: flex; align-items: center; gap: 10px; overflow-x: auto; padding: 2px 0; }
+  .dock-slot {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .dock-slot .ds-ico {
+    width: 44px;
+    height: 44px;
+    border-radius: 11px;
+    overflow: hidden;
+    box-shadow: 0 5px 12px rgba(24, 18, 12, 0.18);
+  }
+  .dock-slot .ds-ico svg { width: 100%; height: 100%; display: block; }
+  .dock-slot span { font-size: 10px; font-family: var(--font-mono); color: var(--text-2); font-weight: 700; }
+  .dock-btn {
+    border: none;
+    background: var(--accent);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 7px 13px;
+    border-radius: 10px;
+    cursor: pointer;
+    white-space: nowrap;
+    font-family: inherit;
+  }
+  .dock-btn.ghost {
+    background: var(--surface-sub);
+    color: var(--text-2);
+    border: 1px solid var(--border-strong);
+  }
+
+  /* Inspector Modal */
+  .modal-bg {
+    position: fixed;
+    inset: 0;
+    background: rgba(16, 12, 10, 0.58);
+    backdrop-filter: blur(6px);
+    z-index: 80;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .modal-bg.open { display: flex; }
+  .modal {
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 22px;
+    padding: 24px;
+    max-width: 640px;
+    width: 100%;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.36);
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .modal-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+  .modal-top h3 { font-size: 17px; font-weight: 700; }
+  .modal-top p { font-size: 12.5px; color: var(--text-2); margin-top: 3px; }
+  .modal-close {
+    border: none;
+    background: var(--surface-sub);
+    color: var(--text-2);
+    width: 30px;
+    height: 30px;
+    border-radius: 99px;
+    font-size: 16px;
+    cursor: pointer;
+  }
+  .modal-stage {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  .stage-box {
+    border-radius: 16px;
+    padding: 18px 14px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+  }
+  .stage-box.light { background: #f6f3ee; border: 1px solid #e5ddd0; color: #1f1b16; }
+  .stage-box.dark { background: #141210; border: 1px solid #302b26; color: #f5f2ed; }
+  .stage-row { display: flex; align-items: flex-end; gap: 14px; }
+  .stage-sz { display: flex; flex-direction: column; align-items: center; gap: 5px; font-size: 10.5px; font-family: var(--font-mono); opacity: 0.72; }
+  .stage-sz .m-ico { overflow: hidden; box-shadow: 0 8px 22px rgba(0, 0, 0, 0.22); }
+  .stage-sz .m-ico svg { width: 100%; height: 100%; display: block; }
+  .modal-acts { display: flex; gap: 10px; justify-content: flex-end; }
+
+  .toast {
+    position: fixed;
+    top: 72px;
+    right: 24px;
+    background: #1f1b16;
+    color: #fff;
+    padding: 9px 14px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
+    opacity: 0;
+    transform: translateY(-6px);
+    pointer-events: none;
+    transition: all 0.2s ease;
+    z-index: 99;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="title-left">
+      <h1>
+        MioCube · M2 暖调《日常》× 乔布斯宝石质感
+        <span class="tag">8 组 × 6 枚 = 48 套参考</span>
+        <a class="ver-link" href="./v3-5.html">v3.5 (M2原版)</a>
+        <a class="ver-link" href="./index.html">v3</a>
+      </h1>
+      <p>锁定「左下实心 + 右上非实心」骨架同源，围绕美绪木发饰色 × 角色发色蓝 × 温暖《日常》氛围与 M2 精致微装饰做 48 套宽谱变化。</p>
+    </div>
+    <div class="controls">
+      <div class="seg" id="cat-seg">
+        <button data-cat="all" class="active">全部 48</button>
+        <button data-cat="1">1 暖白M2</button>
+        <button data-cat="2">2 暖阳木底</button>
+        <button data-cat="3">3 蓝木反转</button>
+        <button data-cat="4">4 日常晴空</button>
+        <button data-cat="5">5 宝石微雕</button>
+        <button data-cat="6">6 立体空环</button>
+        <button data-cat="7">7 漫画水彩</button>
+        <button data-cat="8">8 极简对照</button>
+      </div>
+      <div class="seg" id="shape-seg">
+        <button data-shape="squircle" class="active">圆角</button>
+        <button data-shape="circle">圆形</button>
+        <button data-shape="square">方角</button>
+      </div>
+      <div class="seg" id="theme-seg">
+        <button data-theme="light" class="active">浅色</button>
+        <button data-theme="dark">深色</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="anchor-banner">
+    <div class="anchor-info">
+      <h2>已锁定同源骨架（托盘 / 通知 / Android 主题单色）</h2>
+      <p>完全保留 M2 的「左下实心 + 右上空心框」覆盖比例不动；下方 48 枚彩色主图标均由此骨架自然长出。</p>
+    </div>
+    <div class="anchor-swatches">
+      <div class="sw-item">
+        <div class="sw-box light" id="anchor-l"></div>
+        <span>浅色托盘</span>
+      </div>
+      <div class="sw-item">
+        <div class="sw-box dark" id="anchor-d"></div>
+        <span>深色托盘</span>
+      </div>
+      <div class="sw-item">
+        <div class="sw-box themed" id="anchor-t"></div>
+        <span>Android 主题单色</span>
+      </div>
+    </div>
+  </section>
+
+  <div id="gallery-root" style="display:flex;flex-direction:column;gap:28px;"></div>
+</main>
+
+<div class="dock-bar">
+  <span class="dock-label" id="dock-label">已收藏试摆 (0)：点卡片右上角 + 加入并排对比</span>
+  <div class="dock-list" id="dock-list"></div>
+  <button class="dock-btn" id="copy-picks" style="display:none">复制选中编号</button>
+  <button class="dock-btn ghost" id="clear-picks" style="display:none">清空</button>
+</div>
+
+<div class="modal-bg" id="modal-bg">
+  <div class="modal">
+    <div class="modal-top">
+      <div>
+        <h3 id="m-title"></h3>
+        <p id="m-note"></p>
+      </div>
+      <button class="modal-close" id="m-close">×</button>
+    </div>
+    <div class="modal-stage" id="m-stage"></div>
+    <div class="modal-acts">
+      <button class="dock-btn ghost" id="m-copy">复制 SVG 源码</button>
+      <button class="dock-btn" id="m-pick">加入试摆栏</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast">已复制</div>
+
+<script>
+const M2_MONO = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="10.2" y="3" width="10.6" height="10.6" rx="3" fill="none" stroke="currentColor" stroke-width="2.2"/><rect x="3.2" y="9.4" width="11.6" height="11.6" rx="3.2" fill="currentColor"/></svg>`;
+
+document.getElementById('anchor-l').innerHTML = M2_MONO;
+document.getElementById('anchor-d').innerHTML = M2_MONO;
+document.getElementById('anchor-t').innerHTML = M2_MONO;
+
+const GROUPS = [
+  { id: '1', name: '第 1 组 · 暖白 / 奶油底上的 M2 进化（明亮温暖的桌面小宝石）', desc: '告别原 M2 的深暗冷底，把暖木盒盖与清澈美绪蓝放到温暖奶油/杏白瓷底上' },
+  { id: '2', name: '第 2 组 · 暖阳 / 原木 / 焦糖 / 晚霞底（暖意直接拉满）', desc: '整个图标本身自带午后阳光、蜜木或晚霞暖感，美绪蓝作为清澈宝石点睛' },
+  { id: '3', name: '第 3 组 · 配色完全反转（左下实心美绪蓝 × 右上暖木非实心）', desc: '彻底反过来试：左下变饱满美绪发色蓝，右上变温润木框/透光蜜木' },
+  { id: '4', name: '第 4 组 · 《日常》夏日晴空蓝底 × 暖木主心', desc: '保留美绪晴天蓝底，但全部调暖、调明快，衬托暖烘烘的发饰木匣' },
+  { id: '5', name: '第 5 组 · 乔布斯 Little Jewel 精致工艺装饰（深化 M2 细节）', desc: '木匣凹槽、盒缝泄光、蓝玻璃折射、美绪发饰穿孔小彩蛋、香槟金细镶边' },
+  { id: '6', name: '第 6 组 · 右上「立体空心框」× 左下「实心木/蓝块」', desc: '直接把单色母稿的“右上空心框”做成饱满釉面/玻璃/木质立体方环，1:1 视觉呼应' },
+  { id: '7', name: '第 7 组 · 《日常》漫画水彩 / 柔和手账 / 动漫治愈感', desc: '暖纸感、水彩叠色、漫画分镜微底、暖棕柔线、樱杏与奶油鹅黄治愈氛围' },
+  { id: '8', name: '第 8 组 · 极简去装饰 / 单色系 / 护城河与微倾对照', desc: '有装饰 vs 无装饰、有蓝 vs 纯木、原深海 M2 暖改版、微倾俏皮版全放一起横评' }
+];
+
+// Reusable M2 geometry constants (128x128 canvas matching exact mono ratio: TR hollow/peek + BL solid)
+// TR: x=52 y=22 w=50 h=50 rx=14.5  |  BL: x=22 y=48 w=56 h=56 rx=16
+const SH_WARM = `<filter id="sh" x="-28%" y="-28%" width="156%" height="160%"><feDropShadow dx="0" dy="6" stdDeviation="5.5" flood-color="#6e4214" flood-opacity="0.22"/></filter>`;
+const SH_DEEP = `<filter id="sh" x="-28%" y="-28%" width="156%" height="160%"><feDropShadow dx="0" dy="7" stdDeviation="6" flood-color="#1a120a" flood-opacity="0.38"/></filter>`;
+const SH_SOFT = `<filter id="sh" x="-25%" y="-25%" width="150%" height="155%"><feDropShadow dx="0" dy="5" stdDeviation="4.5" flood-color="#2c4470" flood-opacity="0.18"/></filter>`;
+
+const WOOD_HONEY = `<linearGradient id="wd" x1="22" y1="48" x2="78" y2="104" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ffefd1"/><stop offset="48%" stop-color="#f4b561"/><stop offset="100%" stop-color="#d88533"/></linearGradient>`;
+const WOOD_BEECH = `<linearGradient id="wd" x1="22" y1="48" x2="78" y2="104" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fff3de"/><stop offset="52%" stop-color="#e8b87d"/><stop offset="100%" stop-color="#c98845"/></linearGradient>`;
+const WOOD_CARAMEL = `<linearGradient id="wd" x1="22" y1="48" x2="78" y2="104" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#f7ca88"/><stop offset="52%" stop-color="#df8c3b"/><stop offset="100%" stop-color="#b55d1c"/></linearGradient>`;
+const WOOD_CREAM = `<linearGradient id="wd" x1="22" y1="48" x2="78" y2="104" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffbf2"/><stop offset="55%" stop-color="#f6dec0"/><stop offset="100%" stop-color="#dfb582"/></linearGradient>`;
+const BLUE_MIO = `<linearGradient id="bl" x1="52" y1="22" x2="102" y2="72" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#9fe0ff"/><stop offset="48%" stop-color="#4ba6ff"/><stop offset="100%" stop-color="#2563eb"/></linearGradient>`;
+const BLUE_SOFT = `<linearGradient id="bl" x1="52" y1="22" x2="102" y2="72" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#c4ebff"/><stop offset="50%" stop-color="#60b5ff"/><stop offset="100%" stop-color="#3176e8"/></linearGradient>`;
+const BLUE_BL = `<linearGradient id="bl" x1="22" y1="48" x2="78" y2="104" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#7ec8ff"/><stop offset="48%" stop-color="#3b8cf6"/><stop offset="100%" stop-color="#1d56d8"/></linearGradient>`;
+
+const ITEMS = [
+  // ======================== 1 组：暖白 / 奶油底 M2 进化 ========================
+  {
+    id: 'W01', g: '1', name: '奶油瓷白 · M2 暖阳版', note: '原 M2 搬上暖白瓷底：蜜木凹槽盒盖 + 透亮美绪蓝盒',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffdf9"/><stop offset="100%" stop-color="#f3eadb"/></linearGradient>
+        ${WOOD_HONEY}${BLUE_MIO}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <circle cx="80" cy="44" r="44" fill="#93c5fd" opacity="0.22"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="url(#bl)" fill-opacity="0.22" stroke="url(#bl)" stroke-width="6.5"/>
+        <path d="M 65 30 L 82 30" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" opacity="0.85"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fff8ea" stroke-width="1.5"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#b96d20" stroke-opacity="0.24" stroke-width="2.2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W02', g: '1', name: '晨光杏白 · 蓝晶透框 × 榉木', note: '微暖杏白底，右上半透蓝晶像小玻璃窗，左下浅榉木',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffaf3"/><stop offset="100%" stop-color="#fae8d4"/></linearGradient>
+        ${WOOD_BEECH}${BLUE_SOFT}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#7dd3fc" fill-opacity="0.28" stroke="#2d7ef0" stroke-width="6"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fff9ee" stroke-width="1.5"/>
+        <path d="M 33 66 Q 52 61 71 67 M 33 84 Q 52 89 71 82" fill="none" stroke="#a66321" stroke-opacity="0.16" stroke-width="2.2" stroke-linecap="round"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W03', g: '1', name: '手账米纸 · 晴蓝窗 × 焦糖木', note: '厚实醇暖焦糖木块 + 清爽明快美绪晴蓝镂空框',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fcf8f0"/><stop offset="100%" stop-color="#efe4d2"/></linearGradient>
+        ${WOOD_CARAMEL}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="none" stroke="#3b82f6" stroke-width="7.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#ffe9c2" stroke-opacity="0.6" stroke-width="1.5"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#8f450e" stroke-opacity="0.22" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W04', g: '1', name: '午后暖阳 · 光晕蜂蜜木匣', note: '左上洒下温柔暖金日光，右上透蓝发光，左下蜂蜜木',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <radialGradient id="bg" cx="24%" cy="22%" r="92%"><stop offset="0%" stop-color="#fff8e6"/><stop offset="55%" stop-color="#fbead0"/><stop offset="100%" stop-color="#f2d3ab"/></radialGradient>
+        ${WOOD_HONEY}${BLUE_MIO}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="url(#bl)" fill-opacity="0.34" stroke="#2563eb" stroke-width="5.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fffdf7" stroke-width="1.8"/>
+        <path d="M 35 56 L 56 56" stroke="#ffffff" stroke-width="3" stroke-linecap="round" opacity="0.65"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W05', g: '1', name: '羊皮微暖瓷 · 柔和蓝木', note: '极克制的微暖瓷底，久看零视觉疲劳',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#faf9f7"/><stop offset="100%" stop-color="#ece8e1"/></linearGradient>
+        ${WOOD_BEECH}${SH_SOFT}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#60a5fa" fill-opacity="0.16" stroke="#3b82f6" stroke-width="6.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)"/>
+        <rect x="35" y="59" width="34" height="34" rx="9" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W06', g: '1', name: '暖白宝石 · M2 满蓝核版', note: '右上保留 M2 发光蓝宝石质感但用白框透气，左下蜜木盖',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffdf8"/><stop offset="100%" stop-color="#f4ece0"/></linearGradient>
+        ${WOOD_HONEY}${BLUE_MIO}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="url(#bl)" stroke="#ffffff" stroke-width="2"/>
+        <rect x="63" y="31" width="32" height="32" rx="8.5" fill="#ffffff" fill-opacity="0.48"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fff8ea" stroke-width="1.5"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#c07322" stroke-opacity="0.22" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+
+  // ======================== 2 组：暖阳 / 原木 / 晚霞底 ========================
+  {
+    id: 'W07', g: '2', name: '温润原木底 · 晴蓝窗 × 奶白盖', note: '整个图标是一块温润榉木，嵌着晴蓝空心窗与奶白木盖',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#f3cda0"/><stop offset="55%" stop-color="#dfa362"/><stop offset="100%" stop-color="#c47e39"/></linearGradient>
+        ${WOOD_CREAM}${SH_DEEP}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <path d="M 0 26 Q 64 16 128 30 M 0 102 Q 64 112 128 96" fill="none" stroke="#fff5e6" stroke-width="4" opacity="0.20"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#60c5ff" fill-opacity="0.26" stroke="#e0f4ff" stroke-width="6.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#ffffff" stroke-width="1.5"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#c98e4e" stroke-opacity="0.28" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W08', g: '2', name: '蜜糖日光底 · 蓝晶环 × 奶油玉', note: '像融化的蜂蜜阳光底，右上清澈蓝环 + 左下奶白方块',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="12" y1="6" x2="118" y2="122" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ffdfa3"/><stop offset="55%" stop-color="#f7b45c"/><stop offset="100%" stop-color="#e38632"/></linearGradient>
+        ${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#3b82f6" fill-opacity="0.22" stroke="#1d5ed8" stroke-width="6.8"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="#fffdf8"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#e6a452" stroke-opacity="0.32" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W09', g: '2', name: '焦糖拿铁底 · 冰蓝框 × 奶油木', note: '咖啡奶茶般温柔暖棕底，冰蓝线框瞬间点亮呼吸感',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#c99364"/><stop offset="100%" stop-color="#8f5932"/></linearGradient>
+        ${WOOD_CREAM}${SH_DEEP}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#7dd3fc" fill-opacity="0.22" stroke="#93d5ff" stroke-width="6.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#b67638" stroke-opacity="0.26" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W10', g: '2', name: '动漫晚霞底 · 晴蓝窗 × 象牙木', note: '放学回家时的暖橘粉晚霞天空 + 晴蓝窗与温润象牙木',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ffb88c"/><stop offset="55%" stop-color="#f28477"/><stop offset="100%" stop-color="#d86876"/></linearGradient>
+        ${WOOD_CREAM}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#ffffff" fill-opacity="0.18" stroke="#dff3ff" stroke-width="6.8"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#d48952" stroke-opacity="0.25" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W11', g: '2', name: '暖杏桃底 · 美绪蓝框 × 蜜木匣', note: '柔软杏桃暖底，蓝与木像刚晒过太阳一样舒服',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ffefe0"/><stop offset="100%" stop-color="#fad3b0"/></linearGradient>
+        ${WOOD_CARAMEL}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#38bdf8" fill-opacity="0.16" stroke="#2563eb" stroke-width="6.8"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#fff3db" stroke-opacity="0.38" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W12', g: '2', name: '深胡桃木桌底 · 冰蓝光 × 蜜木', note: '把 M2 冰冷黑蓝底换成温暖深胡桃木色！沉稳又暖心',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#453023"/><stop offset="100%" stop-color="#241710"/></linearGradient>
+        <radialGradient id="gl" cx="68%" cy="35%" r="44%"><stop offset="0%" stop-color="#7dd3fc" stop-opacity="0.52"/><stop offset="100%" stop-color="#7dd3fc" stop-opacity="0"/></radialGradient>
+        ${WOOD_HONEY}${SH_DEEP}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect width="128" height="128" fill="url(#gl)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#38bdf8" fill-opacity="0.22" stroke="#7dd3fc" stroke-width="6.2"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fff6e3" stroke-opacity="0.55" stroke-width="1.3"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#a85c18" stroke-opacity="0.24" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+
+  // ======================== 3 组：配色完全反转（左下蓝 × 右上木） ========================
+  {
+    id: 'W13', g: '3', name: '反转 · 暖白底 蓝块 × 暖木框', note: '左下实心美绪发色蓝 + 右上温润暖木空心框！',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffdf8"/><stop offset="100%" stop-color="#f3eadb"/></linearGradient>
+        ${BLUE_BL}${SH_SOFT}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#f5b864" fill-opacity="0.24" stroke="#d98734" stroke-width="6.8"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#bl)" stroke="#e0f2fe" stroke-opacity="0.65" stroke-width="1.4"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#ffffff" stroke-opacity="0.28" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W14', g: '3', name: '反转 · 奶油底 天蓝玉 × 发光木', note: '左下清透天蓝宝石 + 右上洒出暖阳微光的金木窗',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffaf0"/><stop offset="100%" stop-color="#f5e6cc"/></linearGradient>
+        <radialGradient id="gl" cx="70%" cy="35%" r="42%"><stop offset="0%" stop-color="#fde08d" stop-opacity="0.65"/><stop offset="100%" stop-color="#fde08d" stop-opacity="0"/></radialGradient>
+        ${BLUE_BL}${SH_SOFT}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect width="128" height="128" fill="url(#gl)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#fde68a" fill-opacity="0.34" stroke="#e09038" stroke-width="6.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#bl)"/>
+        <path d="M 35 56 L 54 56" stroke="#ffffff" stroke-width="2.8" stroke-linecap="round" opacity="0.65"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W15', g: '3', name: '反转 · 水手服深蓝 × 蜜木窗', note: '温暖杏纸底 + 左下水手服深海蓝 + 右上蜂蜜木框',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fdf7ee"/><stop offset="100%" stop-color="#f2e2ca"/></linearGradient>
+        <linearGradient id="nv" x1="24" y1="48" x2="80" y2="104" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#315294"/><stop offset="100%" stop-color="#1b3161"/></linearGradient>
+        ${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#f5b864" fill-opacity="0.22" stroke="#d48431" stroke-width="7"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#nv)"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#93c5fd" stroke-opacity="0.28" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W16', g: '3', name: '反转 · 深可可底 冰蓝 × 金木框', note: '温暖深可可棕底，左下亮冰蓝宝石，右上暖金发光木框',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#3a2920"/><stop offset="100%" stop-color="#1f1510"/></linearGradient>
+        ${BLUE_BL}${SH_DEEP}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#f7c06d" fill-opacity="0.18" stroke="#f6bc67" stroke-width="6.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#bl)" stroke="#bae6fd" stroke-opacity="0.6" stroke-width="1.4"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W17', g: '3', name: '反转 · 柔蓝底 深美绪蓝 × 暖木框', note: '清爽浅蓝底 + 左下沉稳美绪蓝 + 右上明快暖木窗',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#e4f3ff"/><stop offset="100%" stop-color="#c3e1ff"/></linearGradient>
+        ${BLUE_BL}${SH_SOFT}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#fde0a6" fill-opacity="0.45" stroke="#d98734" stroke-width="6.8"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#bl)"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W18', g: '3', name: '反转 · 暖杏底 蓝糖块 × 白木环', note: '温柔暖杏橘底 + 左下亮美绪蓝糖块 + 右上奶油白木环',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ffe5c4"/><stop offset="100%" stop-color="#f2b274"/></linearGradient>
+        ${BLUE_BL}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#ffffff" fill-opacity="0.24" stroke="#fffbf2" stroke-width="7"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#bl)" stroke="#e0f2fe" stroke-opacity="0.7" stroke-width="1.5"/>
+      </g>
+    </svg>`
+  },
+
+  // ======================== 4 组：《日常》晴空蓝底 × 暖木主心 ========================
+  {
+    id: 'W19', g: '4', name: '夏日晴空 · 白玻璃窗 × 蜜木匣', note: '《日常》招牌晴朗蓝天底 + 霜白透光窗 + 温暖蜂蜜木匣',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="16" y1="6" x2="112" y2="122" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#60bdff"/><stop offset="100%" stop-color="#2b74e8"/></linearGradient>
+        ${WOOD_HONEY}${SH_SOFT}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <circle cx="94" cy="24" r="46" fill="#fff7e6" opacity="0.18"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#ffffff" fill-opacity="0.22" stroke="#ffffff" stroke-width="6.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fff7e6" stroke-width="1.6"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#b6691e" stroke-opacity="0.24" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W20', g: '4', name: '马卡龙浅晴蓝 · 蓝框 × 奶油木', note: '极轻盈明亮的浅天蓝，配温润奶油木匣，清爽又治愈',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#dff2ff"/><stop offset="100%" stop-color="#b4dcff"/></linearGradient>
+        ${WOOD_HONEY}${SH_SOFT}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#ffffff" fill-opacity="0.38" stroke="#2563eb" stroke-width="6.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fffaf0" stroke-width="1.8"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#c07324" stroke-opacity="0.22" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W21', g: '4', name: '晴昼版 M2 · 蔚蓝天 × 金木匣', note: '直接把原版 M2 从黑夜切换到正午晴空！',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="16" y1="6" x2="112" y2="124" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#4ba0ff"/><stop offset="100%" stop-color="#1d56cc"/></linearGradient>
+        <radialGradient id="gl" cx="72%" cy="34%" r="45%"><stop offset="0%" stop-color="#ffffff" stop-opacity="0.45"/><stop offset="100%" stop-color="#ffffff" stop-opacity="0"/></radialGradient>
+        ${WOOD_HONEY}${SH_SOFT}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect width="128" height="128" fill="url(#gl)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#e0f6ff" fill-opacity="0.34" stroke="#ffffff" stroke-width="6"/>
+        <path d="M 64 31 L 80 31" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round" opacity="0.85"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fff8ea" stroke-width="1.6"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#b96d20" stroke-opacity="0.25" stroke-width="2.2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W22', g: '4', name: '时定水手服 · 蓝白 × 红结微点', note: '水手服海蓝底 + 霜白框 + 暖木匣 + 一丝极克制领结绯红点',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#3566b8"/><stop offset="100%" stop-color="#1e3c78"/></linearGradient>
+        ${WOOD_HONEY}${SH_DEEP}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#ffffff" fill-opacity="0.16" stroke="#f8fafc" stroke-width="6.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fff8ea" stroke-width="1.4"/>
+        <circle cx="67" cy="91" r="5" fill="#ef4444"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W23', g: '4', name: '海盐奶蓝 · 雾白框 × 浅榉木', note: '低饱和温柔海盐蓝底，优雅柔和、绝不抢桌面风头',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#8cbde3"/><stop offset="100%" stop-color="#5d94c7"/></linearGradient>
+        ${WOOD_BEECH}${SH_SOFT}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#ffffff" fill-opacity="0.20" stroke="#f8fbff" stroke-width="6.2"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fffaf0" stroke-width="1.5"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W24', g: '4', name: '蓝天接晚霞 · 晴暖渐变底', note: '上空是美绪蓝天，下方渐融成暖阳蜜桃！一图兼得蓝与暖',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="0" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#5bb5ff"/><stop offset="56%" stop-color="#9ad4f5"/><stop offset="100%" stop-color="#ffd5a8"/></linearGradient>
+        ${WOOD_CARAMEL}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#ffffff" fill-opacity="0.28" stroke="#ffffff" stroke-width="6.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fff4e0" stroke-width="1.6"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#fff3db" stroke-opacity="0.34" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+
+  // ======================== 5 组：乔布斯 Little Jewel 精致工艺装饰 ========================
+  {
+    id: 'W25', g: '5', name: '精雕双层木匣 · 倒角高光', note: '强化 M2 的盒盖凹槽与顶部弧形高光，像打磨过的小木盒',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffdf8"/><stop offset="100%" stop-color="#efe5d5"/></linearGradient>
+        <linearGradient id="wd2" x1="24" y1="48" x2="80" y2="104" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fff1d6"/><stop offset="50%" stop-color="#f2b25c"/><stop offset="100%" stop-color="#ce7a2a"/></linearGradient>
+        <linearGradient id="in2" x1="34" y1="58" x2="70" y2="94" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#e39c46"/><stop offset="100%" stop-color="#f7c881"/></linearGradient>
+        ${BLUE_MIO}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="url(#bl)" fill-opacity="0.22" stroke="url(#bl)" stroke-width="6.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd2)" stroke="#fffaf0" stroke-width="1.8"/>
+        <rect x="34" y="58" width="36" height="36" rx="10" fill="url(#in2)" fill-opacity="0.48" stroke="#a65b16" stroke-opacity="0.25" stroke-width="1.6"/>
+        <path d="M 38 54 L 66 54" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" opacity="0.72"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W26', g: '5', name: '盒缝暖光微泄（秘密匣）', note: '两块叠合的缝隙间透出一层柔和光晕，呼应“秘密木匣微启”',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fcf7ef"/><stop offset="100%" stop-color="#ecdcc8"/></linearGradient>
+        <radialGradient id="lk" cx="58%" cy="46%" r="36%"><stop offset="0%" stop-color="#38bdf8" stop-opacity="0.78"/><stop offset="55%" stop-color="#93c5fd" stop-opacity="0.28"/><stop offset="100%" stop-color="#93c5fd" stop-opacity="0"/></radialGradient>
+        ${WOOD_HONEY}${BLUE_MIO}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect width="128" height="128" fill="url(#lk)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="url(#bl)" fill-opacity="0.30" stroke="url(#bl)" stroke-width="6"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#ffffff" stroke-opacity="0.75" stroke-width="1.6"/>
+        <path d="M 52 50 Q 75 50 78 76" fill="none" stroke="#ffffff" stroke-width="3" stroke-linecap="round" opacity="0.78"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W27', g: '5', name: '厚蓝玻璃窗 · 光学折射边', note: '右上像一块晶莹剔透的蓝色水晶框，带细腻内高光弧',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffdf9"/><stop offset="100%" stop-color="#f2e9dc"/></linearGradient>
+        <linearGradient id="gl2" x1="54" y1="22" x2="104" y2="72" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#a5e3ff" stop-opacity="0.75"/><stop offset="100%" stop-color="#2563eb" stop-opacity="0.25"/></linearGradient>
+        ${WOOD_BEECH}${BLUE_MIO}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="url(#gl2)" stroke="url(#bl)" stroke-width="5.8"/>
+        <rect x="61" y="29" width="36" height="36" rx="9.5" fill="#fffdf9" fill-opacity="0.74" stroke="#ffffff" stroke-width="1.6"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fffaf0" stroke-width="1.6"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#b66b22" stroke-opacity="0.22" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W28', g: '5', name: '发饰穿绳微孔（美绪彩蛋）', note: '木块两端的精致小凹孔暗示美绪的木方块发绳，极克制彩蛋！',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffcf7"/><stop offset="100%" stop-color="#f2e7d6"/></linearGradient>
+        ${WOOD_HONEY}${BLUE_MIO}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#60a5fa" fill-opacity="0.18" stroke="url(#bl)" stroke-width="6.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fff9ee" stroke-width="1.6"/>
+        <circle cx="38" cy="76" r="4" fill="#9c5616" fill-opacity="0.45"/>
+        <circle cx="66" cy="76" r="4" fill="#9c5616" fill-opacity="0.45"/>
+        <path d="M 42 76 L 62 76" stroke="#9c5616" stroke-opacity="0.24" stroke-width="2.5" stroke-linecap="round"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W29', g: '5', name: '双层浮雕柔影（苹果立体感）', note: '左下木块微微悬空投下温润彩色柔影，立体触感极强',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ffffff"/><stop offset="100%" stop-color="#f5efe6"/></linearGradient>
+        <filter id="s1" x="-25%" y="-25%" width="150%" height="160%"><feDropShadow dx="0" dy="6" stdDeviation="5" flood-color="#2563eb" flood-opacity="0.22"/></filter>
+        <filter id="s2" x="-30%" y="-30%" width="160%" height="170%"><feDropShadow dx="2" dy="9" stdDeviation="7" flood-color="#9e5312" flood-opacity="0.34"/></filter>
+        ${WOOD_HONEY}${BLUE_MIO}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#93c5fd" fill-opacity="0.22" stroke="url(#bl)" stroke-width="6.5" filter="url(#s1)"/>
+      <g filter="url(#s2)">
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fffdf7" stroke-width="2"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#ffffff" stroke-opacity="0.45" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W30', g: '5', name: '香槟金细镶边 · 日系高级文具', note: '一圈极克制的香槟金细线框托出精致木蓝双块',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffdf8"/><stop offset="100%" stop-color="#f3eadb"/></linearGradient>
+        <linearGradient id="au" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#f6d598"/><stop offset="100%" stop-color="#c98e40"/></linearGradient>
+        ${WOOD_CARAMEL}${BLUE_MIO}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect x="9" y="9" width="110" height="110" rx="22" fill="none" stroke="url(#au)" stroke-width="2" opacity="0.65"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="none" stroke="url(#bl)" stroke-width="6.8"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#ffe8c2" stroke-width="1.6"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#fff4de" stroke-opacity="0.34" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+
+  // ======================== 6 组：立体空心环 × 实心块（1:1 呼应单色母稿） ========================
+  {
+    id: 'W31', g: '6', name: '蓝釉立体空环 × 实心蜜木', note: '右上做成圆润厚实的陶瓷蓝釉空心环，和单色托盘 1:1 呼应！',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffdf9"/><stop offset="100%" stop-color="#f5ede0"/></linearGradient>
+        ${WOOD_HONEY}${BLUE_MIO}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="55" y="23" width="48" height="48" rx="14" fill="none" stroke="url(#bl)" stroke-width="10"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fff8ea" stroke-width="1.6"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W32', g: '6', name: '冰透蓝环 × 暖木（完全中空）', note: '干净利落的完全通透中空蓝环 + 温润实木方块',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffaf2"/><stop offset="100%" stop-color="#f7e7d2"/></linearGradient>
+        ${WOOD_BEECH}${BLUE_SOFT}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="55" y="23" width="48" height="48" rx="14" fill="none" stroke="url(#bl)" stroke-width="8.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W33', g: '6', name: '原木立体空环 × 实心美绪蓝', note: '反转形态：右上厚实温润原木空心方环 + 左下饱满美绪蓝实块！',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffdf8"/><stop offset="100%" stop-color="#f4ead9"/></linearGradient>
+        <linearGradient id="wr" x1="55" y1="23" x2="103" y2="71" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#f6c478"/><stop offset="100%" stop-color="#cd7928"/></linearGradient>
+        ${BLUE_BL}${SH_SOFT}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="55" y="23" width="48" height="48" rx="14" fill="none" stroke="url(#wr)" stroke-width="10"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#bl)" stroke="#e0f2fe" stroke-opacity="0.65" stroke-width="1.5"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W34', g: '6', name: '暖杏底 · 白瓷空环 × 焦糖木', note: '暖杏橘底上，右上洁白陶瓷空心环 + 左下醇厚焦糖木实块',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ffe2be"/><stop offset="100%" stop-color="#f2ac6b"/></linearGradient>
+        ${WOOD_CARAMEL}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="55" y="23" width="48" height="48" rx="14" fill="none" stroke="#fffdf9" stroke-width="9.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#ffebd0" stroke-width="1.5"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W35', g: '6', name: '日出渐变环（蓝→金）× 暖木', note: '右上空心环自带“天蓝渐融暖金”日出弧光，左下实木！',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffdf8"/><stop offset="100%" stop-color="#f3eadb"/></linearGradient>
+        <linearGradient id="sr" x1="55" y1="23" x2="103" y2="71" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#38bdf8"/><stop offset="55%" stop-color="#3b82f6"/><stop offset="100%" stop-color="#f59e0b"/></linearGradient>
+        ${WOOD_HONEY}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="55" y="23" width="48" height="48" rx="14" fill="none" stroke="url(#sr)" stroke-width="9.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fff8ea" stroke-width="1.6"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W36', g: '6', name: '深可可底 · 发光蓝环 × 金木', note: '暖黑可可底上，发光冰蓝粗环 + 温润蜂蜜木实块',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#36261d"/><stop offset="100%" stop-color="#1d130e"/></linearGradient>
+        <linearGradient id="lb" x1="55" y1="23" x2="103" y2="71" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#bae6fd"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient>
+        ${WOOD_HONEY}${SH_DEEP}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="55" y="23" width="48" height="48" rx="14" fill="none" stroke="url(#lb)" stroke-width="9.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)"/>
+      </g>
+    </svg>`
+  },
+
+  // ======================== 7 组：《日常》漫画水彩 / 柔和手账 / 治愈 ========================
+  {
+    id: 'W37', g: '7', name: '京阿尼水彩叠色', note: '柔和淡蓝水彩窗 + 温润蜜糖橘木块，轻盈治愈空气感',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffef9"/><stop offset="100%" stop-color="#f8efe2"/></linearGradient>
+        <linearGradient id="wc" x1="24" y1="48" x2="80" y2="104" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ffd9a0"/><stop offset="100%" stop-color="#f29f58"/></linearGradient>
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <circle cx="84" cy="40" r="36" fill="#bae6fd" opacity="0.45"/>
+      <circle cx="46" cy="84" r="38" fill="#fed7aa" opacity="0.48"/>
+      <rect x="54" y="22" width="50" height="50" rx="15" fill="#93c5fd" fill-opacity="0.25" stroke="#53a0f5" stroke-width="6"/>
+      <rect x="24" y="48" width="56" height="56" rx="16.5" fill="url(#wc)"/>
+      <rect x="34" y="58" width="36" height="36" rx="10" fill="none" stroke="#ffffff" stroke-opacity="0.55" stroke-width="2.2"/>
+    </svg>`
+  },
+  {
+    id: 'W38', g: '7', name: '漫画原稿纸微底（美绪画稿）', note: '美绪最爱画漫画！极淡原稿淡蓝框线 + 暖木实块与蓝窗',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffdf8"/><stop offset="100%" stop-color="#f5efe3"/></linearGradient>
+        ${WOOD_HONEY}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect x="12" y="12" width="104" height="104" rx="18" fill="none" stroke="#93c5fd" stroke-opacity="0.42" stroke-width="1.5" stroke-dasharray="4 4"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#bfdbfe" fill-opacity="0.32" stroke="#3b82f6" stroke-width="6.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W39', g: '7', name: '暖棕漫画柔线（动画道具感）', note: '用温润深咖啡棕细边勾勒蓝木双块，像动画原画小物件',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fff9ec"/><stop offset="100%" stop-color="#f6e3c2"/></linearGradient>
+        ${WOOD_HONEY}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#7cc7ff" fill-opacity="0.28" stroke="#4a3121" stroke-width="4.5"/>
+      <rect x="58" y="26" width="42" height="42" rx="11.5" fill="none" stroke="#3b82f6" stroke-width="4"/>
+      <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#4a3121" stroke-width="4.5"/>
+      <path d="M 35 58 L 52 58" stroke="#ffffff" stroke-width="3" stroke-linecap="round" opacity="0.8"/>
+    </svg>`
+  },
+  {
+    id: 'W40', g: '7', name: '春日樱杏暖雾', note: '极温柔的浅樱杏奶油底，托出晴蓝框与暖蜂蜜木块',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fff5f2"/><stop offset="100%" stop-color="#fce0d6"/></linearGradient>
+        ${WOOD_HONEY}${BLUE_SOFT}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#93c5fd" fill-opacity="0.22" stroke="url(#bl)" stroke-width="6.8"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fff9ee" stroke-width="1.5"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W41', g: '7', name: '校庭浅抹茶暖底', note: '清爽日系薄荷抹茶奶绿底 + 透亮蓝窗 + 温暖原木匣',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#eef9f0"/><stop offset="100%" stop-color="#d2ebd9"/></linearGradient>
+        ${WOOD_CARAMEL}${SH_SOFT}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#60a5fa" fill-opacity="0.18" stroke="#2563eb" stroke-width="6.8"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fff8ea" stroke-width="1.5"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W42', g: '7', name: '奶油鹅黄晨光底', note: '超级温暖的奶油鹅黄底，像《日常》明快的片头色调！',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fff8d6"/><stop offset="100%" stop-color="#fde39b"/></linearGradient>
+        ${WOOD_CARAMEL}${BLUE_MIO}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#ffffff" fill-opacity="0.34" stroke="url(#bl)" stroke-width="7"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fff6e0" stroke-width="1.6"/>
+      </g>
+    </svg>`
+  },
+
+  // ======================== 8 组：极简 / 单色系 / 对照变奏 ========================
+  {
+    id: 'W43', g: '8', name: '纯平暖白 · 零装饰极简蓝木', note: '彻底去掉所有阴影与凹槽，最纯粹清爽的扁平暖白蓝木',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <rect width="128" height="128" fill="#fbf7f0"/>
+      <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#60a5fa" fill-opacity="0.16" stroke="#2563eb" stroke-width="7"/>
+      <rect x="24" y="48" width="56" height="56" rx="16" fill="#e59c4d"/>
+    </svg>`
+  },
+  {
+    id: 'W44', g: '8', name: '纯粹双木（无蓝色对照）', note: '只用深浅两度温暖木色：左下深焦糖木实块 + 右上浅蜜木框',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffcf7"/><stop offset="100%" stop-color="#f2e6d5"/></linearGradient>
+        ${WOOD_CARAMEL}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#f5c47c" fill-opacity="0.22" stroke="#d48839" stroke-width="7"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#fff3dc" stroke-opacity="0.34" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W45', g: '8', name: '纯粹暖白双蓝（无木色对照）', note: '只留暖白底 + 两度清爽美绪晴蓝，对照有木/无木的温差',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffdf9"/><stop offset="100%" stop-color="#f1eee8"/></linearGradient>
+        ${BLUE_BL}${SH_SOFT}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#93c5fd" fill-opacity="0.24" stroke="#3b82f6" stroke-width="7"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#bl)"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W46', g: '8', name: 'M2 原版深蓝 · 暖光透框改良', note: '保留原 M2 深海蓝底，把右上改为晶透空心蓝框 + 更暖木匣',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="16" y1="6" x2="112" y2="124" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#223e7a"/><stop offset="100%" stop-color="#101e40"/></linearGradient>
+        <radialGradient id="gl" cx="68%" cy="35%" r="45%"><stop offset="0%" stop-color="#7dd3fc" stop-opacity="0.58"/><stop offset="100%" stop-color="#7dd3fc" stop-opacity="0"/></radialGradient>
+        ${WOOD_HONEY}${SH_DEEP}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect width="128" height="128" fill="url(#gl)"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#60c5ff" fill-opacity="0.24" stroke="#9fe0ff" stroke-width="6.5"/>
+        <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fff7e6" stroke-opacity="0.6" stroke-width="1.4"/>
+        <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#c87b2d" stroke-opacity="0.24" stroke-width="2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'W47', g: '8', name: '暖白切缝 · 护城河锐利分层', note: '左下实心暖木自带一圈温柔暖白切缝切开右上蓝框，层次极清晰',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffdf8"/><stop offset="100%" stop-color="#f3eadb"/></linearGradient>
+        ${WOOD_HONEY}${BLUE_MIO}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#93c5fd" fill-opacity="0.18" stroke="url(#bl)" stroke-width="7"/>
+      <rect x="18" y="42" width="68" height="68" rx="20.5" fill="url(#bg)"/>
+      <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)"/>
+      <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#b66b20" stroke-opacity="0.22" stroke-width="2"/>
+    </svg>`
+  },
+  {
+    id: 'W48', g: '8', name: '微倾俏皮双块 · 灵动暖木蓝', note: '保持左下实木 + 右上蓝框，两块轻歪 ±6°，更有漫画鲜活气',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffcf6"/><stop offset="100%" stop-color="#f5e9d6"/></linearGradient>
+        ${WOOD_HONEY}${BLUE_MIO}${SH_WARM}
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <g filter="url(#sh)">
+        <g transform="rotate(6 79 47)">
+          <rect x="54" y="22" width="50" height="50" rx="14.5" fill="#93c5fd" fill-opacity="0.20" stroke="url(#bl)" stroke-width="6.8"/>
+        </g>
+        <g transform="rotate(-6 52 76)">
+          <rect x="24" y="48" width="56" height="56" rx="16" fill="url(#wd)" stroke="#fff8ea" stroke-width="1.5"/>
+          <rect x="34" y="58" width="36" height="36" rx="9.5" fill="none" stroke="#b96d20" stroke-opacity="0.22" stroke-width="2"/>
+        </g>
+      </g>
+    </svg>`
+  }
+];
+
+let activeCat = 'all';
+const picked = new Set();
+let seq = 0;
+
+function scopedSvg(raw) {
+  const n = ++seq;
+  return raw
+    .replace(/\bid="([^"]+)"/g, (_, id) => `id="${id}_${n}"`)
+    .replace(/url\(#([^)]+)\)/g, (_, id) => `url(#${id}_${n})`);
+}
+
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => t.classList.remove('show'), 1800);
+}
+
+function renderDock() {
+  const list = document.getElementById('dock-list');
+  const label = document.getElementById('dock-label');
+  const copyBtn = document.getElementById('copy-picks');
+  const clearBtn = document.getElementById('clear-picks');
+  list.innerHTML = '';
+  const arr = [...picked];
+  label.textContent = arr.length ? `已收藏试摆 (${arr.length})` : '已收藏试摆 (0)：点卡片右上角 + 加入并排对比';
+  copyBtn.style.display = arr.length ? 'inline-block' : 'none';
+  clearBtn.style.display = arr.length ? 'inline-block' : 'none';
+  arr.forEach((id) => {
+    const ic = ITEMS.find((x) => x.id === id);
+    if (!ic) return;
+    const slot = document.createElement('div');
+    slot.className = 'dock-slot';
+    slot.onclick = () => openModal(ic.id);
+    slot.innerHTML = `<div class="ds-ico">${scopedSvg(ic.svg)}</div><span>${ic.id}</span>`;
+    list.appendChild(slot);
+  });
+}
+
+function togglePick(id, ev) {
+  if (ev) ev.stopPropagation();
+  if (picked.has(id)) picked.delete(id);
+  else picked.add(id);
+  document.querySelectorAll(`.card[data-id="${id}"]`).forEach((el) => {
+    el.classList.toggle('picked', picked.has(id));
+    el.querySelector('.pick-btn').textContent = picked.has(id) ? '✓' : '+';
+  });
+  renderDock();
+}
+
+let modalId = null;
+function openModal(id) {
+  const ic = ITEMS.find((x) => x.id === id);
+  if (!ic) return;
+  modalId = id;
+  document.getElementById('m-title').textContent = `${ic.id} · ${ic.name}`;
+  document.getElementById('m-note').textContent = ic.note;
+  document.getElementById('m-pick').textContent = picked.has(id) ? '移出试摆栏' : '加入试摆栏';
+  const stage = document.getElementById('m-stage');
+  stage.innerHTML = ['light', 'dark'].map((mode) => `
+    <div class="stage-box ${mode}">
+      <div class="stage-row">
+        ${[96, 48, 24, 16].map((n) => `
+          <div class="stage-sz">
+            <div class="m-ico" style="width:${n}px;height:${n}px;border-radius:${Math.round(n*0.23)}px">${scopedSvg(ic.svg)}</div>
+            <span>${n}px</span>
+          </div>
+        `).join('')}
+      </div>
+    </div>
+  `).join('');
+  document.getElementById('modal-bg').classList.add('open');
+}
+
+function renderGallery() {
+  const root = document.getElementById('gallery-root');
+  root.innerHTML = '';
+  const groups = activeCat === 'all' ? GROUPS : GROUPS.filter((g) => g.id === activeCat);
+  groups.forEach((grp) => {
+    const sec = document.createElement('section');
+    sec.className = 'group';
+    sec.innerHTML = `
+      <div class="group-head">
+        <h2><span class="group-badge">G${grp.id}</span>${grp.name}</h2>
+        <p>${grp.desc}</p>
+      </div>
+      <div class="grid"></div>
+    `;
+    const grid = sec.querySelector('.grid');
+    ITEMS.filter((x) => x.g === grp.id).forEach((ic) => {
+      const card = document.createElement('div');
+      card.className = 'card' + (picked.has(ic.id) ? ' picked' : '');
+      card.dataset.id = ic.id;
+      card.onclick = () => openModal(ic.id);
+      card.innerHTML = `
+        <span class="card-num">${ic.id}</span>
+        <button class="pick-btn" title="加入试摆">${picked.has(ic.id) ? '✓' : '+'}</button>
+        <div class="icon-box">${scopedSvg(ic.svg)}</div>
+        <div class="card-title">${ic.name}</div>
+        <div class="card-note">${ic.note}</div>
+        <div class="mini-bar" title="26px 任务栏 / 16px 小图实缩">
+          <div class="ms-32">${scopedSvg(ic.svg)}</div>
+          <div class="ms-16">${scopedSvg(ic.svg)}</div>
+        </div>
+      `;
+      card.querySelector('.pick-btn').onclick = (e) => togglePick(ic.id, e);
+      grid.appendChild(card);
+    });
+    root.appendChild(sec);
+  });
+}
+
+document.getElementById('cat-seg').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  document.querySelectorAll('#cat-seg button').forEach((x) => x.classList.remove('active'));
+  b.classList.add('active');
+  activeCat = b.dataset.cat;
+  renderGallery();
+});
+
+document.getElementById('shape-seg').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  document.querySelectorAll('#shape-seg button').forEach((x) => x.classList.remove('active'));
+  b.classList.add('active');
+  document.body.classList.remove('shape-circle', 'shape-square');
+  if (b.dataset.shape === 'circle') document.body.classList.add('shape-circle');
+  if (b.dataset.shape === 'square') document.body.classList.add('shape-square');
+});
+
+document.getElementById('theme-seg').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  document.querySelectorAll('#theme-seg button').forEach((x) => x.classList.remove('active'));
+  b.classList.add('active');
+  document.body.classList.toggle('theme-dark', b.dataset.theme === 'dark');
+});
+
+document.getElementById('copy-picks').onclick = () => {
+  const text = [...picked].map((id) => {
+    const ic = ITEMS.find((x) => x.id === id);
+    return `${ic.id} ${ic.name}`;
+  }).join('、');
+  if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => showToast('已复制：' + text));
+  else showToast(text);
+};
+document.getElementById('clear-picks').onclick = () => {
+  picked.clear();
+  renderGallery();
+  renderDock();
+};
+
+document.getElementById('m-close').onclick = () => document.getElementById('modal-bg').classList.remove('open');
+document.getElementById('modal-bg').onclick = (e) => {
+  if (e.target.id === 'modal-bg') document.getElementById('modal-bg').classList.remove('open');
+};
+document.getElementById('m-pick').onclick = () => {
+  if (!modalId) return;
+  togglePick(modalId);
+  document.getElementById('m-pick').textContent = picked.has(modalId) ? '移出试摆栏' : '加入试摆栏';
+};
+document.getElementById('m-copy').onclick = () => {
+  const ic = ITEMS.find((x) => x.id === modalId);
+  if (!ic) return;
+  if (navigator.clipboard) navigator.clipboard.writeText(ic.svg).then(() => showToast(`已复制 ${ic.id} SVG`));
+};
+
+renderGallery();
+renderDock();
+</script>
+</body>
+</html>

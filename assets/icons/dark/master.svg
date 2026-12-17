@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#212d45"/><stop offset="100%" stop-color="#151e30"/></linearGradient>
+    <linearGradient id="wc" x1="25" y1="48" x2="80" y2="103" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ffdda6"/><stop offset="100%" stop-color="#ec9a4e"/></linearGradient>
+    <linearGradient id="bl" x1="54" y1="23" x2="103" y2="72" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#8ad0ff"/><stop offset="100%" stop-color="#539df2"/></linearGradient>
+  </defs>
+  <rect x="1" y="1" width="126" height="126" rx="28.5" fill="url(#bg)" stroke="#bfdbfe" stroke-opacity="0.16" stroke-width="1.4"/>
+  <rect x="15.5" y="15.5" width="97" height="97" rx="16.5" fill="none" stroke="#93c5fd" stroke-opacity="0.28" stroke-width="1.4" stroke-dasharray="4 4"/>
+  <g>
+    <rect x="54" y="23" width="49" height="49" rx="14.5" fill="#7bc4ff" fill-opacity="0.18" stroke="url(#bl)" stroke-width="6.2"/>
+    <rect x="25" y="48" width="55" height="55" rx="16" fill="url(#wc)" stroke="#fff7e8" stroke-opacity="0.38" stroke-width="1.25"/>
+    <rect x="35" y="58" width="35" height="35" rx="9.5" fill="none" stroke="#ffffff" stroke-opacity="0.48" stroke-width="2.1"/>
+  </g>
+</svg>

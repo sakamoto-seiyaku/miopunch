@@ -1,0 +1,704 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MioCube 应用图标 · W38 原稿微底 × W37 轻盈水彩（12 套精修定稿候选）</title>
+<style>
+  :root {
+    --bg: #f3efe8;
+    --surface: #ffffff;
+    --surface-sub: #faf7f2;
+    --border: #e5ddd0;
+    --border-strong: #d3c7b5;
+    --text-1: #1f1b16;
+    --text-2: #5d5347;
+    --text-3: #8c8070;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+    --warm: #d97706;
+    --warm-soft: #fef3c7;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans);
+    background: var(--bg);
+    color: var(--text-1);
+    line-height: 1.45;
+    padding-bottom: 56px;
+    -webkit-font-smoothing: antialiased;
+    transition: background 0.18s ease, color 0.18s ease;
+  }
+  body.theme-dark {
+    --bg: #121110;
+    --surface: #1b1917;
+    --surface-sub: #23201d;
+    --border: #312c27;
+    --border-strong: #453e37;
+    --text-1: #f5f2ed;
+    --text-2: #b4aa9d;
+    --text-3: #7d7468;
+    --accent-soft: rgba(59, 130, 246, 0.18);
+    --warm-soft: rgba(245, 158, 11, 0.18);
+  }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    backdrop-filter: saturate(180%) blur(14px);
+    background: color-mix(in srgb, var(--surface) 88%, transparent);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 1420px;
+    margin: 0 auto;
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .title-left h1 {
+    font-size: 16.5px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .tag {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 99px;
+    background: var(--warm-soft);
+    color: var(--warm);
+  }
+  .ver-link {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 99px;
+    background: var(--surface-sub);
+    border: 1px solid var(--border-strong);
+    color: var(--text-2);
+    text-decoration: none;
+  }
+  .ver-link:hover { border-color: var(--accent); color: var(--accent); }
+  .title-left p { font-size: 12px; color: var(--text-2); margin-top: 2px; }
+
+  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .seg {
+    display: inline-flex;
+    background: var(--surface-sub);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 3px;
+    gap: 2px;
+  }
+  .seg button {
+    border: none;
+    background: transparent;
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 5px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .seg button.active {
+    background: var(--surface);
+    color: var(--accent);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    font-weight: 600;
+  }
+
+  .wrap {
+    max-width: 1420px;
+    margin: 0 auto;
+    padding: 20px 24px 36px;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+
+  /* Live Preview Stage for currently selected finalist */
+  .live-stage {
+    background: var(--surface);
+    border: 1.5px solid var(--border);
+    border-radius: 20px;
+    padding: 20px 24px;
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 24px;
+    align-items: center;
+  }
+  @media (max-width: 960px) { .live-stage { grid-template-columns: 1fr; } }
+
+  .live-hero {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+  }
+  .hero-ico {
+    width: 124px;
+    height: 124px;
+    border-radius: 28px;
+    overflow: hidden;
+    flex-shrink: 0;
+    box-shadow: 0 14px 32px rgba(42, 28, 14, 0.16), 0 0 0 0.5px rgba(42, 28, 14, 0.08);
+    transition: border-radius 0.18s ease;
+  }
+  body.shape-circle .hero-ico { border-radius: 50%; }
+  body.shape-square .hero-ico { border-radius: 12px; }
+  .hero-ico svg { width: 100%; height: 100%; display: block; }
+  .hero-meta h2 { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .hero-meta p { font-size: 12.5px; color: var(--text-2); margin-top: 5px; max-width: 300px; }
+  .hero-acts { display: flex; gap: 8px; margin-top: 12px; }
+  .btn {
+    border: 1px solid var(--border-strong);
+    background: var(--surface-sub);
+    color: var(--text-1);
+    font-size: 12px;
+    font-weight: 600;
+    padding: 6px 12px;
+    border-radius: 9px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+  .host-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 720px) { .host-grid { grid-template-columns: 1fr; } }
+  .host-card {
+    background: var(--surface-sub);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .host-label { font-size: 11px; font-weight: 700; color: var(--text-3); letter-spacing: 0.3px; }
+  .bar-sim {
+    height: 36px;
+    border-radius: 9px;
+    padding: 0 11px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11px;
+  }
+  .bar-sim.light { background: #eef2f7; border: 1px solid #d9e1ec; color: #161d26; }
+  .bar-sim.dark { background: #181c24; border: 1px solid #2c3342; color: #f1f5f9; }
+  .bar-left { display: flex; align-items: center; gap: 8px; }
+  .bar-ico { width: 22px; height: 22px; border-radius: 5.5px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,0.16); }
+  .bar-ico svg { width: 100%; height: 100%; display: block; }
+  .tray-ico { width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; }
+  .tray-ico svg { width: 16px; height: 16px; display: block; }
+
+  .and-row { display: flex; align-items: center; justify-content: space-around; padding: 6px 0; }
+  .and-item { display: flex; flex-direction: column; align-items: center; gap: 5px; font-size: 10.5px; color: var(--text-3); }
+  .and-circle { width: 44px; height: 44px; border-radius: 50%; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.14); }
+  .and-sq { width: 44px; height: 44px; border-radius: 12px; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.14); }
+  .and-mono { width: 44px; height: 44px; border-radius: 50%; background: #dbeafe; color: #1e40af; display: flex; align-items: center; justify-content: center; }
+  .and-circle svg, .and-sq svg { width: 100%; height: 100%; display: block; }
+  .and-mono svg { width: 24px; height: 24px; display: block; }
+
+  .tab-sim {
+    border-radius: 9px;
+    padding: 7px 10px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+  }
+  .tab-sim.light { background: #ffffff; border: 1px solid #d9e1ec; color: #161d26; }
+  .tab-sim.dark { background: #1e222b; border: 1px solid #303746; color: #f1f5f9; }
+  .fav-ico { width: 16px; height: 16px; border-radius: 3.5px; overflow: hidden; flex-shrink: 0; }
+  .fav-ico svg { width: 100%; height: 100%; display: block; }
+
+  /* Grid of 12 refinements */
+  .sec-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .sec-head h2 { font-size: 15px; font-weight: 700; }
+  .sec-head p { font-size: 12px; color: var(--text-2); }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 1220px) { .grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+  @media (max-width: 820px) { .grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 540px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+  .card {
+    background: var(--surface);
+    border: 1.5px solid var(--border);
+    border-radius: 18px;
+    padding: 16px 12px 13px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 9px;
+    cursor: pointer;
+    position: relative;
+    text-align: center;
+    transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+    user-select: none;
+  }
+  .card:hover { transform: translateY(-3px); border-color: var(--warm); box-shadow: 0 12px 26px rgba(42,28,14,0.10); }
+  .card.selected { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18); }
+  .card-num {
+    position: absolute;
+    top: 10px;
+    left: 10px;
+    font-size: 10.5px;
+    font-family: var(--font-mono);
+    font-weight: 700;
+    color: var(--text-2);
+    background: var(--surface-sub);
+    padding: 1px 6px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+  }
+  .star-tag {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background: var(--warm-soft);
+    color: var(--warm);
+  }
+  .icon-box {
+    width: 102px;
+    height: 102px;
+    border-radius: 23.5px;
+    overflow: hidden;
+    margin-top: 8px;
+    box-shadow: 0 10px 24px rgba(42, 28, 14, 0.13), 0 0 0 0.5px rgba(42, 28, 14, 0.08);
+    transition: border-radius 0.18s ease;
+  }
+  body.shape-circle .icon-box { border-radius: 50%; }
+  body.shape-square .icon-box { border-radius: 10px; }
+  .icon-box svg { width: 100%; height: 100%; display: block; }
+  .card-title { font-size: 13px; font-weight: 700; color: var(--text-1); }
+  .card-note { font-size: 11px; color: var(--text-2); line-height: 1.38; min-height: 32px; }
+  .mini-bar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 5px 10px;
+    border-radius: 9px;
+    background: var(--surface-sub);
+    border: 1px solid var(--border);
+    width: 100%;
+  }
+  .ms-32 { width: 26px; height: 26px; border-radius: 6.5px; overflow: hidden; box-shadow: 0 1px 4px rgba(42,28,14,0.12); }
+  .ms-16 { width: 16px; height: 16px; border-radius: 4px; overflow: hidden; box-shadow: 0 1px 2px rgba(42,28,14,0.12); }
+  .ms-32 svg, .ms-16 svg { width: 100%; height: 100%; display: block; }
+
+  .toast {
+    position: fixed;
+    top: 72px;
+    right: 24px;
+    background: #1f1b16;
+    color: #fff;
+    padding: 9px 14px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
+    opacity: 0;
+    transform: translateY(-6px);
+    pointer-events: none;
+    transition: all 0.2s ease;
+    z-index: 99;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="title-left">
+      <h1>
+        MioCube 精修定稿候选 · W38 原稿微底 × W37 轻盈水彩
+        <span class="tag">12 套高精度微调</span>
+        <a class="ver-link" href="./m2-warm.html">返回 48 套</a>
+        <a class="ver-link" href="./v3-5.html">v3.5</a>
+      </h1>
+      <p>去掉 W37 背后圆形光斑、保留 W38 漫画原稿纸微底，让木块彻底轻盈透亮起来。点击任意卡片即刻联动上方全平台实景验收！</p>
+    </div>
+    <div class="controls">
+      <div class="seg" id="shape-seg">
+        <button data-shape="squircle" class="active">圆角</button>
+        <button data-shape="circle">圆形</button>
+        <button data-shape="square">方角</button>
+      </div>
+      <div class="seg" id="theme-seg">
+        <button data-theme="light" class="active">浅色</button>
+        <button data-theme="dark">深色</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <!-- Live Full-Platform Acceptance Stage -->
+  <section class="live-stage" id="live-stage">
+    <div class="live-hero">
+      <div class="hero-ico" id="hero-ico"></div>
+      <div class="hero-meta">
+        <h2 id="hero-title"></h2>
+        <p id="hero-note"></p>
+        <div class="hero-acts">
+          <button class="btn primary" id="btn-copy-svg">复制当前主图 SVG</button>
+          <button class="btn" id="btn-copy-mono">复制 M2 单色母稿</button>
+        </div>
+      </div>
+    </div>
+    <div class="host-grid">
+      <div class="host-card">
+        <div class="host-label">WINDOWS 任务栏 (22px) + 托盘单色 (16px)</div>
+        <div class="bar-sim light">
+          <div class="bar-left"><div class="bar-ico" id="sim-wl"></div><span>MioCube</span></div>
+          <div class="tray-ico" id="tray-l"></div>
+        </div>
+        <div class="bar-sim dark">
+          <div class="bar-left"><div class="bar-ico" id="sim-wd"></div><span>MioCube</span></div>
+          <div class="tray-ico" id="tray-d"></div>
+        </div>
+      </div>
+      <div class="host-card">
+        <div class="host-label">ANDROID 自适应 & 主题单色 (锁定 M2)</div>
+        <div class="and-row">
+          <div class="and-item"><div class="and-circle" id="sim-ac"></div><span>圆形裁切</span></div>
+          <div class="and-item"><div class="and-sq" id="sim-as"></div><span>圆角方</span></div>
+          <div class="and-item"><div class="and-mono" id="sim-am"></div><span>主题单色</span></div>
+        </div>
+      </div>
+      <div class="host-card">
+        <div class="host-label">BROWSER 浏览器标签页 FAVICON (16px)</div>
+        <div class="tab-sim light"><div class="fav-ico" id="sim-fl"></div><span>MioCube · 跨设备协同</span></div>
+        <div class="tab-sim dark"><div class="fav-ico" id="sim-fd"></div><span>MioCube · 跨设备协同</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Row 1 -->
+  <section style="display:flex;flex-direction:column;gap:12px;">
+    <div class="sec-head">
+      <h2>第一组 · 黄金融合与轻重度精调（R01 – R06）</h2>
+      <p>同样是 W38 原稿纸微底 + 去掉圆斑的 W37 水彩双块，精细校准木块明度、蓝框清澈度与极轻柔影</p>
+    </div>
+    <div class="grid" id="grid-1"></div>
+  </section>
+
+  <!-- Row 2 -->
+  <section style="display:flex;flex-direction:column;gap:12px;">
+    <div class="sec-head">
+      <h2>第二组 · 原稿纸微细节 & 光学/切缝精修（R07 – R12）</h2>
+      <p>微调漫画原稿内框（裁切准星 / 极细实线）、柔光木匣、交叠水彩叠色、护城河切缝与暗底边缘</p>
+    </div>
+    <div class="grid" id="grid-2"></div>
+  </section>
+</main>
+
+<div class="toast" id="toast">已复制</div>
+
+<script>
+const M2_MONO = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="10.2" y="3" width="10.6" height="10.6" rx="3" fill="none" stroke="currentColor" stroke-width="2.2"/><rect x="3.2" y="9.4" width="11.6" height="11.6" rx="3.2" fill="currentColor"/></svg>`;
+
+const PAPER_STD = `<linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffdf8"/><stop offset="100%" stop-color="#f5efe3"/></linearGradient>`;
+const PAPER_PURE = `<linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffefb"/><stop offset="100%" stop-color="#f7f2e8"/></linearGradient>`;
+const PAPER_WARM = `<linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffcf4"/><stop offset="100%" stop-color="#f4e9d8"/></linearGradient>`;
+
+const SH_FEATHER = `<filter id="sh" x="-22%" y="-22%" width="144%" height="150%"><feDropShadow dx="0" dy="4" stdDeviation="4" flood-color="#a66f38" flood-opacity="0.14"/></filter>`;
+const SH_TINY = `<filter id="sh" x="-20%" y="-20%" width="140%" height="145%"><feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#8c5b28" flood-opacity="0.11"/></filter>`;
+
+const WC_STD = `<linearGradient id="wc" x1="24" y1="48" x2="80" y2="104" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ffdca6"/><stop offset="100%" stop-color="#f2a058"/></linearGradient>`;
+const WC_AIRY = `<linearGradient id="wc" x1="24" y1="48" x2="80" y2="104" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ffe5ba"/><stop offset="100%" stop-color="#f5b16c"/></linearGradient>`;
+const WC_CRISP = `<linearGradient id="wc" x1="24" y1="48" x2="80" y2="104" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ffe0ae"/><stop offset="58%" stop-color="#f4a85d"/><stop offset="100%" stop-color="#e38c3f"/></linearGradient>`;
+const BL_SOFT = `<linearGradient id="bl" x1="54" y1="22" x2="104" y2="72" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#7bc4ff"/><stop offset="100%" stop-color="#4590f2"/></linearGradient>`;
+
+const ITEMS = [
+  // ========= Row 1 =========
+  {
+    id: 'R01', row: 1, star: '直融基准', name: '黄金直融（W38底 × W37块）',
+    note: '1:1 按你的想法直融：W38 干净原稿虚线底 + W37 轻盈水彩暖木与柔蓝框，零圆斑零沉重感',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>${PAPER_STD}${WC_STD}</defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect x="12" y="12" width="104" height="104" rx="18" fill="none" stroke="#93c5fd" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="4 4"/>
+      <rect x="54" y="22" width="50" height="50" rx="15" fill="#93c5fd" fill-opacity="0.24" stroke="#53a0f5" stroke-width="6"/>
+      <rect x="24" y="48" width="56" height="56" rx="16.5" fill="url(#wc)"/>
+      <rect x="34" y="58" width="36" height="36" rx="10" fill="none" stroke="#ffffff" stroke-opacity="0.56" stroke-width="2.2"/>
+    </svg>`
+  },
+  {
+    id: 'R02', row: 1, name: '空气杏蜜木（再轻 10%）',
+    note: '木块更透亮轻柔像京阿尼夏日午后阳光，蓝框用柔渐变呼应轻盈感',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>${PAPER_STD}${WC_AIRY}${BL_SOFT}</defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect x="12" y="12" width="104" height="104" rx="18" fill="none" stroke="#93c5fd" stroke-opacity="0.44" stroke-width="1.5" stroke-dasharray="4 4"/>
+      <rect x="54" y="22" width="50" height="50" rx="15" fill="#a5d8ff" fill-opacity="0.24" stroke="url(#bl)" stroke-width="6"/>
+      <rect x="24" y="48" width="56" height="56" rx="16.5" fill="url(#wc)"/>
+      <rect x="34" y="58" width="36" height="36" rx="10" fill="none" stroke="#ffffff" stroke-opacity="0.62" stroke-width="2.2"/>
+    </svg>`
+  },
+  {
+    id: 'R03', row: 1, star: '推荐平衡', name: '羽量柔影版（微悬浮宝石）',
+    note: '在 R01 轻盈水彩基础上仅叠一层 14% 极轻暖影，既有乔布斯立体触感又绝不发重',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>${PAPER_STD}${WC_STD}${BL_SOFT}${SH_FEATHER}</defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect x="12" y="12" width="104" height="104" rx="18" fill="none" stroke="#93c5fd" stroke-opacity="0.44" stroke-width="1.5" stroke-dasharray="4 4"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="15" fill="#93c5fd" fill-opacity="0.24" stroke="url(#bl)" stroke-width="6"/>
+        <rect x="24" y="48" width="56" height="56" rx="16.5" fill="url(#wc)" stroke="#fffaf0" stroke-opacity="0.7" stroke-width="1.4"/>
+        <rect x="34" y="58" width="36" height="36" rx="10" fill="none" stroke="#ffffff" stroke-opacity="0.56" stroke-width="2.2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'R04', row: 1, name: '清泉水光蓝框 × 亮蜜木',
+    note: '右上蓝框加一抹极轻水彩高光弧，像清透小蓝窗；左下暖木保留清爽通透',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>${PAPER_STD}${WC_STD}${BL_SOFT}${SH_TINY}</defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect x="12" y="12" width="104" height="104" rx="18" fill="none" stroke="#93c5fd" stroke-opacity="0.44" stroke-width="1.5" stroke-dasharray="4 4"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="15" fill="#bae6fd" fill-opacity="0.28" stroke="url(#bl)" stroke-width="6"/>
+        <path d="M 65 30 L 82 30" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" opacity="0.82"/>
+        <rect x="24" y="48" width="56" height="56" rx="16.5" fill="url(#wc)"/>
+        <rect x="34" y="58" width="36" height="36" rx="10" fill="none" stroke="#ffffff" stroke-opacity="0.58" stroke-width="2.2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'R05', row: 1, name: '纯奶油瓷白原稿底',
+    note: '原稿底色更洁净透亮（更靠奶油白），在 Windows 浅/深任务栏里格外干净',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>${PAPER_PURE}${WC_STD}${BL_SOFT}${SH_TINY}</defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect x="12" y="12" width="104" height="104" rx="18" fill="none" stroke="#93c5fd" stroke-opacity="0.46" stroke-width="1.5" stroke-dasharray="4 4"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="15" fill="#93c5fd" fill-opacity="0.22" stroke="url(#bl)" stroke-width="6.2"/>
+        <rect x="24" y="48" width="56" height="56" rx="16.5" fill="url(#wc)"/>
+        <rect x="34" y="58" width="36" height="36" rx="10" fill="none" stroke="#ffffff" stroke-opacity="0.58" stroke-width="2.2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'R06', row: 1, name: '小图清脆收口版',
+    note: '主面同样是亮水彩蜜木，仅底部柔和收一丝暖焦糖，16px Favicon 轮廓最利落',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>${PAPER_STD}${WC_CRISP}${BL_SOFT}${SH_TINY}</defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect x="12" y="12" width="104" height="104" rx="18" fill="none" stroke="#93c5fd" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="4 4"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="15" fill="#93c5fd" fill-opacity="0.22" stroke="url(#bl)" stroke-width="6.4"/>
+        <rect x="24" y="48" width="56" height="56" rx="16.5" fill="url(#wc)"/>
+        <rect x="34" y="58" width="36" height="36" rx="10" fill="none" stroke="#ffffff" stroke-opacity="0.52" stroke-width="2.2"/>
+      </g>
+    </svg>`
+  },
+
+  // ========= Row 2 =========
+  {
+    id: 'R07', row: 2, star: '漫画魂', name: '原稿裁切角标（美绪画稿）',
+    note: '漫画原稿纸经典的淡蓝内框 + 四角极轻裁切角标，大图情怀拉满、小图自然隐形',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>${PAPER_STD}${WC_STD}${BL_SOFT}${SH_TINY}</defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect x="14" y="14" width="100" height="100" rx="16" fill="none" stroke="#93c5fd" stroke-opacity="0.38" stroke-width="1.3" stroke-dasharray="4 4"/>
+      <path d="M 8 22 L 14 22 M 22 8 L 22 14 M 114 22 L 120 22 M 106 8 L 106 14 M 8 106 L 14 106 M 22 114 L 22 120 M 114 106 L 120 106 M 106 114 L 106 120" stroke="#7cb8f8" stroke-opacity="0.55" stroke-width="1.4" stroke-linecap="round"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="15" fill="#93c5fd" fill-opacity="0.24" stroke="url(#bl)" stroke-width="6"/>
+        <rect x="24" y="48" width="56" height="56" rx="16.5" fill="url(#wc)"/>
+        <rect x="34" y="58" width="36" height="36" rx="10" fill="none" stroke="#ffffff" stroke-opacity="0.58" stroke-width="2.2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'R08', row: 2, name: '极细淡蓝实线原稿框',
+    note: '把虚线换成 1.3px 极淡蓝实线内框，更沉静克制、少一点碎感',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>${PAPER_STD}${WC_STD}${BL_SOFT}${SH_TINY}</defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect x="11" y="11" width="106" height="106" rx="19" fill="none" stroke="#93c5fd" stroke-opacity="0.45" stroke-width="1.4"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="15" fill="#93c5fd" fill-opacity="0.24" stroke="url(#bl)" stroke-width="6"/>
+        <rect x="24" y="48" width="56" height="56" rx="16.5" fill="url(#wc)"/>
+        <rect x="34" y="58" width="36" height="36" rx="10" fill="none" stroke="#ffffff" stroke-opacity="0.58" stroke-width="2.2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'R09', row: 2, name: 'M2 轻盈木匣倒角（无暗重）',
+    note: '把 M2 经典的木匣凹槽用“浅白高光 + 极轻暖边”重新演绎，精致却轻如羽毛',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>${PAPER_STD}${WC_AIRY}${BL_SOFT}${SH_TINY}</defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect x="12" y="12" width="104" height="104" rx="18" fill="none" stroke="#93c5fd" stroke-opacity="0.44" stroke-width="1.5" stroke-dasharray="4 4"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="15" fill="#93c5fd" fill-opacity="0.24" stroke="url(#bl)" stroke-width="6"/>
+        <rect x="24" y="48" width="56" height="56" rx="16.5" fill="url(#wc)" stroke="#fffdf7" stroke-width="1.6"/>
+        <rect x="34" y="58" width="36" height="36" rx="10" fill="#ffffff" fill-opacity="0.18" stroke="#ffffff" stroke-opacity="0.65" stroke-width="1.8"/>
+        <path d="M 38 54 L 64 54" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" opacity="0.72"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'R10', row: 2, name: '水彩交叠微透色',
+    note: '两块叠压的那一角微微透出水彩叠加的温润青琥珀光感，灵气十足',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>
+        ${PAPER_STD}${WC_STD}${BL_SOFT}${SH_TINY}
+        <clipPath id="ov"><rect x="54" y="22" width="50" height="50" rx="15"/></clipPath>
+      </defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect x="12" y="12" width="104" height="104" rx="18" fill="none" stroke="#93c5fd" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="4 4"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="15" fill="#93c5fd" fill-opacity="0.24" stroke="url(#bl)" stroke-width="6"/>
+        <rect x="24" y="48" width="56" height="56" rx="16.5" fill="url(#wc)"/>
+        <rect x="24" y="48" width="56" height="56" rx="16.5" fill="#60b5ff" fill-opacity="0.24" clip-path="url(#ov)"/>
+        <rect x="34" y="58" width="36" height="36" rx="10" fill="none" stroke="#ffffff" stroke-opacity="0.56" stroke-width="2.2"/>
+      </g>
+    </svg>`
+  },
+  {
+    id: 'R11', row: 2, name: '暖纸微切缝分层',
+    note: '左下水彩木块边缘自带 3px 原稿纸细缝切开右上蓝框，前后层次最清脆利落',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>${PAPER_STD}${WC_STD}${BL_SOFT}</defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect x="12" y="12" width="104" height="104" rx="18" fill="none" stroke="#93c5fd" stroke-opacity="0.45" stroke-width="1.5" stroke-dasharray="4 4"/>
+      <rect x="54" y="22" width="50" height="50" rx="15" fill="#93c5fd" fill-opacity="0.24" stroke="url(#bl)" stroke-width="6.2"/>
+      <rect x="20.5" y="44.5" width="63" height="63" rx="19" fill="url(#bg)"/>
+      <rect x="24" y="48" width="56" height="56" rx="16.5" fill="url(#wc)"/>
+      <rect x="34" y="58" width="36" height="36" rx="10" fill="none" stroke="#ffffff" stroke-opacity="0.58" stroke-width="2.2"/>
+    </svg>`
+  },
+  {
+    id: 'R12', row: 2, name: '暖杏手账纸 · 温柔收边',
+    note: '比 R01 暖意再高半格（浅杏原稿纸）+ 温润原稿淡蓝框，秋冬/暗色桌面最治愈',
+    svg: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+      <defs>${PAPER_WARM}${WC_STD}${BL_SOFT}${SH_TINY}</defs>
+      <rect width="128" height="128" fill="url(#bg)"/>
+      <rect x="12" y="12" width="104" height="104" rx="18" fill="none" stroke="#7cb8f8" stroke-opacity="0.48" stroke-width="1.5" stroke-dasharray="4 4"/>
+      <g filter="url(#sh)">
+        <rect x="54" y="22" width="50" height="50" rx="15" fill="#93c5fd" fill-opacity="0.26" stroke="url(#bl)" stroke-width="6.2"/>
+        <rect x="24" y="48" width="56" height="56" rx="16.5" fill="url(#wc)" stroke="#fffaf0" stroke-opacity="0.7" stroke-width="1.4"/>
+        <rect x="34" y="58" width="36" height="36" rx="10" fill="none" stroke="#ffffff" stroke-opacity="0.58" stroke-width="2.2"/>
+      </g>
+    </svg>`
+  }
+];
+
+let selectedId = 'R01';
+let seq = 0;
+
+function scopedSvg(raw) {
+  const n = ++seq;
+  return raw
+    .replace(/\bid="([^"]+)"/g, (_, id) => `id="${id}_${n}"`)
+    .replace(/url\(#([^)]+)\)/g, (_, id) => `url(#${id}_${n})`);
+}
+
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => t.classList.remove('show'), 1800);
+}
+
+function selectItem(id) {
+  selectedId = id;
+  const ic = ITEMS.find((x) => x.id === id);
+  if (!ic) return;
+  document.querySelectorAll('.card').forEach((c) => c.classList.toggle('selected', c.dataset.id === id));
+  document.getElementById('hero-ico').innerHTML = scopedSvg(ic.svg);
+  document.getElementById('hero-title').innerHTML = `${ic.id} · ${ic.name}`;
+  document.getElementById('hero-note').textContent = ic.note;
+  ['sim-wl', 'sim-wd', 'sim-ac', 'sim-as', 'sim-fl', 'sim-fd'].forEach((elId) => {
+    document.getElementById(elId).innerHTML = scopedSvg(ic.svg);
+  });
+  ['tray-l', 'tray-d', 'sim-am'].forEach((elId) => {
+    document.getElementById(elId).innerHTML = M2_MONO;
+  });
+}
+
+function renderGrids() {
+  [1, 2].forEach((row) => {
+    const g = document.getElementById('grid-' + row);
+    g.innerHTML = '';
+    ITEMS.filter((x) => x.row === row).forEach((ic) => {
+      const card = document.createElement('div');
+      card.className = 'card' + (ic.id === selectedId ? ' selected' : '');
+      card.dataset.id = ic.id;
+      card.onclick = () => selectItem(ic.id);
+      card.innerHTML = `
+        <span class="card-num">${ic.id}</span>
+        ${ic.star ? `<span class="star-tag">${ic.star}</span>` : ''}
+        <div class="icon-box">${scopedSvg(ic.svg)}</div>
+        <div class="card-title">${ic.name}</div>
+        <div class="card-note">${ic.note}</div>
+        <div class="mini-bar" title="26px 任务栏 / 16px Favicon">
+          <div class="ms-32">${scopedSvg(ic.svg)}</div>
+          <div class="ms-16">${scopedSvg(ic.svg)}</div>
+        </div>
+      `;
+      g.appendChild(card);
+    });
+  });
+}
+
+document.getElementById('shape-seg').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  document.querySelectorAll('#shape-seg button').forEach((x) => x.classList.remove('active'));
+  b.classList.add('active');
+  document.body.classList.remove('shape-circle', 'shape-square');
+  if (b.dataset.shape === 'circle') document.body.classList.add('shape-circle');
+  if (b.dataset.shape === 'square') document.body.classList.add('shape-square');
+});
+
+document.getElementById('theme-seg').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  document.querySelectorAll('#theme-seg button').forEach((x) => x.classList.remove('active'));
+  b.classList.add('active');
+  document.body.classList.toggle('theme-dark', b.dataset.theme === 'dark');
+});
+
+document.getElementById('btn-copy-svg').onclick = () => {
+  const ic = ITEMS.find((x) => x.id === selectedId);
+  if (navigator.clipboard) navigator.clipboard.writeText(ic.svg).then(() => showToast(`已复制 ${ic.id} SVG 源码`));
+};
+document.getElementById('btn-copy-mono').onclick = () => {
+  if (navigator.clipboard) navigator.clipboard.writeText(M2_MONO).then(() => showToast('已复制 M2 单色托盘母稿 SVG'));
+};
+
+renderGrids();
+selectItem('R01');
+</script>
+</body>
+</html>

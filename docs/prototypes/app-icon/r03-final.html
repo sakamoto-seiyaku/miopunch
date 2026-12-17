@@ -1,0 +1,930 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MioCube 应用图标 · R03 终稿实帧验收版（同源分级导出 · 无假阴影）</title>
+<style>
+  :root {
+    --bg: #f2eee7;
+    --surface: #ffffff;
+    --surface-sub: #faf7f2;
+    --border: #e4dcd0;
+    --border-strong: #cfc4b3;
+    --text-1: #1f1b16;
+    --text-2: #5b5145;
+    --text-3: #8c8070;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+    --warm: #d97706;
+    --warm-soft: #fef3c7;
+    --ok: #15803d;
+    --ok-soft: #dcfce7;
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans);
+    background: var(--bg);
+    color: var(--text-1);
+    line-height: 1.48;
+    padding-bottom: 56px;
+    -webkit-font-smoothing: antialiased;
+    transition: background 0.18s ease, color 0.18s ease;
+  }
+  body.theme-dark {
+    --bg: #111010;
+    --surface: #1b1917;
+    --surface-sub: #23201d;
+    --border: #322d28;
+    --border-strong: #463f38;
+    --text-1: #f5f2ed;
+    --text-2: #b4aa9d;
+    --text-3: #7f766a;
+    --accent-soft: rgba(59, 130, 246, 0.18);
+    --warm-soft: rgba(245, 158, 11, 0.18);
+    --ok-soft: rgba(22, 163, 74, 0.20);
+  }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    backdrop-filter: saturate(180%) blur(14px);
+    background: color-mix(in srgb, var(--surface) 90%, transparent);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 1400px;
+    margin: 0 auto;
+    padding: 12px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .title-left h1 {
+    font-size: 16.5px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .tag {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 99px;
+    background: var(--ok-soft);
+    color: var(--ok);
+  }
+  .ver-link {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 99px;
+    background: var(--surface-sub);
+    border: 1px solid var(--border-strong);
+    color: var(--text-2);
+    text-decoration: none;
+  }
+  .ver-link:hover { border-color: var(--accent); color: var(--accent); }
+  .title-left p { font-size: 12px; color: var(--text-2); margin-top: 2px; }
+
+  .controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .seg {
+    display: inline-flex;
+    background: var(--surface-sub);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 3px;
+    gap: 2px;
+  }
+  .seg button {
+    border: none;
+    background: transparent;
+    color: var(--text-2);
+    font-size: 11.5px;
+    font-weight: 500;
+    padding: 5px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .seg button.active {
+    background: var(--surface);
+    color: var(--accent);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+    font-weight: 600;
+  }
+
+  .wrap {
+    max-width: 1400px;
+    margin: 0 auto;
+    padding: 20px 24px 36px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+  }
+
+  /* Truth notice banner */
+  .truth-bar {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 12px 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--text-2);
+  }
+  .truth-bar strong { color: var(--text-1); }
+
+  /* Variant switcher cards */
+  .var-row {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 900px) { .var-row { grid-template-columns: 1fr; } }
+  .var-card {
+    background: var(--surface);
+    border: 1.5px solid var(--border);
+    border-radius: 18px;
+    padding: 16px 18px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .var-card:hover { border-color: var(--warm); transform: translateY(-2px); }
+  .var-card.active { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.16); }
+  .var-preview { width: 78px; height: 78px; flex-shrink: 0; }
+  .var-preview svg { width: 100%; height: 100%; display: block; }
+  .var-info h3 { font-size: 14.5px; font-weight: 700; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .var-badge {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 7px;
+    border-radius: 99px;
+    background: var(--warm-soft);
+    color: var(--warm);
+  }
+  .var-info p { font-size: 11.5px; color: var(--text-2); margin-top: 4px; }
+
+  /* Section panel */
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    padding: 20px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .panel-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .panel-head h2 { font-size: 15.5px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .panel-head p { font-size: 12px; color: var(--text-2); }
+
+  /* 1. Multi-size real SVG ladder (ZERO fake CSS shadow / border-radius) */
+  .ladder-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+  }
+  @media (max-width: 900px) { .ladder-grid { grid-template-columns: 1fr; } }
+  .surface-box {
+    border-radius: 16px;
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .surface-box.s-white { background: #ffffff; border: 1px solid #e2e8f0; color: #161d26; }
+  .surface-box.s-winlight { background: #eef2f7; border: 1px solid #d5dee9; color: #161d26; }
+  .surface-box.s-dark { background: #181c24; border: 1px solid #2b3240; color: #f1f5f9; }
+  .surface-box.s-wallpaper { background: linear-gradient(135deg, #c8dff5 0%, #f5e6d3 55%, #f0c9b0 100%); border: 1px solid rgba(0,0,0,0.08); color: #1f1b16; }
+  .s-label { font-size: 11px; font-weight: 700; opacity: 0.72; letter-spacing: 0.3px; display: flex; justify-content: space-between; }
+  .ladder-row { display: flex; align-items: flex-end; gap: 18px; flex-wrap: wrap; }
+  .sz-cell { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .sz-cell span { font-size: 10.5px; font-family: var(--font-mono); opacity: 0.72; }
+  .sz-cell small { font-size: 10px; opacity: 0.56; }
+  .raw-ico { display: block; line-height: 0; }
+  .raw-ico svg { width: 100%; height: 100%; display: block; }
+
+  /* 2. Before vs After Direct Proof */
+  .diff-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 960px) { .diff-grid { grid-template-columns: 1fr; } }
+  .diff-card {
+    background: var(--surface-sub);
+    border: 1px solid var(--border);
+    border-radius: 15px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .diff-card h3 { font-size: 13px; font-weight: 700; }
+  .diff-pair {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  .diff-slot {
+    border-radius: 11px;
+    padding: 12px 10px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+  }
+  .diff-slot.bg-w { background: #ffffff; border: 1px solid #e2e8f0; color: #334155; }
+  .diff-slot.bg-g { background: #eef2f7; border: 1px solid #d5dee9; color: #334155; }
+  .diff-slot.bg-d { background: #181c24; border: 1px solid #2b3240; color: #cbd5e1; }
+  .diff-tag-old { font-size: 10px; padding: 1px 6px; border-radius: 99px; background: rgba(220,38,38,0.12); color: #dc2626; font-weight: 600; }
+  .diff-tag-new { font-size: 10px; padding: 1px 6px; border-radius: 99px; background: rgba(22,163,74,0.14); color: #15803d; font-weight: 600; }
+  .zoom-row { display: flex; align-items: center; gap: 10px; }
+
+  /* 3. Host Real Acceptance Grid */
+  .host-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  @media (max-width: 960px) { .host-grid { grid-template-columns: 1fr; } }
+  .host-box {
+    background: var(--surface-sub);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .host-box h3 { font-size: 13.5px; font-weight: 700; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .host-box h3 span { font-size: 11px; font-weight: 500; color: var(--text-3); }
+
+  /* Windows Taskbar + Tray with status dots */
+  .win-bar {
+    height: 40px;
+    border-radius: 10px;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 11.5px;
+  }
+  .win-bar.light { background: #eef2f7; border: 1px solid #d5dee9; color: #161d26; }
+  .win-bar.dark { background: #181c24; border: 1px solid #2b3240; color: #f1f5f9; }
+  .win-apps { display: flex; align-items: center; gap: 10px; }
+  .win-app-pill {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 9px;
+    border-radius: 7px;
+    background: rgba(128, 128, 128, 0.12);
+    font-weight: 600;
+  }
+  .tray-group { display: flex; align-items: center; gap: 12px; }
+  .tray-item { display: flex; flex-direction: column; align-items: center; gap: 2px; }
+  .tray-slot { position: relative; width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; }
+  .tray-slot svg { width: 16px; height: 16px; display: block; }
+  .tray-dot {
+    position: absolute;
+    right: -1.5px;
+    bottom: -1.5px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    border: 1.3px solid #eef2f7;
+  }
+  .win-bar.dark .tray-dot { border-color: #181c24; }
+  .dot-on { background: #16a34a; }
+  .dot-pause { background: #94a3b8; }
+  .dot-warn { background: #f59e0b; }
+
+  /* Android Adaptive Masks */
+  .mask-row { display: flex; align-items: flex-start; justify-content: space-around; gap: 12px; flex-wrap: wrap; padding: 6px 0; }
+  .mask-item { display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 11px; color: var(--text-2); }
+  .mask-frame {
+    width: 64px;
+    height: 64px;
+    position: relative;
+    overflow: hidden;
+    border: 1px solid rgba(0, 0, 0, 0.08);
+  }
+  .mask-frame.m-circle { border-radius: 50%; }
+  .mask-frame.m-squircle { border-radius: 24%; }
+  .mask-frame.m-rounded { border-radius: 14px; }
+  .mask-frame.m-teardrop { border-radius: 50% 50% 14% 50%; }
+  .mask-frame svg { width: 100%; height: 100%; display: block; }
+  .safe-ring {
+    position: absolute;
+    inset: 50% auto auto 50%;
+    transform: translate(-50%, -50%);
+    width: 61.1%; /* 66 / 108 */
+    height: 61.1%;
+    border-radius: 50%;
+    border: 1.2px dashed #ef4444;
+    pointer-events: none;
+    display: none;
+  }
+  .safe-ring.pwa { width: 80%; height: 80%; } /* radius 40% => diameter 80% */
+  body.show-safe .safe-ring { display: block; }
+  .mono-badge {
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    background: #dbeafe;
+    color: #1e40af;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .mono-badge svg { width: 34px; height: 34px; display: block; }
+
+  /* Browser Tab + PWA */
+  .tab-stack { display: flex; flex-direction: column; gap: 8px; }
+  .b-tab {
+    height: 34px;
+    border-radius: 9px;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+  }
+  .b-tab.light { background: #ffffff; border: 1px solid #d5dee9; color: #161d26; }
+  .b-tab.dark { background: #1e222b; border: 1px solid #303746; color: #f1f5f9; }
+  .pwa-row { display: flex; align-items: center; justify-content: space-around; gap: 14px; padding-top: 6px; }
+
+  /* Export Kit Copy Buttons */
+  .kit-grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 1100px) { .kit-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 600px) { .kit-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kit-item {
+    background: var(--surface-sub);
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    padding: 12px 10px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    text-align: center;
+  }
+  .kit-thumb { width: 52px; height: 52px; display: flex; align-items: center; justify-content: center; }
+  .kit-thumb svg { width: 100%; height: 100%; display: block; }
+  .kit-item strong { font-size: 11.5px; }
+  .kit-item small { font-size: 10.5px; color: var(--text-3); line-height: 1.3; }
+  .copy-btn {
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--text-1);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .copy-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+  .toast {
+    position: fixed;
+    top: 72px;
+    right: 24px;
+    background: #1f1b16;
+    color: #fff;
+    padding: 9px 14px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
+    opacity: 0;
+    transform: translateY(-6px);
+    pointer-events: none;
+    transition: all 0.2s ease;
+    z-index: 99;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="title-left">
+      <h1>
+        MioCube 终稿实帧验收 · R03 同源分级套组
+        <span class="tag">已落实 Codex 5 项精修</span>
+        <a class="ver-link" href="./w38-refine.html">对比 W38-12套</a>
+        <a class="ver-link" href="./m2-warm.html">48套</a>
+        <a class="ver-link" href="./v3-5.html">v3.5</a>
+      </h1>
+      <p>零网页假外阴影：所有图标均直接裸绘真实导出 SVG 圆角与内沿，按 48+ / 24–32 / 16 / Android 双层 / PWA Maskable / M2 托盘分级同源验收。</p>
+    </div>
+    <div class="controls">
+      <div class="seg" id="safe-seg">
+        <button data-safe="off" class="active">隐藏安全线</button>
+        <button data-safe="on">显示安全圆</button>
+      </div>
+      <div class="seg" id="theme-seg">
+        <button data-theme="light" class="active">浅色页</button>
+        <button data-theme="dark">深色页</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="truth-bar">
+    <div>
+      <strong>验收准则（无假象模式）：</strong>页面不再给图标外框加任何 CSS <code>box-shadow</code> 或 CSS <code>border-radius</code> 裁切——你在白底、Windows 浅灰栏（<code>#EEF2F7</code>）、深色栏（<code>#181C24</code>）上看到的轮廓，就是最终导出 PNG / ICO / SVG 的真实边界。
+    </div>
+    <div><strong>已锁定：</strong>托盘 / 通知 / Android 主题单色 = <code>M2</code> 左下实 + 右上空</div>
+  </div>
+
+  <!-- 3 Finalist Micro-Tunings -->
+  <section class="var-row" id="var-row"></section>
+
+  <!-- Panel 1: True Export Multi-Size Ladder across 4 real backgrounds -->
+  <section class="panel">
+    <div class="panel-head">
+      <h2>一、四类真实背景 × 全尺寸裸帧阶梯（128 / 48 / 32 / 24 / 16px）</h2>
+      <p>48–128px 用完整原稿主标（虚线内缩至 15.5）；24/32px 用任务栏专用帧（无虚线 + 0.75px 暖灰内沿）；16px 用像素贴栅格帧（主体放大 + 1.25px 实蓝空框）</p>
+    </div>
+    <div class="ladder-grid" id="ladder-grid"></div>
+  </section>
+
+  <!-- Panel 2: Direct Proof vs Old R03 (why graded export matters) -->
+  <section class="panel">
+    <div class="panel-head">
+      <h2>二、直面对照：旧 R03 等比硬缩 vs 新 R03 终稿分级帧</h2>
+      <p>把 Codex 点出的 3 个真实痛点直接摆在同一背景上对比（含 1:1 实寸与 3× 放大检视）</p>
+    </div>
+    <div class="diff-grid" id="diff-grid"></div>
+  </section>
+
+  <!-- Panel 3: Real Host Acceptance (Windows / Android / Browser / PWA) -->
+  <section class="panel">
+    <div class="panel-head">
+      <h2>三、全宿主实机场景验收（Windows / Android Adaptive / Browser / PWA Maskable）</h2>
+      <p>支持顶部一键开启红虚线「安全圆」检视 Android 66/108dp 与 PWA 40% 半径零裁切</p>
+    </div>
+    <div class="host-grid" id="host-grid"></div>
+  </section>
+
+  <!-- Panel 4: 6-Piece Single-Source Export Kit -->
+  <section class="panel">
+    <div class="panel-head">
+      <h2>四、同源 6 件套导出清单（一键复制任意母稿 SVG）</h2>
+      <p>拍板后即可用这套 6 份矢量母稿直接生成全仓库 Windows `.ico` / Linux PNG / Android Adaptive XML / Browser Favicon & PWA 资产</p>
+    </div>
+    <div class="kit-grid" id="kit-grid"></div>
+  </section>
+</main>
+
+<div class="toast" id="toast">已复制</div>
+
+<script>
+const M2_MONO = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect x="10.2" y="3" width="10.6" height="10.6" rx="3" fill="none" stroke="currentColor" stroke-width="2.2"/><rect x="3.2" y="9.4" width="11.6" height="11.6" rx="3.2" fill="currentColor"/></svg>`;
+
+// Old R03 raw SVG (from w38-refine.html) for honest Before/After proof
+const OLD_R03 = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="obg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffdf8"/><stop offset="100%" stop-color="#f5efe3"/></linearGradient>
+    <linearGradient id="owc" x1="24" y1="48" x2="80" y2="104" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#ffdca6"/><stop offset="100%" stop-color="#f2a058"/></linearGradient>
+    <linearGradient id="obl" x1="54" y1="22" x2="104" y2="72" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#7bc4ff"/><stop offset="100%" stop-color="#4590f2"/></linearGradient>
+    <filter id="osh" x="-22%" y="-22%" width="144%" height="150%"><feDropShadow dx="0" dy="4" stdDeviation="4" flood-color="#a66f38" flood-opacity="0.14"/></filter>
+  </defs>
+  <rect width="128" height="128" fill="url(#obg)"/>
+  <rect x="12" y="12" width="104" height="104" rx="18" fill="none" stroke="#93c5fd" stroke-opacity="0.44" stroke-width="1.5" stroke-dasharray="4 4"/>
+  <g filter="url(#osh)">
+    <rect x="54" y="22" width="50" height="50" rx="15" fill="#93c5fd" fill-opacity="0.24" stroke="url(#obl)" stroke-width="6"/>
+    <rect x="24" y="48" width="56" height="56" rx="16.5" fill="url(#owc)" stroke="#fffaf0" stroke-opacity="0.7" stroke-width="1.4"/>
+    <rect x="34" y="58" width="36" height="36" rx="10" fill="none" stroke="#ffffff" stroke-opacity="0.56" stroke-width="2.2"/>
+  </g>
+</svg>`;
+
+const VARIANTS = [
+  {
+    id: 'F1',
+    badge: 'Codex 推荐主推',
+    name: 'F1 · R03 终稿标准版',
+    desc: '轻收羽量暖影（dy=3 / σ=3 / 11%）+ 原稿虚线内缩至 15.5 + 真实圆角暖灰内沿 + 16/24px 专用分级帧',
+    shadow: true,
+    shadowOp: '0.11',
+    wood0: '#ffdca6', wood1: '#f2a058',
+    blue0: '#72bfff', blue1: '#4189eb',
+    blueFillOp: '0.20',
+    smallWood0: '#f6bd78', smallWood1: '#ec9c53',
+    smallBlue0: '#4b9bea', smallBlue1: '#3f82db'
+  },
+  {
+    id: 'F2',
+    badge: '极净零影（靠 R01）',
+    name: 'F2 · R03 清透无影版',
+    desc: '彻底去掉双块投影、蓝框采用稳健晴蓝平色（#4E99F0），最干净通透的水彩手账感',
+    shadow: false,
+    shadowOp: '0',
+    wood0: '#ffdca6', wood1: '#f2a058',
+    blue0: '#539df2', blue1: '#4389e6',
+    blueFillOp: '0.18',
+    smallWood0: '#f6bd78', smallWood1: '#ec9c53',
+    smallBlue0: '#4b9bea', smallBlue1: '#3f82db'
+  },
+  {
+    id: 'F3',
+    badge: '微暖实收（靠 R06）',
+    name: 'F3 · R03 暖蜜收口版',
+    desc: '木块底沿柔和加暖半格（#e79347），在大图和浅底任务栏下轮廓更有抓地力',
+    shadow: true,
+    shadowOp: '0.12',
+    wood0: '#ffdfa8', wood1: '#e79347',
+    blue0: '#6bb8fa', blue1: '#3b82e6',
+    blueFillOp: '0.18',
+    smallWood0: '#f5b66c', smallWood1: '#e48d3e',
+    smallBlue0: '#4694e8', smallBlue1: '#387ad6'
+  }
+];
+
+function buildKit(v) {
+  const shDef = v.shadow
+    ? `<filter id="sh" x="-22%" y="-22%" width="144%" height="150%"><feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#9e6730" flood-opacity="${v.shadowOp}"/></filter>`
+    : '';
+  const shAttr = v.shadow ? ' filter="url(#sh)"' : '';
+
+  // 1. Desktop / PWA Standard Master (48px - 512px) — self-contained rounded tile + subtle warm-gray rim + inset 15.5 dashed manuscript line
+  const master48 = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+    <defs>
+      <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffdf8"/><stop offset="100%" stop-color="#f5efe3"/></linearGradient>
+      <linearGradient id="wc" x1="24" y1="48" x2="80" y2="104" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="${v.wood0}"/><stop offset="100%" stop-color="${v.wood1}"/></linearGradient>
+      <linearGradient id="bl" x1="54" y1="22" x2="104" y2="72" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="${v.blue0}"/><stop offset="100%" stop-color="${v.blue1}"/></linearGradient>
+      ${shDef}
+    </defs>
+    <rect x="1" y="1" width="126" height="126" rx="28.5" fill="url(#bg)" stroke="#837460" stroke-opacity="0.20" stroke-width="1.4"/>
+    <rect x="15.5" y="15.5" width="97" height="97" rx="16.5" fill="none" stroke="#93c5fd" stroke-opacity="0.44" stroke-width="1.4" stroke-dasharray="4 4"/>
+    <g${shAttr}>
+      <rect x="54" y="23" width="49" height="49" rx="14.5" fill="#93c5fd" fill-opacity="${v.blueFillOp}" stroke="url(#bl)" stroke-width="6.2"/>
+      <rect x="25" y="48" width="55" height="55" rx="16" fill="url(#wc)" stroke="#fffaf0" stroke-opacity="0.72" stroke-width="1.3"/>
+      <rect x="35" y="58" width="35" height="35" rx="9.5" fill="none" stroke="#ffffff" stroke-opacity="0.56" stroke-width="2.1"/>
+    </g>
+  </svg>`;
+
+  // 2. Windows Taskbar 24px / 32px Dedicated Frame — no dashed line, crisp 0.75px warm-gray rim, slightly stronger blue frame
+  const frame24 = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+    <defs>
+      <linearGradient id="bg" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffdf8"/><stop offset="100%" stop-color="#f4ede0"/></linearGradient>
+      <linearGradient id="wc" x1="4" y1="9" x2="15" y2="20" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="${v.smallWood0}"/><stop offset="100%" stop-color="${v.smallWood1}"/></linearGradient>
+      <linearGradient id="bl" x1="10" y1="4" x2="20" y2="14" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="${v.smallBlue0}"/><stop offset="100%" stop-color="${v.smallBlue1}"/></linearGradient>
+    </defs>
+    <rect x="0.4" y="0.4" width="23.2" height="23.2" rx="5.5" fill="url(#bg)" stroke="#837460" stroke-opacity="0.21" stroke-width="0.75"/>
+    <rect x="10.0" y="3.7" width="10.2" height="10.2" rx="2.9" fill="#93c5fd" fill-opacity="0.12" stroke="url(#bl)" stroke-width="1.5"/>
+    <rect x="3.8" y="9.1" width="11.2" height="11.2" rx="3.1" fill="url(#wc)"/>
+    <rect x="5.9" y="11.2" width="7.0" height="7.0" rx="1.8" fill="none" stroke="#ffffff" stroke-opacity="0.42" stroke-width="0.6"/>
+  </svg>`;
+
+  // 3. 16px Pixel-Snapped Favicon & .ico 16px Frame — no dashed line, no white inner line, no shadow, enlarged 12.2px subject, crisp 1.25px open blue ring (6% fill)
+  const frame16 = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+    <defs>
+      <linearGradient id="bg" x1="0" y1="0" x2="16" y2="16" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffcf6"/><stop offset="100%" stop-color="#f3eadb"/></linearGradient>
+      <linearGradient id="wc" x1="2" y1="6" x2="10" y2="14" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="${v.smallWood0}"/><stop offset="100%" stop-color="${v.smallWood1}"/></linearGradient>
+      <linearGradient id="bl" x1="6" y1="2" x2="14" y2="10" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="${v.smallBlue0}"/><stop offset="100%" stop-color="${v.smallBlue1}"/></linearGradient>
+    </defs>
+    <rect x="0.35" y="0.35" width="15.3" height="15.3" rx="3.6" fill="url(#bg)" stroke="#837460" stroke-opacity="0.22" stroke-width="0.7"/>
+    <rect x="6.6" y="2.1" width="7.2" height="7.2" rx="1.95" fill="#93c5fd" fill-opacity="0.06" stroke="url(#bl)" stroke-width="1.25"/>
+    <rect x="2.1" y="6.1" width="7.8" height="7.8" rx="2.15" fill="url(#wc)"/>
+  </svg>`;
+
+  // 4. Android Adaptive Icon (108x108 full-bleed paper background + pure centered foreground strictly inside 66x66 safe circle, NO dashed frame)
+  const androidAdaptive = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108">
+    <defs>
+      <linearGradient id="bg" x1="0" y1="0" x2="108" y2="108" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffdf8"/><stop offset="100%" stop-color="#f4ece0"/></linearGradient>
+      <linearGradient id="wc" x1="31" y1="46" x2="63" y2="78" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="${v.wood0}"/><stop offset="100%" stop-color="${v.wood1}"/></linearGradient>
+      <linearGradient id="bl" x1="49" y1="31" x2="77" y2="59" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="${v.blue0}"/><stop offset="100%" stop-color="${v.blue1}"/></linearGradient>
+      ${shDef}
+    </defs>
+    <!-- Background Layer (full bleed 108x108) -->
+    <rect width="108" height="108" fill="url(#bg)"/>
+    <!-- Foreground Layer (strictly inside 66dp safe circle: radius 33 around (54,54)) -->
+    <g${shAttr}>
+      <rect x="49" y="31.5" width="27" height="27" rx="8" fill="#93c5fd" fill-opacity="${v.blueFillOp}" stroke="url(#bl)" stroke-width="3.7"/>
+      <rect x="31.5" y="46" width="31" height="31" rx="9" fill="url(#wc)" stroke="#fffaf0" stroke-opacity="0.72" stroke-width="0.9"/>
+      <rect x="37.2" y="51.7" width="19.6" height="19.6" rx="5.4" fill="none" stroke="#ffffff" stroke-opacity="0.56" stroke-width="1.35"/>
+    </g>
+  </svg>`;
+
+  // 5. PWA Maskable (128x128 full-bleed warm paper + dual cubes strictly inside central 40% radius = 51.2px circle, NO dashed line)
+  const pwaMaskable = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+    <defs>
+      <linearGradient id="bg" x1="0" y1="0" x2="128" y2="128" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#fffdf8"/><stop offset="100%" stop-color="#f4ece0"/></linearGradient>
+      <linearGradient id="wc" x1="32" y1="52" x2="76" y2="96" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="${v.wood0}"/><stop offset="100%" stop-color="${v.wood1}"/></linearGradient>
+      <linearGradient id="bl" x1="57" y1="32" x2="96" y2="71" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="${v.blue0}"/><stop offset="100%" stop-color="${v.blue1}"/></linearGradient>
+      ${shDef}
+    </defs>
+    <rect width="128" height="128" fill="url(#bg)"/>
+    <g${shAttr}>
+      <rect x="57" y="32" width="39" height="39" rx="11.5" fill="#93c5fd" fill-opacity="${v.blueFillOp}" stroke="url(#bl)" stroke-width="5.2"/>
+      <rect x="32" y="52.5" width="44" height="44" rx="13" fill="url(#wc)" stroke="#fffaf0" stroke-opacity="0.72" stroke-width="1.2"/>
+      <rect x="40" y="60.5" width="28" height="28" rx="7.6" fill="none" stroke="#ffffff" stroke-opacity="0.56" stroke-width="1.8"/>
+    </g>
+  </svg>`;
+
+  return { master48, frame24, frame16, androidAdaptive, pwaMaskable, mono: M2_MONO };
+}
+
+let activeId = 'F1';
+let seq = 0;
+
+function scopedSvg(raw) {
+  const n = ++seq;
+  return raw
+    .replace(/\bid="([^"]+)"/g, (_, id) => `id="${id}_${n}"`)
+    .replace(/url\(#([^)]+)\)/g, (_, id) => `url(#${id}_${n})`);
+}
+
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => t.classList.remove('show'), 1800);
+}
+
+function copyText(text, label) {
+  if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => showToast('已复制：' + label));
+  else showToast(label);
+}
+
+function renderAll() {
+  const v = VARIANTS.find((x) => x.id === activeId);
+  const kit = buildKit(v);
+
+  // 0. Variant selector cards
+  const vr = document.getElementById('var-row');
+  vr.innerHTML = '';
+  VARIANTS.forEach((item) => {
+    const k = buildKit(item);
+    const card = document.createElement('div');
+    card.className = 'var-card' + (item.id === activeId ? ' active' : '');
+    card.onclick = () => { activeId = item.id; renderAll(); };
+    card.innerHTML = `
+      <div class="var-preview">${scopedSvg(k.master48)}</div>
+      <div class="var-info">
+        <h3>${item.name} <span class="var-badge">${item.badge}</span></h3>
+        <p>${item.desc}</p>
+      </div>
+    `;
+    vr.appendChild(card);
+  });
+
+  // 1. Multi-size ladder across 4 real backgrounds
+  const surfaces = [
+    { cls: 's-white', title: '纯白浏览器标签页 / 亮色文档背景 (#FFFFFF)', note: '检验暖灰内沿防融边' },
+    { cls: 's-winlight', title: 'Windows 浅色任务栏 (#EEF2F7)', note: '无 CSS 假投影实测' },
+    { cls: 's-dark', title: 'Windows 深色任务栏 / 暗色桌面 (#181C24)', note: '检验不显生硬黑框' },
+    { cls: 's-wallpaper', title: '彩色桌面壁纸（浅蓝→暖杏渐变）', note: '检验整体小宝石融合度' }
+  ];
+  const sizes = [
+    { px: 96, svg: kit.master48, tag: '48+ 主标' },
+    { px: 48, svg: kit.master48, tag: 'Dock/Alt+Tab' },
+    { px: 32, svg: kit.frame24, tag: '32px 专用帧' },
+    { px: 24, svg: kit.frame24, tag: '24px 任务栏' },
+    { px: 16, svg: kit.frame16, tag: '16px 像素帧' }
+  ];
+  document.getElementById('ladder-grid').innerHTML = surfaces.map((s) => `
+    <div class="surface-box ${s.cls}">
+      <div class="s-label"><span>${s.title}</span><span>${s.note}</span></div>
+      <div class="ladder-row">
+        ${sizes.map((sz) => `
+          <div class="sz-cell">
+            <div class="raw-ico" style="width:${sz.px}px;height:${sz.px}px">${scopedSvg(sz.svg)}</div>
+            <span>${sz.px}px</span>
+            <small>${sz.tag}</small>
+          </div>
+        `).join('')}
+      </div>
+    </div>
+  `).join('');
+
+  // 2. Before vs After Direct Proof
+  document.getElementById('diff-grid').innerHTML = `
+    <div class="diff-card">
+      <h3>1. 纯白标签页 · 16px Favicon（实寸 + 3× 放大）</h3>
+      <div class="diff-pair">
+        <div class="diff-slot bg-w">
+          <span class="diff-tag-old">旧 R03 等比硬缩</span>
+          <div class="zoom-row">
+            <div class="raw-ico" style="width:16px;height:16px;border-radius:3.5px;overflow:hidden">${scopedSvg(OLD_R03)}</div>
+            <div class="raw-ico" style="width:48px;height:48px;border-radius:10px;overflow:hidden">${scopedSvg(OLD_R03)}</div>
+          </div>
+          <span>纸边融进白底 · 蓝边仅 0.75px</span>
+        </div>
+        <div class="diff-slot bg-w">
+          <span class="diff-tag-new">新 ${v.id} 16px 专用帧</span>
+          <div class="zoom-row">
+            <div class="raw-ico" style="width:16px;height:16px">${scopedSvg(kit.frame16)}</div>
+            <div class="raw-ico" style="width:48px;height:48px">${scopedSvg(kit.frame16)}</div>
+          </div>
+          <span>暖灰内沿立住 · 空蓝框清晰 1.25px</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="diff-card">
+      <h3>2. Windows 浅灰任务栏 · 24px（无 CSS 阴影）</h3>
+      <div class="diff-pair">
+        <div class="diff-slot bg-g">
+          <span class="diff-tag-old">旧 R03 等比硬缩</span>
+          <div class="zoom-row">
+            <div class="raw-ico" style="width:24px;height:24px;border-radius:5.5px;overflow:hidden">${scopedSvg(OLD_R03)}</div>
+            <div class="raw-ico" style="width:48px;height:48px;border-radius:11px;overflow:hidden">${scopedSvg(OLD_R03)}</div>
+          </div>
+          <span>1.04:1 纸边几乎消失 · 虚线碎点</span>
+        </div>
+        <div class="diff-slot bg-g">
+          <span class="diff-tag-new">新 ${v.id} 24px 任务栏帧</span>
+          <div class="zoom-row">
+            <div class="raw-ico" style="width:24px;height:24px">${scopedSvg(kit.frame24)}</div>
+            <div class="raw-ico" style="width:48px;height:48px">${scopedSvg(kit.frame24)}</div>
+          </div>
+          <span>0.75px 暖灰沿清脆 · 无虚线噪点</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="diff-card">
+      <h3>3. Android 圆形裁切（64px 实寸）</h3>
+      <div class="diff-pair">
+        <div class="diff-slot bg-d">
+          <span class="diff-tag-old">旧 R03 单图硬裁</span>
+          <div class="mask-frame m-circle" style="width:56px;height:56px">${scopedSvg(OLD_R03)}</div>
+          <span>四角虚线被圆遮罩硬切掉</span>
+        </div>
+        <div class="diff-slot bg-d">
+          <span class="diff-tag-new">新 ${v.id} Adaptive 双层</span>
+          <div class="mask-frame m-circle" style="width:56px;height:56px">${scopedSvg(kit.androidAdaptive)}<span class="safe-ring"></span></div>
+          <span>暖纸满铺 + 双块严守 66dp 安全圆</span>
+        </div>
+      </div>
+    </div>
+  `;
+
+  // 3. Full Host Acceptance
+  document.getElementById('host-grid').innerHTML = `
+    <div class="host-box">
+      <h3>Windows 浅/深任务栏 (24px 裸帧) + 锁定 M2 托盘 (16px 含状态点) <span>状态点置于右下空区</span></h3>
+      <div class="win-bar light">
+        <div class="win-apps">
+          <div class="win-app-pill">
+            <div class="raw-ico" style="width:24px;height:24px">${scopedSvg(kit.frame24)}</div>
+            <span>MioCube</span>
+          </div>
+        </div>
+        <div class="tray-group" title="依次为：无点 / 在线 / 暂停 / 警告">
+          <div class="tray-slot">${M2_MONO}</div>
+          <div class="tray-slot">${M2_MONO}<span class="tray-dot dot-on"></span></div>
+          <div class="tray-slot">${M2_MONO}<span class="tray-dot dot-pause"></span></div>
+          <div class="tray-slot">${M2_MONO}<span class="tray-dot dot-warn"></span></div>
+        </div>
+      </div>
+      <div class="win-bar dark">
+        <div class="win-apps">
+          <div class="win-app-pill">
+            <div class="raw-ico" style="width:24px;height:24px">${scopedSvg(kit.frame24)}</div>
+            <span>MioCube</span>
+          </div>
+        </div>
+        <div class="tray-group" title="依次为：无点 / 在线 / 暂停 / 警告">
+          <div class="tray-slot">${M2_MONO}</div>
+          <div class="tray-slot">${M2_MONO}<span class="tray-dot dot-on"></span></div>
+          <div class="tray-slot">${M2_MONO}<span class="tray-dot dot-pause"></span></div>
+          <div class="tray-slot">${M2_MONO}<span class="tray-dot dot-warn"></span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="host-box">
+      <h3>Android Adaptive Icon 多遮罩 + 主题单色 <span>108dp 分层 · 66dp 安全圆</span></h3>
+      <div class="mask-row">
+        <div class="mask-item">
+          <div class="mask-frame m-circle">${scopedSvg(kit.androidAdaptive)}<span class="safe-ring"></span></div>
+          <span>圆形</span>
+        </div>
+        <div class="mask-item">
+          <div class="mask-frame m-squircle">${scopedSvg(kit.androidAdaptive)}<span class="safe-ring"></span></div>
+          <span>圆角方</span>
+        </div>
+        <div class="mask-item">
+          <div class="mask-frame m-teardrop">${scopedSvg(kit.androidAdaptive)}<span class="safe-ring"></span></div>
+          <span>水滴形</span>
+        </div>
+        <div class="mask-item">
+          <div class="mono-badge">${M2_MONO}</div>
+          <span>主题单色 (M2)</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="host-box">
+      <h3>Browser 标签页 16px Favicon 实景 <span>16px 专用像素贴栅格帧</span></h3>
+      <div class="tab-stack">
+        <div class="b-tab light">
+          <div class="raw-ico" style="width:16px;height:16px">${scopedSvg(kit.frame16)}</div>
+          <span>MioCube — 跨设备键鼠与剪贴板协同</span>
+        </div>
+        <div class="b-tab dark">
+          <div class="raw-ico" style="width:16px;height:16px">${scopedSvg(kit.frame16)}</div>
+          <span>MioCube — 跨设备键鼠与剪贴板协同</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="host-box">
+      <h3>PWA 安装图标：普通纸片版 vs Maskable 安全圆版 <span>40% 半径安全圆</span></h3>
+      <div class="pwa-row">
+        <div class="mask-item">
+          <div class="raw-ico" style="width:68px;height:68px">${scopedSvg(kit.master48)}</div>
+          <span>普通 192/512 (完整原稿纸)</span>
+        </div>
+        <div class="mask-item">
+          <div class="mask-frame m-circle" style="width:68px;height:68px">${scopedSvg(kit.pwaMaskable)}<span class="safe-ring pwa"></span></div>
+          <span>Maskable 圆形裁切</span>
+        </div>
+        <div class="mask-item">
+          <div class="mask-frame m-squircle" style="width:68px;height:68px">${scopedSvg(kit.pwaMaskable)}<span class="safe-ring pwa"></span></div>
+          <span>Maskable 圆角方</span>
+        </div>
+      </div>
+    </div>
+  `;
+
+  // 4. 6-piece single-source export kit
+  const kitItems = [
+    { key: 'master48', title: '1. 主标 48–512px', desc: '桌面 / Dock / PWA 普通版（含原稿虚线 15.5）', svg: kit.master48 },
+    { key: 'frame24', title: '2. 任务栏 24/32px', desc: 'Windows .ico 24/32 帧（0.75px 暖灰沿）', svg: kit.frame24 },
+    { key: 'frame16', title: '3. 小图 16px', desc: 'Favicon & .ico 16 帧（贴栅格空蓝框）', svg: kit.frame16 },
+    { key: 'androidAdaptive', title: '4. Android 双层', desc: '108dp 暖纸背景 + 66dp 安全区前景', svg: kit.androidAdaptive },
+    { key: 'pwaMaskable', title: '5. PWA Maskable', desc: '满铺暖纸 + 40% 安全圆双块', svg: kit.pwaMaskable },
+    { key: 'mono', title: '6. M2 托盘/单色', desc: '锁定 24px 单色母稿（托盘/通知/主题单色）', svg: kit.mono }
+  ];
+  const kg = document.getElementById('kit-grid');
+  kg.innerHTML = '';
+  kitItems.forEach((it) => {
+    const box = document.createElement('div');
+    box.className = 'kit-item';
+    box.innerHTML = `
+      <div class="kit-thumb" style="${it.key === 'mono' ? 'padding:8px;' : ''}">${scopedSvg(it.svg)}</div>
+      <strong>${it.title}</strong>
+      <small>${it.desc}</small>
+      <button class="copy-btn">复制 SVG</button>
+    `;
+    box.querySelector('button').onclick = () => copyText(it.svg, `${v.id} · ${it.title}`);
+    kg.appendChild(box);
+  });
+}
+
+document.getElementById('safe-seg').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  document.querySelectorAll('#safe-seg button').forEach((x) => x.classList.remove('active'));
+  b.classList.add('active');
+  document.body.classList.toggle('show-safe', b.dataset.safe === 'on');
+});
+
+document.getElementById('theme-seg').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  document.querySelectorAll('#theme-seg button').forEach((x) => x.classList.remove('active'));
+  b.classList.add('active');
+  document.body.classList.toggle('theme-dark', b.dataset.theme === 'dark');
+});
+
+renderAll();
+</script>
+</body>
+</html>
