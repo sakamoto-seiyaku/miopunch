@@ -1019,6 +1019,17 @@ fn capability(state: Capability) -> &'static str {
 }
 
 impl Ui {
+    pub(super) fn notification_badge_count(self) -> usize {
+        self.notifications.drawer.with(Drawer::len)
+    }
+
+    pub(super) fn restore_notification_prefs(self, dismiss: bool, reply: bool) {
+        self.notifications.prefs.update(|p| {
+            p.dismiss = dismiss;
+            p.reply = reply;
+        });
+    }
+
     pub(super) fn notification_bar(self, p: UiPalette) -> View {
         let count = computed(move || self.notifications.drawer.with(Drawer::len));
         view()
@@ -1401,13 +1412,23 @@ impl Ui {
             .child(setting(
                 "双向清除",
                 move || n.prefs.with(|v| v.dismiss),
-                move |enabled| self.change_notifications(|v| v.dismiss = enabled),
+                move |enabled| {
+                    self.change_notifications(|v| v.dismiss = enabled);
+                    if self.preferences.with_untracked(Option::is_some) {
+                        self.save_preference(|prefs| prefs.notif_allow_dismiss = enabled);
+                    }
+                },
                 p,
             ))
             .child(setting(
                 "快捷回复",
                 move || n.prefs.with(|v| v.reply),
-                move |enabled| self.change_notifications(|v| v.reply = enabled),
+                move |enabled| {
+                    self.change_notifications(|v| v.reply = enabled);
+                    if self.preferences.with_untracked(Option::is_some) {
+                        self.save_preference(|prefs| prefs.notif_allow_reply = enabled);
+                    }
+                },
                 p,
             ));
         #[cfg(all(feature = "host-runtime", target_os = "linux"))]

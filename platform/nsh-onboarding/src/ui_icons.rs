@@ -39,7 +39,6 @@ pub enum UiIcon {
     Terminal,
     Monitor,
     Link,
-    #[cfg(test)]
     Activity,
     Refresh,
     Warning,
@@ -236,7 +235,6 @@ fn artwork(icon: UiIcon) -> (f32, &'static [Shape]) {
                 "m10 13 4-4M9 15l-1 1a3.5 3.5 0 0 1-5-5l4-4a3.5 3.5 0 0 1 5 0m3 2 1-1a3.5 3.5 0 0 1 5 5l-4 4a3.5 3.5 0 0 1-5 0",
             )],
         ),
-        #[cfg(test)]
         UiIcon::Activity => (1.8, &[Path("M2 12h4l3-7 5 14 3-7h5")]),
         UiIcon::Refresh => (
             1.8,

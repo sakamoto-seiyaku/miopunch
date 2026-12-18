@@ -3,7 +3,11 @@
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     use miocube_onboarding::launch::{LaunchConfig, LaunchMode};
-    use nsh_core::{Points, Size, desktop::MainWindowOptions, prelude::Appearance};
+    use nsh_core::{
+        Points, Size,
+        desktop::{MainWindowOptions, TitleBarOptions, TitleBarStyle},
+        prelude::Appearance,
+    };
 
     install_panic_hook(None);
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -108,8 +112,13 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     }
-    // Keep the system caption and window controls; the Light rail starts below them.
+    // Unified Apple-style title bar: the app draws the 52pt lens/control bar
+    // up to the top edge while Windows keeps native caption controls & Snap Layouts.
     let mut window_options = MainWindowOptions::default();
+    let mut title_bar = TitleBarOptions::default();
+    title_bar.style = TitleBarStyle::Hidden;
+    title_bar.height = Some(Points(52.0));
+    window_options.attributes.title_bar = Some(title_bar);
     window_options.attributes.min_size = Some(Some(Size::new(Points(640.0), Points(480.0))));
     if launch.mode == LaunchMode::Tray && !launch.host_only {
         window_options.default_visible = Some(false);

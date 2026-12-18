@@ -79,55 +79,55 @@ pub struct UiPalette {
 impl UiPalette {
     pub const fn light() -> Self {
         Self {
-            bg_outer: color(0xeceff3),
-            bg_rail: color(0xf3f5f8),
-            bg_canvas: color(0xfafbfc),
+            bg_outer: color(0xebedf0),
+            bg_rail: color(0xf5f5f7),
+            bg_canvas: color(0xf5f5f7),
             bg_card: color(0xffffff),
-            bg_subtle: color(0xf4f6f8),
-            bg_hover: color(0xeef2f6),
-            border: color(0xe4e8ee),
-            border_strong: color(0xd1d8e0),
-            card_hover_border: color(0xc5d1e0),
-            text_1: color(0x161d26),
-            text_2: color(0x52606d),
-            text_3: color(0x83919e),
-            accent: color(0x2563eb),
-            accent_hover: color(0x1d4ed8),
-            accent_soft: color(0xeff5ff),
-            accent_border: color(0xcfe0fc),
-            accent_border_strong: color(0xbfdbfe),
-            accent_ink: color(0x1e40af),
-            green: color(0x16a34a),
-            green_soft: color(0xecfdf3),
-            green_border: color(0xbbf7d0),
-            amber: color(0xd97706),
-            amber_soft: color(0xfffbeb),
-            amber_border: color(0xfde68a),
-            amber_ink: color(0x92400e),
-            red: color(0xdc2626),
-            red_soft: color(0xfef2f2),
-            red_border: color(0xfecaca),
-            red_hover: color(0xfee2e2),
-            red_ink: color(0x991b1b),
-            dot_offline: color(0xcbd5e1),
-            progress_track: color(0xe5ebf3),
+            bg_subtle: color(0xf0f0f4),
+            bg_hover: color(0xe8e8ed),
+            border: color(0xe5e5ea),
+            border_strong: color(0xd1d1d6),
+            card_hover_border: color(0xc7c7cc),
+            text_1: color(0x1d1d1f),
+            text_2: color(0x6e6e73),
+            text_3: color(0x8e8e93),
+            accent: color(0x007aff),
+            accent_hover: color(0x0062cc),
+            accent_soft: color(0xedf5ff),
+            accent_border: color(0xc6dfff),
+            accent_border_strong: color(0xa5ccff),
+            accent_ink: color(0x0055b3),
+            green: color(0x28cd41),
+            green_soft: color(0xebfaee),
+            green_border: color(0xb7efc2),
+            amber: color(0xff9f0a),
+            amber_soft: color(0xfff7e6),
+            amber_border: color(0xffe0a3),
+            amber_ink: color(0x9a5b00),
+            red: color(0xff3b30),
+            red_soft: color(0xfff0ef),
+            red_border: color(0xffcac7),
+            red_hover: color(0xffe2e0),
+            red_ink: color(0xa61c14),
+            dot_offline: color(0xc7c7cc),
+            progress_track: color(0xe5e5ea),
             on_accent: color(0xffffff),
             on_red: color(0xffffff),
-            banner_blue_bg: color(0xeff6ff),
-            note_blue_ink: color(0x1e3a8a),
-            green_ink: color(0x166534),
-            terminal_bg: color(0x141920),
-            terminal_header: color(0x1c2430),
-            terminal_border: color(0x263140),
-            terminal_text: color(0xdbe6f3),
+            banner_blue_bg: color(0xedf5ff),
+            note_blue_ink: color(0x004a99),
+            green_ink: color(0x157a28),
+            terminal_bg: color(0x14171f),
+            terminal_header: color(0x1c202b),
+            terminal_border: color(0x272d3b),
+            terminal_text: color(0xe5ecf6),
             terminal_muted: color(0x94a3b8),
             terminal_prompt: color(0x60a5fa),
-            terminal_ok: color(0x4ade80),
-            toast_bg: color(0x161d26),
+            terminal_ok: color(0x30d158),
+            toast_bg: color(0x1c1c1e),
             toast_text: color(0xf8fafc),
-            stream_bg: color(0x0f172a),
-            stream_text: color(0xf8fafc),
-            stream_muted: color(0xcbd5e1),
+            stream_bg: color(0x1c1c1e),
+            stream_text: color(0xf5f5f7),
+            stream_muted: color(0xaeb4be),
         }
     }
 
@@ -294,6 +294,50 @@ fn ui_text(value: impl AsRef<str>, size: f32, weight: FontWeight, ink: Color) ->
         .line_height(LineHeight::Multiple(1.5))
         .font_weight(weight)
         .text_color(ink)
+}
+
+pub fn apple_tile(p: UiPalette) -> View {
+    view()
+        .flex_col()
+        .gap(px(10.0))
+        .p(px(16.0))
+        .rounded(px(14.0))
+        .bg(p.bg_card)
+        .border_1()
+        .border_color(p.border)
+        .shadow([raised_pill(2.0)])
+}
+
+pub fn obsidian_stage(p: UiPalette) -> View {
+    view()
+        .flex_col()
+        .rounded(px(12.0))
+        .bg(p.terminal_bg)
+        .border_1()
+        .border_color(p.terminal_border)
+        .p(px(12.0))
+}
+
+pub fn lens_section_head(title: &'static str, hint: Option<&'static str>, p: UiPalette) -> View {
+    let mut row = view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            text(title)
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_1),
+        );
+    if let Some(hint) = hint {
+        row = row.child(
+            text(hint)
+                .text_size(px(11.5))
+                .text_color(p.text_3),
+        );
+    }
+    row
 }
 
 pub fn card(p: UiPalette) -> View {

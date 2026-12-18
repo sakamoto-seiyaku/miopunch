@@ -57,6 +57,13 @@ pub use runtime::worker;
 #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
 pub use web_backend::worker;
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TerminalPeerWorkspaces {
+    pub loading: bool,
+    pub workspaces: Vec<String>,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Device {
     pub id: String,
@@ -329,6 +336,7 @@ pub struct Snapshot {
     pub virtual_network_stale: bool,
     pub netcheck: NetcheckState,
     pub host_features: Option<HostFeaturesSnapshot>,
+    pub terminal_workspaces: std::collections::BTreeMap<String, TerminalPeerWorkspaces>,
     pub precodes: Option<Arc<Vec<PrecodeSummary>>>,
     pub device_operations: Option<Arc<serde_json::Value>>,
     pub exit_pending: bool,
@@ -686,6 +694,13 @@ pub enum Action {
     StopForward {
         id: String,
     },
+    ListTerminalWorkspaces {
+        peer: String,
+    },
+    EndTerminalWorkspace {
+        peer: String,
+        workspace: String,
+    },
     VerifyRecoveryCard {
         source: RecoveryCardSource,
         /// None explicitly selects paper-card verification.
@@ -858,6 +873,7 @@ pub(super) enum ObjectKey {
     NewServe,
     Forward(String),
     Bind(String),
+    Terminal(String),
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     MemberRelay,
     #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
@@ -947,7 +963,8 @@ impl Command for Action {
             #[cfg(any(windows, test, not(feature = "host-runtime")))]
             Self::DesktopStream(
                 crate::desktop_stream::Action::HostEnabled(_)
-                | crate::desktop_stream::Action::Access(..),
+                | crate::desktop_stream::Action::Access(..)
+                | crate::desktop_stream::Action::DisconnectViewer,
             ) => Local(AclService::DesktopStream),
             Self::AddServeRule { .. } => NewServe,
             Self::SetServeRuleEnabled { id, .. } | Self::RemoveServeRule { id } => {
@@ -955,6 +972,8 @@ impl Command for Action {
             }
             Self::StartForward { bind_addr, .. } => Bind(bind_addr.clone()),
             Self::StopForward { id } => Forward(id.clone()),
+            Self::ListTerminalWorkspaces { peer }
+            | Self::EndTerminalWorkspace { peer, .. } => Terminal(peer.clone()),
             Self::RefreshVirtualNetworkAcl { provider }
             | Self::SetVirtualIpRule { provider, .. }
             | Self::SetSubnetRule { provider, .. } => VirtualAcl(*provider),

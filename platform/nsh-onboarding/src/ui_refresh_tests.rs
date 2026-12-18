@@ -160,7 +160,7 @@ pub(super) fn find_press_node(items: &[MountItem], label: &str) -> u32 {
 fn device_detail_button(items: &[MountItem], name: &str) -> u32 {
     // Text updates need not arrive in device order when the grid remounts.
     let details = find_all_press_nodes(items, "详情 ›");
-    assert_eq!(details.len(), 2, "both devices have details");
+    assert!(!details.is_empty(), "remote devices have details");
     let label = items
         .iter()
         .find_map(|item| match item {
@@ -1119,15 +1119,10 @@ fn recovery_export_requires_a_masked_passphrase() {
 }
 
 fn assert_primary_navigation(items: &[MountItem]) {
-    #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
-    let labels = ["设备", "跨屏", "网络", "设置"];
-    #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
-    let labels = ["设备", "网络", "设置"];
-    assert_eq!(NAVIGATION.map(|(label, _, _)| label), labels);
-    for label in labels {
+    for label in ["MioCube", "+ 添加设备", "网络", "设置"] {
         assert_eq!(find_all_press_nodes(items, label).len(), 1, "{label}");
     }
-    for old in ["文件传输", "桌面串流", "链路信息", "文件", "链路"] {
+    for old in ["桌面串流", "链路信息", "文件", "链路"] {
         assert!(find_all_press_nodes(items, old).is_empty(), "{old}");
     }
 }
@@ -1393,10 +1388,9 @@ fn product_navigation_reaches_service_and_peer_tools_without_debug() {
     let home = core.commit().unwrap().items;
     assert_primary_navigation(&home);
     assert_no_developer_ui(&home);
-    let [cross, network, settings] =
-        ["跨屏", "网络", "设置"].map(|label| find_press_node(&home, label));
+    let [network, settings] = ["网络", "设置"].map(|label| find_press_node(&home, label));
 
-    let services = press(&mut core, find_press_node(&home, "管理服务 ›"));
+    let services = press(&mut core, find_press_node(&home, "本机共享 ›"));
     assert_no_developer_ui(&services);
     for label in [
         "文件接收开关",
@@ -1419,7 +1413,7 @@ fn product_navigation_reaches_service_and_peer_tools_without_debug() {
     find_press_node(&tasks, "开启文件接收");
     find_press_node(&tasks, "选择文件…");
     let home = press(&mut core, find_press_node(&tasks, "← 返回全部设备"));
-    let local = press(&mut core, device_detail_button(&home, "Local"));
+    let local = press(&mut core, find_press_node(&home, "本机共享 ›"));
     assert_no_developer_ui(&local);
     find_press_node(&local, "开放服务");
     let home = press(&mut core, find_press_node(&local, "← 返回全部设备"));
@@ -1444,8 +1438,8 @@ fn product_navigation_reaches_service_and_peer_tools_without_debug() {
     let stream = press(&mut core, watch);
     assert_no_developer_ui(&stream);
     find_press_node(&stream, "打开观看窗口");
-    find_press_node(&stream, "← 返回全部设备");
-    let input = press(&mut core, cross);
+    let home_again = press(&mut core, find_press_node(&stream, "← 返回全部设备"));
+    let input = press(&mut core, find_press_node(&home_again, "编辑屏幕摆放"));
     assert_no_developer_ui(&input);
     assert!(input.iter().any(|item| matches!(
         item, MountItem::Text { text, .. } if text.text == "布局已同步"
@@ -1498,8 +1492,8 @@ fn settings_switch_mounts_and_removes_debug_and_survives_reload() {
     find_press_node(&enabled, "实时诊断");
     find_press_node(&enabled, "复制诊断摘要");
     assert!(profile.store().load().developer_debug);
-    let devices = press(&mut core, find_press_node(&home, "设备"));
-    let services = press(&mut core, find_press_node(&devices, "管理服务 ›"));
+    let devices = press(&mut core, find_press_node(&home, "MioCube"));
+    let services = press(&mut core, find_press_node(&devices, "本机共享 ›"));
     let tasks = press(&mut core, find_press_node(&services, "全部传输任务"));
     assert!(tasks.iter().any(|item| matches!(
         item, MountItem::Text { text, .. } if text.text.starts_with("文件传输诊断 · 接收：")
@@ -1509,8 +1503,9 @@ fn settings_switch_mounts_and_removes_debug_and_survives_reload() {
     let (mut core, home) = mount();
     let copy = find_press_node(&home, "复制诊断摘要");
     find_press_node(&home, "实时诊断");
-    let local = press(&mut core, device_detail_button(&home, "Local"));
-    assert!(local.iter().any(|item| matches!(
+    let local = press(&mut core, find_press_node(&home, "本机共享 ›"));
+    let overview = press(&mut core, find_press_node(&local, "概览"));
+    assert!(overview.iter().any(|item| matches!(
         item, MountItem::Text { text, .. } if text.text.contains("公1/收0/装0/供0/呈0/败0")
     )));
     let settings = press(&mut core, find_press_node(&home, "设置"));
@@ -1548,12 +1543,17 @@ fn compact_navigation_keeps_four_tabs_with_or_without_debug() {
     #[derive(Clone, PartialEq, Props)]
     struct CompactFixture {
         debug: bool,
+        lenses: bool,
     }
 
     #[component]
     fn CompactBar(props: CompactFixture) -> impl IntoElement {
         let ui = product_ui();
         ui.load_preferences(None, props.debug);
+        if props.lenses {
+            ui.dev_lens_enabled.set(true);
+            ui.mesh_lens_enabled.set(true);
+        }
         ui.compact_navigation(UiPalette::light())
     }
 
@@ -1562,9 +1562,21 @@ fn compact_navigation_keeps_four_tabs_with_or_without_debug() {
         core.set_content_culling(false);
         core.mount_root(&element::Root::new::<CompactBar>(move || CompactFixture {
             debug,
+            lenses: false,
         }));
-        let mounted = core.commit().unwrap();
-        assert_primary_navigation(&mounted.items);
+        let hidden = core.commit().unwrap().items;
+        assert!(find_all_press_nodes(&hidden, "日常").is_empty());
+
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(390.), Points(844.)));
+        core.set_content_culling(false);
+        core.mount_root(&element::Root::new::<CompactBar>(move || CompactFixture {
+            debug,
+            lenses: true,
+        }));
+        let shown = core.commit().unwrap().items;
+        for label in ["日常", "开发", "私网"] {
+            assert_eq!(find_all_press_nodes(&shown, label).len(), 1, "{label}");
+        }
     }
 }
 
@@ -1578,10 +1590,10 @@ fn ready_screen_keeps_unchanged_controls_during_refresh() {
     core.mount_root(&element::Root::of::<ReadyDuringRefresh>());
     let initial = core.commit().expect("ready screen mounted");
     assert_primary_navigation(&initial.items);
-    let controls = ["跨屏", "管理服务 ›", "批准加入", "复制诊断摘要"]
+    let controls = ["编辑屏幕摆放", "本机共享 ›", "批准加入", "复制诊断摘要"]
         .map(|label| find_press_node(&initial.items, label));
     let detail_controls = find_all_press_nodes(&initial.items, "详情 ›");
-    assert_eq!(detail_controls.len(), 2, "both devices have details");
+    assert_eq!(detail_controls.len(), 1, "remote peer has detail entry");
     let peer_name = initial
         .items
         .iter()
@@ -1627,7 +1639,7 @@ fn ready_screen_keeps_unchanged_controls_during_refresh() {
         )),
         "device refresh deleted unchanged controls"
     );
-    let [cross, manage_services, _, copy] = controls;
+    let [_cross, manage_services, _, copy] = controls;
     assert!(core.component_event(manage_services, EventKind::Press, &EventPayload::None));
     let local = core.commit().expect("local device detail mounted");
     assert!(local.items.iter().any(|item| {
@@ -1637,7 +1649,11 @@ fn ready_screen_keeps_unchanged_controls_during_refresh() {
     assert!(core.component_event(rename, EventKind::Press, &EventPayload::None));
     let editor = core.commit().expect("local device alias editor mounted");
     assert!(!find_all_press_nodes(&editor.items, "保存").is_empty());
-    assert!(core.component_event(cross, EventKind::Press, &EventPayload::None));
+    let back = find_press_node(&local.items, "← 返回全部设备");
+    assert!(core.component_event(back, EventKind::Press, &EventPayload::None));
+    let home_again = core.commit().expect("returned to daily lens");
+    let cross_btn = find_press_node(&home_again.items, "编辑屏幕摆放");
+    assert!(core.component_event(cross_btn, EventKind::Press, &EventPayload::None));
     let navigated = core.commit().expect("cross-screen tabs mounted");
     let clipboard = find_press_node(&navigated.items, "剪贴板");
     assert!(core.component_event(clipboard, EventKind::Press, &EventPayload::None));
@@ -1675,14 +1691,14 @@ fn devices_detail_round_trip_restores_search_and_scroll() {
             _ => None,
         })
         .expect("Devices home scroll");
-    let manage = find_press_node(&home.items, "管理服务 ›");
+    let manage = find_press_node(&home.items, "本机共享 ›");
     let copy = find_press_node(&home.items, "复制诊断摘要");
 
     assert!(core.component_event(
         search,
         EventKind::ChangeText,
         &EventPayload::Text {
-            text: "Local".into(),
+            text: "Original".into(),
             count: 1,
         }
     ));
@@ -1698,9 +1714,6 @@ fn devices_detail_round_trip_restores_search_and_scroll() {
     assert!(core.component_event(back, EventKind::Press, &EventPayload::None));
     let returned = core.commit().expect("Devices home remounted");
     assert!(returned.items.iter().any(|item| matches!(
-        item, MountItem::Text { text, .. } if text.text == "Local device"
-    )));
-    assert!(!returned.items.iter().any(|item| matches!(
         item, MountItem::Text { text, .. } if text.text == "Original peer"
     )));
     assert!(returned.items.iter().any(|item| matches!(
@@ -2554,8 +2567,8 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     let copy_btn = find_press_node(&initial.items, "复制诊断摘要");
     let relay_btn = find_press_node(&initial.items, "成员数据中继已开启 · 关闭");
     let ping_btn = find_press_node(&initial.items, "Ping");
-    let devices_tab = find_press_node(&initial.items, "设备");
-    let cross_tab = find_press_node(&initial.items, "跨屏");
+    let devices_tab = find_press_node(&initial.items, "MioCube");
+    let network_tab = find_press_node(&initial.items, "网络");
     let [ch1, ch4, tcp1, tcp4] = ["通道 1流", "通道 4流", "裸TCP 1流", "裸TCP 4流"]
         .map(|label| find_press_node(&initial.items, label));
     let preserved = [
@@ -2563,7 +2576,7 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
         relay_btn,
         ping_btn,
         devices_tab,
-        cross_tab,
+        network_tab,
         ch1,
         ch4,
         tcp1,
@@ -2775,7 +2788,8 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
         "tab switch to Devices must keep cross-tab diagnostic strip mounted"
     );
 
-    assert!(core.component_event(cross_tab, EventKind::Press, &EventPayload::None));
+    let cross_btn = find_press_node(&on_devices.items, "编辑屏幕摆放");
+    assert!(core.component_event(cross_btn, EventKind::Press, &EventPayload::None));
     let on_cross = core.commit().expect("switched to cross-screen workbench");
     assert!(!on_cross.items.iter().any(|item| matches!(
         item, MountItem::Delete { id } | MountItem::Remove { id } if *id == copy_btn
@@ -7390,7 +7404,6 @@ fn android_back_resyncs_each_recreated_view_and_returns_to_members() {
 #[test]
 fn android_back_unregisters_at_each_subpage_parent() {
     let (mut core, home) = mount_back_workbench(1, false);
-    press(&mut core, find_press_node(&home, "跨屏"));
     let mut settings = press(&mut core, find_press_node(&home, "设置"));
     assert_back_registration(&core, 1, false);
     for label in ["诊断与身份", "链路与测速"] {
@@ -7405,7 +7418,7 @@ fn android_back_unregisters_at_each_subpage_parent() {
     let mut devices = commit_back(&mut core);
     assert_back_registration(&core, 1, false);
     for label in ["全部传输任务", "观看与串流设置"] {
-        let services = press(&mut core, find_press_node(&devices, "管理服务 ›"));
+        let services = press(&mut core, find_press_node(&devices, "本机共享 ›"));
         press(&mut core, find_press_node(&services, label));
         assert_back_registration(&core, 1, true);
         devices = commit_back(&mut core);
@@ -8073,13 +8086,13 @@ mod notification_ui {
             prefs.notification_preview = policy;
             store.save(&prefs).unwrap();
             assert_eq!(store.load(), prefs);
-            assert_eq!(
-                prefs.to_json(),
-                serde_json::json!({
-                    "close_to_tray": prefs.close_to_tray,
-                    "developer_debug": false, "notification_preview": policy,
-                })
-            );
+            let json = prefs.to_json();
+            assert_eq!(json["close_to_tray"], serde_json::json!(prefs.close_to_tray));
+            assert_eq!(json["developer_debug"], serde_json::json!(false));
+            assert_eq!(json["notification_preview"], serde_json::json!(policy));
+            for forbidden in ["title", "preview", "app_blocklist", "draft"] {
+                assert!(json.get(forbidden).is_none(), "secret leaked: {forbidden}");
+            }
         }
     }
 
@@ -8158,4 +8171,67 @@ mod notification_ui {
         core.mount_root(&element::Root::of::<SuspendInbox>());
         core.commit().unwrap();
     }
+}
+
+#[test]
+fn continuity_lens_switcher_stays_hidden_by_default_and_grows_on_demand() {
+    #[component]
+    fn ContinuityWorkbench() -> impl IntoElement {
+        let ui = product_ui();
+        ui.screen_region()
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(1240.), Points(780.)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<ContinuityWorkbench>());
+    let home = core.commit().unwrap().items;
+    assert_primary_navigation(&home);
+    assert!(
+        find_all_press_nodes(&home, "开发").is_empty(),
+        "Dev lens should stay hidden when disabled"
+    );
+    assert!(
+        find_all_press_nodes(&home, "私网").is_empty(),
+        "Mesh lens should stay hidden when disabled"
+    );
+
+    let settings = press(&mut core, find_press_node(&home, "设置"));
+    let dev_toggle = find_accessible_view(&settings, "开发工作台开关");
+    let mesh_toggle = find_accessible_view(&settings, "虚拟私网开关");
+    let after_dev = press(&mut core, dev_toggle);
+    find_press_node(&after_dev, "开发");
+    assert!(
+        find_all_press_nodes(&after_dev, "私网").is_empty(),
+        "Mesh lens still hidden before opt-in"
+    );
+    let after_mesh = press(&mut core, mesh_toggle);
+    let dev_btn = find_press_node(&after_mesh, "开发");
+    let mesh_btn = find_press_node(&after_mesh, "私网");
+
+    let dev_page = press(&mut core, dev_btn);
+    assert!(dev_page.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "远端终端"
+    )));
+    let mesh_page = press(&mut core, mesh_btn);
+    assert!(mesh_page.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "私网设备"
+    )));
+}
+
+#[test]
+fn terminal_launch_formats_real_miocube_ssh_command() {
+    assert_eq!(
+        crate::terminal_launch::ssh_command_string("u22sz", None),
+        "miocube ssh u22sz"
+    );
+    assert_eq!(
+        crate::terminal_launch::ssh_command_string("u22sz", Some("dev-build")),
+        "miocube ssh u22sz --workspace dev-build"
+    );
+    assert_eq!(
+        crate::terminal_launch::ssh_command_string("my host", Some("api v2")),
+        "miocube ssh \"my host\" --workspace \"api v2\""
+    );
 }

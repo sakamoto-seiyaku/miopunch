@@ -335,6 +335,109 @@ pub fn settings_page(
             move || open_safety(),
         ));
 
+    let workspace_modes = view()
+        .flex_col()
+        .gap(px(8.0))
+        .child(ui_kit::section_block_header("工作台与渐进功能", p))
+        .child(
+            ui_kit::row_list(p)
+                .child(
+                    ui_kit::row_item(p, true)
+                        .child(setting_label(
+                            "开发工作台",
+                            "开启后顶栏显示「开发」透镜（远程终端、tmux 会话、端口转发与本机服务暴露），并在日常设备卡片展示终端快捷入口。",
+                            p,
+                        ))
+                        .child(crate::device_services_v3::service_switch(
+                            Some(SharedString::from("开发工作台开关")),
+                            move || ui.dev_lens_enabled.get(),
+                            false,
+                            move |enabled| ui.set_dev_lens_enabled(enabled),
+                            p,
+                        )),
+                )
+                .child(
+                    ui_kit::row_item(p, true)
+                        .child(setting_label(
+                            "虚拟私网",
+                            "开启后顶栏显示「私网」透镜（私网设备地址簿、跨局域网子网与访问控制），并在日常卡片展示私网地址。",
+                            p,
+                        ))
+                        .child(crate::device_services_v3::service_switch(
+                            Some(SharedString::from("虚拟私网开关")),
+                            move || ui.mesh_lens_enabled.get(),
+                            false,
+                            move |enabled| ui.set_mesh_lens_enabled(enabled),
+                            p,
+                        )),
+                )
+                .child(
+                    ui_kit::row_item(p, true)
+                        .child(setting_label(
+                            "首选终端应用",
+                            "点击设备或 tmux 会话时唤起的系统原生终端程序。",
+                            p,
+                        ))
+                        .child(dynamic(move || {
+                            let cur = ui.preferred_terminal.get();
+                            crate::terminal_launch::TERMINAL_APP_OPTIONS.iter().fold(
+                                view().flex_row().flex_wrap().gap(px(5.0)),
+                                |row, (id, label)| {
+                                    let active = cur == *id;
+                                    let next_id = (*id).to_owned();
+                                    row.child(ui_kit::action_button_xs(
+                                        *label,
+                                        if active {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Secondary
+                                        },
+                                        p,
+                                        move || ui.set_preferred_terminal(next_id.clone()),
+                                    ))
+                                },
+                            )
+                        })),
+                )
+                .child(
+                    ui_kit::row_item(p, true)
+                        .child(setting_label(
+                            "本机服务与共享权限",
+                            "管理本机 9 项服务总开关、对各成员的授权矩阵以及本机暴露端口白名单。",
+                            p,
+                        ))
+                        .child(ui_kit::action_button_sm(
+                            "本机共享 ›",
+                            ButtonVariant::Secondary,
+                            p,
+                            move || {
+                                if let Some(own_id) = ui.state.with_untracked(|s| {
+                                    s.devices.iter().find(|d| d.own).map(|d| d.id.clone())
+                                }) {
+                                    ui.open_detail(
+                                        own_id,
+                                        crate::devices_v3::DeviceDetailTab::LocalServices,
+                                    );
+                                }
+                            },
+                        )),
+                )
+                .child(
+                    ui_kit::row_item(p, false)
+                        .child(setting_label(
+                            "P2P 中继与连接路径",
+                            "全局传输通道设置（独立于虚拟私网），控制中继穿透与自定义中继节点。",
+                            p,
+                        ))
+                        .child(ui_kit::action_button_sm(
+                            "中继与连接 ›",
+                            ButtonVariant::Secondary,
+                            p,
+                            move || ui.open_network(crate::network_v3::NetworkTab::Relay),
+                        )),
+                ),
+        );
+
     view()
         .flex_col()
         .gap(px(14.0))
@@ -368,43 +471,52 @@ pub fn settings_page(
                     ui_kit::page_header("设置", Some(mode_subtitle), None, p)
                 })),
         )
-        .child(runtime)
-        .child(when(
-            move || {
-                ui.state
-                    .with(|s| !s.guest_mode && s.stage == node::Stage::Ready)
-            },
-            move || ui.notification_settings(p),
-        ))
-        .child(netcheck_panel(ui, netcheck_expanded))
         .child(
             view()
                 .flex_col()
-                .gap(px(8.0))
-                .child(ui_kit::section_block_header("诊断与安全", p))
-                .child(diagnostic_rows.child(safety)),
-        )
-        .child(
-            view()
-                .flex_col()
-                .gap(px(8.0))
-                .child(ui_kit::section_block_header("开发者选项", p))
+                .w_full()
+                .max_w(px(900.0))
+                .self_center()
+                .gap(px(16.0))
+                .child(workspace_modes)
+                .child(runtime)
+                .child(when(
+                    move || {
+                        ui.state
+                            .with(|s| !s.guest_mode && s.stage == node::Stage::Ready)
+                    },
+                    move || ui.notification_settings(p),
+                ))
+                .child(netcheck_panel(ui, netcheck_expanded))
                 .child(
-                    ui_kit::row_list(p).child(
-                        ui_kit::row_item(p, false)
-                            .child(setting_label(
-                                "开发者诊断（Debug）",
-                                "默认关闭。开启后显示底部实时诊断条和页面内的开发诊断信息。",
-                                p,
-                            ))
-                            .child(crate::device_services_v3::service_switch(
-                                Some(SharedString::from("开发者诊断（Debug）开关")),
-                                move || ui.developer_debug.get(),
-                                false,
-                                move |enabled| ui.set_developer_debug(enabled),
-                                p,
-                            )),
-                    ),
+                    view()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(ui_kit::section_block_header("诊断与安全", p))
+                        .child(diagnostic_rows.child(safety)),
+                )
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(ui_kit::section_block_header("开发者选项", p))
+                        .child(
+                            ui_kit::row_list(p).child(
+                                ui_kit::row_item(p, false)
+                                    .child(setting_label(
+                                        "开发者诊断（Debug）",
+                                        "默认关闭。开启后显示底部实时诊断条和页面内的开发诊断信息。",
+                                        p,
+                                    ))
+                                    .child(crate::device_services_v3::service_switch(
+                                        Some(SharedString::from("开发者诊断（Debug）开关")),
+                                        move || ui.developer_debug.get(),
+                                        false,
+                                        move |enabled| ui.set_developer_debug(enabled),
+                                        p,
+                                    )),
+                            ),
+                        ),
                 ),
         )
         .into_element()

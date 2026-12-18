@@ -6,10 +6,12 @@ pub mod android_stream_host;
 pub(crate) mod android_stream_viewer;
 mod clipboard;
 mod cross_v3;
+mod daily_lens_v4;
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 mod desktop_input;
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 mod desktop_stream;
+mod dev_lens_v4;
 mod device_detail_v3;
 mod device_services_v3;
 mod devices_v3;
@@ -21,6 +23,7 @@ mod file_picker;
 pub mod launch;
 #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
 mod links;
+mod mesh_lens_v4;
 mod network_v3;
 mod node;
 mod notifications_v3;
@@ -30,6 +33,7 @@ mod settings_v3;
 pub use node::{RuntimeMode, WorkerOptions, configure_worker_options};
 #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
 mod shares;
+mod terminal_launch;
 mod ui_icons;
 mod ui_kit;
 mod ui_preferences;
@@ -42,7 +46,7 @@ pub mod windows_share;
 #[cfg(any(test, all(windows, feature = "host-runtime")))]
 pub(crate) use miocube_share_ipc as windows_share_ipc;
 
-use devices_v3::{DeviceDetailTab, DevicesHomeState, InboundFileOffer};
+use devices_v3::{DeviceDetailTab, DevicesHomeState};
 use network_v3::NetworkTab;
 use node::{Action, Snapshot, Stage, Worker, worker};
 use nsh_base::button;
@@ -135,6 +139,14 @@ pub(crate) struct Ui {
     close_to_tray: Signal<bool>,
     netcheck_expanded: Signal<bool>,
     developer_debug: Signal<bool>,
+    dev_lens_enabled: Signal<bool>,
+    mesh_lens_enabled: Signal<bool>,
+    preferred_terminal: Signal<String>,
+    clipboard_allow_text: Signal<bool>,
+    clipboard_allow_image: Signal<bool>,
+    clipboard_allow_file: Signal<bool>,
+    clipboard_max_file_mb: Signal<Option<u64>>,
+    toast_message: Signal<Option<String>>,
     preferences: Signal<Option<ui_preferences::UiPreferencesStore>>,
     #[cfg(windows)]
     external_share: Signal<Option<PendingExternalShare>>,
@@ -158,6 +170,8 @@ struct PendingExternalShare {
 enum Route {
     #[default]
     Devices,
+    Dev,
+    Mesh,
     Device(String),
     Cross,
     Network,
@@ -305,6 +319,14 @@ impl Ui {
             close_to_tray: signal(DEFAULT_CLOSE_TO_TRAY),
             netcheck_expanded: signal(false),
             developer_debug: signal(false),
+            dev_lens_enabled: signal(false),
+            mesh_lens_enabled: signal(false),
+            preferred_terminal: signal("system".to_owned()),
+            clipboard_allow_text: signal(true),
+            clipboard_allow_image: signal(true),
+            clipboard_allow_file: signal(true),
+            clipboard_max_file_mb: signal(Some(100)),
+            toast_message: signal(None),
             preferences: signal(None),
             #[cfg(windows)]
             external_share: signal(None),
@@ -765,21 +787,23 @@ impl Ui {
         all(target_arch = "wasm32", feature = "web-host")
     ))]
     fn compact_navigation(self, p: UiPalette) -> View {
-        NAVIGATION.into_iter().fold(
-            view()
-                .flex_row()
-                .flex_shrink_0()
-                .bg(p.bg_rail)
-                .border_t_1()
-                .border_color(p.border),
-            |bar, (label, icon, route)| {
-                let target = route.clone();
-                let selected = computed(move || self.route.with(Route::root) == target);
-                bar.child(
+        let has_extra =
+            computed(move || self.dev_lens_enabled.get() || self.mesh_lens_enabled.get());
+        view().child(when(
+            move || has_extra.get(),
+            move || {
+                let daily_sel =
+                    computed(move || self.route.with(Route::root) == Route::Devices);
+                let dev_sel = computed(move || self.route.with(Route::root) == Route::Dev);
+                let mesh_sel = computed(move || self.route.with(Route::root) == Route::Mesh);
+                let tab_btn = move |label: &'static str,
+                                    icon: UiIcon,
+                                    selected: Memo<bool>,
+                                    target: Route| {
                     button()
                         .accessibility_label(Some(SharedString::from(label)))
                         .selected(selected)
-                        .on_press(move || self.navigate(route.clone()))
+                        .on_press(move || self.navigate(target.clone()))
                         .flex_1()
                         .min_w(px(0.0))
                         .h(px(ui_kit::touch_height(true, 0.0)))
@@ -789,10 +813,25 @@ impl Ui {
                         .text_color(move || if selected.get() { p.accent } else { p.text_2 })
                         .style_when(selected, |style| style.bg(p.accent_soft))
                         .child(icon_view(icon, 19.0, p.text_2).stroke_current())
-                        .child(text(label).text_size(px(11.0))),
-                )
+                        .child(text(label).text_size(px(11.0)))
+                };
+                view()
+                    .flex_row()
+                    .flex_shrink_0()
+                    .bg(p.bg_rail)
+                    .border_t_1()
+                    .border_color(p.border)
+                    .child(tab_btn("日常", UiIcon::Devices, daily_sel, Route::Devices))
+                    .child(when(
+                        move || self.dev_lens_enabled.get(),
+                        move || tab_btn("开发", UiIcon::Terminal, dev_sel, Route::Dev),
+                    ))
+                    .child(when(
+                        move || self.mesh_lens_enabled.get(),
+                        move || tab_btn("私网", UiIcon::Network, mesh_sel, Route::Mesh),
+                    ))
             },
-        )
+        ))
     }
 
     fn workbench(self) -> AnyElement {
@@ -802,58 +841,43 @@ impl Ui {
             computed(move || ui_kit::compact_android(true, self.devices_home.width.get()));
         #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
         let compact = computed(move || self.devices_home.width.get() < 600.0);
-        #[cfg(any(
-            target_os = "android",
-            all(target_arch = "wasm32", feature = "web-host")
-        ))]
-        let rail = when(move || !compact.get(), move || self.render_rail(p));
         #[cfg(not(any(
             target_os = "android",
             all(target_arch = "wasm32", feature = "web-host")
         )))]
-        let rail = self.render_rail(p);
-        let body = view().flex_row().flex_1().min_h(px(0.0)).child(rail).child(
-            view()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .bg(p.bg_canvas)
-                .child(when(
-                    move || self.state.with(notifications_v3::active),
-                    move || self.notification_bar(p),
-                ))
-                .child(
-                    view()
-                        .flex_col()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .overflow_hidden()
-                        .child(dynamic(move || self.route_page(self.route.get(), p))),
-                )
-                .child(when(self.developer_debug, move || diagnostics::strip(self))),
-        );
+        let compact = computed(move || false);
+
+        let body = view()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .bg(p.bg_canvas)
+            .child(self.unified_titlebar(p))
+            .child(
+                view()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .child(dynamic(move || self.route_page(self.route.get(), p))),
+            )
+            .child(self.live_activity_and_toast(p))
+            .child(when(self.developer_debug, move || diagnostics::strip(self)));
+
         view()
+            .relative()
             .flex_col()
             .flex_1()
             .min_h(px(0.0))
+            .bg(p.bg_canvas)
             .child(body)
-            .child({
-                #[cfg(any(
-                    target_os = "android",
-                    all(target_arch = "wasm32", feature = "web-host")
-                ))]
-                {
-                    Some(when(compact, move || self.compact_navigation(p)).into_element())
-                }
-                #[cfg(not(any(
-                    target_os = "android",
-                    all(target_arch = "wasm32", feature = "web-host")
-                )))]
-                {
-                    None::<AnyElement>
-                }
-            })
+            .child(when(
+                move || {
+                    compact.get() && (self.dev_lens_enabled.get() || self.mesh_lens_enabled.get())
+                },
+                move || self.adaptive_mobile_tabbar(p),
+            ))
             .child(dynamic(move || {
                 self.overlay
                     .get()
@@ -862,49 +886,569 @@ impl Ui {
             .into_element()
     }
 
+    fn unified_titlebar(self, p: UiPalette) -> View {
+        let requests = computed(move || self.state.with(|s| s.requests.len()));
+        let unread_notifs = computed(move || self.notification_badge_count());
+        let status = computed(move || {
+            self.state.with(|s| {
+                #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+                if s.web["offline"] == true {
+                    return ("离线", p.red);
+                }
+                if s.network_paused {
+                    ("暂停", p.amber)
+                } else if devices_v3::host_ready(s) {
+                    ("在线", p.green)
+                } else {
+                    ("离线", p.red)
+                }
+            })
+        });
+
+        let privacy_pill = dynamic(move || {
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            {
+                let active_stream_viewer = self
+                    .state
+                    .with(|s| {
+                        let st = s.desktop_stream.host_active_viewer();
+                        st.map(|peer| (peer.to_owned(), peer_label(&s.devices, peer)))
+                    });
+                if let Some((_peer_id, peer_name)) = active_stream_viewer {
+                    return view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .bg(p.terminal_bg)
+                        .border_1()
+                        .border_color(p.terminal_border)
+                        .child(view().size(px(7.0)).rounded_full().bg(p.accent))
+                        .child(
+                            text(format!("正在共享屏幕给 {peer_name}"))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.terminal_text),
+                        )
+                        .child(
+                            button()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(p.red)
+                                .on_press(move || {
+                                    self.send(Action::DesktopStream(
+                                        desktop_stream::Action::DisconnectViewer,
+                                    ));
+                                    self.show_toast("已断开远端桌面观看会话".into());
+                                })
+                                .child(
+                                    text("断开")
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.on_red),
+                                ),
+                        )
+                        .into_element();
+                }
+
+                let kvm_controller = self.state.with(|s| {
+                    s.desktop_input
+                        .status()
+                        .controlled_by
+                        .map(|peer| peer_label(&s.devices, &peer.to_string()))
+                });
+                if let Some(peer_name) = kvm_controller {
+                    return view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .bg(p.terminal_bg)
+                        .border_1()
+                        .border_color(p.terminal_border)
+                        .child(view().size(px(7.0)).rounded_full().bg(p.amber))
+                        .child(
+                            text(format!("键鼠由 {peer_name} 控制"))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.terminal_text),
+                        )
+                        .child(
+                            button()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(p.red)
+                                .on_press(move || {
+                                    self.send(Action::DesktopInput(
+                                        desktop_input::Action::ForceRelease,
+                                    ));
+                                })
+                                .child(
+                                    text("收回")
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.on_red),
+                                ),
+                        )
+                        .into_element();
+                }
+            }
+
+            button()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded_full()
+                .bg(p.bg_subtle)
+                .border_1()
+                .border_color(p.border)
+                .on_press(move || self.navigate(Route::Diagnostics))
+                .child(view().size(px(7.0)).rounded_full().bg(move || status.get().1))
+                .child(
+                    text(move || status.get().0)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_2),
+                )
+                .into_element()
+        });
+
+        let lens_switcher = dynamic(move || {
+            let show_dev = self.dev_lens_enabled.get();
+            let show_mesh = self.mesh_lens_enabled.get();
+            if !show_dev && !show_mesh {
+                return view().into_element();
+            }
+            let mut seg = view()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .p(px(3.0))
+                .rounded_full()
+                .bg(p.bg_subtle)
+                .border_1()
+                .border_color(p.border);
+
+            let mut lenses: Vec<(&'static str, Route)> = vec![("日常", Route::Devices)];
+            if show_dev {
+                lenses.push(("开发", Route::Dev));
+            }
+            if show_mesh {
+                lenses.push(("私网", Route::Mesh));
+            }
+            for (label, target) in lenses {
+                let target_sel = target.clone();
+                let active = computed(move || self.route.with(Route::root) == target_sel);
+                let dest = target.clone();
+                seg = seg.child(
+                    button()
+                        .accessibility_label(Some(SharedString::from(label)))
+                        .selected(active)
+                        .px(px(14.0))
+                        .py(px(4.0))
+                        .rounded_full()
+                        .bg(move || if active.get() { p.bg_card } else { Color::TRANSPARENT })
+                        .border_1()
+                        .border_color(move || {
+                            if active.get() {
+                                p.border
+                            } else {
+                                Color::TRANSPARENT
+                            }
+                        })
+                        .on_press(move || self.navigate(dest.clone()))
+                        .child(
+                            text(label)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || if active.get() { p.text_1 } else { p.text_2 }),
+                        ),
+                );
+            }
+            seg.into_element()
+        });
+
+        let right_actions = view()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                button()
+                    .accessibility_label(Some(SharedString::from("添加设备")))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(p.accent_soft)
+                    .border_1()
+                    .border_color(p.accent_border)
+                    .on_press(move || self.overlay.set(Some(Overlay::AddOrShare)))
+                    .child(
+                        text("+ 添加设备")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.accent),
+                    )
+                    .child(when(
+                        move || requests.get() > 0,
+                        move || {
+                            view()
+                                .min_w(px(16.0))
+                                .h(px(16.0))
+                                .px(px(4.0))
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(p.red)
+                                .child(
+                                    text(move || requests.get().to_string())
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.on_red),
+                                )
+                        },
+                    )),
+            )
+            .child(when(
+                move || self.state.with(notifications_v3::active),
+                move || {
+                    button()
+                        .accessibility_label(Some(SharedString::from("通知")))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .h(px(30.0))
+                        .px(px(9.0))
+                        .rounded(px(8.0))
+                        .bg(p.bg_subtle)
+                        .border_1()
+                        .border_color(p.border)
+                        .on_press(move || self.overlay.set(Some(Overlay::Notifications)))
+                        .child(icon_view(UiIcon::Activity, 14.0, p.text_2))
+                        .child(text("通知").text_size(px(12.0)).text_color(p.text_1))
+                        .child(when(
+                            move || unread_notifs.get() > 0,
+                            move || {
+                                text(move || unread_notifs.get().to_string())
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.accent)
+                            },
+                        ))
+                },
+            ))
+            .child(
+                button()
+                    .accessibility_label(Some(SharedString::from("网络")))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .h(px(30.0))
+                    .px(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(move || {
+                        if self.route.with(Route::root) == Route::Network {
+                            p.accent_soft
+                        } else {
+                            p.bg_subtle
+                        }
+                    })
+                    .border_1()
+                    .border_color(move || {
+                        if self.route.with(Route::root) == Route::Network {
+                            p.accent_border
+                        } else {
+                            p.border
+                        }
+                    })
+                    .on_press(move || self.navigate(Route::Network))
+                    .child(icon_view(UiIcon::Network, 14.0, p.text_2))
+                    .child(text("网络").text_size(px(12.0)).text_color(p.text_1)),
+            )
+            .child(
+                button()
+                    .accessibility_label(Some(SharedString::from("设置")))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .h(px(30.0))
+                    .px(px(9.0))
+                    .rounded(px(8.0))
+                    .bg(move || {
+                        if self.route.with(Route::root) == Route::Settings {
+                            p.accent_soft
+                        } else {
+                            p.bg_subtle
+                        }
+                    })
+                    .border_1()
+                    .border_color(move || {
+                        if self.route.with(Route::root) == Route::Settings {
+                            p.accent_border
+                        } else {
+                            p.border
+                        }
+                    })
+                    .on_press(move || self.navigate(Route::Settings))
+                    .child(icon_view(UiIcon::Settings, 14.0, p.text_2))
+                    .child(text("设置").text_size(px(12.0)).text_color(p.text_1)),
+            );
+
+        #[cfg(windows)]
+        let right_actions = right_actions.child(view().w(px(138.0)).h(px(1.0)));
+
+        #[cfg(all(target_os = "linux", feature = "linux-gui"))]
+        let right_actions = right_actions.child(
+            view()
+                .flex_row()
+                .items_center()
+                .ml(px(6.0))
+                .pl(px(6.0))
+                .border_l_1()
+                .border_color(p.border)
+                .gap(px(2.0))
+                .child(
+                    view()
+                        .window_control(nsh_core::desktop::WindowControl::Minimize)
+                        .size(px(30.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(p.bg_hover))
+                        .child(text("—").text_size(px(11.0)).text_color(p.text_2)),
+                )
+                .child(
+                    view()
+                        .window_control(nsh_core::desktop::WindowControl::Maximize)
+                        .size(px(30.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(p.bg_hover))
+                        .child(text("□").text_size(px(12.0)).text_color(p.text_2)),
+                )
+                .child(
+                    button()
+                        .accessibility_label(Some(SharedString::from("关闭窗口")))
+                        .size(px(30.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.0))
+                        .bg(Color::TRANSPARENT)
+                        .hover(|s| s.bg(p.red_soft))
+                        .on_press(move || self.close_interface())
+                        .child(text("✕").text_size(px(12.0)).text_color(p.text_2)),
+                ),
+        );
+
+        view()
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .h(px(52.0))
+            .px(px(16.0))
+            .gap(px(10.0))
+            .bg(p.bg_card)
+            .border_b_1()
+            .border_color(p.border)
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        button()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0))
+                            .bg(Color::TRANSPARENT)
+                            .on_press(move || self.navigate(Route::Devices))
+                            .child(icon_view(UiIcon::Devices, 18.0, p.accent))
+                            .child(
+                                text("MioCube")
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_1),
+                            ),
+                    )
+                    .child(privacy_pill),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .h_full()
+                    .window_drag(true)
+                    .items_center()
+                    .justify_center()
+                    .child(lens_switcher),
+            )
+            .child(right_actions)
+    }
+
+    fn adaptive_mobile_tabbar(self, p: UiPalette) -> View {
+        let mut bar = view()
+            .flex_row()
+            .flex_shrink_0()
+            .bg(p.bg_card)
+            .border_t_1()
+            .border_color(p.border);
+        let mut items: Vec<(&'static str, UiIcon, Route)> =
+            vec![("日常", UiIcon::Devices, Route::Devices)];
+        if self.dev_lens_enabled.get_untracked() {
+            items.push(("开发", UiIcon::Terminal, Route::Dev));
+        }
+        if self.mesh_lens_enabled.get_untracked() {
+            items.push(("私网", UiIcon::Network, Route::Mesh));
+        }
+        for (label, icon, route) in items {
+            let target = route.clone();
+            let selected = computed(move || self.route.with(Route::root) == target);
+            bar = bar.child(
+                button()
+                    .accessibility_label(Some(SharedString::from(label)))
+                    .selected(selected)
+                    .on_press(move || self.navigate(route.clone()))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h(px(ui_kit::touch_height(true, 0.0)))
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .text_color(move || if selected.get() { p.accent } else { p.text_2 })
+                    .child(icon_view(icon, 19.0, p.text_2).stroke_current())
+                    .child(text(label).text_size(px(11.0))),
+            );
+        }
+        bar
+    }
+
+    fn live_activity_and_toast(self, p: UiPalette) -> View {
+        view()
+            .flex_col()
+            .items_center()
+            .gap(px(6.0))
+            .child(dynamic(move || {
+                #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+                let active_files = self.state.with(|s| s.files.active_transfer_count());
+                #[cfg(not(any(
+                    windows,
+                    target_os = "android",
+                    test,
+                    not(feature = "host-runtime")
+                )))]
+                let active_files = 0usize;
+
+                #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                let viewing_peer = self.state.with(|s| {
+                    s.desktop_stream
+                        .viewing_peer()
+                        .map(|id| peer_label(&s.devices, id))
+                });
+                #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+                let viewing_peer: Option<String> = None;
+
+                if active_files == 0 && viewing_peer.is_none() {
+                    return None;
+                }
+
+                let mut pill = view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.0))
+                    .mb(px(8.0))
+                    .px(px(14.0))
+                    .py(px(7.0))
+                    .rounded_full()
+                    .bg(p.terminal_bg)
+                    .border_1()
+                    .border_color(p.terminal_border);
+
+                if let Some(peer_name) = viewing_peer {
+                    pill = pill.child(
+                        button()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .bg(Color::TRANSPARENT)
+                            .on_press(move || {
+                                #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                                self.navigate(Route::Stream);
+                            })
+                            .child(view().size(px(7.0)).rounded_full().bg(p.green))
+                            .child(
+                                text(format!("正在观看 {peer_name} ›"))
+                                    .text_size(px(12.0))
+                                    .text_color(p.terminal_text),
+                            ),
+                    );
+                }
+                if active_files > 0 {
+                    pill = pill.child(
+                        button()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .bg(Color::TRANSPARENT)
+                            .on_press(move || {
+                                #[cfg(any(
+                                    windows,
+                                    target_os = "android",
+                                    test,
+                                    not(feature = "host-runtime")
+                                ))]
+                                self.open_files(None);
+                            })
+                            .child(view().size(px(7.0)).rounded_full().bg(p.accent))
+                            .child(
+                                text(format!("{active_files} 个文件传输中 ›"))
+                                    .text_size(px(12.0))
+                                    .text_color(p.terminal_text),
+                            ),
+                    );
+                }
+                Some(pill)
+            }))
+            .child(dynamic(move || {
+                self.toast_message.get().map(|msg| {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .mb(px(10.0))
+                        .px(px(14.0))
+                        .py(px(7.0))
+                        .rounded_full()
+                        .bg(p.terminal_bg)
+                        .border_1()
+                        .border_color(p.terminal_border)
+                        .child(text(msg).text_size(px(12.0)).text_color(p.terminal_text))
+                        .child(
+                            button()
+                                .bg(Color::TRANSPARENT)
+                                .on_press(move || self.toast_message.set(None))
+                                .child(text("✕").text_size(px(11.0)).text_color(p.text_3)),
+                        )
+                })
+            }))
+    }
+
     #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
     fn route_page(self, route: Route, p: UiPalette) -> AnyElement {
         match route {
-            Route::Devices => {
-                let inbound: Memo<Option<InboundFileOffer>> = computed(move || {
-                    #[cfg(any(
-                        windows,
-                        target_os = "android",
-                        test,
-                        not(feature = "host-runtime")
-                    ))]
-                    return self.state.with(|state| state.files.inbound_offer());
-                    #[cfg(not(any(
-                        windows,
-                        target_os = "android",
-                        test,
-                        not(feature = "host-runtime")
-                    )))]
-                    None
-                });
-                devices_v3::devices_view(
-                    self.state,
-                    self.devices_home,
-                    inbound,
-                    devices_v3::DevicesCallbacks {
-                        actions: self.device_actions(),
-                        open_detail: Rc::new(move |id, tab| self.open_detail(id, tab)),
-                        #[cfg(any(
-                            windows,
-                            target_os = "android",
-                            test,
-                            not(feature = "host-runtime")
-                        ))]
-                        show_inbound_offer: Rc::new(move |offer| {
-                            self.open_files(Some(offer.peer_id.clone()))
-                        }),
-                        add_or_share: Some(Rc::new(move || {
-                            self.overlay.set(Some(Overlay::AddOrShare))
-                        })),
-                    },
-                    p,
-                )
-            }
+            Route::Devices => daily_lens_v4::render(self, p),
+            Route::Dev => dev_lens_v4::render(self, p),
+            Route::Mesh => mesh_lens_v4::render(self, p),
             Route::Device(id) => device_detail_v3::device_detail_view(
                 self.state,
                 id,
@@ -1115,11 +1659,82 @@ impl Ui {
         if let Some(store) = store {
             let prefs = store.load();
             self.notifications.preview.set(prefs.notification_preview);
+            self.restore_notification_prefs(prefs.notif_allow_dismiss, prefs.notif_allow_reply);
             self.close_to_tray.set(prefs.close_to_tray);
             self.developer_debug.set(prefs.developer_debug || debug_env);
+            self.dev_lens_enabled.set(prefs.dev_lens_enabled);
+            self.mesh_lens_enabled.set(prefs.mesh_lens_enabled);
+            self.preferred_terminal.set(prefs.preferred_terminal);
+            self.clipboard_allow_text.set(prefs.clipboard_allow_text);
+            self.clipboard_allow_image.set(prefs.clipboard_allow_image);
+            self.clipboard_allow_file.set(prefs.clipboard_allow_file);
+            self.clipboard_max_file_mb.set(prefs.clipboard_max_file_mb);
             self.preferences.set(Some(store));
         } else {
             self.developer_debug.set(debug_env);
+        }
+    }
+
+    fn show_toast(self, message: String) {
+        self.toast_message.set(Some(message));
+    }
+
+    fn set_dev_lens_enabled(self, enabled: bool) {
+        self.dev_lens_enabled.set(enabled);
+        if !enabled && self.route.get_untracked() == Route::Dev {
+            self.navigate(Route::Devices);
+        }
+        if self.preferences.with_untracked(Option::is_some) {
+            self.save_preference(|prefs| prefs.dev_lens_enabled = enabled);
+        }
+    }
+
+    fn set_mesh_lens_enabled(self, enabled: bool) {
+        self.mesh_lens_enabled.set(enabled);
+        if !enabled && self.route.get_untracked() == Route::Mesh {
+            self.navigate(Route::Devices);
+        }
+        if self.preferences.with_untracked(Option::is_some) {
+            self.save_preference(|prefs| prefs.mesh_lens_enabled = enabled);
+        }
+    }
+
+    fn set_preferred_terminal(self, app: String) {
+        self.preferred_terminal.set(app.clone());
+        if self.preferences.with_untracked(Option::is_some) {
+            self.save_preference(|prefs| prefs.preferred_terminal = app);
+        }
+        self.show_toast("已更新首选终端应用".into());
+    }
+
+    fn set_clipboard_format_pref(self, kind: &str, enabled: bool) {
+        match kind {
+            "text" => {
+                self.clipboard_allow_text.set(enabled);
+                if self.preferences.with_untracked(Option::is_some) {
+                    self.save_preference(|prefs| prefs.clipboard_allow_text = enabled);
+                }
+            }
+            "image" => {
+                self.clipboard_allow_image.set(enabled);
+                if self.preferences.with_untracked(Option::is_some) {
+                    self.save_preference(|prefs| prefs.clipboard_allow_image = enabled);
+                }
+            }
+            "file" => {
+                self.clipboard_allow_file.set(enabled);
+                if self.preferences.with_untracked(Option::is_some) {
+                    self.save_preference(|prefs| prefs.clipboard_allow_file = enabled);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn set_clipboard_max_file_mb(self, limit: Option<u64>) {
+        self.clipboard_max_file_mb.set(limit);
+        if self.preferences.with_untracked(Option::is_some) {
+            self.save_preference(|prefs| prefs.clipboard_max_file_mb = limit);
         }
     }
 

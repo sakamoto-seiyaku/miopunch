@@ -147,6 +147,7 @@ fn stream_heading(icon: UiIcon, title: &'static str) -> View {
 pub enum Action {
     HostEnabled(bool),
     Access(String, bool),
+    DisconnectViewer,
     Open(String),
     #[cfg(any(test, all(windows, feature = "host-runtime")))]
     OpenViewOnly(NodeId),
@@ -213,6 +214,38 @@ impl ViewState {
         self.viewing.is_some()
     }
 
+    pub(crate) fn viewer(&self) -> Option<&str> {
+        self.viewer.as_deref()
+    }
+
+    pub(crate) fn viewing(&self) -> Option<&str> {
+        self.viewing.as_deref()
+    }
+
+    pub(crate) fn playback(&self) -> &ViewerStatus {
+        &self.playback
+    }
+
+    pub(crate) fn prefs(&self) -> &ViewerPrefs {
+        &self.prefs
+    }
+
+    pub(crate) fn host_enabled_state(&self) -> bool {
+        self.host_enabled
+    }
+
+    pub(crate) fn host_ready_state(&self) -> bool {
+        self.host_ready
+    }
+
+    pub(crate) fn host_mute_enabled(&self) -> bool {
+        self.prefs.host_mute_enabled
+    }
+
+    pub(crate) fn host_allowed(&self, peer_id: &str) -> bool {
+        self.allowed.contains(peer_id)
+    }
+
     #[cfg(all(test, feature = "host-runtime"))]
     pub(crate) fn host_enabled(&self) -> bool {
         self.host_enabled
@@ -256,6 +289,14 @@ impl ViewState {
                 .clone()
                 .unwrap_or_else(|| "当前被控端不支持远程发送 Ctrl+Alt+Del".to_owned()),
         })
+    }
+
+    pub(crate) fn host_active_viewer(&self) -> Option<&str> {
+        self.viewer.as_deref()
+    }
+
+    pub(crate) fn viewing_peer(&self) -> Option<&str> {
+        self.viewing.as_deref()
     }
 
     #[cfg(all(test, feature = "host-runtime"))]
@@ -1664,7 +1705,7 @@ mod tests {
         core.set_content_culling(false);
         core.mount_root(&Root::of::<StreamDuringRefresh>());
         let initial = core.commit().unwrap();
-        let [manage, cross, copy] = ["管理服务 ›", "跨屏", "复制诊断摘要"]
+        let [home_btn, manage, copy] = ["MioCube", "本机共享 ›", "复制诊断摘要"]
             .map(|label| find_press_node(&initial.items, label));
         assert!(core.component_event(manage, EventKind::Press, &EventPayload::None));
         let local = core.commit().unwrap();
@@ -1829,9 +1870,14 @@ mod tests {
                 "missing overlay-synced label {expected}"
             );
         }
-        for node in [master, hevc, allow, open, cross] {
+        for node in [master, hevc, allow, open] {
             assert!(core.component_event(node, EventKind::Press, &EventPayload::None));
         }
+        let _ = core.commit();
+        assert!(core.component_event(home_btn, EventKind::Press, &EventPayload::None));
+        let home_again = core.commit().expect("returned to daily lens");
+        let cross_btn = find_press_node(&home_again.items, "编辑屏幕摆放");
+        assert!(core.component_event(cross_btn, EventKind::Press, &EventPayload::None));
         let cross = core.commit().expect("cross-screen tabs mounted");
         let clipboard = find_press_node(&cross.items, "剪贴板");
         assert!(core.component_event(clipboard, EventKind::Press, &EventPayload::None));

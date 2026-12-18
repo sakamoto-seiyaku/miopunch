@@ -165,6 +165,16 @@ impl Snapshot {
         self.selection.as_ref().map(|selection| selection.id)
     }
 
+    pub(crate) fn receiving_enabled(&self) -> bool {
+        self.receiving
+    }
+
+    pub(crate) fn active_transfer_count(&self) -> usize {
+        all_tasks(&self.tasks, &self.shares)
+            .filter(|task| progress_tone(task.state) == ProgressTone::Running)
+            .count()
+    }
+
     pub(crate) fn inbound_offer(&self) -> Option<InboundFileOffer> {
         let task = self.tasks.iter().rev().find(|task| {
             task.direction == "receive" && task.state == FileState::AwaitingApproval

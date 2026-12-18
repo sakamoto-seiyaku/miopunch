@@ -66,6 +66,10 @@ pub(crate) struct ViewState {
 }
 
 impl ViewState {
+    pub(crate) fn status(&self) -> &DesktopInputStatus {
+        &self.input
+    }
+
     #[cfg(all(windows, feature = "host-runtime"))]
     pub(crate) fn refresh_status(&mut self, input: DesktopInputStatus) {
         let mut next = Self {

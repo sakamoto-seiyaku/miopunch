@@ -152,6 +152,9 @@ pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAcc
         | SetDesktopStreamHostEnabled { .. }
         | SetDesktopStreamAccess { .. }
         | SetDesktopStreamHostMuteEnabled { .. }
+        | DisconnectDesktopStreamViewer
+        | ListTerminalWorkspaces { .. }
+        | EndTerminalWorkspace { .. }
         | CreateGuestInvitation { .. }
         | RevokeGuest { .. }
         | SetRemoteProviderPolicy { .. }

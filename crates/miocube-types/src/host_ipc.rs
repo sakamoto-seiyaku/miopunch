@@ -405,6 +405,18 @@ pub enum UserControlRequest {
     SetDesktopStreamHostMuteEnabled {
         enabled: bool,
     },
+    /// Disconnect the currently connected desktop stream viewer without
+    /// changing host enablement or the member allowlist.
+    DisconnectDesktopStreamViewer,
+
+    // Remote terminal session management (read-only list + end workspace)
+    ListTerminalWorkspaces {
+        peer: String,
+    },
+    EndTerminalWorkspace {
+        peer: String,
+        workspace: String,
+    },
 
     // Timed guests and remote provider ACLs
     CreateGuestInvitation {
@@ -569,6 +581,9 @@ pub enum UserControlResponse {
     },
     Error {
         message: String,
+    },
+    TerminalWorkspaces {
+        workspaces: Vec<String>,
     },
     GuestInvitationCreated {
         invitation_text: LocalApiSecret,

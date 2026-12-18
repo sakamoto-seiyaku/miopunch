@@ -255,6 +255,7 @@ async fn rpc(
         None
     };
 
+    #[allow(unused_mut)]
     let mut response = control
         .call(request)
         .await
@@ -1711,6 +1712,14 @@ impl JobHost {
                 protocol,
             },
             Action::StopForward { id } => UserControlRequest::StopForward { id },
+            Action::ListTerminalWorkspaces { peer } => {
+                let result = self.list_terminal_workspaces(&peer).await;
+                return Ok(JobOutcome::TerminalWorkspaces { peer, result });
+            }
+            Action::EndTerminalWorkspace { peer, workspace } => {
+                let result = self.end_terminal_workspace(&peer, workspace).await;
+                return Ok(JobOutcome::TerminalWorkspaces { peer, result });
+            }
             #[cfg(any(windows, test))]
             action @ Action::DesktopStream(_) => {
                 return Ok(JobOutcome::Stream(self.run_service(action).await));
@@ -1757,14 +1766,17 @@ impl JobHost {
                 NodeBackend::Service(control) => {
                     rpc_ok(control, stream_host_request(&action).unwrap()).await?;
                 }
-                NodeBackend::Standalone(client) => {
-                    let crate::desktop_stream::Action::Access(peer, allowed) = action else {
-                        unreachable!("capture setup stays with the controller");
-                    };
-                    client
-                        .set_desktop_stream_member_allowed(peer.parse()?, allowed)
-                        .await?;
-                }
+                NodeBackend::Standalone(client) => match action {
+                    crate::desktop_stream::Action::Access(peer, allowed) => {
+                        client
+                            .set_desktop_stream_member_allowed(peer.parse()?, allowed)
+                            .await?;
+                    }
+                    crate::desktop_stream::Action::DisconnectViewer => {
+                        client.disconnect_desktop_stream_viewer();
+                    }
+                    _ => unreachable!("capture setup stays with the controller"),
+                },
             },
             _ => unreachable!("exclusive command dispatched as an object job"),
         }
@@ -1884,12 +1896,103 @@ impl JobHost {
         }
         Ok(UserControlResponse::Ok)
     }
+
+    async fn list_terminal_workspaces(&self, peer: &str) -> Result<Vec<String>, String> {
+        match self {
+            Self::Service(control) => {
+                match rpc(
+                    control.as_ref(),
+                    UserControlRequest::ListTerminalWorkspaces {
+                        peer: peer.to_owned(),
+                    },
+                )
+                .await
+                {
+                    Ok(UserControlResponse::TerminalWorkspaces { workspaces }) => Ok(workspaces),
+                    Ok(_) => Err("后台服务返回了意外的终端会话响应。".into()),
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+            Self::Standalone(client, _) => {
+                let node_id: miocube_types::NodeId = peer
+                    .parse()
+                    .map_err(|_| "目标设备标识格式无效。".to_owned())?;
+                let target = miocube_native::protocol_types::endpoint_id(node_id)
+                    .map_err(|_| "目标设备标识格式无效。".to_owned())?;
+                match client
+                    .request_terminal(
+                        target.into(),
+                        miocube_native::terminal::TerminalRequest::List,
+                    )
+                    .await
+                {
+                    Ok(response) => {
+                        let workspaces = response
+                            .get("workspaces")
+                            .and_then(serde_json::Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|v| {
+                                        v.as_str()
+                                            .or_else(|| v.get("name").and_then(serde_json::Value::as_str))
+                                            .map(ToOwned::to_owned)
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        Ok(workspaces)
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+        }
+    }
+
+    async fn end_terminal_workspace(
+        &self,
+        peer: &str,
+        workspace: String,
+    ) -> Result<Vec<String>, String> {
+        match self {
+            Self::Service(control) => {
+                rpc_ok(
+                    control.as_ref(),
+                    UserControlRequest::EndTerminalWorkspace {
+                        peer: peer.to_owned(),
+                        workspace,
+                    },
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            }
+            Self::Standalone(client, _) => {
+                let node_id: miocube_types::NodeId = peer
+                    .parse()
+                    .map_err(|_| "目标设备标识格式无效。".to_owned())?;
+                let target = miocube_native::protocol_types::endpoint_id(node_id)
+                    .map_err(|_| "目标设备标识格式无效。".to_owned())?;
+                client
+                    .request_terminal(
+                        target.into(),
+                        miocube_native::terminal::TerminalRequest::End { workspace },
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        self.list_terminal_workspaces(peer).await
+    }
 }
 
 pub(super) enum JobOutcome {
     Live(UserControlResponse),
     Virtual(VirtualOutcome),
     Conflicts(super::ConflictDetail),
+    TerminalWorkspaces {
+        peer: String,
+        result: Result<Vec<String>, String>,
+    },
     #[cfg(any(windows, test))]
     Stream(Result<(), ClientError>),
 }
@@ -2954,6 +3057,15 @@ impl Controller {
             }
         }
         match action {
+            Action::ListTerminalWorkspaces { ref peer } => {
+                let key = peer.clone();
+                self.change(|state| {
+                    let entry = state.terminal_workspaces.entry(key).or_default();
+                    entry.loading = true;
+                    entry.error = None;
+                });
+                Ok(Box::pin(host.run(action)))
+            }
             Action::SubnetConflicts(query) => {
                 self.state.lock().unwrap().virtual_network_member()?;
                 let JobHost::Service(control) = host else {
@@ -3009,6 +3121,21 @@ impl Controller {
                 let mut state = self.state.lock().unwrap();
                 state.virtual_network_member()?;
                 state.conflict_page = Some(detail);
+                Ok(())
+            }
+            JobOutcome::TerminalWorkspaces { peer, result } => {
+                let mut state = self.state.lock().unwrap();
+                let entry = state.terminal_workspaces.entry(peer).or_default();
+                entry.loading = false;
+                match result {
+                    Ok(workspaces) => {
+                        entry.workspaces = workspaces;
+                        entry.error = None;
+                    }
+                    Err(err) => {
+                        entry.error = Some(err);
+                    }
+                }
                 Ok(())
             }
             #[cfg(any(windows, test))]
@@ -3841,6 +3968,12 @@ impl Controller {
                     client
                         .set_desktop_stream_member_allowed(peer.parse()?, allowed)
                         .await?;
+                }
+                Action::DisconnectViewer => {
+                    let NodeBackend::Standalone(client) = host else {
+                        unreachable!()
+                    };
+                    client.disconnect_desktop_stream_viewer();
                 }
                 action @ (Action::Open(_) | Action::OpenViewOnly(_)) => {
                     let (peer, intent) = match action {
@@ -4970,6 +5103,7 @@ fn stream_host_request(action: &crate::desktop_stream::Action) -> Option<UserCon
             peer: peer.clone(),
             allowed: *allowed,
         }),
+        Action::DisconnectViewer => Some(UserControlRequest::DisconnectDesktopStreamViewer),
         // This is a host preference, never a companion ViewerPrefsStore write.
         Action::UpdatePrefs(ViewerPrefsPatch::HostMuteEnabled(enabled)) => {
             Some(UserControlRequest::SetDesktopStreamHostMuteEnabled { enabled: *enabled })
@@ -5214,7 +5348,8 @@ mod tests {
         ) {
             standalone.refresh().await;
             assert_eq!(standalone.state.lock().unwrap().stage, stage);
-            let response = control
+            #[allow(unused_mut)]
+    let mut response = control
                 .call(UserControlRequest::GetUiSnapshot)
                 .await
                 .unwrap();

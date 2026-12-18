@@ -83,6 +83,14 @@ impl Panel {
         }
     }
 
+    pub(crate) fn enabled(&self) -> bool {
+        self.status.enabled
+    }
+
+    pub(crate) fn allowed_count(&self) -> usize {
+        self.peers.iter().filter(|(_, allowed)| *allowed).count()
+    }
+
     fn peer_allowed(&self, peer: &str) -> bool {
         self.peers
             .iter()

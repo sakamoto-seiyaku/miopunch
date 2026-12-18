@@ -15,6 +15,15 @@ pub struct UiPreferences {
     pub close_to_tray: bool,
     pub developer_debug: bool,
     pub notification_preview: miocube_types::notifications::NotificationPreviewPolicy,
+    pub dev_lens_enabled: bool,
+    pub mesh_lens_enabled: bool,
+    pub preferred_terminal: String,
+    pub clipboard_allow_text: bool,
+    pub clipboard_allow_image: bool,
+    pub clipboard_allow_file: bool,
+    pub clipboard_max_file_mb: Option<u64>,
+    pub notif_allow_dismiss: bool,
+    pub notif_allow_reply: bool,
 }
 
 impl Default for UiPreferences {
@@ -23,6 +32,15 @@ impl Default for UiPreferences {
             close_to_tray: crate::DEFAULT_CLOSE_TO_TRAY,
             developer_debug: false,
             notification_preview: Default::default(),
+            dev_lens_enabled: false,
+            mesh_lens_enabled: false,
+            preferred_terminal: "system".into(),
+            clipboard_allow_text: true,
+            clipboard_allow_image: true,
+            clipboard_allow_file: true,
+            clipboard_max_file_mb: Some(100),
+            notif_allow_dismiss: true,
+            notif_allow_reply: true,
         }
     }
 }
@@ -33,12 +51,38 @@ impl UiPreferences {
             "close_to_tray": self.close_to_tray,
             "developer_debug": self.developer_debug,
             "notification_preview": self.notification_preview,
+            "dev_lens_enabled": self.dev_lens_enabled,
+            "mesh_lens_enabled": self.mesh_lens_enabled,
+            "preferred_terminal": self.preferred_terminal,
+            "clipboard_allow_text": self.clipboard_allow_text,
+            "clipboard_allow_image": self.clipboard_allow_image,
+            "clipboard_allow_file": self.clipboard_allow_file,
+            "clipboard_max_file_mb": self.clipboard_max_file_mb,
+            "notif_allow_dismiss": self.notif_allow_dismiss,
+            "notif_allow_reply": self.notif_allow_reply,
         })
     }
 
     /// Ignore legacy and unknown keys; default a missing or invalid value.
     pub fn from_json(value: &serde_json::Value) -> Self {
         let defaults = Self::default();
+        let preferred_terminal = value["preferred_terminal"]
+            .as_str()
+            .filter(|v| matches!(*v, "system" | "wt" | "ghostty" | "wezterm" | "copy_only"))
+            .map(ToOwned::to_owned)
+            .unwrap_or(defaults.preferred_terminal);
+        let clipboard_max_file_mb = if value.get("clipboard_max_file_mb").is_some() {
+            if value["clipboard_max_file_mb"].is_null() {
+                None
+            } else {
+                value["clipboard_max_file_mb"]
+                    .as_u64()
+                    .filter(|&mb| mb > 0 && mb <= 10240)
+                    .or(defaults.clipboard_max_file_mb)
+            }
+        } else {
+            defaults.clipboard_max_file_mb
+        };
         Self {
             notification_preview: serde_json::from_value(value["notification_preview"].clone())
                 .unwrap_or_default(),
@@ -48,6 +92,29 @@ impl UiPreferences {
             developer_debug: value["developer_debug"]
                 .as_bool()
                 .unwrap_or(defaults.developer_debug),
+            dev_lens_enabled: value["dev_lens_enabled"]
+                .as_bool()
+                .unwrap_or(defaults.dev_lens_enabled),
+            mesh_lens_enabled: value["mesh_lens_enabled"]
+                .as_bool()
+                .unwrap_or(defaults.mesh_lens_enabled),
+            preferred_terminal,
+            clipboard_allow_text: value["clipboard_allow_text"]
+                .as_bool()
+                .unwrap_or(defaults.clipboard_allow_text),
+            clipboard_allow_image: value["clipboard_allow_image"]
+                .as_bool()
+                .unwrap_or(defaults.clipboard_allow_image),
+            clipboard_allow_file: value["clipboard_allow_file"]
+                .as_bool()
+                .unwrap_or(defaults.clipboard_allow_file),
+            clipboard_max_file_mb,
+            notif_allow_dismiss: value["notif_allow_dismiss"]
+                .as_bool()
+                .unwrap_or(defaults.notif_allow_dismiss),
+            notif_allow_reply: value["notif_allow_reply"]
+                .as_bool()
+                .unwrap_or(defaults.notif_allow_reply),
         }
     }
 }
@@ -186,13 +253,12 @@ pub(crate) mod tests {
             store.save(&prefs).unwrap();
             let saved = fs::read_to_string(&store.path).unwrap();
             assert!(saved.ends_with('\n'));
+            let parsed = serde_json::from_str::<serde_json::Value>(&saved).unwrap();
+            assert_eq!(parsed["close_to_tray"], serde_json::json!(close_to_tray));
+            assert_eq!(parsed["developer_debug"], serde_json::json!(!close_to_tray));
             assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&saved).unwrap(),
-                serde_json::json!({
-                    "close_to_tray": close_to_tray,
-                    "developer_debug": !close_to_tray,
-                    "notification_preview": "when_unlocked",
-                }),
+                parsed["notification_preview"],
+                serde_json::json!("when_unlocked")
             );
             assert_eq!(UiPreferencesStore::new(store.path.clone()).load(), prefs);
         }

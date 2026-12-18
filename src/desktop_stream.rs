@@ -3801,6 +3801,17 @@ impl Provider {
         }
     }
 
+    pub(crate) fn disconnect_active_viewer(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = &state.active else {
+            return false;
+        };
+        if !active.cancel.is_cancelled() {
+            active.revoke();
+        }
+        true
+    }
+
     pub(crate) fn persisted_enabled(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.host.is_some()
@@ -4199,6 +4210,12 @@ impl NativeClient {
         runtime
             .desktop_stream
             .status(runtime.resources.member_path_classifier())
+    }
+
+    /// Disconnect the active remote viewer immediately without changing
+    /// host enablement or the persisted member allowlist.
+    pub fn disconnect_desktop_stream_viewer(&self) -> bool {
+        self.runtime().desktop_stream.disconnect_active_viewer()
     }
 
     /// Persist the host master toggle (`Service::DesktopStream` declaration).

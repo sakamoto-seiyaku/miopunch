@@ -4098,6 +4098,82 @@ impl UserControlBackend for ServiceNodeHost {
                         },
                     }
                 }
+                UserControlRequest::DisconnectDesktopStreamViewer => {
+                    match self.require_client() {
+                        Ok(client) => {
+                            let _ = client.disconnect_desktop_stream_viewer();
+                            client.notify_service_sync();
+                            UserControlResponse::Ok
+                        }
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::ListTerminalWorkspaces { peer } => {
+                    match self.require_client() {
+                        Ok(client) => match peer.trim().parse::<iroh::EndpointId>() {
+                            Ok(endpoint_id) => match client
+                                .request_terminal(
+                                    iroh::EndpointAddr::new(endpoint_id),
+                                    crate::terminal::TerminalRequest::List,
+                                )
+                                .await
+                            {
+                                Ok(value) => {
+                                    let workspaces = value
+                                        .get("workspaces")
+                                        .and_then(|v| v.as_array())
+                                        .map(|arr| {
+                                            arr.iter()
+                                                .filter_map(|item| {
+                                                    item.as_str()
+                                                        .map(ToOwned::to_owned)
+                                                        .or_else(|| {
+                                                            item.get("name")
+                                                                .and_then(|n| n.as_str())
+                                                                .map(ToOwned::to_owned)
+                                                        })
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    UserControlResponse::TerminalWorkspaces { workspaces }
+                                }
+                                Err(err) => UserControlResponse::Error {
+                                    message: err.to_string(),
+                                },
+                            },
+                            Err(err) => UserControlResponse::Error {
+                                message: format!("invalid peer endpoint id: {err}"),
+                            },
+                        },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::EndTerminalWorkspace { peer, workspace } => {
+                    match self.require_client() {
+                        Ok(client) => match peer.trim().parse::<iroh::EndpointId>() {
+                            Ok(endpoint_id) => rpc_result(
+                                client
+                                    .request_terminal(
+                                        iroh::EndpointAddr::new(endpoint_id),
+                                        crate::terminal::TerminalRequest::End { workspace },
+                                    )
+                                    .await
+                                    .map(|_| ()),
+                            ),
+                            Err(err) => UserControlResponse::Error {
+                                message: format!("invalid peer endpoint id: {err}"),
+                            },
+                        },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
                 UserControlRequest::GetRemoteProviderPolicies => {
                     rpc_response(self.remote_provider_policies().await)
                 }
