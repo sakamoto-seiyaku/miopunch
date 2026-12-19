@@ -144,11 +144,10 @@ pub(crate) struct Ui {
     developer_debug: Signal<bool>,
     dev_lens_enabled: Signal<bool>,
     mesh_lens_enabled: Signal<bool>,
+    pub(crate) mesh_bookmarks: Signal<Vec<ui_preferences::MeshSiteBookmark>>,
+    pub(crate) mesh_l1_guide_dismissed: Signal<bool>,
+    pub(crate) mesh_rules_open_request: Signal<Option<Option<miocube_types::VerifyingKeyId>>>,
     preferred_terminal: Signal<String>,
-    clipboard_allow_text: Signal<bool>,
-    clipboard_allow_image: Signal<bool>,
-    clipboard_allow_file: Signal<bool>,
-    clipboard_max_file_mb: Signal<Option<u64>>,
     toast_message: Signal<Option<String>>,
     preferences: Signal<Option<ui_preferences::UiPreferencesStore>>,
     #[cfg(windows)]
@@ -363,11 +362,10 @@ impl Ui {
             developer_debug: signal(false),
             dev_lens_enabled: signal(false),
             mesh_lens_enabled: signal(false),
+            mesh_bookmarks: signal(Vec::new()),
+            mesh_l1_guide_dismissed: signal(false),
+            mesh_rules_open_request: signal(None),
             preferred_terminal: signal("system".to_owned()),
-            clipboard_allow_text: signal(true),
-            clipboard_allow_image: signal(true),
-            clipboard_allow_file: signal(true),
-            clipboard_max_file_mb: signal(Some(100)),
             toast_message: signal(None),
             preferences: signal(None),
             #[cfg(windows)]
@@ -1819,12 +1817,12 @@ impl Ui {
             self.developer_debug.set(prefs.developer_debug || debug_env);
             self.dev_lens_enabled.set(prefs.dev_lens_enabled);
             self.mesh_lens_enabled.set(prefs.mesh_lens_enabled);
+            self.mesh_bookmarks.set(prefs.mesh_bookmarks);
+            self.mesh_l1_guide_dismissed
+                .set(prefs.mesh_l1_guide_dismissed);
             self.preferred_terminal.set(prefs.preferred_terminal);
-            self.clipboard_allow_text.set(prefs.clipboard_allow_text);
-            self.clipboard_allow_image.set(prefs.clipboard_allow_image);
-            self.clipboard_allow_file.set(prefs.clipboard_allow_file);
-            self.clipboard_max_file_mb.set(prefs.clipboard_max_file_mb);
             self.preferences.set(Some(store));
+            self.set_muted_until_ms(prefs.notif_muted_until_ms);
         } else {
             self.developer_debug.set(debug_env);
         }
@@ -1834,7 +1832,7 @@ impl Ui {
         self.toast_message.set(Some(message));
     }
 
-    fn set_dev_lens_enabled(self, enabled: bool) {
+    pub(crate) fn set_dev_lens_enabled(self, enabled: bool) {
         self.dev_lens_enabled.set(enabled);
         if !enabled && self.route.get_untracked() == Route::Dev {
             self.navigate(Route::Devices);
@@ -1844,7 +1842,7 @@ impl Ui {
         }
     }
 
-    fn set_mesh_lens_enabled(self, enabled: bool) {
+    pub(crate) fn set_mesh_lens_enabled(self, enabled: bool) {
         self.mesh_lens_enabled.set(enabled);
         if !enabled && self.route.get_untracked() == Route::Mesh {
             self.navigate(Route::Devices);
@@ -1854,43 +1852,35 @@ impl Ui {
         }
     }
 
+    pub(crate) fn jump_to_mesh_rules(self, provider: Option<miocube_types::VerifyingKeyId>) {
+        if !self.mesh_lens_enabled.get_untracked() {
+            self.set_mesh_lens_enabled(true);
+        }
+        self.close_overlay();
+        self.mesh_rules_open_request.set(Some(provider));
+        self.navigate(Route::Mesh);
+    }
+
+    pub(crate) fn save_mesh_bookmarks(self, bookmarks: Vec<ui_preferences::MeshSiteBookmark>) {
+        self.mesh_bookmarks.set(bookmarks.clone());
+        if self.preferences.with_untracked(Option::is_some) {
+            self.save_preference(|prefs| prefs.mesh_bookmarks = bookmarks);
+        }
+    }
+
+    pub(crate) fn set_mesh_l1_guide_dismissed(self, dismissed: bool) {
+        self.mesh_l1_guide_dismissed.set(dismissed);
+        if self.preferences.with_untracked(Option::is_some) {
+            self.save_preference(|prefs| prefs.mesh_l1_guide_dismissed = dismissed);
+        }
+    }
+
     fn set_preferred_terminal(self, app: String) {
         self.preferred_terminal.set(app.clone());
         if self.preferences.with_untracked(Option::is_some) {
             self.save_preference(|prefs| prefs.preferred_terminal = app);
         }
         self.show_toast("已更新首选终端应用".into());
-    }
-
-    fn set_clipboard_format_pref(self, kind: &str, enabled: bool) {
-        match kind {
-            "text" => {
-                self.clipboard_allow_text.set(enabled);
-                if self.preferences.with_untracked(Option::is_some) {
-                    self.save_preference(|prefs| prefs.clipboard_allow_text = enabled);
-                }
-            }
-            "image" => {
-                self.clipboard_allow_image.set(enabled);
-                if self.preferences.with_untracked(Option::is_some) {
-                    self.save_preference(|prefs| prefs.clipboard_allow_image = enabled);
-                }
-            }
-            "file" => {
-                self.clipboard_allow_file.set(enabled);
-                if self.preferences.with_untracked(Option::is_some) {
-                    self.save_preference(|prefs| prefs.clipboard_allow_file = enabled);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn set_clipboard_max_file_mb(self, limit: Option<u64>) {
-        self.clipboard_max_file_mb.set(limit);
-        if self.preferences.with_untracked(Option::is_some) {
-            self.save_preference(|prefs| prefs.clipboard_max_file_mb = limit);
-        }
     }
 
     fn save_preference(self, update: impl FnOnce(&mut ui_preferences::UiPreferences)) -> bool {

@@ -284,6 +284,8 @@ pub struct SubnetRouteViewDto {
     pub label: Option<String>,
     pub primary_provider: Option<VerifyingKeyId>,
     pub active_provider: Option<VerifyingKeyId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_provider: Option<VerifyingKeyId>,
     pub offers: Vec<SubnetOfferDto>,
     pub local_accepted: bool,
     pub accept_mode: Option<SubnetAcceptMode>,
@@ -528,6 +530,7 @@ mod tests {
                 label: Some("office".into()),
                 primary_provider: Some(provider),
                 active_provider: None,
+                preferred_provider: None,
                 offers: vec![SubnetOfferDto {
                     offer_id: DigestId::from_bytes([3; 32]),
                     provider,

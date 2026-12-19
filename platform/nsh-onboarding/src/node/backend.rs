@@ -4,8 +4,8 @@
 use super::runtime::supervise_companion_siblings;
 use super::{
     AclFreshness, Action, BackupExportState, Device, NetcheckState, OneShotSecret,
-    OneShotSecretKind, PendingRequest, RecoveryCardSource, RuntimeMode, Snapshot, Stage,
-    VerifyRecoveryOutcome, WorkerOptions, virtual_network_key,
+    OneShotSecretKind, PendingRequest, RecoveryCardSource, RemovedReason, RuntimeMode, Snapshot,
+    Stage, VerifyRecoveryOutcome, WorkerOptions, virtual_network_key,
 };
 #[cfg(windows)]
 use super::{ActiveClient, Worker};
@@ -1679,11 +1679,13 @@ impl JobHost {
             Action::SetRemoteProviderPolicy {
                 provider,
                 service,
+                target,
                 allowed,
                 expected_revision,
             } => UserControlRequest::SetRemoteProviderPolicy {
                 provider: provider.to_string(),
                 scope: service.as_str().to_owned(),
+                target,
                 allowed,
                 expected_revision,
             },
@@ -1999,6 +2001,15 @@ pub(super) enum JobOutcome {
 
 pub(super) type JobResult = Result<JobOutcome, ClientError>;
 
+const LEFT_NETWORK_FLAG_FILE: &str = "ui-left-network.flag";
+
+fn left_network_flag_path(node_path: &std::path::Path) -> PathBuf {
+    node_path
+        .parent()
+        .unwrap_or(node_path)
+        .join(LEFT_NETWORK_FLAG_FILE)
+}
+
 pub(super) struct Controller {
     pub(super) commands: super::CommandLoop<Action>,
     service_identity: Option<ServiceIdentity>,
@@ -2023,6 +2034,11 @@ pub(super) struct Controller {
     pairing: Option<NativePairing>,
     invitation: Option<ClientInvitation>,
     sync_job: Option<tokio::task::JoinHandle<()>>,
+    /// 记录本机是否由用户主动触发退出当前网络，并持久化至 data_dir/ui-left-network.flag。
+    self_left: bool,
+    /// 服务模式下用户在 Contacting/AwaitingApproval 点击「取消申请」后的本地抑制标记。
+    /// Windows 后台服务当前 IPC 协议未提供撤回已提交入网请求的 RPC，本地停止等待并退回 Stage::New。
+    service_join_cancelled: bool,
     #[cfg(any(windows, test))]
     pub(super) shares: FileController,
     #[cfg(target_os = "android")]
@@ -2046,11 +2062,13 @@ impl Controller {
         #[cfg(windows)] active_client: ActiveClient,
         #[cfg(any(windows, test))] selection_tx: UnboundedSender<SelectionDone>,
     ) -> Self {
+        let path = base.join("node");
+        let self_left = left_network_flag_path(&path).is_file();
         Self {
             commands: super::CommandLoop::new(),
             service_identity: None,
             run_id: None,
-            path: base.join("node"),
+            path,
             #[cfg(any(windows, test))]
             base,
             options,
@@ -2070,6 +2088,8 @@ impl Controller {
             pairing: None,
             invitation: None,
             sync_job: None,
+            self_left,
+            service_join_cancelled: false,
             #[cfg(any(windows, test))]
             shares: FileController::new(selection_tx),
             #[cfg(target_os = "android")]
@@ -2081,6 +2101,232 @@ impl Controller {
             #[cfg(any(windows, target_os = "android", test))]
             links: links::Controller::default(),
             lease: None,
+        }
+    }
+
+    fn mark_self_left(&mut self) {
+        self.self_left = true;
+        let flag = left_network_flag_path(&self.path);
+        if let Some(parent) = flag.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&flag, b"self_left\n");
+        self.change(|state| state.removed_reason = RemovedReason::SelfLeft);
+    }
+
+    fn clear_self_left(&mut self) {
+        self.self_left = false;
+        let flag = left_network_flag_path(&self.path);
+        let _ = std::fs::remove_file(flag);
+    }
+
+    fn resolved_removed_reason(&mut self) -> RemovedReason {
+        if self.self_left || left_network_flag_path(&self.path).is_file() {
+            self.self_left = true;
+            RemovedReason::SelfLeft
+        } else {
+            RemovedReason::Kicked
+        }
+    }
+
+    #[cfg(windows)]
+    async fn run_elevated_service_control(
+        service_name: String,
+        start: bool,
+    ) -> Result<(), ClientError> {
+        let result = tokio::task::spawn_blocking(move || {
+            miocube_native::windows_service::scm::trigger_elevated_service_control(
+                &service_name,
+                start,
+            )
+        })
+        .await
+        .map_err(|error| ClientError::from(error.to_string()))?;
+        result.map_err(ClientError::from)
+    }
+
+    async fn cancel_join(&mut self) -> Result<(), ClientError> {
+        const SERVICE_CANCEL_NOTE: &str = "已取消加入申请（服务模式下如请求已送达后台或管理员，无法从服务端撤回，当前已停止本地等待并返回首页）。";
+        match &self.backend {
+            ClientBackend::Standalone => {
+                if self.pairing.is_some() {
+                    self.cancel_standalone_pair().await?;
+                    self.clear_self_left();
+                    self.change(|state| {
+                        state.removed_reason = RemovedReason::Unknown;
+                        state.message = "已取消加入申请。".into();
+                    });
+                    return Ok(());
+                }
+                let current_stage = self
+                    .state
+                    .lock()
+                    .expect("onboarding view state")
+                    .stage
+                    .clone();
+                if let Some(client) = self.client.clone() {
+                    let status = client.status().await;
+                    drop(client);
+                    if status.admission == AdmissionStage::Complete && !status.membership_ended {
+                        return Err("本机已完成入网，无法取消申请。".into());
+                    }
+                    let was_removed = status.membership_ended || current_stage == Stage::Removed;
+                    let feedback = if was_removed {
+                        "已清理原网络凭据，可加入其他网络或创建新网络。".to_owned()
+                    } else {
+                        "已取消加入申请。".to_owned()
+                    };
+                    self.invitation = None;
+                    self.clear_self_left();
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let client = self.take_standalone_client();
+                        self.stop_session_work().await;
+                        if let Some(client) = client {
+                            let _ = Box::pin(client.retire_runtime()).await;
+                            drop(client);
+                        }
+                        let remove_node_dir = |path: PathBuf| async move {
+                            tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&path)
+                            {
+                                Ok(()) => Ok(()),
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                                Err(err) => Err(err),
+                            })
+                            .await
+                            .map_err(|err| ClientError::from(err.to_string()))?
+                            .map_err(ClientError::from)
+                        };
+                        if let Err(first_err) = remove_node_dir(self.path.clone()).await {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            if let Err(second_err) = remove_node_dir(self.path.clone()).await {
+                                return Err(format!(
+                                    "已停止本地等待，但清理未完成入网目录失败：{second_err}（首次：{first_err}）"
+                                )
+                                .into());
+                            }
+                        }
+                        #[cfg(any(windows, test))]
+                        let seq = self.links.next_seq().await;
+                        let scope = self.commands.epoch();
+                        let mut state = self.state.lock().expect("onboarding view state");
+                        #[cfg(any(windows, test))]
+                        self.links.refresh(&mut state.links, seq, None);
+                        let runtime_mode = state.runtime_mode.clone();
+                        #[cfg(any(windows, test))]
+                        let links = std::mem::take(&mut state.links);
+                        *state = Snapshot {
+                            scope,
+                            stage: Stage::New,
+                            removed_reason: RemovedReason::Unknown,
+                            runtime_mode,
+                            #[cfg(windows)]
+                            host_selected: true,
+                            message: feedback,
+                            #[cfg(any(windows, test))]
+                            links,
+                            ..Snapshot::default()
+                        };
+                        #[cfg(windows)]
+                        if let Some(stream) = &self.desktop_stream {
+                            stream.seed_view(&mut state.desktop_stream);
+                        }
+                    }
+                    #[cfg(target_os = "android")]
+                    {
+                        let _ = self.request_android_host(false).await;
+                        drop(self.take_standalone_client());
+                        self.stop_session_work().await;
+                        if self.client.is_none() {
+                            let path = self.path.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = std::fs::remove_dir_all(&path);
+                            })
+                            .await;
+                        }
+                        let scope = self.commands.epoch();
+                        self.change(|state| {
+                            state.scope = scope;
+                            state.stage = Stage::New;
+                            state.removed_reason = RemovedReason::Unknown;
+                            state.network_paused = false;
+                            state.android_has_identity = false;
+                            state.devices.clear();
+                            state.requests.clear();
+                            state.code.clear();
+                            state.last_error = None;
+                            state.message = feedback;
+                        });
+                    }
+                    return Ok(());
+                }
+                self.invitation = None;
+                self.clear_self_left();
+                self.advance_epoch();
+                let scope = self.commands.epoch();
+                self.change(|state| {
+                    state.scope = scope;
+                    state.stage = Stage::New;
+                    state.removed_reason = RemovedReason::Unknown;
+                    state.code.clear();
+                    state.devices.clear();
+                    state.requests.clear();
+                    state.message = "已取消加入申请。".into();
+                });
+                Ok(())
+            }
+            ClientBackend::ServiceAttached { .. } => {
+                let current_stage = self
+                    .state
+                    .lock()
+                    .expect("onboarding view state")
+                    .stage
+                    .clone();
+                if current_stage == Stage::Pairing {
+                    rpc_ok(
+                        self.backend.require_control()?.as_ref(),
+                        UserControlRequest::CancelPairing,
+                    )
+                    .await?;
+                    self.service_join_cancelled = false;
+                    self.clear_self_left();
+                    self.advance_epoch();
+                    let scope = self.commands.epoch();
+                    self.change(|state| {
+                        state.scope = scope;
+                        state.code.clear();
+                        state.stage = Stage::New;
+                        state.removed_reason = RemovedReason::Unknown;
+                        state.message = "已取消加入申请。".into();
+                    });
+                    self.start_poll().await;
+                    return Ok(());
+                }
+                if matches!(current_stage, Stage::Ready | Stage::Recovery) {
+                    return Err("本机已完成入网，无法取消申请。".into());
+                }
+                if current_stage == Stage::Removed {
+                    return Err(
+                        "服务模式下节点配置由后台服务托管。如需加入或创建全新网络，请先停止后台服务并清理节点配置目录后重试。"
+                            .into(),
+                    );
+                }
+                // 服务模式下当前 UserControlRequest 未暴露撤回服务端入网请求的 RPC：
+                // 诚实取消本地等待轮询并清除待加入临时态，退回 Stage::New。
+                self.service_join_cancelled = true;
+                self.advance_epoch();
+                let scope = self.commands.epoch();
+                self.change(|state| {
+                    state.scope = scope;
+                    state.code.clear();
+                    state.devices.clear();
+                    state.requests.clear();
+                    state.stage = Stage::New;
+                    state.removed_reason = RemovedReason::Unknown;
+                    state.message = SERVICE_CANCEL_NOTE.into();
+                });
+                Ok(())
+            }
         }
     }
 
@@ -2692,7 +2938,10 @@ impl Controller {
         #[cfg(windows)]
         let stream_open = matches!(
             action,
-            Action::DesktopStream(crate::desktop_stream::Action::Open(_))
+            Action::DesktopStream(
+                crate::desktop_stream::Action::Open(_)
+                    | crate::desktop_stream::Action::OpenDisplay { .. }
+            )
         );
         let service_transition = self.is_service_attached()
             && matches!(
@@ -3154,7 +3403,10 @@ impl Controller {
         self.change(|state| state.message.clear());
         match action {
             Action::PauseNetwork => self.perform_network_lifecycle(false).await?,
-            Action::ResumeNetwork => self.perform_network_lifecycle(true).await?,
+            Action::ResumeNetwork => {
+                self.service_join_cancelled = false;
+                self.perform_network_lifecycle(true).await?;
+            }
             #[cfg(target_os = "android")]
             Action::SetAutoStartOnBoot(enabled) => {
                 let result = tokio::task::spawn_blocking(move || {
@@ -3237,15 +3489,7 @@ impl Controller {
             #[cfg(windows)]
             Action::ControlBackgroundService(start) => {
                 let service_name = self.options.service_name.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    miocube_native::windows_service::scm::trigger_elevated_service_control(
-                        &service_name,
-                        start,
-                    )
-                })
-                .await
-                .map_err(|error| ClientError::from(error.to_string()))?;
-                result.map_err(ClientError::from)?;
+                Self::run_elevated_service_control(service_name, start).await?;
                 self.change(|state| {
                     state.message = if start {
                         "已请求以管理员权限启动后台服务。".into()
@@ -3253,6 +3497,73 @@ impl Controller {
                         "已请求以管理员权限停止后台服务。".into()
                     };
                 });
+            }
+            #[cfg(windows)]
+            Action::RestartBackgroundService => {
+                use miocube_native::windows_service::scm::{
+                    ServiceStatusKind, query_service_process_status,
+                };
+                let service_name = self.options.service_name.clone();
+                let query_name = service_name.clone();
+                let initial_kind = tokio::task::spawn_blocking(move || {
+                    query_service_process_status(&query_name).kind()
+                })
+                .await
+                .map_err(|error| ClientError::from(error.to_string()))?;
+                if matches!(initial_kind, ServiceStatusKind::NotInstalled) {
+                    return Err(
+                        format!("未检测到已安装的后台服务 {service_name}，无法重启。").into(),
+                    );
+                }
+                if !matches!(initial_kind, ServiceStatusKind::Stopped) {
+                    Self::run_elevated_service_control(service_name.clone(), false)
+                        .await
+                        .map_err(|error| {
+                            ClientError::from(format!(
+                                "停止后台服务失败（需要管理员权限）：{error}"
+                            ))
+                        })?;
+                    // 先短等 400ms，再轮询 SCM 确认停止完成（上限约 4 秒），避免立即启动撞上 STOP_PENDING。
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    for _ in 0..14 {
+                        let poll_name = service_name.clone();
+                        let kind = tokio::task::spawn_blocking(move || {
+                            query_service_process_status(&poll_name).kind()
+                        })
+                        .await
+                        .map_err(|error| ClientError::from(error.to_string()))?;
+                        if matches!(
+                            kind,
+                            ServiceStatusKind::Stopped | ServiceStatusKind::Unknown
+                        ) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+                Self::run_elevated_service_control(service_name.clone(), true)
+                    .await
+                    .map_err(|error| {
+                        ClientError::from(format!(
+                            "后台服务已停止，但重新启动失败（需要管理员权限）：{error}"
+                        ))
+                    })?;
+                if self.is_service_attached() {
+                    self.mark_service_disconnected("已请求以管理员权限重启后台服务，正在重新连接…");
+                    self.change(|state| {
+                        state.last_error = None;
+                        state.message = "已请求以管理员权限重启后台服务，正在重新连接…".into();
+                    });
+                    self.start_reconnect();
+                } else {
+                    self.change(|state| {
+                        state.message = "已请求以管理员权限重启后台服务。".into();
+                    });
+                }
+            }
+            #[cfg(not(windows))]
+            Action::RestartBackgroundService => {
+                return Err("当前平台未安装 Windows 后台服务，无法执行服务重启。".into());
             }
             #[cfg(any(windows, test))]
             Action::DesktopInput(action) => self.node_backend()?.desktop_input(action).await?,
@@ -3353,6 +3664,7 @@ impl Controller {
             }
             Action::Create(name) => {
                 let alias = optional_alias(&name)?;
+                self.service_join_cancelled = false;
                 match &self.backend {
                     ClientBackend::Standalone => {
                         self.create_standalone(alias.as_ref()).await?;
@@ -3369,6 +3681,8 @@ impl Controller {
                         .await?;
                     }
                 }
+                self.clear_self_left();
+                self.change(|state| state.removed_reason = RemovedReason::Unknown);
             }
             Action::Join {
                 invitation,
@@ -3376,6 +3690,7 @@ impl Controller {
                 precode,
             } => {
                 let alias = optional_alias(&name)?;
+                self.service_join_cancelled = false;
                 let text = invitation.trim();
                 let decode = || {
                     let invitation = ClientInvitation::decode(text.as_bytes())
@@ -3410,13 +3725,18 @@ impl Controller {
                         .await?;
                     }
                 }
+                self.clear_self_left();
+                self.change(|state| state.removed_reason = RemovedReason::Unknown);
                 #[cfg(not(target_os = "android"))]
                 self.change(|state| state.stage = Stage::Contacting);
             }
             Action::Pair(name) => {
                 let alias = optional_alias(&name)?;
+                self.service_join_cancelled = false;
                 if !self.is_service_attached() {
                     self.pair_standalone(alias).await?;
+                    self.clear_self_left();
+                    self.change(|state| state.removed_reason = RemovedReason::Unknown);
                     return Ok(());
                 }
                 let code = rpc_code(
@@ -3426,14 +3746,17 @@ impl Controller {
                     },
                 )
                 .await?;
+                self.clear_self_left();
                 self.advance_epoch();
                 self.change(|state| {
                     state.scope = self.commands.epoch();
                     state.code = code;
                     state.stage = Stage::Pairing;
+                    state.removed_reason = RemovedReason::Unknown;
                 });
             }
             Action::CancelPair => {
+                self.service_join_cancelled = false;
                 match &self.backend {
                     ClientBackend::Standalone => {
                         return self.cancel_standalone_pair().await;
@@ -3455,22 +3778,32 @@ impl Controller {
                 });
                 self.start_poll().await;
             }
-            Action::Retry => match &self.backend {
-                ClientBackend::Standalone => {
-                    let invitation = self.invitation.as_ref().ok_or("找不到原邀请")?;
-                    self.client()?.new_manual_attempt(invitation).await?;
+            Action::CancelJoin => {
+                self.cancel_join().await?;
+            }
+            Action::Retry => {
+                self.service_join_cancelled = false;
+                match &self.backend {
+                    ClientBackend::Standalone => {
+                        let invitation = self.invitation.as_ref().ok_or("找不到原邀请")?;
+                        self.client()?.new_manual_attempt(invitation).await?;
+                        self.clear_self_left();
+                        self.change(|state| state.removed_reason = RemovedReason::Unknown);
+                    }
+                    ClientBackend::ServiceAttached { control: None, .. } => {
+                        #[cfg(windows)]
+                        self.start_reconnect();
+                    }
+                    ClientBackend::ServiceAttached {
+                        control: Some(control),
+                        ..
+                    } => {
+                        rpc_ok(control.as_ref(), UserControlRequest::RetryAdmission).await?;
+                        self.clear_self_left();
+                        self.change(|state| state.removed_reason = RemovedReason::Unknown);
+                    }
                 }
-                ClientBackend::ServiceAttached { control: None, .. } => {
-                    #[cfg(windows)]
-                    self.start_reconnect();
-                }
-                ClientBackend::ServiceAttached {
-                    control: Some(control),
-                    ..
-                } => {
-                    rpc_ok(control.as_ref(), UserControlRequest::RetryAdmission).await?;
-                }
-            },
+            }
             Action::Invite => {
                 let code = match self.node_backend()? {
                     NodeBackend::Standalone(client) => client.invitation().await?.text()?,
@@ -3535,6 +3868,15 @@ impl Controller {
                 });
             }
             Action::Manage(id, action) => {
+                let is_self_leave = action == miocube_types::device::DeviceAction::Leave
+                    || (action == miocube_types::device::DeviceAction::RemoveMember
+                        && self
+                            .state
+                            .lock()
+                            .expect("onboarding view state")
+                            .devices
+                            .iter()
+                            .any(|device| device.own && device.id == id));
                 let message = match self.node_backend()? {
                     NodeBackend::Standalone(client) => {
                         manage_standalone_device(client, action, &id).await?
@@ -3552,6 +3894,9 @@ impl Controller {
                         }
                     }
                 };
+                if is_self_leave {
+                    self.mark_self_left();
+                }
                 self.refresh_operations(message).await?;
             }
             Action::DeviceConfirmation(action) => {
@@ -3942,6 +4287,19 @@ impl Controller {
         {
             return Err("此设备当前不允许观看桌面。".into());
         }
+        if let Action::OpenDisplay {
+            peer,
+            view_only: true,
+            ..
+        } = &action
+            && let Ok(peer_id) = peer.parse::<miocube_types::NodeId>()
+            && !crate::notifications_v3::native_view_only_available(
+                &self.state.lock().unwrap(),
+                peer_id,
+            )
+        {
+            return Err("此设备当前不允许观看桌面。".into());
+        }
 
         let host = self.backend.command_target(self.client.as_deref())?;
         let Some(stream) = self.desktop_stream.as_mut() else {
@@ -3975,14 +4333,9 @@ impl Controller {
                     };
                     client.disconnect_desktop_stream_viewer();
                 }
-                action @ (Action::Open(_) | Action::OpenViewOnly(_)) => {
-                    let (peer, intent) = match action {
-                        Action::Open(peer) => (peer, ViewerInputIntent::Interactive),
-                        Action::OpenViewOnly(peer) => {
-                            (peer.to_string(), ViewerInputIntent::ViewOnly)
-                        }
-                        _ => unreachable!(),
-                    };
+                action @ (Action::Open(_)
+                | Action::OpenViewOnly(_)
+                | Action::OpenDisplay { .. }) => {
                     let route = match &self.backend {
                         ClientBackend::Standalone => {
                             ViewerRoute::Native(self.client.as_ref().expect("checked node").clone())
@@ -3992,7 +4345,29 @@ impl Controller {
                             control: Arc::clone(self.backend.require_control()?),
                         },
                     };
-                    stream.open(route, peer, intent)?;
+                    match action {
+                        Action::Open(peer) => {
+                            stream.open(route, peer, ViewerInputIntent::Interactive)?
+                        }
+                        Action::OpenViewOnly(peer) => {
+                            stream.open(route, peer.to_string(), ViewerInputIntent::ViewOnly)?
+                        }
+                        Action::OpenDisplay {
+                            peer,
+                            display_index,
+                            view_only,
+                        } => {
+                            let intent = if view_only {
+                                ViewerInputIntent::ViewOnly
+                            } else {
+                                ViewerInputIntent::Interactive
+                            };
+                            stream
+                                .open_display(route, peer, display_index, intent)
+                                .await?;
+                        }
+                        _ => unreachable!(),
+                    }
                 }
                 Action::UpdatePrefs(patch) => stream.persist_prefs(patch).await?,
                 Action::EditPrefs(edit) => stream.persist_edit(edit).await?,
@@ -4633,8 +5008,19 @@ impl Controller {
             self.refresh_android_attachment().await;
             return;
         }
+        let removed_reason = if stage == Stage::Removed {
+            self.resolved_removed_reason()
+        } else {
+            if matches!(stage, Stage::Ready | Stage::Recovery)
+                && devices.iter().any(|device| device.own)
+            {
+                self.clear_self_left();
+            }
+            RemovedReason::Unknown
+        };
         let mut state = self.state.lock().expect("onboarding view state");
         state.scope = self.commands.epoch();
+        state.removed_reason = removed_reason;
         state.network_paused = false;
         state.guest_mode = guest_mode;
         state.host_features = host_features;
@@ -4811,10 +5197,27 @@ impl Controller {
         }
         self.run_id = identity.run;
         self.service_identity = Some(identity);
-        let stage = stage_from_service_dto(snapshot.stage);
+        let mut stage = stage_from_service_dto(snapshot.stage);
+        if self.service_join_cancelled {
+            if matches!(stage, Stage::Contacting | Stage::AwaitingApproval) {
+                stage = Stage::New;
+            } else {
+                self.service_join_cancelled = false;
+            }
+        }
         let guest_mode = matches!(snapshot.stage, ServiceNodeStage::Guest(_));
         self.refresh_precodes(stage == Stage::Ready && !guest_mode);
         let (devices, requests) = membership_rows(&snapshot.devices, &snapshot.requests);
+        let removed_reason = if stage == Stage::Removed {
+            self.resolved_removed_reason()
+        } else {
+            if matches!(stage, Stage::Ready | Stage::Recovery)
+                && devices.iter().any(|device| device.own)
+            {
+                self.clear_self_left();
+            }
+            RemovedReason::Unknown
+        };
         let clipboard = if stage == Stage::Ready {
             snapshot
                 .clipboard
@@ -4873,6 +5276,7 @@ impl Controller {
         };
         let mut state = self.state.lock().expect("onboarding view state");
         state.scope = self.commands.epoch();
+        state.removed_reason = removed_reason;
         state.runtime_mode = RuntimeMode::ServiceAttached {
             service_name,
             pipe_connected: true,
@@ -5606,8 +6010,10 @@ mod tests {
         for action in [
             Action::ApproveSubnetRoute {
                 offer_id,
+                provider: None,
                 route_id: None,
                 priority: None,
+                initial_rules: vec![],
             },
             Action::SetSubnetRule {
                 provider: Some(provider),

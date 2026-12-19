@@ -163,6 +163,7 @@ pub(crate) fn render_status_popover(ui: Ui, p: UiPalette) -> AnyElement {
         })
     }));
 
+    #[allow(unused_mut)]
     let mut action_card = apple_group_card(p)
         // Row 1: Connection health check -> Diag Sheet
         .child(
@@ -283,14 +284,32 @@ pub(crate) fn render_status_popover(ui: Ui, p: UiPalette) -> AnyElement {
                         ),
                 )
                 .child(dynamic(move || {
+                    let restart_btn =
+                        action_button_xs("重启服务", ButtonVariant::Secondary, p, move || {
+                            ui.send(Action::RestartBackgroundService);
+                        });
                     if pipe_up.get() {
-                        action_button_xs("停止服务", ButtonVariant::Secondary, p, move || {
-                            ui.send(Action::ControlBackgroundService(false));
-                        })
+                        button_row()
+                            .child(restart_btn)
+                            .child(action_button_xs(
+                                "停止服务",
+                                ButtonVariant::Secondary,
+                                p,
+                                move || {
+                                    ui.send(Action::ControlBackgroundService(false));
+                                },
+                            ))
                     } else {
-                        action_button_xs("启动服务", ButtonVariant::Primary, p, move || {
-                            ui.send(Action::ControlBackgroundService(true));
-                        })
+                        button_row()
+                            .child(action_button_xs(
+                                "启动服务",
+                                ButtonVariant::Primary,
+                                p,
+                                move || {
+                                    ui.send(Action::ControlBackgroundService(true));
+                                },
+                            ))
+                            .child(restart_btn)
                     }
                 }))
         }));
@@ -321,9 +340,12 @@ pub(crate) fn render_status_popover(ui: Ui, p: UiPalette) -> AnyElement {
 #[derive(Clone, PartialEq, Eq)]
 enum DiagFix {
     ResumeNetwork,
+    #[cfg(not(windows))]
     RetryConnect,
     #[cfg(windows)]
     StartBackgroundService,
+    #[cfg(windows)]
+    RestartBackgroundService,
     RunNetcheck,
     OpenRelaySettings,
 }
@@ -446,10 +468,15 @@ pub(crate) fn render_diag_sheet(ui: Ui, p: UiPalette) -> AnyElement {
             let fix_btn = issue.fix.map(|(label, fix)| {
                 action_button_xs(label, ButtonVariant::Secondary, p, move || match fix {
                     DiagFix::ResumeNetwork => ui.send(Action::ResumeNetwork),
+                    #[cfg(not(windows))]
                     DiagFix::RetryConnect => ui.send(Action::Retry),
                     #[cfg(windows)]
                     DiagFix::StartBackgroundService => {
                         ui.send(Action::ControlBackgroundService(true))
+                    }
+                    #[cfg(windows)]
+                    DiagFix::RestartBackgroundService => {
+                        ui.send(Action::RestartBackgroundService)
                     }
                     DiagFix::RunNetcheck => ui.send(Action::RunNetcheck),
                     DiagFix::OpenRelaySettings => {
@@ -615,14 +642,32 @@ fn diag_details_section(ui: Ui, summary: Memo<Summary>, p: UiPalette) -> AnyElem
                         ),
                 )
                 .child(dynamic(move || {
+                    let restart_btn =
+                        action_button_xs("重启服务", ButtonVariant::Secondary, p, move || {
+                            ui.send(Action::RestartBackgroundService);
+                        });
                     if service_connected.get() {
-                        action_button_xs("停止后台服务", ButtonVariant::Secondary, p, move || {
-                            ui.send(Action::ControlBackgroundService(false));
-                        })
+                        button_row()
+                            .child(restart_btn)
+                            .child(action_button_xs(
+                                "停止后台服务",
+                                ButtonVariant::Secondary,
+                                p,
+                                move || {
+                                    ui.send(Action::ControlBackgroundService(false));
+                                },
+                            ))
                     } else {
-                        action_button_xs("启动后台服务", ButtonVariant::Primary, p, move || {
-                            ui.send(Action::ControlBackgroundService(true));
-                        })
+                        button_row()
+                            .child(action_button_xs(
+                                "启动后台服务",
+                                ButtonVariant::Primary,
+                                p,
+                                move || {
+                                    ui.send(Action::ControlBackgroundService(true));
+                                },
+                            ))
+                            .child(restart_btn)
                     }
                 }))
         }));
@@ -807,6 +852,9 @@ fn collect_diag_issues(state: &Snapshot) -> Vec<DiagIssue> {
             tone: Tone::Amber,
             title: "桌面交互代理当前离线".to_owned(),
             detail: "后台网络服务在线，但跨屏键鼠/桌面画面代理尚未就绪。".to_owned(),
+            #[cfg(windows)]
+            fix: Some(("重启服务", DiagFix::RestartBackgroundService)),
+            #[cfg(not(windows))]
             fix: Some(("立即重连", DiagFix::RetryConnect)),
         });
     }

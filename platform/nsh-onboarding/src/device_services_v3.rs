@@ -1243,6 +1243,7 @@ fn remote_service_row(
                             dispatch(Action::SetRemoteProviderPolicy {
                                 provider: observed.provider,
                                 service: observed.service,
+                                target: crate::node::RemotePolicyTarget::LocalHost,
                                 allowed,
                                 expected_revision: observed.saved_revision,
                             })

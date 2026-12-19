@@ -586,6 +586,7 @@ fn vnet_status_fixture() -> VirtualNetworkStatusDto {
             label: Some("Office".into()),
             primary_provider: None,
             active_provider: None,
+            preferred_provider: None,
             offers: vec![
                 make_offer(3, alice, SubnetOfferApproval::Pending),
                 make_offer(4, bob, SubnetOfferApproval::Pending),

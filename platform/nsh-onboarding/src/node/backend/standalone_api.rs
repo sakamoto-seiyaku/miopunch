@@ -99,28 +99,113 @@ pub(super) async fn perform_virtual_network(
             #[cfg(target_os = "android")]
             selection,
             cidr,
+            route_id,
             label,
             backup_for,
+            auto_approve,
+            initial_rules,
         } => {
             #[cfg(target_os = "android")]
-            Box::pin(client.advertise_selected_subnet(selection, cidr, label, backup_for)).await?;
+            let offer_id = Box::pin(client.advertise_selected_subnet(
+                selection,
+                cidr,
+                label,
+                route_id,
+                backup_for.clone(),
+            ))
+            .await?;
             #[cfg(not(target_os = "android"))]
-            Box::pin(client.advertise_virtual_network_offer(cidr, label, None, backup_for)).await?;
+            let offer_id = Box::pin(client.advertise_virtual_network_offer(
+                cidr,
+                label,
+                route_id,
+                backup_for.clone(),
+            ))
+            .await?;
+            if auto_approve {
+                let (approved_route_id, _) = Box::pin(client.approve_virtual_network_offer(
+                    *offer_id.as_bytes(),
+                    backup_for,
+                    None,
+                ))
+                .await?;
+                for rule in initial_rules {
+                    let crate::node::InitialSubnetRuleSpec {
+                        peers,
+                        sub_prefix,
+                        selector,
+                        effect,
+                    } = rule;
+                    super::apply_peer_rules(peers, |peer| {
+                        let (route_id, sub_prefix, selector) = (
+                            approved_route_id.clone(),
+                            sub_prefix.clone(),
+                            selector.clone(),
+                        );
+                        async move {
+                            Box::pin(client.update_subnet_rule(
+                                None,
+                                route_id,
+                                verifying_key(peer)?,
+                                sub_prefix,
+                                selector,
+                                Some(effect),
+                            ))
+                            .await?;
+                            Ok(())
+                        }
+                    })
+                    .await?;
+                }
+            }
         }
         Action::WithdrawSubnetRoute { offer_id } => {
             Box::pin(client.withdraw_virtual_network_offer(*offer_id.as_bytes())).await?;
         }
         Action::ApproveSubnetRoute {
             offer_id,
+            provider,
             route_id,
             priority,
+            initial_rules,
         } => {
-            Box::pin(client.approve_virtual_network_offer(
+            let (approved_route_id, _) = Box::pin(client.approve_virtual_network_offer(
                 *offer_id.as_bytes(),
                 route_id,
                 priority,
             ))
             .await?;
+            if !initial_rules.is_empty() {
+                let provider = provider.map(verifying_key).transpose()?;
+                for rule in initial_rules {
+                    let crate::node::InitialSubnetRuleSpec {
+                        peers,
+                        sub_prefix,
+                        selector,
+                        effect,
+                    } = rule;
+                    super::apply_peer_rules(peers, |peer| {
+                        let (route_id, sub_prefix, selector) = (
+                            approved_route_id.clone(),
+                            sub_prefix.clone(),
+                            selector.clone(),
+                        );
+                        async move {
+                            Box::pin(client.update_subnet_rule(
+                                provider,
+                                route_id,
+                                verifying_key(peer)?,
+                                sub_prefix,
+                                selector,
+                                Some(effect),
+                            ))
+                            .await?;
+                            Ok(())
+                        }
+                    })
+                    .await?;
+                }
+            }
         }
         Action::RevokeSubnetRoute { offer_id } => {
             Box::pin(client.revoke_virtual_network_offer(*offer_id.as_bytes())).await?;

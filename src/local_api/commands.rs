@@ -924,6 +924,7 @@ async fn local_virtual_network(
             route_id: route_id.clone(),
             enabled: *enabled,
             via6: *via6,
+            preferred_provider: None,
         },
         Request::SetVirtualNetworkPool {
             ipv4_cidr,
@@ -1067,10 +1068,30 @@ pub(crate) async fn call_virtual_network(
                 status: virtual_network_status_for_caller(status, tier),
             })
         }
+        User::ClaimVirtualIp { ipv4, ipv6 } => {
+            let ipv4 = ipv4
+                .as_deref()
+                .map(|raw| raw.trim().parse::<std::net::Ipv4Addr>())
+                .transpose()
+                .map_err(|_| invalid("invalid virtual IP address"))?;
+            let ipv6 = ipv6
+                .as_deref()
+                .map(|raw| raw.trim().parse::<std::net::Ipv6Addr>())
+                .transpose()
+                .map_err(|_| invalid("invalid virtual IP address"))?;
+            let status = client
+                .claim_virtual_network_conflict_ip(ipv4, ipv6)
+                .await
+                .map_err(virtual_network_failure)?;
+            Ok(Reply::VirtualNetworkStatus {
+                status: virtual_network_status_for_caller(status, tier),
+            })
+        }
         User::AcceptSubnetRoute {
             route_id,
             enabled,
             via6,
+            preferred_provider,
         } => {
             let route = if enabled {
                 let mode = if via6 {
@@ -1078,8 +1099,9 @@ pub(crate) async fn call_virtual_network(
                 } else {
                     SubnetAcceptMode::BareIpv4
                 };
+                let preferred_provider = preferred_provider.map(key).transpose()?;
                 client
-                    .accept_virtual_network_route(route_id, mode, None)
+                    .accept_virtual_network_route(route_id, mode, preferred_provider)
                     .await
                     .map_err(virtual_network_failure)?
             } else {
@@ -1501,15 +1523,18 @@ fn remote_acl(access: &service_policy::ServiceAccess) -> RemoteAclSnapshot {
         .filter(|p| p.provider != access.local && access.member(p.provider))
         .map(|policy| {
             let declaration = access.current_declaration(policy.provider, policy.service);
+            let allowed = policy.rule.allows_member(access.local);
+            let peer_rules = local_peer_rules(policy.rule);
             RemoteAclServiceSummary {
                 provider: NodeId::from_bytes(*policy.provider.as_bytes()),
                 service: acl_service(policy.service),
                 supported: declaration.map(|d| d.capable),
                 enabled: declaration.map(|d| d.enabled),
-                allowed: policy.rule.allows_member(access.local),
+                allowed,
                 saved_revision: policy
                     .revision
                     .map(|id| DigestId::from_bytes(*id.as_bytes())),
+                peer_rules,
             }
         })
         .collect();
@@ -1527,6 +1552,7 @@ pub(super) async fn set_host_remote_policy(
     client: &NativeClient,
     provider: &str,
     scope: &str,
+    target: miocube_types::host_ipc::RemotePolicyTarget,
     allowed: bool,
     expected_revision: Option<DigestId>,
 ) -> ApiResult<()> {
@@ -1544,21 +1570,66 @@ pub(super) async fn set_host_remote_policy(
             "provider policy changed; reload before editing",
         )
     };
-    let edit = access
-        .ledger
-        .edit_rule(
-            provider,
-            service,
-            expected_revision.map(digest),
-            service_policy::RuleTarget::Peer(access.local),
-            allowed,
-        )
-        .map_err(|reason| match reason {
-            PolicyError::StaleRevision => stale(),
-            _ => invalid("invalid provider policy edit"),
-        })?;
-    let service_policy::ServiceAction::SetRule { previous, rule, .. } = edit else {
-        unreachable!("a rule edit always produces SetRule")
+    let expected = expected_revision.map(digest);
+    let current = access.ledger.rule(provider, service);
+    if current.revision != expected {
+        return Err(stale());
+    }
+    let (previous, rule) = match target {
+        miocube_types::host_ipc::RemotePolicyTarget::LocalHost => {
+            let edit = access
+                .ledger
+                .edit_rule(
+                    provider,
+                    service,
+                    expected,
+                    service_policy::RuleTarget::Peer(access.local),
+                    allowed,
+                )
+                .map_err(|reason| match reason {
+                    PolicyError::StaleRevision => stale(),
+                    _ => invalid("invalid provider policy edit"),
+                })?;
+            let service_policy::ServiceAction::SetRule { previous, rule, .. } = edit else {
+                unreachable!("a rule edit always produces SetRule")
+            };
+            (previous, rule)
+        }
+        miocube_types::host_ipc::RemotePolicyTarget::Peer(peer_id) => {
+            let peer_vk = key(peer_id)?;
+            if peer_vk == provider || !access.member(peer_vk) {
+                return Err(invalid("target peer must be another member of the network"));
+            }
+            let edit = access
+                .ledger
+                .edit_rule(
+                    provider,
+                    service,
+                    expected,
+                    service_policy::RuleTarget::Peer(peer_vk),
+                    allowed,
+                )
+                .map_err(|reason| match reason {
+                    PolicyError::StaleRevision => stale(),
+                    _ => invalid("invalid provider policy edit"),
+                })?;
+            let service_policy::ServiceAction::SetRule { previous, rule, .. } = edit else {
+                unreachable!("a rule edit always produces SetRule")
+            };
+            (previous, rule)
+        }
+        miocube_types::host_ipc::RemotePolicyTarget::AllMembers => {
+            let mut rule = current.rule;
+            if !service.guest_supported() {
+                rule.guests = false;
+            }
+            for (member, _) in access.auth.nodes() {
+                if member != provider {
+                    rule.set_peer_allowed(member, allowed);
+                }
+            }
+            (expected, rule)
+        }
     };
     client
         .set_service_rule(provider, service, previous, rule)

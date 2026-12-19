@@ -173,6 +173,32 @@ fn serve_master_state(snapshot: &Snapshot) -> ServeMasterState {
     }
 }
 
+fn local_service_acl_gaps(
+    snapshot: &Snapshot,
+    service: AclService,
+    peers: &[NodeId],
+) -> (bool, bool, Vec<NodeId>) {
+    let local_acl = snapshot
+        .host_features
+        .as_ref()
+        .and_then(|f| f.local_acl.as_ref());
+    let has_local_acl = local_acl.is_some();
+    let row = local_acl.and_then(|acl| acl.services.iter().find(|s| s.service == service));
+    let master_enabled = row.map(|r| r.enabled).unwrap_or_else(|| {
+        let master = serve_master_state(snapshot);
+        match service {
+            AclService::UdpForward => master.protocol_enabled(ForwardProtocol::Udp),
+            _ => master.protocol_enabled(ForwardProtocol::Tcp),
+        }
+    });
+    let missing_peers = peers
+        .iter()
+        .copied()
+        .filter(|peer| row.is_none_or(|r| r.peer_rules.get(peer) != Some(&true)))
+        .collect();
+    (has_local_acl, master_enabled, missing_peers)
+}
+
 fn compact_stage_route_label(route_label: &str) -> String {
     let trimmed = route_label.trim();
     if trimmed.is_empty() || trimmed == "链路状态未报告" || trimmed == "未选中路径" {
@@ -1678,6 +1704,59 @@ fn serve_panel(
                     }
                 }
 
+                let acl_service = match rule.protocol {
+                    ServeRuleProtocol::Udp => AclService::UdpForward,
+                    ServeRuleProtocol::Tcp | ServeRuleProtocol::WebTcp => AclService::TcpForward,
+                };
+                let (has_local_acl, svc_master_on, missing_acl_peers) = ui.state.with(|s| {
+                    local_service_acl_gaps(s, acl_service, &rule.allowed_peers)
+                });
+                let needs_acl_sync = rule_enabled
+                    && has_local_acl
+                    && !rule.allowed_peers.is_empty()
+                    && (!svc_master_on || !missing_acl_peers.is_empty());
+                let acl_gap_row = needs_acl_sync.then(|| {
+                    let missing_count = missing_acl_peers.len();
+                    let gap_text = if !svc_master_on && missing_count > 0 {
+                        format!(
+                            "转发总开关未开启，且 {missing_count} 台设备尚未在服务 ACL 放行"
+                        )
+                    } else if !svc_master_on {
+                        "对应协议的本机转发总开关尚未开启".to_owned()
+                    } else {
+                        format!("{missing_count} 台设备尚未在本机转发服务 ACL 放行")
+                    };
+                    let peers_to_sync = missing_acl_peers.clone();
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .pt(px(2.0))
+                        .child(badge(gap_text, Tone::Amber, p))
+                        .child(action_button_xs(
+                            "一键同步放行权限",
+                            ButtonVariant::Soft,
+                            p,
+                            move || {
+                                if !svc_master_on {
+                                    ui.send(Action::SetLocalServiceEnabled {
+                                        service: acl_service,
+                                        enabled: true,
+                                    });
+                                }
+                                for peer in &peers_to_sync {
+                                    ui.send(Action::SetLocalServicePeerRule {
+                                        service: acl_service,
+                                        peer: *peer,
+                                        allowed: true,
+                                    });
+                                }
+                                ui.show_toast("已同步开启本机转发权限并放行对应设备".into());
+                            },
+                        ))
+                });
+
                 col.child(
                     apple_list_row(p, idx > 0)
                         .child(
@@ -1735,7 +1814,8 @@ fn serve_panel(
                                                 .text_color(p.text_1),
                                         ),
                                 )
-                                .child(chips),
+                                .child(chips)
+                                .child(acl_gap_row),
                         )
                         .child(
                             view()
@@ -1772,7 +1852,16 @@ fn serve_panel(
         card.child(list_wrap).into_element()
     });
 
-    view().flex_col().gap(px(10.0)).child(header).child(body)
+    view()
+        .flex_col()
+        .gap(px(10.0))
+        .child(header)
+        .child(body)
+        .child(
+            text("此列表通过 MioCube 免虚拟网卡安全转发本机 127.0.0.1 端口；若需对方直接通过虚拟私网 IP (100.64.x.y) 访问任意端口，请在「私网」配置入站规则。")
+                .text_size(px(11.5))
+                .text_color(p.text_3),
+        )
 }
 
 pub(crate) fn render_new_terminal_sheet(ui: Ui, peer: String, p: UiPalette) -> AnyElement {
@@ -2286,6 +2375,7 @@ pub(crate) fn render_add_serve_sheet(ui: Ui, p: UiPalette) -> AnyElement {
     let note = signal(String::new());
     // Explicit least-privilege default: start with NO peers selected.
     let selected_peers = signal(BTreeSet::<NodeId>::new());
+    let sync_acl = signal(true);
     let error = signal(Option::<String>::None);
 
     let member_peers = computed(move || {
@@ -2300,7 +2390,18 @@ pub(crate) fn render_add_serve_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                 .collect::<Vec<_>>()
         })
     });
-    let master_state = computed(move || ui.state.with(serve_master_state));
+    let acl_gap_info = computed(move || {
+        let proto = protocol.get();
+        let svc = match proto {
+            ForwardProtocol::Tcp => AclService::TcpForward,
+            ForwardProtocol::Udp => AclService::UdpForward,
+        };
+        let chosen: Vec<NodeId> = selected_peers.with(|set| set.iter().copied().collect());
+        ui.state.with(|s| {
+            let (_, master_on, missing_peers) = local_service_acl_gaps(s, svc, &chosen);
+            (proto, master_on, missing_peers.len())
+        })
+    });
 
     let submit: Rc<dyn Fn()> = Rc::new(move || {
         let port_str = local_port.get_untracked();
@@ -2326,15 +2427,45 @@ pub(crate) fn render_add_serve_sheet(ui: Ui, p: UiPalette) -> AnyElement {
             return;
         }
         let proto = protocol.get_untracked();
+        let svc = match proto {
+            ForwardProtocol::Tcp => AclService::TcpForward,
+            ForwardProtocol::Udp => AclService::UdpForward,
+        };
+        let should_sync = sync_acl.get_untracked();
+        let (_, master_on, missing_peers) = ui
+            .state
+            .with_untracked(|s| local_service_acl_gaps(s, svc, &allowed_peers));
         let target = format!("{}://127.0.0.1:{port}", proto.as_str());
         let label_raw = note.get_untracked().trim().to_owned();
         let count = allowed_peers.len();
+        let synced_acl = should_sync && (!master_on || !missing_peers.is_empty());
         ui.send(Action::AddServeRule {
             target,
             label: (!label_raw.is_empty()).then_some(label_raw),
             allowed_peers,
         });
-        ui.show_toast(format!("已添加开放端口 :{port}（授权 {count} 台设备）"));
+        if should_sync {
+            if !master_on {
+                ui.send(Action::SetLocalServiceEnabled {
+                    service: svc,
+                    enabled: true,
+                });
+            }
+            for peer in missing_peers {
+                ui.send(Action::SetLocalServicePeerRule {
+                    service: svc,
+                    peer,
+                    allowed: true,
+                });
+            }
+        }
+        if synced_acl {
+            ui.show_toast(format!(
+                "已添加开放端口 :{port}（授权 {count} 台设备并同步补齐本机转发权限）"
+            ));
+        } else {
+            ui.show_toast(format!("已添加开放端口 :{port}（授权 {count} 台设备）"));
+        }
         error.set(None);
         ui.close_overlay();
     });
@@ -2520,20 +2651,72 @@ pub(crate) fn render_add_serve_sheet(ui: Ui, p: UiPalette) -> AnyElement {
             ),
     )
     .child(dynamic(move || {
-        let proto = protocol.get();
-        let enabled = master_state.get().protocol_enabled(proto);
-        if enabled {
+        let (proto, master_on, missing_count) = acl_gap_info.get();
+        let proto_name = match proto {
+            ForwardProtocol::Tcp => "TCP",
+            ForwardProtocol::Udp => "UDP",
+        };
+        if !master_on || missing_count > 0 {
+            let detail = if !master_on && missing_count > 0 {
+                format!(
+                    "本机 {proto_name} 转发总开关关闭，且有 {missing_count} 台所选设备尚未在服务 ACL 放行；开启后保存时将一并补齐。"
+                )
+            } else if !master_on {
+                format!(
+                    "本机 {proto_name} 转发总开关当前关闭；开启后保存时将自动打开总开关并立即生效。"
+                )
+            } else {
+                format!(
+                    "有 {missing_count} 台所选设备尚未在本机 {proto_name} 端口转发服务中放行；开启后保存时将自动补齐权限。"
+                )
+            };
+            apple_group_card(p)
+                .child(
+                    apple_list_row(p, false)
+                        .child(
+                            view()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
+                                    text(format!(
+                                        "同步开启本机 {proto_name} 端口转发服务并放行所选设备"
+                                    ))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_1),
+                                )
+                                .child(text(detail).text_size(px(11.5)).text_color(p.text_2)),
+                        )
+                        .child(ios_switch(
+                            Some(SharedString::from("同步补齐本机端口转发服务权限")),
+                            move || sync_acl.get(),
+                            false,
+                            true,
+                            move |next| sync_acl.set(next),
+                            p,
+                        )),
+                )
+                .into_element()
+        } else if !selected_peers.with(BTreeSet::is_empty) {
             inline_note(
-                "对应协议总开关已开启，保存后将立即按上方白名单放行。",
+                format!(
+                    "本机 {proto_name} 转发总开关与所选设备的服务放行均已就绪，保存后立即生效。"
+                ),
+                Tone::Green,
+                p,
+            )
+            .into_element()
+        } else {
+            inline_note(
+                format!(
+                    "本机 {proto_name} 转发总开关已开启，勾选设备并保存时将自动校验并补齐服务放行权限。"
+                ),
                 Tone::Blue,
                 p,
             )
-        } else {
-            inline_note(
-                "提示：对应协议总开关当前关闭，保存后将保持待命，开启「本机开放端口」总开关后生效。",
-                Tone::Amber,
-                p,
-            )
+            .into_element()
         }
     }))
     .child(when(
@@ -2547,6 +2730,11 @@ pub(crate) fn render_add_serve_sheet(ui: Ui, p: UiPalette) -> AnyElement {
     .child(dynamic(move || {
         error.get().map(|err| inline_note(err, Tone::Red, p))
     }))
+    .child(
+        text("此列表通过 MioCube 免虚拟网卡安全转发本机 127.0.0.1 端口；若需对方直接通过虚拟私网 IP (100.64.x.y) 访问任意端口，请在「私网」配置入站规则。")
+            .text_size(px(11.5))
+            .text_color(p.text_3),
+    )
     .child(
         view()
             .flex_row()

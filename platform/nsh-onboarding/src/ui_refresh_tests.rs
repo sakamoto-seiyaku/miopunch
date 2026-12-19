@@ -668,6 +668,7 @@ mod provider_acl {
                     label: None,
                     primary_provider: Some(NAS),
                     active_provider: None,
+                    preferred_provider: None,
                     offers: vec![SubnetOfferDto {
                         offer_id: miocube_types::DigestId::from_bytes([4; 32]),
                         provider: NAS,
@@ -1212,6 +1213,7 @@ fn product_ui() -> Ui {
                         enabled: Some(true),
                         supported: Some(true),
                         allowed: true,
+                        peer_rules: Default::default(),
                         saved_revision: None,
                     })
                     .into(),
@@ -6840,6 +6842,7 @@ fn android_via6_install_badges_do_not_gate_acceptance() {
         label: None,
         primary_provider: None,
         active_provider: None,
+        preferred_provider: None,
         offers: Vec::new(),
         local_accepted: false,
         accept_mode: None,
@@ -7873,6 +7876,7 @@ mod notification_ui {
                         enabled: Some(true),
                         supported: Some(true),
                         allowed: true,
+                        peer_rules: Default::default(),
                         saved_revision: None,
                     }],
                 }),
@@ -8060,6 +8064,7 @@ mod notification_ui {
             &Action::SetRemoteProviderPolicy {
                 service,
                 provider: KEY.0,
+                target: node::RemotePolicyTarget::LocalHost,
                 allowed: true,
                 expected_revision: None,
             }

@@ -885,6 +885,7 @@ mod tests {
                     Action::SetRemoteProviderPolicy {
                         provider,
                         service: AclService::Clipboard,
+                        target: crate::node::RemotePolicyTarget::LocalHost,
                         allowed,
                         expected_revision: Some(miocube_types::DigestId::from_bytes([9; 32])),
                     },

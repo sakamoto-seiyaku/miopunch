@@ -4,9 +4,13 @@
 use std::{path::PathBuf, rc::Rc};
 
 use miocube_types::{
-    NodeId,
+    NodeId, VerifyingKeyId,
     device::DeviceAction,
-    host_ipc::{LocalApiNetcheckSummary, LocalApiSecret, RelayProbeOutcome},
+    host_ipc::{LocalApiNetcheckSummary, LocalApiSecret, RelayProbeOutcome, ServeRuleProtocol},
+    virtual_network::{
+        SubnetOfferApproval, VirtualNetworkProto, VirtualNetworkRuleEffect,
+        VirtualNetworkSelectorDto,
+    },
 };
 use nsh_base::input;
 use nsh_base::button;
@@ -18,7 +22,7 @@ use nsh_core::{
 };
 
 use crate::{
-    Overlay, SettingsSheetPage, Ui,
+    Overlay, Route, SettingsSheetPage, Ui,
     devices_v3::{device_name, host_ready},
     node::{
         AclService, AclServiceSummary, Action, BackupExportState, NetcheckReport, NetcheckState,
@@ -622,6 +626,14 @@ struct PeerChoice {
     name: String,
 }
 
+fn local_verifying_key(s: &Snapshot) -> Option<VerifyingKeyId> {
+    s.devices
+        .iter()
+        .find(|d| d.own)
+        .and_then(|d| d.id.parse::<NodeId>().ok())
+        .map(|nid| VerifyingKeyId::from_bytes(*nid.as_bytes()))
+}
+
 fn local_services_page(ui: Ui, p: UiPalette) -> AnyElement {
     use AclService::*;
     let state = ui.state;
@@ -649,6 +661,31 @@ fn local_services_page(ui: Ui, p: UiPalette) -> AnyElement {
         })
     });
     let live = computed(move || state.with(host_ready));
+
+    // Auto-load local virtual network ACL once when virtual network is enabled on this page.
+    let vn_acl_requested = signal(false);
+    effect(move || {
+        let (enabled, needs_refresh) = state.with(|s| {
+            let Some(vn) = s.virtual_network.as_ref() else {
+                return (false, false);
+            };
+            if !vn.enabled {
+                return (false, false);
+            }
+            let local_vk = local_verifying_key(s);
+            let has_local_rules = s
+                .acl_view()
+                .rules()
+                .is_some_and(|acl| Some(acl.provider) == local_vk);
+            (true, !has_local_rules)
+        });
+        if !enabled {
+            vn_acl_requested.set(false);
+        } else if needs_refresh && !vn_acl_requested.get_untracked() {
+            vn_acl_requested.set(true);
+            ui.send(Action::RefreshVirtualNetworkAcl { provider: None });
+        }
+    });
 
     let daily_order: &'static [AclService] =
         &[DesktopStream, DesktopInput, Clipboard, Files, Notifications];
@@ -690,6 +727,7 @@ fn local_services_page(ui: Ui, p: UiPalette) -> AnyElement {
             live,
             p,
         ))
+        .child(virtual_network_inbound_section(ui, peers, live, p))
         .into_element()
 }
 
@@ -743,6 +781,34 @@ fn service_item_row(
     let web_needs_setup =
         computed(move || service == AclService::Web && !row.with(|r| r.enabled));
     let enabled_sig = computed(move || row.with(|r| r.enabled));
+    let serve_port_count = computed(move || {
+        if !matches!(service, AclService::TcpForward | AclService::UdpForward) {
+            return 0usize;
+        }
+        ui.state.with(|s| {
+            s.host_features
+                .as_ref()
+                .and_then(|f| f.serve_rules.as_deref())
+                .map(|rules| {
+                    rules
+                        .iter()
+                        .filter(|r| {
+                            r.enabled
+                                && match service {
+                                    AclService::TcpForward => {
+                                        r.protocol != ServeRuleProtocol::Udp
+                                    }
+                                    AclService::UdpForward => {
+                                        r.protocol == ServeRuleProtocol::Udp
+                                    }
+                                    _ => false,
+                                }
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        })
+    });
 
     view()
         .flex_col()
@@ -784,6 +850,14 @@ fn service_item_row(
                                             "当前宿主不支持此服务".to_owned()
                                         } else if web_needs_setup.get() {
                                             "请先在宿主中配置并启动 Web 服务".to_owned()
+                                        } else if matches!(
+                                            service,
+                                            AclService::TcpForward | AclService::UdpForward
+                                        ) {
+                                            let count = serve_port_count.get();
+                                            format!(
+                                                "开启后，仅转发你在「开发」页白名单开放的端口（当前在「开发」页开放了 {count} 个本地端口）"
+                                            )
                                         } else {
                                             desc.to_owned()
                                         }
@@ -894,9 +968,352 @@ fn service_item_row(
                                 },
                             )),
                     )
+                    .child(serve_ports_manage_subrow(ui, service, serve_port_count, p))
                     .child(desktop_stream_host_mute_subrow(ui, service, p))
             },
         ))
+        .into_element()
+}
+
+fn serve_ports_manage_subrow(
+    ui: Ui,
+    service: AclService,
+    serve_port_count: Memo<usize>,
+    p: UiPalette,
+) -> Option<AnyElement> {
+    if !matches!(service, AclService::TcpForward | AclService::UdpForward) {
+        return None;
+    }
+    Some(
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .pt(px(8.0))
+            .border_t_1()
+            .border_t_color(p.border)
+            .child(
+                text(move || {
+                    let count = serve_port_count.get();
+                    format!("当前在「开发」页开放了 {count} 个本地端口")
+                })
+                .text_size(px(11.5))
+                .text_color(p.text_3),
+            )
+            .child(action_button_xs(
+                "管理开放端口 ›",
+                ButtonVariant::Ghost,
+                p,
+                move || {
+                    if !ui.dev_lens_enabled.get_untracked() {
+                        ui.set_dev_lens_enabled(true);
+                    }
+                    ui.close_overlay();
+                    ui.navigate(Route::Dev);
+                },
+            ))
+            .into_element(),
+    )
+}
+
+fn virtual_network_inbound_section(
+    ui: Ui,
+    peers: Memo<Vec<PeerChoice>>,
+    live: Memo<bool>,
+    p: UiPalette,
+) -> AnyElement {
+    let state = ui.state;
+    let vn_summary = computed(move || {
+        state.with(|s| {
+            let local_vk = local_verifying_key(s);
+            let Some(vn) = s.virtual_network.as_ref() else {
+                return (false, false, false, false, None::<String>, None::<String>, 0usize, false, 0usize);
+            };
+            let local_rules = s
+                .acl_view()
+                .rules()
+                .filter(|acl| Some(acl.provider) == local_vk);
+            let acl_loaded = local_rules.is_some();
+            let vip_rule_count = local_rules.map(|acl| acl.virtual_ip_rules.len()).unwrap_or(0);
+            let local_site_count = vn
+                .routes
+                .iter()
+                .filter(|route| {
+                    route.offers.iter().any(|o| {
+                        Some(o.provider) == local_vk
+                            && matches!(
+                                o.approval,
+                                SubnetOfferApproval::Approved | SubnetOfferApproval::Pending
+                            )
+                    })
+                })
+                .count();
+            let vip_label = vn.local_ipv4.clone().or_else(|| vn.local_ipv6.clone());
+            (
+                true,
+                vn.supported,
+                vn.enabled,
+                vn.can_manage_local,
+                vip_label,
+                vn.unsupported_reason.clone(),
+                vip_rule_count,
+                acl_loaded,
+                local_site_count,
+            )
+        })
+    });
+    let vn_enabled = computed(move || vn_summary.with(|t| t.2));
+    let can_save_local_acl = computed(move || state.with(|s| s.acl_view().can_save(None).is_ok()));
+
+    let row_vn_switch = apple_list_row(p, false)
+        .child(
+            view()
+                .flex_row()
+                .flex_1()
+                .min_w(px(0.0))
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .size(px(28.0))
+                        .flex_shrink_0()
+                        .rounded(px(8.0))
+                        .bg(p.bg_subtle)
+                        .items_center()
+                        .justify_center()
+                        .child(icon_view(UiIcon::Server, 15.0, p.text_2)),
+                )
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(row_title("虚拟私网总开关与本机 VIP", p))
+                        .child(
+                            text(move || {
+                                vn_summary.with(
+                                    |(
+                                        loaded,
+                                        supported,
+                                        enabled,
+                                        _,
+                                        vip,
+                                        unsupported_reason,
+                                        _,
+                                        _,
+                                        _,
+                                    )| {
+                                        if !*loaded {
+                                            "等待宿主同步虚拟私网状态…".to_owned()
+                                        } else if !*supported {
+                                            unsupported_reason
+                                                .clone()
+                                                .unwrap_or_else(|| "当前宿主不支持虚拟私网".to_owned())
+                                        } else if !*enabled {
+                                            "未启用虚拟网卡".to_owned()
+                                        } else if let Some(addr) = vip {
+                                            format!("已启用 · 本机 VIP：{addr}")
+                                        } else {
+                                            "已启用 · 正在分配本机虚拟 IP".to_owned()
+                                        }
+                                    },
+                                )
+                            })
+                            .text_size(px(12.0))
+                            .text_color(p.text_2),
+                        ),
+                ),
+        )
+        .child(dynamic(move || {
+            let (loaded, supported, enabled, can_manage_local, ..) = vn_summary.get();
+            let disabled = !live.get() || !loaded || !supported || !can_manage_local;
+            ios_switch(
+                Some(SharedString::from("虚拟私网总开关")),
+                move || enabled,
+                disabled,
+                true,
+                move |next| ui.send(Action::SetVirtualNetworkEnabled(next)),
+                p,
+            )
+        }));
+
+    let row_vip_presets = when(vn_enabled, move || {
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(14.0))
+            .py(px(12.0))
+            .border_t_1()
+            .border_t_color(p.border)
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(row_title("本机 VIP 快捷入站档位", p))
+                    .child(dynamic(move || {
+                        let (_, _, _, _, _, _, rule_cnt, acl_loaded, _) = vn_summary.get();
+                        if !acl_loaded {
+                            badge("同步中", Tone::Neutral, p)
+                        } else if rule_cnt == 0 {
+                            badge("严格隔离", Tone::Blue, p)
+                        } else {
+                            badge(format!("{rule_cnt} 条入站规则"), Tone::Green, p)
+                        }
+                    })),
+            )
+            .child(
+                text(move || {
+                    vn_summary.with(|(_, _, _, _, _, _, rule_cnt, acl_loaded, site_cnt)| {
+                        if !*acl_loaded {
+                            "正在同步本机私网访问规则…".to_owned()
+                        } else if *rule_cnt == 0 && *site_cnt == 0 {
+                            "严格隔离（0 条入站规则）".to_owned()
+                        } else if *rule_cnt == 0 {
+                            format!("严格隔离（0 条入站规则 · 发布 {site_cnt} 个局域网出口）")
+                        } else if *site_cnt == 0 {
+                            format!("自定义（已配置 {rule_cnt} 条入站规则）")
+                        } else {
+                            format!(
+                                "自定义（已配置 {rule_cnt} 条入站规则 · 发布 {site_cnt} 个局域网出口）"
+                            )
+                        }
+                    })
+                })
+                .text_size(px(12.0))
+                .text_color(p.text_2),
+            )
+            .child(dynamic(move || {
+                let can_edit = can_save_local_acl.get();
+                let has_peers = !peers.with(Vec::is_empty);
+                let rule_cnt = vn_summary.with(|t| t.6);
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        action_button_xs(
+                            "严格隔离（清空入站）",
+                            ButtonVariant::Secondary,
+                            p,
+                            move || {
+                                let rules = state.with_untracked(|s| {
+                                    let local_vk = local_verifying_key(s);
+                                    s.acl_view()
+                                        .rules()
+                                        .filter(|acl| Some(acl.provider) == local_vk)
+                                        .map(|acl| acl.virtual_ip_rules.clone())
+                                        .unwrap_or_default()
+                                });
+                                for rule in rules {
+                                    ui.send(Action::SetVirtualIpRule {
+                                        provider: None,
+                                        peers: vec![rule.peer],
+                                        selector: rule.selector,
+                                        effect: None,
+                                    });
+                                }
+                                ui.show_toast("已清空本机 VIP 入站规则，恢复严格隔离".to_owned());
+                            },
+                        )
+                        .disabled(!can_edit || rule_cnt == 0),
+                    )
+                    .child(
+                        action_button_xs(
+                            "允许成员 Ping + SSH",
+                            ButtonVariant::Soft,
+                            p,
+                            move || {
+                                let target_peers: Vec<VerifyingKeyId> = peers.with_untracked(|ps| {
+                                    ps.iter()
+                                        .map(|peer| VerifyingKeyId::from_bytes(*peer.id.as_bytes()))
+                                        .collect()
+                                });
+                                if !target_peers.is_empty() {
+                                    ui.send(Action::SetVirtualIpRule {
+                                        provider: None,
+                                        peers: target_peers.clone(),
+                                        selector: VirtualNetworkSelectorDto {
+                                            proto: Some(VirtualNetworkProto::Icmp),
+                                            port_start: None,
+                                            port_end: None,
+                                        },
+                                        effect: Some(VirtualNetworkRuleEffect::Allow),
+                                    });
+                                    ui.send(Action::SetVirtualIpRule {
+                                        provider: None,
+                                        peers: target_peers,
+                                        selector: VirtualNetworkSelectorDto {
+                                            proto: Some(VirtualNetworkProto::Tcp),
+                                            port_start: Some(22),
+                                            port_end: Some(22),
+                                        },
+                                        effect: Some(VirtualNetworkRuleEffect::Allow),
+                                    });
+                                    ui.show_toast(
+                                        "已放行所有成员 Ping 与 SSH (:22) 访问本机 VIP".to_owned(),
+                                    );
+                                }
+                            },
+                        )
+                        .disabled(!can_edit || !has_peers),
+                    )
+                    .child(
+                        action_button_xs(
+                            "允许成员全端口访问",
+                            ButtonVariant::Secondary,
+                            p,
+                            move || {
+                                let target_peers: Vec<VerifyingKeyId> = peers.with_untracked(|ps| {
+                                    ps.iter()
+                                        .map(|peer| VerifyingKeyId::from_bytes(*peer.id.as_bytes()))
+                                        .collect()
+                                });
+                                if !target_peers.is_empty() {
+                                    ui.send(Action::SetVirtualIpRule {
+                                        provider: None,
+                                        peers: target_peers,
+                                        selector: VirtualNetworkSelectorDto {
+                                            proto: None,
+                                            port_start: None,
+                                            port_end: None,
+                                        },
+                                        effect: Some(VirtualNetworkRuleEffect::Allow),
+                                    });
+                                    ui.show_toast(
+                                        "已放行所有成员访问本机全部私网端口".to_owned(),
+                                    );
+                                }
+                            },
+                        )
+                        .disabled(!can_edit || !has_peers),
+                    )
+            }))
+    });
+
+    let row_jump_mesh_rules = nav_row(
+        "细化私网端口与局域网规则",
+        Some("前往「私网」管理自定义端口、单设备放行与局域网出口规则"),
+        || "私网规则抽屉".to_owned(),
+        true,
+        move || ui.jump_to_mesh_rules(None),
+        p,
+    );
+
+    view()
+        .flex_col()
+        .gap(px(6.0))
+        .child(section_block_header("虚拟私网入站（本机 VIP 与局域网出口）", p))
+        .child(
+            apple_group_card(p)
+                .child(row_vn_switch)
+                .child(row_vip_presets)
+                .child(row_jump_mesh_rules),
+        )
         .into_element()
 }
 

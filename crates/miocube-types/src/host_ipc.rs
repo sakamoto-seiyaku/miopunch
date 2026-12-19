@@ -433,6 +433,8 @@ pub enum UserControlRequest {
     SetRemoteProviderPolicy {
         provider: String,
         scope: String,
+        #[serde(default, skip_serializing_if = "RemotePolicyTarget::is_local_host")]
+        target: RemotePolicyTarget,
         allowed: bool,
         /// Explicit null means the observed frontier was empty, not "use latest".
         #[serde(deserialize_with = "Option::deserialize")]
@@ -453,11 +455,20 @@ pub enum UserControlRequest {
     SetVirtualNetworkEnabled {
         enabled: bool,
     },
+    /// Operator. Sign an automatic or address-matched virtual IP conflict claim.
+    ClaimVirtualIp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ipv4: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ipv6: Option<String>,
+    },
     /// Operator. Accept or stop accepting a route on the local host.
     AcceptSubnetRoute {
         route_id: String,
         enabled: bool,
         via6: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preferred_provider: Option<NodeId>,
     },
     /// Admin with genesis custody. Change the network-wide address pools.
     SetVirtualNetworkPool {
@@ -710,6 +721,21 @@ pub struct LocalAclSnapshot {
     pub services: Vec<AclServiceSummary>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "peer", rename_all = "snake_case")]
+pub enum RemotePolicyTarget {
+    #[default]
+    LocalHost,
+    AllMembers,
+    Peer(NodeId),
+}
+
+impl RemotePolicyTarget {
+    pub fn is_local_host(&self) -> bool {
+        matches!(self, Self::LocalHost)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RemoteAclServiceSummary {
     pub provider: NodeId,
@@ -720,6 +746,9 @@ pub struct RemoteAclServiceSummary {
     pub allowed: bool,
     /// A locally observed saved revision. No remote apply receipt is available.
     pub saved_revision: Option<DigestId>,
+    /// Explicit per-member entries on `provider` for this service.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_rules: BTreeMap<NodeId, bool>,
 }
 
 impl RemoteAclServiceSummary {
@@ -727,6 +756,7 @@ impl RemoteAclServiceSummary {
         UserControlRequest::SetRemoteProviderPolicy {
             provider: self.provider.to_string(),
             scope: self.service.as_str().to_owned(),
+            target: RemotePolicyTarget::LocalHost,
             allowed,
             expected_revision: self.saved_revision,
         }
@@ -1178,6 +1208,7 @@ mod tests {
             enabled: None,
             allowed: false,
             saved_revision: None,
+            peer_rules: BTreeMap::new(),
         };
         for observed in [None, Some(DigestId::from_bytes([7; 32]))] {
             row.saved_revision = observed;

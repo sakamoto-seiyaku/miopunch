@@ -416,6 +416,13 @@ fn virtual_network_privileges_follow_the_command_and_its_target() {
             },
             Operator,
         ),
+        (
+            U::ClaimVirtualIp {
+                ipv4: None,
+                ipv6: None,
+            },
+            Operator,
+        ),
     ];
     for enabled in [false, true] {
         cases.push((U::SetVirtualNetworkEnabled { enabled }, Operator));
@@ -424,6 +431,7 @@ fn virtual_network_privileges_follow_the_command_and_its_target() {
                 route_id: "lan".into(),
                 enabled,
                 via6: false,
+                preferred_provider: None,
             },
             Operator,
         ));

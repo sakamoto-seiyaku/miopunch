@@ -7,7 +7,7 @@ use crate::diagnostics::sync_error;
 #[cfg(any(test, all(windows, feature = "host-runtime")))]
 use miocube_types::{
     NodeId,
-    desktop_stream::{StreamIssue, ViewerInputIntent},
+    desktop_stream::{DisplayDescriptor, DisplayTopology, StreamIssue, ViewerInputIntent},
 };
 use miocube_types::{
     desktop_stream::{
@@ -149,6 +149,12 @@ pub enum Action {
     Access(String, bool),
     DisconnectViewer,
     Open(String),
+    #[cfg_attr(not(all(windows, feature = "host-runtime")), allow(dead_code))]
+    OpenDisplay {
+        peer: String,
+        display_index: usize,
+        view_only: bool,
+    },
     #[cfg(any(test, all(windows, feature = "host-runtime")))]
     OpenViewOnly(NodeId),
     UpdatePrefs(ViewerPrefsPatch),
@@ -1232,6 +1238,43 @@ pub(super) fn should_open_viewer(
     }
 }
 
+/// Resolves a 0-based physical thumbnail index to a host `DisplayDescriptor::id`,
+/// ordering displays left-to-right, top-to-bottom to match `desktop_input` monitor rects.
+#[cfg(any(test, all(windows, feature = "host-runtime")))]
+fn resolve_display_id(displays: &[DisplayDescriptor], display_index: usize) -> Option<u32> {
+    let mut ordered: Vec<&DisplayDescriptor> = displays.iter().collect();
+    ordered.sort_by_key(|display| (display.origin_x, display.origin_y, display.id));
+    ordered.get(display_index).map(|display| display.id)
+}
+
+/// Consumes a pending display selection once the active session reports its display topology.
+#[cfg(any(test, all(windows, feature = "host-runtime")))]
+fn take_pending_display_switch(
+    pending: &mut Option<(String, usize)>,
+    viewing: Option<&str>,
+    topology: &DisplayTopology,
+) -> Option<u32> {
+    let (pending_peer, display_index) = pending.as_ref()?;
+    let Some(active_peer) = viewing else {
+        *pending = None;
+        return None;
+    };
+    if active_peer != pending_peer {
+        *pending = None;
+        return None;
+    }
+    if topology.displays.is_empty() {
+        return None;
+    }
+    let display_index = *display_index;
+    *pending = None;
+    let target_id = resolve_display_id(&topology.displays, display_index)?;
+    if topology.active_display_id == Some(target_id) {
+        return None;
+    }
+    Some(target_id)
+}
+
 #[cfg(all(windows, feature = "host-runtime"))]
 mod windows {
     use std::{
@@ -1272,6 +1315,7 @@ mod windows {
         host_mute_tx: watch::Sender<bool>,
         running: Option<Running>,
         playback: PlaybackStatus,
+        pending_display_index: Option<(String, usize)>,
         action_issue: Option<(IssueTime, StreamIssue)>,
         restore_failed: bool,
     }
@@ -1319,6 +1363,7 @@ mod windows {
                 host_mute_tx,
                 running: None,
                 playback: PlaybackStatus::default(),
+                pending_display_index: None,
                 action_issue: None,
                 restore_failed: false,
             }
@@ -1401,6 +1446,7 @@ mod windows {
             if !should_open_viewer(self.running.is_some(), intent)? {
                 return Ok(());
             }
+            self.pending_display_index = None;
             let member = peer.parse()?;
             let media = self.media()?.clone();
             let (stop, stop_rx) = watch::channel(false);
@@ -1448,6 +1494,41 @@ mod windows {
                 commands,
                 task,
             });
+            Ok(())
+        }
+
+        pub(crate) async fn open_display(
+            &mut self,
+            route: ViewerRoute,
+            peer: String,
+            display_index: usize,
+            intent: ViewerInputIntent,
+        ) -> Result<(), ClientError> {
+            if self.running.is_some() && !should_open_viewer(true, intent)? {
+                let same_peer = self
+                    .running
+                    .as_ref()
+                    .is_some_and(|running| running.peer == peer);
+                if same_peer {
+                    let playback = self.playback.snapshot();
+                    if playback.displays.displays.is_empty() {
+                        self.pending_display_index = Some((peer, display_index));
+                    } else {
+                        self.pending_display_index = None;
+                        if let Some(target_id) =
+                            resolve_display_id(&playback.displays.displays, display_index)
+                            && (playback.displays.active_display_id != Some(target_id)
+                                || self.prefs.current().display_id != Some(target_id))
+                        {
+                            self.persist_prefs(ViewerPrefsPatch::DisplayId(Some(target_id)))
+                                .await?;
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            self.open(route, peer.clone(), intent)?;
+            self.pending_display_index = Some((peer, display_index));
             Ok(())
         }
 
@@ -1510,6 +1591,7 @@ mod windows {
         }
 
         pub(crate) async fn close(&mut self) {
+            self.pending_display_index = None;
             if let Some(running) = self.running.take() {
                 running.stop.send_replace(true);
                 if let Err(error) = running.task.await {
@@ -1522,10 +1604,32 @@ mod windows {
             }
         }
 
+        async fn apply_pending_display_switch(&mut self, playback: &ViewerStatus) {
+            let viewing = self.running.as_ref().map(|running| running.peer.as_str());
+            let Some(target_id) = take_pending_display_switch(
+                &mut self.pending_display_index,
+                viewing,
+                &playback.displays,
+            ) else {
+                return;
+            };
+            if let Err(error) = self
+                .persist_prefs(ViewerPrefsPatch::DisplayId(Some(target_id)))
+                .await
+            {
+                eprintln!(
+                    "MioCube desktop viewer display switch failed: {}",
+                    crate::diagnostics::sanitize_diagnostic_text(&error.to_string())
+                );
+            }
+        }
+
         pub(crate) async fn refresh_playback(&mut self, view: &mut ViewState) {
             self.reap().await;
+            let playback = self.playback.snapshot();
+            self.apply_pending_display_switch(&playback).await;
             view.viewing = self.running.as_ref().map(|running| running.peer.clone());
-            view.playback = self.playback.snapshot();
+            view.playback = playback;
             let (revision, mut prefs) = self.prefs.current_with_rev();
             prefs.host_mute_enabled = view.prefs.host_mute_enabled;
             view.prefs_revision = revision;
@@ -1542,6 +1646,8 @@ mod windows {
             prev: &ViewState,
         ) -> ViewState {
             self.reap().await;
+            let playback = self.playback.snapshot();
+            self.apply_pending_display_switch(&playback).await;
             let (prefs_revision, prefs) = self.prefs.current_with_rev();
             let mut view = ViewState {
                 viewing: self.running.as_ref().map(|running| running.peer.clone()),
@@ -1550,7 +1656,7 @@ mod windows {
                 prefs_revision,
                 host_mute_revision: prev.host_mute_revision,
                 error: prev.error.clone(),
-                playback: self.playback.snapshot(),
+                playback,
                 ..ViewState::default()
             };
             let host_issue = host.as_ref().and_then(|host| host.last_issue);
@@ -2051,5 +2157,88 @@ mod tests {
             !*late_rx.borrow(),
             "late host subscriber must observe toggle-before-subscribe value"
         );
+    }
+
+    #[test]
+    fn pending_display_switch_resolves_spatial_order_and_clears_without_looping() {
+        let right_primary = DisplayDescriptor {
+            id: 1,
+            name: "显示器 1".into(),
+            width: 2560,
+            height: 1440,
+            refresh_hz: 144,
+            origin_x: 0,
+            origin_y: 0,
+            primary: true,
+            device_name: r"\\.\DISPLAY1".into(),
+        };
+        let left_secondary = DisplayDescriptor {
+            id: 2,
+            name: "显示器 2".into(),
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            origin_x: -1920,
+            origin_y: 0,
+            primary: false,
+            device_name: r"\\.\DISPLAY2".into(),
+        };
+        let topology = DisplayTopology {
+            displays: vec![right_primary, left_secondary],
+            active_display_id: Some(1),
+            mode_notice: None,
+        };
+
+        // Spatial order puts left_secondary (origin_x = -1920) at index 0, right_primary at index 1.
+        assert_eq!(resolve_display_id(&topology.displays, 0), Some(2));
+        assert_eq!(resolve_display_id(&topology.displays, 1), Some(1));
+        assert_eq!(resolve_display_id(&topology.displays, 2), None);
+
+        // Waiting while topology is empty keeps pending intact.
+        let mut pending = Some((PEER.to_owned(), 0));
+        assert_eq!(
+            take_pending_display_switch(&mut pending, Some(PEER), &DisplayTopology::default()),
+            None
+        );
+        assert_eq!(pending, Some((PEER.to_owned(), 0)));
+
+        // Once displays arrive, resolves index 0 -> display id 2 and clears pending.
+        assert_eq!(
+            take_pending_display_switch(&mut pending, Some(PEER), &topology),
+            Some(2)
+        );
+        assert_eq!(pending, None);
+        assert_eq!(
+            take_pending_display_switch(&mut pending, Some(PEER), &topology),
+            None
+        );
+
+        // Already on target display -> clears pending without redundant switch.
+        let mut pending = Some((PEER.to_owned(), 1));
+        assert_eq!(
+            take_pending_display_switch(&mut pending, Some(PEER), &topology),
+            None
+        );
+        assert_eq!(pending, None);
+
+        // Out-of-bounds index -> clears pending without looping.
+        let mut pending = Some((PEER.to_owned(), 5));
+        assert_eq!(
+            take_pending_display_switch(&mut pending, Some(PEER), &topology),
+            None
+        );
+        assert_eq!(pending, None);
+
+        // Peer mismatch or closed session -> clears stale pending switch.
+        let mut pending = Some((PEER.to_owned(), 0));
+        assert_eq!(
+            take_pending_display_switch(&mut pending, Some("other-peer"), &topology),
+            None
+        );
+        assert_eq!(pending, None);
+
+        let mut pending = Some((PEER.to_owned(), 0));
+        assert_eq!(take_pending_display_switch(&mut pending, None, &topology), None);
+        assert_eq!(pending, None);
     }
 }

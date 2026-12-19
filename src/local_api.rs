@@ -130,11 +130,19 @@ pub mod host_features {
             UserRequest::SetRemoteProviderPolicy {
                 provider,
                 scope,
+                target,
                 allowed,
                 expected_revision,
             } => {
-                set_host_remote_policy(&client, &provider, &scope, allowed, expected_revision)
-                    .await?;
+                set_host_remote_policy(
+                    &client,
+                    &provider,
+                    &scope,
+                    target,
+                    allowed,
+                    expected_revision,
+                )
+                .await?;
             }
             UserRequest::AddServeRule {
                 target,

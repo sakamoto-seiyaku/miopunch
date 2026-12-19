@@ -159,6 +159,7 @@ pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAcc
         | RevokeGuest { .. }
         | SetRemoteProviderPolicy { .. }
         | SetVirtualNetworkEnabled { .. }
+        | ClaimVirtualIp { .. }
         | AcceptSubnetRoute { .. }
         | AdvertiseSubnetRoute { .. }
         | WithdrawSubnetRoute { .. }
@@ -697,10 +698,18 @@ mod tests {
             (VirtualNetworkAcl { provider: None }, ReadOnly),
             (SetVirtualNetworkEnabled { enabled: true }, Operator),
             (
+                ClaimVirtualIp {
+                    ipv4: None,
+                    ipv6: None,
+                },
+                Operator,
+            ),
+            (
                 AcceptSubnetRoute {
                     route_id: "lan".into(),
                     enabled: true,
                     via6: true,
+                    preferred_provider: None,
                 },
                 Operator,
             ),

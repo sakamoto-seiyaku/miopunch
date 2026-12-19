@@ -11,6 +11,59 @@ const FILE_NAME: &str = "ui-preferences.json";
 static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshSiteBookmark {
+    pub route_id: String,
+    pub ipv4: String,
+    pub port: Option<u16>,
+    pub label: String,
+}
+
+impl MeshSiteBookmark {
+    fn to_json(&self) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "route_id".into(),
+            serde_json::Value::String(self.route_id.clone()),
+        );
+        obj.insert("ipv4".into(), serde_json::Value::String(self.ipv4.clone()));
+        if let Some(port) = self.port {
+            obj.insert("port".into(), serde_json::Value::from(port));
+        }
+        obj.insert(
+            "label".into(),
+            serde_json::Value::String(self.label.clone()),
+        );
+        serde_json::Value::Object(obj)
+    }
+
+    fn from_json(value: &serde_json::Value) -> Option<Self> {
+        let route_id = value.get("route_id")?.as_str()?.to_owned();
+        let ipv4 = value.get("ipv4")?.as_str()?.to_owned();
+        let label = value
+            .get("label")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let port = match value.get("port") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => {
+                let raw = v.as_u64()?;
+                u16::try_from(raw).ok()
+            }
+        };
+        if route_id.trim().is_empty() || ipv4.trim().is_empty() {
+            return None;
+        }
+        Some(Self {
+            route_id,
+            ipv4,
+            port,
+            label,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiPreferences {
     pub close_to_tray: bool,
     pub developer_debug: bool,
@@ -18,12 +71,11 @@ pub struct UiPreferences {
     pub dev_lens_enabled: bool,
     pub mesh_lens_enabled: bool,
     pub preferred_terminal: String,
-    pub clipboard_allow_text: bool,
-    pub clipboard_allow_image: bool,
-    pub clipboard_allow_file: bool,
-    pub clipboard_max_file_mb: Option<u64>,
     pub notif_allow_dismiss: bool,
     pub notif_allow_reply: bool,
+    pub notif_muted_until_ms: Option<u64>,
+    pub mesh_bookmarks: Vec<MeshSiteBookmark>,
+    pub mesh_l1_guide_dismissed: bool,
 }
 
 impl Default for UiPreferences {
@@ -35,12 +87,11 @@ impl Default for UiPreferences {
             dev_lens_enabled: false,
             mesh_lens_enabled: false,
             preferred_terminal: "system".into(),
-            clipboard_allow_text: true,
-            clipboard_allow_image: true,
-            clipboard_allow_file: true,
-            clipboard_max_file_mb: Some(100),
             notif_allow_dismiss: true,
             notif_allow_reply: true,
+            notif_muted_until_ms: None,
+            mesh_bookmarks: Vec::new(),
+            mesh_l1_guide_dismissed: false,
         }
     }
 }
@@ -54,12 +105,11 @@ impl UiPreferences {
             "dev_lens_enabled": self.dev_lens_enabled,
             "mesh_lens_enabled": self.mesh_lens_enabled,
             "preferred_terminal": self.preferred_terminal,
-            "clipboard_allow_text": self.clipboard_allow_text,
-            "clipboard_allow_image": self.clipboard_allow_image,
-            "clipboard_allow_file": self.clipboard_allow_file,
-            "clipboard_max_file_mb": self.clipboard_max_file_mb,
             "notif_allow_dismiss": self.notif_allow_dismiss,
             "notif_allow_reply": self.notif_allow_reply,
+            "notif_muted_until_ms": self.notif_muted_until_ms,
+            "mesh_bookmarks": self.mesh_bookmarks.iter().map(MeshSiteBookmark::to_json).collect::<Vec<_>>(),
+            "mesh_l1_guide_dismissed": self.mesh_l1_guide_dismissed,
         })
     }
 
@@ -71,18 +121,18 @@ impl UiPreferences {
             .filter(|v| matches!(*v, "system" | "wt" | "ghostty" | "wezterm" | "copy_only"))
             .map(ToOwned::to_owned)
             .unwrap_or(defaults.preferred_terminal);
-        let clipboard_max_file_mb = if value.get("clipboard_max_file_mb").is_some() {
-            if value["clipboard_max_file_mb"].is_null() {
-                None
-            } else {
-                value["clipboard_max_file_mb"]
-                    .as_u64()
-                    .filter(|&mb| mb > 0 && mb <= 10240)
-                    .or(defaults.clipboard_max_file_mb)
-            }
-        } else {
-            defaults.clipboard_max_file_mb
-        };
+        let notif_muted_until_ms = value["notif_muted_until_ms"]
+            .as_u64()
+            .filter(|&ms| ms > 0);
+        let mesh_bookmarks = value["mesh_bookmarks"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(MeshSiteBookmark::from_json)
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             notification_preview: serde_json::from_value(value["notification_preview"].clone())
                 .unwrap_or_default(),
@@ -99,22 +149,17 @@ impl UiPreferences {
                 .as_bool()
                 .unwrap_or(defaults.mesh_lens_enabled),
             preferred_terminal,
-            clipboard_allow_text: value["clipboard_allow_text"]
-                .as_bool()
-                .unwrap_or(defaults.clipboard_allow_text),
-            clipboard_allow_image: value["clipboard_allow_image"]
-                .as_bool()
-                .unwrap_or(defaults.clipboard_allow_image),
-            clipboard_allow_file: value["clipboard_allow_file"]
-                .as_bool()
-                .unwrap_or(defaults.clipboard_allow_file),
-            clipboard_max_file_mb,
             notif_allow_dismiss: value["notif_allow_dismiss"]
                 .as_bool()
                 .unwrap_or(defaults.notif_allow_dismiss),
             notif_allow_reply: value["notif_allow_reply"]
                 .as_bool()
                 .unwrap_or(defaults.notif_allow_reply),
+            notif_muted_until_ms,
+            mesh_bookmarks,
+            mesh_l1_guide_dismissed: value["mesh_l1_guide_dismissed"]
+                .as_bool()
+                .unwrap_or(defaults.mesh_l1_guide_dismissed),
         }
     }
 }
@@ -238,6 +283,7 @@ pub(crate) mod tests {
         let prefs = profile.store().load();
         assert!(prefs.close_to_tray);
         assert!(!prefs.developer_debug);
+        assert_eq!(prefs.notif_muted_until_ms, None);
     }
 
     #[test]
@@ -294,5 +340,88 @@ pub(crate) mod tests {
             assert_eq!(prefs.close_to_tray, close_to_tray);
             assert!(!prefs.developer_debug);
         }
+    }
+
+    #[test]
+    fn notif_muted_until_ms_round_trips_and_ignores_legacy_clipboard_keys() {
+        let profile = TestProfile::new();
+        let store = profile.store();
+        fs::write(
+            &store.path,
+            r#"{"clipboard_allow_text":false,"clipboard_max_file_mb":50,"notif_muted_until_ms":1800000000000}"#,
+        )
+        .unwrap();
+        let loaded = store.load();
+        assert_eq!(loaded.notif_muted_until_ms, Some(1_800_000_000_000));
+
+        store.save(&loaded).unwrap();
+        let saved = fs::read_to_string(&store.path).unwrap();
+        let parsed = serde_json::from_str::<serde_json::Value>(&saved).unwrap();
+        assert_eq!(
+            parsed["notif_muted_until_ms"],
+            serde_json::json!(1_800_000_000_000u64)
+        );
+        for legacy in [
+            "clipboard_allow_text",
+            "clipboard_allow_image",
+            "clipboard_allow_file",
+            "clipboard_max_file_mb",
+        ] {
+            assert!(parsed.get(legacy).is_none(), "legacy key should be omitted: {legacy}");
+        }
+
+        for invalid in [
+            r#"{"notif_muted_until_ms":null}"#,
+            r#"{"notif_muted_until_ms":0}"#,
+            r#"{"notif_muted_until_ms":"soon"}"#,
+        ] {
+            fs::write(&store.path, invalid).unwrap();
+            assert_eq!(store.load().notif_muted_until_ms, None);
+        }
+    }
+
+    #[test]
+    fn mesh_bookmarks_and_l1_guide_round_trip_and_filter_dirty_entries() {
+        let prefs = UiPreferences {
+            mesh_bookmarks: vec![
+                MeshSiteBookmark {
+                    route_id: "office".into(),
+                    ipv4: "192.168.10.10".into(),
+                    port: Some(8080),
+                    label: "NAS 管理".into(),
+                },
+                MeshSiteBookmark {
+                    route_id: "office".into(),
+                    ipv4: "192.168.10.20".into(),
+                    port: None,
+                    label: "路由器".into(),
+                },
+            ],
+            mesh_l1_guide_dismissed: true,
+            ..Default::default()
+        };
+        let encoded = prefs.to_json();
+        assert_eq!(encoded["mesh_l1_guide_dismissed"], serde_json::json!(true));
+        let decoded = UiPreferences::from_json(&encoded);
+        assert_eq!(decoded.mesh_bookmarks, prefs.mesh_bookmarks);
+        assert!(decoded.mesh_l1_guide_dismissed);
+
+        let dirty = UiPreferences::from_json(&serde_json::json!({
+            "mesh_bookmarks": [
+                {"route_id": " ", "ipv4": "192.168.10.1", "label": "empty route"},
+                {"route_id": "office", "ipv4": "", "label": "empty ip"},
+                {"route_id": "office", "ipv4": "192.168.10.2", "port": 443, "label": "ok"}
+            ],
+            "mesh_l1_guide_dismissed": "not-bool"
+        }));
+        assert_eq!(dirty.mesh_bookmarks.len(), 1);
+        assert_eq!(dirty.mesh_bookmarks[0].ipv4, "192.168.10.2");
+        assert_eq!(dirty.mesh_bookmarks[0].port, Some(443));
+        assert!(!dirty.mesh_l1_guide_dismissed);
+
+        let malformed = UiPreferences::from_json(&serde_json::json!({
+            "mesh_bookmarks": "invalid"
+        }));
+        assert!(malformed.mesh_bookmarks.is_empty());
     }
 }

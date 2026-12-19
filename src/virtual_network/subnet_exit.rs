@@ -726,6 +726,37 @@ impl SubnetExit {
             .collect()
     }
 
+    pub(super) fn describe_local_subnet(&self, cidr_text: &str) -> String {
+        fn push_name(names: &mut Vec<String>, name: &str) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() && !names.iter().any(|existing| existing == trimmed) {
+                names.push(trimmed.to_owned());
+            }
+        }
+
+        let parsed = cidr_text.parse::<Ipv4Cidr>().ok();
+        let mut names = Vec::new();
+        for entry in &self.inventory.interfaces {
+            if entry.physical.cidr.to_string() == cidr_text {
+                push_name(&mut names, &entry.physical.interface_name);
+            }
+        }
+        if names.is_empty()
+            && let Some(parsed) = parsed
+        {
+            for entry in &self.inventory.interfaces {
+                if entry.physical.cidr.overlaps(&parsed) {
+                    push_name(&mut names, &entry.physical.interface_name);
+                }
+            }
+        }
+        if names.is_empty() {
+            cidr_text.to_owned()
+        } else {
+            format!("{} · {cidr_text}", names.join("/"))
+        }
+    }
+
     pub(super) fn clock(&self) -> &FlowClock {
         &self.lan.clock
     }

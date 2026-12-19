@@ -220,16 +220,23 @@ fn format_bytes_short(bytes: u64) -> String {
     }
 }
 
-fn open_desktop_stream(ui: Ui, peer: String) {
+fn open_desktop_stream(ui: Ui, peer: String, display_index: Option<usize>) {
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     {
         ui.desktop_stream.select_peer(peer.clone());
-        ui.send(Action::DesktopStream(crate::desktop_stream::Action::Open(
-            peer,
-        )));
+        let action = match display_index {
+            Some(display_index) => crate::desktop_stream::Action::OpenDisplay {
+                peer,
+                display_index,
+                view_only: false,
+            },
+            None => crate::desktop_stream::Action::Open(peer),
+        };
+        ui.send(Action::DesktopStream(action));
     }
     #[cfg(all(target_os = "android", feature = "host-runtime", not(test)))]
     {
+        let _ = display_index;
         let label = ui
             .state
             .with_untracked(|s| crate::peer_label(&s.devices, &peer));
@@ -240,7 +247,7 @@ fn open_desktop_stream(ui: Ui, peer: String) {
         not(all(target_os = "android", feature = "host-runtime", not(test)))
     ))]
     {
-        let _ = peer;
+        let _ = (peer, display_index);
         ui.show_toast("当前平台暂不支持桌面串流查看。".into());
     }
 }
@@ -1442,6 +1449,10 @@ fn notifications_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
     let notif_on =
         computed(move || !paused.get() && active.get() && !ui.notifications.suspended.get());
     let unread = computed(move || ui.notification_badge_count());
+    let mute_tick = signal(0u64);
+    nsh_core::element::set_interval(std::time::Duration::from_secs(30), move || {
+        mute_tick.update(|n| *n = n.wrapping_add(1));
+    });
 
     view()
         .flex_col()
@@ -1521,6 +1532,11 @@ fn notifications_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                         if ui.notifications.suspended.get() {
                             return "已关闭 · 轻点右上角恢复接收".to_owned();
                         }
+                        let _ = mute_tick.get();
+                        if ui.is_muted_now() {
+                            let mins = ui.muted_remaining_minutes();
+                            return format!("静音中 · 剩余 {mins} 分钟");
+                        }
                         let preview = preview_policy_label(ui.notifications.preview.get());
                         let count = unread.get();
                         if count > 0 {
@@ -1560,11 +1576,132 @@ fn notifications_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
         )
 }
 
+fn screen_thumb_view(
+    w: f32,
+    h: f32,
+    label: String,
+    palette: (Color, Color, Color),
+    hovered: bool,
+    p: UiPalette,
+) -> View {
+    let (c1, c2, c3) = palette;
+    view()
+        .relative()
+        .w(px(w))
+        .h(px(h))
+        .p(px(6.0))
+        .rounded(px(9.0))
+        .border(px(2.5))
+        .border_color(if hovered {
+            p.accent
+        } else {
+            rgb(0x262b36).to_packed()
+        })
+        .bg_linear_to_br()
+        .gradient_from(c1)
+        .gradient_via(c2)
+        .gradient_to(c3)
+        .shadow([BoxShadow {
+            offset_y: px(6.0),
+            blur: px(16.0),
+            color: if hovered {
+                Color::rgba(0, 122, 255, 62)
+            } else {
+                Color::rgba(15, 23, 42, 38)
+            },
+            ..BoxShadow::default()
+        }])
+        .flex_col()
+        .justify_between()
+        .overflow_hidden()
+        .pointer_events(PointerEvents::None)
+        // Mini window decoration
+        .child(
+            view()
+                .w(relative(0.72))
+                .h(relative(0.46))
+                .p(px(4.0))
+                .gap(px(3.0))
+                .rounded(px(4.0))
+                .bg(Color::rgba(255, 255, 255, 42))
+                .border_1()
+                .border_color(Color::rgba(255, 255, 255, 48))
+                .child(
+                    view()
+                        .w(relative(0.45))
+                        .h(px(3.0))
+                        .rounded(px(2.0))
+                        .bg(Color::rgba(255, 255, 255, 130)),
+                )
+                .child(
+                    view()
+                        .w(relative(0.82))
+                        .h(px(2.5))
+                        .rounded(px(2.0))
+                        .bg(Color::rgba(255, 255, 255, 72)),
+                )
+                .child(
+                    view()
+                        .w(relative(0.58))
+                        .h(px(2.5))
+                        .rounded(px(2.0))
+                        .bg(Color::rgba(255, 255, 255, 72)),
+                ),
+        )
+        // Screen label pill
+        .child(
+            view()
+                .self_start()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .bg(Color::rgba(15, 23, 42, 174))
+                .child(
+                    text(label)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Color::rgba(255, 255, 255, 255)),
+                ),
+        )
+        // Hover blue wash + centered pill
+        .child(when(
+            move || hovered,
+            move || {
+                view()
+                    .absolute()
+                    .inset_0()
+                    .bg(Color::rgba(0, 122, 255, 48))
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        view()
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded_full()
+                            .bg(Color::rgba(255, 255, 255, 255))
+                            .shadow([BoxShadow {
+                                offset_y: px(4.0),
+                                blur: px(12.0),
+                                color: Color::rgba(0, 0, 0, 46),
+                                ..BoxShadow::default()
+                            }])
+                            .child(
+                                text("进入画面")
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.accent),
+                            ),
+                    )
+            },
+        ))
+}
+
 fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette) -> AnyElement {
     let initial = row.get_untracked();
     let id = initial.device.id.clone();
     let drag_over = signal(false);
     let stage_hovered = signal(false);
+    let hovered_display = signal(None::<usize>);
 
     let id_stage = id.clone();
     let id_stream = id.clone();
@@ -1572,7 +1709,7 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
     let id_more = id.clone();
     let id_drop = id.clone();
 
-    let (c1, c2, c3) = wallpaper_palette(&id);
+    let palette = wallpaper_palette(&id);
 
     // Determine whether KVM cursor is currently on this peer
     let kvm_here = computed(move || {
@@ -1645,154 +1782,105 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
 
     let can_stream_sig = computed(move || row.with(|r| r.can_stream));
 
-    // 156px Hardware Stage (1-click direct Parsec desktop stream)
-    let stage = button()
-        .accessibility_label(move || {
-            let n = row.with(|r| device_label(&r.device));
-            Some(SharedString::from(format!("进入 {n} 桌面画面")))
-        })
+    // 156px Hardware Stage (1-click direct Parsec desktop stream; per-display buttons when multi-screen)
+    let stage = view()
         .w_full()
         .h(px(156.0))
-        .px(px(12.0))
-        .py(px(14.0))
         .rounded(px(14.0))
         .bg(rgb(0xf4f5f8).to_packed())
         .border_1()
         .border_color(Color::rgba(0, 0, 0, 12))
         .relative()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(10.0))
         .overflow_hidden()
-        .disabled(move || !can_stream_sig.get())
-        .on_mouse_enter(move |_: &MouseEvent| stage_hovered.set(true))
-        .on_mouse_leave(move |_: &MouseEvent| stage_hovered.set(false))
-        .on_press(move || {
-            if can_stream_sig.get_untracked() {
-                open_desktop_stream(ui, id_stream.clone());
-            }
-        })
         .child(dynamic(move || {
             let list = screens.get();
-            let hovered = stage_hovered.get() && can_stream_sig.get();
-            let mut thumbs = view()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .gap(px(8.0));
-            for (w, h, label) in list {
-                let thumb = view()
-                    .relative()
-                    .w(px(w))
-                    .h(px(h))
-                    .p(px(6.0))
-                    .rounded(px(9.0))
-                    .border(px(2.5))
-                    .border_color(if hovered {
-                        p.accent
-                    } else {
-                        rgb(0x262b36).to_packed()
+            if list.len() <= 1 {
+                let (w, h, label) = list
+                    .into_iter()
+                    .next()
+                    .unwrap_or((168.0, 104.0, "主屏".to_owned()));
+                let id_single = id_stream.clone();
+                button()
+                    .accessibility_label(move || {
+                        let n = row.with(|r| device_label(&r.device));
+                        Some(SharedString::from(format!("进入 {n} 桌面画面")))
                     })
-                    .bg_linear_to_br()
-                    .gradient_from(c1)
-                    .gradient_via(c2)
-                    .gradient_to(c3)
-                    .shadow([BoxShadow {
-                        offset_y: px(6.0),
-                        blur: px(16.0),
-                        color: if hovered {
-                            Color::rgba(0, 122, 255, 62)
-                        } else {
-                            Color::rgba(15, 23, 42, 38)
-                        },
-                        ..BoxShadow::default()
-                    }])
-                    .flex_col()
-                    .justify_between()
-                    .overflow_hidden()
-                    // Mini window decoration
-                    .child(
-                        view()
-                            .w(relative(0.72))
-                            .h(relative(0.46))
-                            .p(px(4.0))
-                            .gap(px(3.0))
-                            .rounded(px(4.0))
-                            .bg(Color::rgba(255, 255, 255, 42))
-                            .border_1()
-                            .border_color(Color::rgba(255, 255, 255, 48))
-                            .child(
-                                view()
-                                    .w(relative(0.45))
-                                    .h(px(3.0))
-                                    .rounded(px(2.0))
-                                    .bg(Color::rgba(255, 255, 255, 130)),
-                            )
-                            .child(
-                                view()
-                                    .w(relative(0.82))
-                                    .h(px(2.5))
-                                    .rounded(px(2.0))
-                                    .bg(Color::rgba(255, 255, 255, 72)),
-                            )
-                            .child(
-                                view()
-                                    .w(relative(0.58))
-                                    .h(px(2.5))
-                                    .rounded(px(2.0))
-                                    .bg(Color::rgba(255, 255, 255, 72)),
-                            ),
-                    )
-                    // Screen label pill
-                    .child(
-                        view()
-                            .self_start()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(Color::rgba(15, 23, 42, 174))
-                            .child(
-                                text(label)
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Color::rgba(255, 255, 255, 255)),
-                            ),
-                    )
-                    // Hover blue wash + centered pill
-                    .child(when(
-                        move || hovered,
-                        move || {
-                            view()
-                                .absolute()
-                                .inset_0()
-                                .bg(Color::rgba(0, 122, 255, 48))
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    view()
-                                        .px(px(9.0))
-                                        .py(px(4.0))
-                                        .rounded_full()
-                                        .bg(Color::rgba(255, 255, 255, 255))
-                                        .shadow([BoxShadow {
-                                            offset_y: px(4.0),
-                                            blur: px(12.0),
-                                            color: Color::rgba(0, 0, 0, 46),
-                                            ..BoxShadow::default()
-                                        }])
-                                        .child(
-                                            text("进入画面")
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(p.accent),
-                                        ),
+                    .w_full()
+                    .h_full()
+                    .px(px(12.0))
+                    .py(px(14.0))
+                    .bg(Color::TRANSPARENT)
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .disabled(move || !can_stream_sig.get())
+                    .on_mouse_enter(move |_: &MouseEvent| stage_hovered.set(true))
+                    .on_mouse_leave(move |_: &MouseEvent| stage_hovered.set(false))
+                    .on_press(move || {
+                        if can_stream_sig.get_untracked() {
+                            open_desktop_stream(ui, id_single.clone(), None);
+                        }
+                    })
+                    .child(dynamic(move || {
+                        let hovered = stage_hovered.get() && can_stream_sig.get();
+                        screen_thumb_view(w, h, label.clone(), palette, hovered, p)
+                    }))
+                    .into_element()
+            } else {
+                let mut thumbs = view()
+                    .w_full()
+                    .h_full()
+                    .px(px(12.0))
+                    .py(px(14.0))
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0));
+                for (idx, (w, h, label)) in list.into_iter().enumerate() {
+                    let id_disp = id_stream.clone();
+                    let a11y_label = label.clone();
+                    let thumb_label = label;
+                    thumbs = thumbs.child(
+                        button()
+                            .accessibility_label(move || {
+                                let n = row.with(|r| device_label(&r.device));
+                                Some(SharedString::from(format!(
+                                    "进入 {n} {a11y_label} 桌面画面"
+                                )))
+                            })
+                            .w(px(w))
+                            .h(px(h))
+                            .p(px(0.0))
+                            .rounded(px(9.0))
+                            .bg(Color::TRANSPARENT)
+                            .disabled(move || !can_stream_sig.get())
+                            .on_mouse_enter(move |_: &MouseEvent| hovered_display.set(Some(idx)))
+                            .on_mouse_leave(move |_: &MouseEvent| {
+                                if hovered_display.get_untracked() == Some(idx) {
+                                    hovered_display.set(None);
+                                }
+                            })
+                            .on_press(move || {
+                                if can_stream_sig.get_untracked() {
+                                    open_desktop_stream(ui, id_disp.clone(), Some(idx));
+                                }
+                            })
+                            .child(dynamic(move || {
+                                let hovered =
+                                    hovered_display.get() == Some(idx) && can_stream_sig.get();
+                                screen_thumb_view(
+                                    w,
+                                    h,
+                                    thumb_label.clone(),
+                                    palette,
+                                    hovered,
+                                    p,
                                 )
-                        },
-                    ));
-                thumbs = thumbs.child(thumb);
+                            })),
+                    );
+                }
+                thumbs.into_element()
             }
-            thumbs
         }))
         .child(when(kvm_here, move || {
             view()
@@ -1805,6 +1893,7 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
                 .bg(Color::rgba(255, 255, 255, 255))
                 .border_1()
                 .border_color(Color::rgba(0, 122, 255, 56))
+                .pointer_events(PointerEvents::None)
                 .child(
                     text("鼠标当前在此屏")
                         .text_size(px(10.5))

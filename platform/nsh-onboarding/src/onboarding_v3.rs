@@ -15,7 +15,7 @@ use nsh_core::{element::pick_save_path, file_dialog::SaveDialog};
 
 use crate::{
     Ui, is_guest_link,
-    node::{Action, RuntimeMode, Snapshot, Stage},
+    node::{Action, RemovedReason, RuntimeMode, Snapshot, Stage},
     recovery_v3::{Dispatch, button_row, gallery_icon},
     ui_icons::{UiIcon, icon_view},
     ui_kit::{
@@ -166,7 +166,7 @@ pub(super) fn onboarding_view(
                                     )
                                     .into_element(),
                                     Stage::Contacting | Stage::AwaitingApproval | Stage::Saving => {
-                                        joining_screen(state, stage, p)
+                                        joining_screen(state, stage, join_open, send, p)
                                     }
                                     Stage::Ready if member => joined_screen(enter.clone(), p),
                                     Stage::Ready => gallery_header(
@@ -176,7 +176,7 @@ pub(super) fn onboarding_view(
                                         p,
                                     )
                                     .into_element(),
-                                    other => exceptional_screen(ui, other, send, p),
+                                    other => exceptional_screen(ui, other, join_open, send, p),
                                 }
                             }))
                             .child(host_feedback(state, p)),
@@ -657,7 +657,13 @@ fn join_screen(
 // 3.3 Joining / AwaitingApproval / Saving / Joined (clean, no steps/ID/rename)
 // ---------------------------------------------------------------------------
 
-fn joining_screen(state: Signal<Snapshot>, stage: Stage, p: UiPalette) -> AnyElement {
+fn joining_screen(
+    state: Signal<Snapshot>,
+    stage: Stage,
+    join_open: Signal<bool>,
+    send: Dispatch,
+    p: UiPalette,
+) -> AnyElement {
     let device_label = computed(move || {
         state.with(|s| {
             s.display_name
@@ -675,6 +681,19 @@ fn joining_screen(state: Signal<Snapshot>, stage: Stage, p: UiPalette) -> AnyEle
             "正在联系邀请设备…",
             Some("请保持联网。申请送达后将自动进入等待管理员批准。"),
             p,
+        )
+        .child(
+            action_button(
+                "取消申请",
+                ButtonVariant::Secondary,
+                true,
+                move || {
+                    join_open.set(false);
+                    send(Action::CancelJoin);
+                },
+                p,
+            )
+            .w_full(),
         )
         .into_element(),
         Stage::AwaitingApproval => gallery_header(
@@ -701,6 +720,19 @@ fn joining_screen(state: Signal<Snapshot>, stage: Stage, p: UiPalette) -> AnyEle
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_1),
                 ),
+        )
+        .child(
+            action_button(
+                "取消申请",
+                ButtonVariant::Secondary,
+                true,
+                move || {
+                    join_open.set(false);
+                    send(Action::CancelJoin);
+                },
+                p,
+            )
+            .w_full(),
         )
         .into_element(),
         Stage::Saving => gallery_header(
@@ -1000,7 +1032,13 @@ fn reconnect_card(send: Dispatch, p: UiPalette) -> AnyElement {
     .into_element()
 }
 
-fn exceptional_screen(ui: Ui, stage: Stage, send: Dispatch, p: UiPalette) -> AnyElement {
+fn exceptional_screen(
+    ui: Ui,
+    stage: Stage,
+    join_open: Signal<bool>,
+    send: Dispatch,
+    p: UiPalette,
+) -> AnyElement {
     let state = ui.state;
     match stage {
         Stage::Starting => gallery_header(
@@ -1074,39 +1112,133 @@ fn exceptional_screen(ui: Ui, stage: Stage, send: Dispatch, p: UiPalette) -> Any
                 }))
         }),
         Stage::Removed => {
-            let retry = send;
-            view()
-                .flex_col()
-                .items_center()
-                .gap(px(14.0))
-                .child(gallery_icon(UiIcon::Shield, p))
-                .child(
-                    text("本机已离开或被移出网络")
-                        .text_size(px(20.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_1),
-                )
-                .child(
-                    text("本机已不再具有原网络的成员资格，本地已保存的文件不受影响。")
-                        .text_size(px(13.0))
-                        .text_color(p.text_2),
-                )
-                .child(
-                    action_button(
-                        "重新申请加入原网络",
-                        ButtonVariant::Primary,
-                        true,
-                        move || retry(Action::Retry),
-                        p,
-                    )
-                    .w_full(),
-                )
-                .child(
-                    text("如需加入或创建全新网络，请先清理本机节点配置后重新启动 MioCube。")
-                        .text_size(px(11.5))
-                        .text_color(p.text_3),
-                )
-                .into_element()
+            let reason = computed(move || state.with(|s| s.removed_reason));
+            dynamic(move || {
+                let send_retry = send.clone();
+                let send_reset = send.clone();
+                match reason.get() {
+                    RemovedReason::SelfLeft => view()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(14.0))
+                        .child(gallery_icon(UiIcon::Shield, p))
+                        .child(
+                            text("你已主动退出当前网络")
+                                .text_size(px(20.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_1),
+                        )
+                        .child(
+                            text("本机入网凭据已清理，本地已接收文件不受影响。")
+                                .text_size(px(13.0))
+                                .text_color(p.text_2),
+                        )
+                        .child(
+                            action_button(
+                                "加入其他网络 / 创建新网络",
+                                ButtonVariant::Primary,
+                                true,
+                                move || {
+                                    join_open.set(false);
+                                    send_reset(Action::CancelJoin);
+                                },
+                                p,
+                            )
+                            .w_full(),
+                        )
+                        .child(
+                            action_button(
+                                "重新接入",
+                                ButtonVariant::Secondary,
+                                true,
+                                move || send_retry(Action::Retry),
+                                p,
+                            )
+                            .w_full(),
+                        )
+                        .into_element(),
+                    RemovedReason::Kicked => view()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(14.0))
+                        .child(gallery_icon(UiIcon::Warning, p))
+                        .child(
+                            text("本机已被管理员移出网络")
+                                .text_size(px(20.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_1),
+                        )
+                        .child(
+                            text("你已无法连接原网络中的设备；如需恢复请联系管理员重新审批，或加入其他网络。")
+                                .text_size(px(13.0))
+                                .text_color(p.text_2),
+                        )
+                        .child(
+                            action_button(
+                                "重新申请加入原网络",
+                                ButtonVariant::Primary,
+                                true,
+                                move || send_retry(Action::Retry),
+                                p,
+                            )
+                            .w_full(),
+                        )
+                        .child(
+                            action_button(
+                                "加入其他网络 / 创建新网络",
+                                ButtonVariant::Secondary,
+                                true,
+                                move || {
+                                    join_open.set(false);
+                                    send_reset(Action::CancelJoin);
+                                },
+                                p,
+                            )
+                            .w_full(),
+                        )
+                        .into_element(),
+                    RemovedReason::Unknown => view()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(14.0))
+                        .child(gallery_icon(UiIcon::Shield, p))
+                        .child(
+                            text("本机已离开或被移出网络")
+                                .text_size(px(20.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_1),
+                        )
+                        .child(
+                            text("本机已不再具有原网络的成员资格，本地已保存的文件不受影响。")
+                                .text_size(px(13.0))
+                                .text_color(p.text_2),
+                        )
+                        .child(
+                            action_button(
+                                "重新申请加入原网络",
+                                ButtonVariant::Primary,
+                                true,
+                                move || send_retry(Action::Retry),
+                                p,
+                            )
+                            .w_full(),
+                        )
+                        .child(
+                            action_button(
+                                "加入其他网络 / 创建新网络",
+                                ButtonVariant::Secondary,
+                                true,
+                                move || {
+                                    join_open.set(false);
+                                    send_reset(Action::CancelJoin);
+                                },
+                                p,
+                            )
+                            .w_full(),
+                        )
+                        .into_element(),
+                }
+            })
         }
         Stage::GuestEnded => gallery_header(
             UiIcon::Lock,

@@ -2208,6 +2208,7 @@ pub(crate) mod virtual_network {
                                                     #[cfg(all(target_os = "android", feature = "host-runtime"))]
                                                     selection,
                                                     cidr: cidr.get_untracked().trim().to_owned(),
+                                                    route_id: None,
                                                     label: if is_backup.get_untracked() {
                                                         None
                                                     } else {
@@ -2218,6 +2219,8 @@ pub(crate) mod virtual_network {
                                                     } else {
                                                         None
                                                     },
+                                                    auto_approve: false,
+                                                    initial_rules: Vec::new(),
                                                 });
                                             },
                                         )
@@ -2779,8 +2782,10 @@ pub(crate) mod virtual_network {
                         } else {
                             Action::ApproveSubnetRoute {
                                 offer_id,
+                                provider: None,
                                 route_id: target.clone(),
                                 priority: None,
+                                initial_rules: Vec::new(),
                             }
                         })
                     },
@@ -3324,6 +3329,7 @@ pub(crate) mod virtual_network {
                 label: None,
                 primary_provider: None,
                 active_provider: None,
+                preferred_provider: None,
                 offers: Vec::new(),
                 local_accepted: false,
                 accept_mode: None,

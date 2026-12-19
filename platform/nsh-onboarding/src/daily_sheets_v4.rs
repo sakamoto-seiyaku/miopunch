@@ -8,15 +8,19 @@
 use std::rc::Rc;
 
 use miocube_types::{
-    NodeId,
+    NodeId, VerifyingKeyId,
     device::DeviceAction,
-    host_ipc::{AclService, LocalApiAccessTier},
+    host_ipc::{AclService, LocalApiAccessTier, RemoteAclServiceSummary},
     notifications::NotificationPreviewPolicy as Preview,
+    virtual_network::{
+        VirtualIpRuleDto, VirtualNetworkProto, VirtualNetworkRuleEffect,
+        VirtualNetworkSelectorDto,
+    },
 };
 use nsh_base::button;
 use nsh_core::{
     Color,
-    element::{AnyElement, dynamic, each, set_clipboard, when},
+    element::{AnyElement, dynamic, each, set_clipboard, set_interval, when},
     prelude::*,
 };
 
@@ -41,11 +45,11 @@ use tokio::sync::oneshot;
 use crate::ui_icons::{UiIcon, icon_view};
 use crate::{
     NotifSheetPage, Overlay, Route, Ui,
-    node::{Action, Device, Snapshot},
+    node::{Action, Device, RemotePolicyTarget, Snapshot},
     ui_kit::{
-        ButtonVariant, Tone, UiPalette, action_button_sm, apple_group_card, apple_list_row,
-        apple_seg_bar, apple_seg_item, apple_sheet, badge, grouped_node_id, inline_note,
-        ios_switch,
+        ButtonVariant, Tone, UiPalette, action_button_sm, action_button_xs, apple_group_card,
+        apple_list_row, apple_seg_bar, apple_seg_item, apple_sheet, badge, grouped_node_id,
+        inline_note, ios_switch,
     },
 };
 
@@ -1235,6 +1239,14 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
     match page {
         NotifSheetPage::Root => {
             let unread = computed(move || ui.notification_badge_count());
+            let mute_tick = signal(0u64);
+            set_interval(std::time::Duration::from_secs(30), move || {
+                mute_tick.update(|v| *v = v.wrapping_add(1));
+            });
+            let mute_state = computed(move || {
+                let _ = mute_tick.get();
+                (ui.is_muted_now(), ui.muted_remaining_minutes())
+            });
             let initial_prefs = ui
                 .preferences
                 .with_untracked(|store| store.as_ref().map(|s| s.load()))
@@ -1301,6 +1313,44 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
             let core_opts = apple_group_card(p)
                 .child(
                     apple_list_row(p, false)
+                        .child(
+                            view()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
+                                    text("静音 30 分钟")
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_1),
+                                )
+                                .child(
+                                    text(move || {
+                                        let (muted, mins) = mute_state.get();
+                                        if muted {
+                                            format!("正在静音，剩余 {mins} 分钟 · 点击立即恢复")
+                                        } else {
+                                            "专注时 30 分钟内不弹出新通知".to_owned()
+                                        }
+                                    })
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_3),
+                                ),
+                        )
+                        .child(ios_switch(
+                            Some(SharedString::from("静音 30 分钟")),
+                            move || mute_state.with(|(muted, _)| *muted),
+                            false,
+                            false,
+                            move |_next| {
+                                ui.toggle_mute_30m();
+                            },
+                            p,
+                        )),
+                )
+                .child(
+                    apple_list_row(p, true)
                         .flex_col()
                         .items_stretch()
                         .gap(px(8.0))
@@ -1409,8 +1459,8 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
             apple_sheet("跨设备通知选项", 480.0, None, close, p)
                 .child(recent_entry)
                 .child(core_opts)
-                // Honest host-backed app blocklist & session receive/provide controls from notifications_v3
-                .child(ui.notification_settings(p))
+                // Deduplicated host-backed provide switch, app blocklist & receive hidden-app controls
+                .child(ui.notification_app_and_provider_controls(p))
                 .into_element()
         }
         NotifSheetPage::Recent => {
@@ -1471,8 +1521,56 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
 }
 
 // ============================================================================
-// 4. Per-Device Options & Governance Sheet (480px, dual subpages)
+// 4. Per-Device Options & Governance Sheet (480px, bidirectional ACL & Mesh)
 // ============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceSheetSubpage {
+    Main,
+    LocalDevAndMesh,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoteTargetMode {
+    LocalHost,
+    AllMembers,
+    SpecificPeer,
+}
+
+fn local_verifying_key(s: &Snapshot) -> Option<VerifyingKeyId> {
+    s.devices
+        .iter()
+        .find(|d| d.own)
+        .and_then(|d| d.id.parse::<NodeId>().ok())
+        .map(|nid| VerifyingKeyId::from_bytes(*nid.as_bytes()))
+}
+
+fn has_vip_allow_rule(
+    rules: &[VirtualIpRuleDto],
+    peer: VerifyingKeyId,
+    selector: &VirtualNetworkSelectorDto,
+) -> bool {
+    rules.iter().any(|r| {
+        r.peer == peer
+            && r.effect == VirtualNetworkRuleEffect::Allow
+            && &r.selector == selector
+    })
+}
+
+fn remote_service_honest_badge(row: Option<&RemoteAclServiceSummary>) -> (&'static str, Tone) {
+    match row {
+        Some(r) if r.supported == Some(false) => ("对方平台不支持", Tone::Neutral),
+        Some(r) if r.enabled == Some(false) && r.allowed => {
+            ("已获授权 · 需对方本机开启服务", Tone::Amber)
+        }
+        Some(r) if r.enabled == Some(false) => ("对方本地未开启", Tone::Amber),
+        Some(r) if r.allowed && r.enabled == Some(true) => ("可用", Tone::Green),
+        Some(r) if r.allowed && r.enabled.is_none() => {
+            ("账本已授权（等待对方在线宣告状态）", Tone::Blue)
+        }
+        Some(_) | None => ("对方尚未授权本机", Tone::Neutral),
+    }
+}
 
 pub(crate) fn render_device_sheet(ui: Ui, id: String, governance: bool, p: UiPalette) -> AnyElement {
     let close = move || ui.close_overlay();
@@ -1487,14 +1585,59 @@ pub(crate) fn render_device_sheet(ui: Ui, id: String, governance: bool, p: UiPal
     };
     let dev_name = device_label(&initial_dev);
 
+    // Ensure remote_acl and local virtual-network ACL are loaded on open.
+    let remote_acl_requested = signal(false);
+    let local_vn_acl_requested = signal(false);
+    effect(move || {
+        let (need_remote_acl, vn_enabled, need_local_vn_acl) = ui.state.with(|s| {
+            let need_remote = s
+                .host_features
+                .as_ref()
+                .and_then(|f| f.remote_acl.as_ref())
+                .is_none();
+            let vn_on = s.virtual_network.as_ref().is_some_and(|vn| vn.enabled);
+            let local_vk = local_verifying_key(s);
+            let need_local_vn = vn_on
+                && !s
+                    .acl_view()
+                    .rules()
+                    .is_some_and(|acl| Some(acl.provider) == local_vk);
+            (need_remote, vn_on, need_local_vn)
+        });
+        if need_remote_acl && !remote_acl_requested.get_untracked() {
+            remote_acl_requested.set(true);
+            ui.send(Action::QueryRemoteProviderPolicies);
+        }
+        if !vn_enabled {
+            local_vn_acl_requested.set(false);
+        } else if need_local_vn_acl && !local_vn_acl_requested.get_untracked() {
+            local_vn_acl_requested.set(true);
+            ui.send(Action::RefreshVirtualNetworkAcl { provider: None });
+        }
+    });
+
     if governance {
         render_device_governance_subpage(ui, id, dev_name, p)
     } else {
-        render_device_root_subpage(ui, id, dev_name, p)
+        let subpage = signal(DeviceSheetSubpage::Main);
+        dynamic(move || match subpage.get() {
+            DeviceSheetSubpage::Main => {
+                render_device_root_subpage(ui, id.clone(), dev_name.clone(), subpage, p)
+            }
+            DeviceSheetSubpage::LocalDevAndMesh => {
+                render_device_local_dev_mesh_subpage(ui, id.clone(), dev_name.clone(), subpage, p)
+            }
+        })
     }
 }
 
-fn render_device_root_subpage(ui: Ui, id: String, dev_name: String, p: UiPalette) -> AnyElement {
+fn render_device_root_subpage(
+    ui: Ui,
+    id: String,
+    dev_name: String,
+    subpage: Signal<DeviceSheetSubpage>,
+    p: UiPalette,
+) -> AnyElement {
     let close = move || ui.close_overlay();
     let id_state = id.clone();
     let dev_info = computed(move || {
@@ -1544,6 +1687,9 @@ fn render_device_root_subpage(ui: Ui, id: String, dev_name: String, p: UiPalette
         })
     });
 
+    let peer_node_id = id.parse::<NodeId>().ok();
+    let peer_vk = peer_node_id.map(|nid| VerifyingKeyId::from_bytes(*nid.as_bytes()));
+
     let id_stream = id.clone();
     let id_view_only = id.clone();
     let id_send = id.clone();
@@ -1554,8 +1700,9 @@ fn render_device_root_subpage(ui: Ui, id: String, dev_name: String, p: UiPalette
 
     let is_headless_now = dev_info.with_untracked(|v| v.as_ref().is_some_and(|t| t.4));
 
-    // Top identity & connection summary card
-    let summary_card = apple_group_card(p).child(
+    // Top identity & connection summary card + quick actions (Watch / View-only / Send file / Copy VIP)
+    #[allow(unused_mut)]
+    let mut summary_card = apple_group_card(p).child(
         apple_list_row(p, false)
             .child(
                 view()
@@ -1566,6 +1713,7 @@ fn render_device_root_subpage(ui: Ui, id: String, dev_name: String, p: UiPalette
                     .child(
                         view()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(7.0))
                             .child(
@@ -1603,10 +1751,47 @@ fn render_device_root_subpage(ui: Ui, id: String, dev_name: String, p: UiPalette
                             })),
                     )
                     .child(
-                        text(format!("节点 ID：{}", crate::ui_kit::short_node_id(&id)))
-                            .font_family("Consolas, monospace")
-                            .text_size(px(11.5))
-                            .text_color(p.text_3),
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                text(format!("节点 ID：{}", crate::ui_kit::short_node_id(&id)))
+                                    .font_family("Consolas, monospace")
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_3),
+                            )
+                            .child(dynamic(move || {
+                                let vip = dev_info.with(|v| {
+                                    v.as_ref()
+                                        .and_then(|t| t.3.as_ref())
+                                        .and_then(|addr| addr.ipv4.clone())
+                                });
+                                vip.map(|ipv4| {
+                                    let label = format!("复制 VIP {ipv4}");
+                                    let a11y = label.clone();
+                                    button()
+                                        .accessibility_label(Some(SharedString::from(a11y)))
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(p.accent_soft)
+                                        .border_1()
+                                        .border_color(p.accent_border)
+                                        .hover(|s| s.bg(p.bg_hover))
+                                        .on_press(move || {
+                                            set_clipboard(ipv4.clone());
+                                            ui.show_toast(format!("已复制虚拟 IP {ipv4}"));
+                                        })
+                                        .child(
+                                            text(label)
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.accent),
+                                        )
+                                })
+                            })),
                     ),
             )
             .child(
@@ -1659,9 +1844,108 @@ fn render_device_root_subpage(ui: Ui, id: String, dev_name: String, p: UiPalette
             ),
     );
 
-    // Per-device continuity switches
-    let mut exceptions_card = apple_group_card(p);
-    let mut has_row = false;
+    #[cfg(any(test, all(windows, feature = "host-runtime")))]
+    if !is_headless_now {
+        let vo_id = id_view_only.clone();
+        summary_card = summary_card.child(
+            button()
+                .w_full()
+                .bg(Color::TRANSPARENT)
+                .hover(|s| s.bg(p.bg_subtle))
+                .on_press(move || {
+                    if let Ok(nid) = vo_id.parse::<NodeId>() {
+                        ui.close_overlay();
+                        ui.send(Action::DesktopStream(
+                            crate::desktop_stream::Action::OpenViewOnly(nid),
+                        ));
+                    }
+                })
+                .child(
+                    apple_list_row(p, true)
+                        .w_full()
+                        .child(row_title_desc(
+                            "以「仅观看」方式看桌面",
+                            "只看画面不发键鼠输入，适合演示旁观",
+                            p,
+                        ))
+                        .child(text("›").text_size(px(15.0)).text_color(p.text_3)),
+                ),
+        );
+    }
+    #[cfg(not(any(test, all(windows, feature = "host-runtime"))))]
+    let _ = &id_view_only;
+
+    // ------------------------------------------------------------------------
+    // Group 1: 允许「X」访问本机 (Local inbound slice)
+    // ------------------------------------------------------------------------
+    let stream_inbound = computed(move || {
+        ui.state.with(|s| {
+            let row = s
+                .host_features
+                .as_ref()
+                .and_then(|f| f.local_acl.as_ref())
+                .and_then(|acl| {
+                    acl.services
+                        .iter()
+                        .find(|r| r.service == AclService::DesktopStream)
+                });
+            let supported = row.map(|r| r.supported).unwrap_or(true);
+            let master_on = row.map(|r| r.enabled).unwrap_or(false);
+            let allowed = peer_node_id
+                .is_some_and(|nid| row.is_some_and(|r| r.peer_rules.get(&nid) == Some(&true)));
+            (supported, master_on, allowed)
+        })
+    });
+
+    let mut inbound_card = apple_group_card(p).child(
+        apple_list_row(p, false)
+            .child(
+                view()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        text("观看本机屏幕")
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_1),
+                    )
+                    .child(
+                        text(move || {
+                            let (supported, master_on, _) = stream_inbound.get();
+                            if !supported {
+                                "当前宿主不支持桌面串流"
+                            } else if !master_on {
+                                "允许此设备观看本机画面与音频（本机桌面串流总开关当前关闭，开启后生效）"
+                            } else {
+                                "允许此设备观看本机画面与音频"
+                            }
+                        })
+                        .text_size(px(11.5))
+                        .text_color(p.text_3),
+                    ),
+            )
+            .child(dynamic(move || {
+                let (supported, _, allowed) = stream_inbound.get();
+                ios_switch(
+                    Some(SharedString::from("允许此设备观看本机屏幕")),
+                    move || allowed,
+                    peer_node_id.is_none() || !supported,
+                    false,
+                    move |next| {
+                        if let Some(nid) = peer_node_id {
+                            ui.send(Action::SetLocalServicePeerRule {
+                                service: AclService::DesktopStream,
+                                peer: nid,
+                                allowed: next,
+                            });
+                        }
+                    },
+                    p,
+                )
+            })),
+    );
 
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     if !is_headless_now {
@@ -1674,8 +1958,8 @@ fn render_device_root_subpage(ui: Ui, id: String, dev_name: String, p: UiPalette
             ui.state
                 .with(|s| s.desktop_input.status().permitted_members.contains(&vk))
         });
-        exceptions_card = exceptions_card.child(
-            apple_list_row(p, has_row)
+        inbound_card = inbound_card.child(
+            apple_list_row(p, true)
                 .child(row_title_desc(
                     "共享键鼠",
                     "允许这台电脑与本机跨屏共享鼠标与键盘",
@@ -1697,7 +1981,6 @@ fn render_device_root_subpage(ui: Ui, id: String, dev_name: String, p: UiPalette
                     p,
                 )),
         );
-        has_row = true;
     }
     #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
     let _ = &id_kvm;
@@ -1722,8 +2005,8 @@ fn render_device_root_subpage(ui: Ui, id: String, dev_name: String, p: UiPalette
                     .is_some_and(|row| row.peer_rules.get(&nid) == Some(&true))
             })
         });
-        exceptions_card = exceptions_card.child(
-            apple_list_row(p, has_row)
+        inbound_card = inbound_card.child(
+            apple_list_row(p, true)
                 .child(row_title_desc(
                     "通用剪贴板",
                     "与这台设备双向互通复制内容",
@@ -1740,10 +2023,9 @@ fn render_device_root_subpage(ui: Ui, id: String, dev_name: String, p: UiPalette
                     p,
                 )),
         );
-        has_row = true;
     }
 
-    // Honest per-device file receive ACL (C6: NOT fake auto-accept!)
+    // Honest per-device file receive ACL
     #[cfg(any(
         windows,
         test,
@@ -1756,8 +2038,8 @@ fn render_device_root_subpage(ui: Ui, id: String, dev_name: String, p: UiPalette
             ui.state
                 .with(|s| s.files.allowed_peers.contains(&files_check_id))
         });
-        exceptions_card = exceptions_card.child(
-            apple_list_row(p, has_row)
+        inbound_card = inbound_card.child(
+            apple_list_row(p, true)
                 .child(row_title_desc(
                     "允许接收此设备的文件",
                     "关闭后将拒绝来自这台设备的文件发送请求",
@@ -1777,7 +2059,6 @@ fn render_device_root_subpage(ui: Ui, id: String, dev_name: String, p: UiPalette
                     p,
                 )),
         );
-        has_row = true;
     }
     #[cfg(not(any(
         windows,
@@ -1786,62 +2067,191 @@ fn render_device_root_subpage(ui: Ui, id: String, dev_name: String, p: UiPalette
     )))]
     let _ = &id_files_acl;
 
-    // View-only desktop stream row
-    #[cfg(any(test, all(windows, feature = "host-runtime")))]
-    if !is_headless_now {
-        let vo_id = id_view_only.clone();
-        exceptions_card = exceptions_card.child(
-            button()
-                .w_full()
-                .bg(Color::TRANSPARENT)
-                .hover(|s| s.bg(p.bg_subtle))
-                .on_press(move || {
-                    if let Ok(nid) = vo_id.parse::<NodeId>() {
-                        ui.close_overlay();
-                        ui.send(Action::DesktopStream(
-                            crate::desktop_stream::Action::OpenViewOnly(nid),
-                        ));
-                    }
+    // Aggregated navigation row -> LocalDevAndMesh subpage
+    let dev_mesh_summary = computed(move || {
+        ui.state.with(|s| {
+            let dev_services = [
+                AclService::Terminal,
+                AclService::TcpForward,
+                AclService::UdpForward,
+                AclService::Web,
+            ];
+            let dev_allowed = peer_node_id
+                .map(|nid| {
+                    s.host_features
+                        .as_ref()
+                        .and_then(|f| f.local_acl.as_ref())
+                        .map(|acl| {
+                            dev_services
+                                .iter()
+                                .filter(|svc| {
+                                    acl.services
+                                        .iter()
+                                        .find(|r| r.service == **svc)
+                                        .is_some_and(|r| r.peer_rules.get(&nid) == Some(&true))
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0)
                 })
-                .child(
-                    apple_list_row(p, has_row)
-                        .w_full()
-                        .child(row_title_desc(
-                            "以「仅观看」方式看桌面",
-                            "只看画面不发键鼠输入，适合演示旁观",
-                            p,
-                        ))
-                        .child(text("›").text_size(px(15.0)).text_color(p.text_3)),
+                .unwrap_or(0);
+            let vn_enabled = s.virtual_network.as_ref().is_some_and(|vn| vn.enabled);
+            let local_vk = local_verifying_key(s);
+            let local_acl = s
+                .acl_view()
+                .rules()
+                .filter(|acl| Some(acl.provider) == local_vk);
+            let vip_rules = match (local_acl, peer_vk) {
+                (Some(acl), Some(pvk)) => Some(
+                    acl.virtual_ip_rules
+                        .iter()
+                        .filter(|r| {
+                            r.peer == pvk && r.effect == VirtualNetworkRuleEffect::Allow
+                        })
+                        .count(),
                 ),
-        );
-    }
-    #[cfg(not(any(test, all(windows, feature = "host-runtime"))))]
-    let _ = (&id_view_only, has_row);
+                _ => None,
+            };
+            (dev_allowed, vn_enabled, vip_rules)
+        })
+    });
 
-    // Optional Pro deep links (Dev / Mesh lenses when enabled)
-    let pro_links = dynamic(move || {
+    inbound_card = inbound_card.child(
+        button()
+            .w_full()
+            .bg(Color::TRANSPARENT)
+            .hover(|s| s.bg(p.bg_subtle))
+            .on_press(move || subpage.set(DeviceSheetSubpage::LocalDevAndMesh))
+            .child(
+                apple_list_row(p, true)
+                    .w_full()
+                    .child(
+                        view()
+                            .flex_col()
+                            .items_start()
+                            .gap(px(2.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                text("开发服务与私网 IP 访问")
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_1),
+                            )
+                            .child(
+                                text(move || {
+                                    let (dev_allowed, vn_enabled, vip_rules) =
+                                        dev_mesh_summary.get();
+                                    if !vn_enabled {
+                                        format!(
+                                            "已放行 {dev_allowed} 项开发服务 · 本机虚拟私网未启用"
+                                        )
+                                    } else if let Some(vip_cnt) = vip_rules {
+                                        format!(
+                                            "已放行 {dev_allowed} 项开发服务 · VIP {vip_cnt} 条规则"
+                                        )
+                                    } else {
+                                        format!(
+                                            "已放行 {dev_allowed} 项开发服务 · 私网规则同步中"
+                                        )
+                                    }
+                                })
+                                .text_size(px(11.5))
+                                .text_color(p.text_3),
+                            ),
+                    )
+                    .child(text("›").text_size(px(15.0)).text_color(p.text_3)),
+            ),
+    );
+
+    let inbound_section = view()
+        .flex_col()
+        .gap(px(6.0))
+        .child(section_label(format!("允许「{dev_name}」访问本机"), p))
+        .child(inbound_card)
+        .child(ui.notification_device(&id, p));
+
+    // ------------------------------------------------------------------------
+    // Group 2: 本机访问「X」 (Honest outbound 3-state reachability)
+    // ------------------------------------------------------------------------
+    let outbound_card = dynamic(move || {
+        let (has_remote_acl, stream_row, files_row, term_row, forward_row) = ui.state.with(|s| {
+            let acl = s
+                .host_features
+                .as_ref()
+                .and_then(|f| f.remote_acl.as_ref());
+            let find = |svc: AclService| {
+                peer_node_id.and_then(|nid| {
+                    acl.and_then(|a| {
+                        a.services
+                            .iter()
+                            .find(|r| r.provider == nid && r.service == svc)
+                            .cloned()
+                    })
+                })
+            };
+            let tcp = find(AclService::TcpForward);
+            let udp = find(AclService::UdpForward);
+            let fwd = match (&tcp, &udp) {
+                (Some(t), _) if t.allowed && t.enabled == Some(true) => tcp,
+                (_, Some(u)) if u.allowed && u.enabled == Some(true) => udp,
+                (Some(t), _) if t.allowed => tcp,
+                (_, Some(u)) if u.allowed => udp,
+                (Some(_), _) => tcp,
+                (None, Some(_)) => udp,
+                (None, None) => None,
+            };
+            (
+                acl.is_some(),
+                find(AclService::DesktopStream),
+                find(AclService::Files),
+                find(AclService::Terminal),
+                fwd,
+            )
+        });
         let show_dev = ui.dev_lens_enabled.get()
             && dev_info.with(|v| v.as_ref().is_some_and(|t| t.5));
-        let vaddrs = if ui.mesh_lens_enabled.get() {
-            dev_info.with(|v| v.as_ref().and_then(|t| t.3.clone()))
-        } else {
-            None
-        };
-        if !show_dev && vaddrs.is_none() {
-            return None;
+        let ws_cnt = dev_info.with(|v| v.as_ref().map(|t| t.6).unwrap_or(0));
+        let vaddrs = dev_info.with(|v| v.as_ref().and_then(|t| t.3.clone()));
+
+        let status_rows: [(&'static str, Option<RemoteAclServiceSummary>); 4] = [
+            ("桌面观看", stream_row),
+            ("发文件", files_row),
+            ("远程终端", term_row),
+            ("端口转发", forward_row),
+        ];
+
+        let mut card = apple_group_card(p);
+        for (idx, (label, row)) in status_rows.into_iter().enumerate() {
+            let (badge_text, tone) = if !has_remote_acl {
+                ("正在同步状态…", Tone::Neutral)
+            } else {
+                remote_service_honest_badge(row.as_ref())
+            };
+            card = card.child(
+                apple_list_row(p, idx > 0)
+                    .child(
+                        text(label)
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_1),
+                    )
+                    .child(badge(badge_text, tone, p)),
+            );
         }
-        let mut grp = apple_group_card(p);
-        let mut first = true;
+
         if show_dev {
-            let ws_cnt = dev_info.with(|v| v.as_ref().map(|t| t.6).unwrap_or(0));
-            grp = grp.child(
+            card = card.child(
                 button()
                     .w_full()
                     .bg(Color::TRANSPARENT)
                     .hover(|s| s.bg(p.bg_subtle))
-                    .on_press(move || ui.navigate(Route::Dev))
+                    .on_press(move || {
+                        ui.close_overlay();
+                        ui.navigate(Route::Dev);
+                    })
                     .child(
-                        apple_list_row(p, !first)
+                        apple_list_row(p, true)
                             .w_full()
                             .child(row_title_desc(
                                 "在「开发」中定位终端会话",
@@ -1851,8 +2261,8 @@ fn render_device_root_subpage(ui: Ui, id: String, dev_name: String, p: UiPalette
                             .child(text("›").text_size(px(15.0)).text_color(p.text_3)),
                     ),
             );
-            first = false;
         }
+
         if let Some(addr) = vaddrs {
             let v4 = addr.ipv4.clone();
             let v6 = addr.ipv6.clone();
@@ -1862,39 +2272,54 @@ fn render_device_root_subpage(ui: Ui, id: String, dev_name: String, p: UiPalette
                 (None, Some(b)) => b.clone(),
                 (None, None) => "等待地址分配".to_owned(),
             };
-            grp = grp.child(
-                apple_list_row(p, !first)
-                    .child(row_title_desc("虚拟私网地址", desc, p))
+            card = card.child(
+                apple_list_row(p, true)
+                    .child(row_title_desc("对端虚拟私网 IP", desc, p))
                     .child(
                         view()
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
+                            .child(v4.map(|ip4| {
+                                action_button_xs("复制 IPv4", ButtonVariant::Secondary, p, move || {
+                                    set_clipboard(ip4.clone());
+                                    ui.show_toast("已复制 IPv4 地址".into());
+                                })
+                            }))
                             .child(v6.map(|ip6| {
-                                action_button_sm("复制 IPv6", ButtonVariant::Secondary, p, move || {
+                                action_button_xs("复制 IPv6", ButtonVariant::Secondary, p, move || {
                                     set_clipboard(ip6.clone());
                                     ui.show_toast("已复制 IPv6 地址".into());
                                 })
                             }))
-                            .child(action_button_sm(
+                            .child(action_button_xs(
                                 "进私网",
                                 ButtonVariant::Soft,
                                 p,
-                                move || ui.navigate(Route::Mesh),
+                                move || {
+                                    if !ui.mesh_lens_enabled.get_untracked() {
+                                        ui.set_mesh_lens_enabled(true);
+                                    }
+                                    ui.close_overlay();
+                                    ui.navigate(Route::Mesh);
+                                },
                             )),
                     ),
             );
         }
-        Some(
-            view()
-                .flex_col()
-                .gap(px(6.0))
-                .child(section_label("按需专业深链", p))
-                .child(grp),
-        )
+
+        card
     });
 
-    // Governance entry card
+    let outbound_section = view()
+        .flex_col()
+        .gap(px(6.0))
+        .child(section_label(format!("本机访问「{dev_name}」"), p))
+        .child(outbound_card);
+
+    // ------------------------------------------------------------------------
+    // Group 3: 高级权限与成员治理
+    // ------------------------------------------------------------------------
     let gov_card = apple_group_card(p).child(
         button()
             .w_full()
@@ -1927,7 +2352,7 @@ fn render_device_root_subpage(ui: Ui, id: String, dev_name: String, p: UiPalette
                                     let admin = dev_info
                                         .with(|v| v.as_ref().is_some_and(|t| t.0.administrator));
                                     let role = if admin { "管理员" } else { "普通成员" };
-                                    format!("{role} · 远程服务开关、链路测速与强移除")
+                                    format!("{role} · 角色任免、代管访问授权策略、链路诊断与强移除")
                                 })
                                 .text_size(px(11.5))
                                 .text_color(p.text_3),
@@ -1938,17 +2363,295 @@ fn render_device_root_subpage(ui: Ui, id: String, dev_name: String, p: UiPalette
     );
 
     apple_sheet(format!("{dev_name} · 单机选项"), 480.0, None, close, p)
-        .child(
-            text("默认跟随上方全局开关；仅在需要给这台设备设例外时调整。")
-                .text_size(px(12.0))
-                .text_color(p.text_2),
-        )
         .child(summary_card)
-        .child(exceptions_card)
-        .child(ui.notification_device(&id, p))
-        .child(pro_links)
+        .child(inbound_section)
+        .child(outbound_section)
         .child(gov_card)
         .into_element()
+}
+
+fn render_device_local_dev_mesh_subpage(
+    ui: Ui,
+    id: String,
+    dev_name: String,
+    subpage: Signal<DeviceSheetSubpage>,
+    p: UiPalette,
+) -> AnyElement {
+    let close = move || ui.close_overlay();
+    let back: Rc<dyn Fn()> = Rc::new(move || subpage.set(DeviceSheetSubpage::Main));
+
+    let peer_node_id = id.parse::<NodeId>().ok();
+    let peer_vk = peer_node_id.map(|nid| VerifyingKeyId::from_bytes(*nid.as_bytes()));
+
+    // Upper card: 4 local Dev services for this peer
+    let dev_items: [(AclService, &'static str, &'static str); 4] = [
+        (AclService::Terminal, "远程终端", "允许此设备打开本机命令行"),
+        (
+            AclService::TcpForward,
+            "TCP 端口转发",
+            "允许此设备访问本机白名单开放的 TCP 端口",
+        ),
+        (
+            AclService::UdpForward,
+            "UDP 端口转发",
+            "允许此设备访问本机白名单开放的 UDP 端口",
+        ),
+        (AclService::Web, "内网网页代理", "允许此设备访问本机开放的网页服务"),
+    ];
+
+    let mut dev_card = apple_group_card(p);
+    for (idx, (service, label, desc)) in dev_items.into_iter().enumerate() {
+        let svc_state = computed(move || {
+            ui.state.with(|s| {
+                let row = s
+                    .host_features
+                    .as_ref()
+                    .and_then(|f| f.local_acl.as_ref())
+                    .and_then(|acl| acl.services.iter().find(|r| r.service == service));
+                let supported = row.map(|r| r.supported).unwrap_or(true);
+                let master_on = row.map(|r| r.enabled).unwrap_or(false);
+                let allowed = peer_node_id.is_some_and(|nid| {
+                    row.is_some_and(|r| r.peer_rules.get(&nid) == Some(&true))
+                });
+                (supported, master_on, allowed)
+            })
+        });
+        dev_card = dev_card.child(
+            apple_list_row(p, idx > 0)
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            text(label)
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_1),
+                        )
+                        .child(
+                            text(move || {
+                                let (supported, master_on, _) = svc_state.get();
+                                if !supported {
+                                    "当前宿主不支持此服务".to_owned()
+                                } else if !master_on {
+                                    format!("{desc}（本机总开关当前关闭，开启总开关后对此设备生效）")
+                                } else {
+                                    desc.to_owned()
+                                }
+                            })
+                            .text_size(px(11.5))
+                            .text_color(p.text_3),
+                        ),
+                )
+                .child(dynamic(move || {
+                    let (supported, _, allowed) = svc_state.get();
+                    ios_switch(
+                        Some(SharedString::from(format!("允许使用本机{label}"))),
+                        move || allowed,
+                        peer_node_id.is_none() || !supported,
+                        false,
+                        move |next| {
+                            if let Some(nid) = peer_node_id {
+                                ui.send(Action::SetLocalServicePeerRule {
+                                    service,
+                                    peer: nid,
+                                    allowed: next,
+                                });
+                            }
+                        },
+                        p,
+                    )
+                })),
+        );
+    }
+
+    // Lower card: Local Virtual Network VIP quick access rules for this peer
+    let vn_state = computed(move || {
+        ui.state.with(|s| {
+            let local_vk = local_verifying_key(s);
+            let Some(vn) = s.virtual_network.as_ref() else {
+                return (false, false, false, false, None::<String>, None::<Vec<VirtualIpRuleDto>>);
+            };
+            let rules = s
+                .acl_view()
+                .rules()
+                .filter(|acl| Some(acl.provider) == local_vk)
+                .map(|acl| acl.virtual_ip_rules.clone());
+            let vip = vn.local_ipv4.clone().or_else(|| vn.local_ipv6.clone());
+            (true, vn.supported, vn.enabled, vn.can_manage_local, vip, rules)
+        })
+    });
+    let can_save_local_vn = computed(move || ui.state.with(|s| s.acl_view().can_save(None).is_ok()));
+
+    let icmp_sel = VirtualNetworkSelectorDto {
+        proto: Some(VirtualNetworkProto::Icmp),
+        port_start: None,
+        port_end: None,
+    };
+    let ssh_sel = VirtualNetworkSelectorDto {
+        proto: Some(VirtualNetworkProto::Tcp),
+        port_start: Some(22),
+        port_end: Some(22),
+    };
+    let all_sel = VirtualNetworkSelectorDto {
+        proto: None,
+        port_start: None,
+        port_end: None,
+    };
+
+    let vip_toggles: [(&'static str, &'static str, VirtualNetworkSelectorDto); 3] = [
+        ("允许 Ping 本机 (ICMP)", "放行来自此设备的 ICMP 探测", icmp_sel),
+        (
+            "允许 SSH 连入本机 (TCP :22)",
+            "放行此设备通过本机私网 IP 访问 22 端口",
+            ssh_sel,
+        ),
+        (
+            "允许访问本机全部私网端口",
+            "放行此设备访问本机虚拟 IP 的全协议与端口",
+            all_sel,
+        ),
+    ];
+
+    let mut mesh_card = apple_group_card(p).child(
+        apple_list_row(p, false)
+            .child(
+                view()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        text("本机虚拟私网状态")
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_1),
+                    )
+                    .child(
+                        text(move || {
+                            vn_state.with(|(loaded, supported, enabled, _, vip, rules)| {
+                                if !*loaded {
+                                    "等待宿主同步虚拟私网状态…".to_owned()
+                                } else if !*supported {
+                                    "当前宿主不支持虚拟私网".to_owned()
+                                } else if !*enabled {
+                                    "本机尚未启用虚拟私网（开启后可按设备放行私网 IP 端口）"
+                                        .to_owned()
+                                } else if rules.is_none() {
+                                    "正在加载本机私网入站规则…".to_owned()
+                                } else if let Some(addr) = vip {
+                                    format!("本机 VIP：{addr}")
+                                } else {
+                                    "已启用 · 正在分配本机虚拟 IP".to_owned()
+                                }
+                            })
+                        })
+                        .text_size(px(11.5))
+                        .text_color(p.text_3),
+                    ),
+            )
+            .child(dynamic(move || {
+                let (loaded, supported, enabled, can_manage_local, _, _) = vn_state.get();
+                ios_switch(
+                    Some(SharedString::from("本机虚拟私网总开关")),
+                    move || enabled,
+                    !loaded || !supported || !can_manage_local,
+                    true,
+                    move |next| ui.send(Action::SetVirtualNetworkEnabled(next)),
+                    p,
+                )
+            })),
+    );
+
+    for (label, desc, selector) in vip_toggles {
+        let sel_check = selector.clone();
+        let sel_send = selector;
+        mesh_card = mesh_card.child(when(
+            move || vn_state.with(|t| t.2),
+            move || {
+                let sel_check = sel_check.clone();
+                let sel_send = sel_send.clone();
+                apple_list_row(p, true)
+                    .child(row_title_desc(label, desc, p))
+                    .child(dynamic(move || {
+                        let allowed = peer_vk.is_some_and(|pvk| {
+                            vn_state.with(|t| {
+                                t.5.as_deref()
+                                    .is_some_and(|rules| has_vip_allow_rule(rules, pvk, &sel_check))
+                            })
+                        });
+                        let disabled = peer_vk.is_none() || !can_save_local_vn.get();
+                        let sel_go = sel_send.clone();
+                        ios_switch(
+                            Some(SharedString::from(label)),
+                            move || allowed,
+                            disabled,
+                            false,
+                            move |next| {
+                                if let Some(pvk) = peer_vk {
+                                    ui.send(Action::SetVirtualIpRule {
+                                        provider: None,
+                                        peers: vec![pvk],
+                                        selector: sel_go.clone(),
+                                        effect: next.then_some(VirtualNetworkRuleEffect::Allow),
+                                    });
+                                }
+                            },
+                            p,
+                        )
+                    }))
+            },
+        ));
+    }
+
+    mesh_card = mesh_card.child(
+        button()
+            .w_full()
+            .bg(Color::TRANSPARENT)
+            .hover(|s| s.bg(p.bg_subtle))
+            .on_press(move || ui.jump_to_mesh_rules(None))
+            .child(
+                apple_list_row(p, true)
+                    .w_full()
+                    .child(row_title_desc(
+                        "前往私网细化自定义端口",
+                        "打开「私网」并自动展开本机访问规则抽屉",
+                        p,
+                    ))
+                    .child(text("›").text_size(px(15.0)).text_color(p.text_3)),
+            ),
+    );
+
+    apple_sheet(
+        "开发服务与私网 IP 访问",
+        480.0,
+        Some((dev_name.clone(), back)),
+        close,
+        p,
+    )
+    .child(
+        view()
+            .flex_col()
+            .gap(px(6.0))
+            .child(section_label(
+                format!("允许「{dev_name}」使用的本机开发服务"),
+                p,
+            ))
+            .child(dev_card),
+    )
+    .child(
+        view()
+            .flex_col()
+            .gap(px(6.0))
+            .child(section_label(
+                format!("允许「{dev_name}」通过虚拟私网 IP 访问本机"),
+                p,
+            ))
+            .child(mesh_card),
+    )
+    .into_element()
 }
 
 fn render_device_governance_subpage(
@@ -2080,15 +2783,151 @@ fn render_device_governance_subpage(
             })
         }));
 
-    // 2. 6 Remote Provider Service Policies
+    // 2. Delegated Remote Provider Service Policies (All 9 services + target selector + cold-start unlock)
     let provider_id = id.parse::<NodeId>().ok();
-    let policy_items: [(AclService, &'static str); 6] = [
-        (AclService::Files, "接收文件"),
+    let target_mode = signal(RemoteTargetMode::LocalHost);
+    let selected_peer_y = signal(Option::<NodeId>::None);
+
+    let id_members = id.clone();
+    let non_provider_members = computed(move || {
+        ui.state.with(|s| {
+            s.devices
+                .iter()
+                .filter(|d| d.id != id_members)
+                .filter_map(|d| Some((d.id.parse::<NodeId>().ok()?, d.own, device_label(d))))
+                .collect::<Vec<_>>()
+        })
+    });
+    let other_members = computed(move || {
+        non_provider_members.with(|members| {
+            members
+                .iter()
+                .filter(|(_, is_own, _)| !*is_own)
+                .map(|(nid, _, label)| (*nid, label.clone()))
+                .collect::<Vec<_>>()
+        })
+    });
+    let active_target = computed(move || match target_mode.get() {
+        RemoteTargetMode::LocalHost => Some(RemotePolicyTarget::LocalHost),
+        RemoteTargetMode::AllMembers => Some(RemotePolicyTarget::AllMembers),
+        RemoteTargetMode::SpecificPeer => {
+            let others = other_members.get();
+            let chosen = selected_peer_y.get();
+            chosen
+                .filter(|cid| others.iter().any(|(nid, _)| nid == cid))
+                .or_else(|| others.first().map(|(nid, _)| *nid))
+                .map(RemotePolicyTarget::Peer)
+        }
+    });
+
+    let target_selector_bar = dynamic(move || {
+        let mode = target_mode.get();
+        let others = other_members.get();
+        let has_others = !others.is_empty();
+        let current_peer = active_target.get().and_then(|t| match t {
+            RemotePolicyTarget::Peer(nid) => Some(nid),
+            _ => None,
+        });
+        let first_other = others.first().map(|(nid, _)| *nid);
+
+        let mut seg = apple_seg_bar(p)
+            .child(apple_seg_item(
+                "本机",
+                mode == RemoteTargetMode::LocalHost,
+                move || target_mode.set(RemoteTargetMode::LocalHost),
+                p,
+            ))
+            .child(apple_seg_item(
+                "全部其他成员",
+                mode == RemoteTargetMode::AllMembers,
+                move || target_mode.set(RemoteTargetMode::AllMembers),
+                p,
+            ));
+        if has_others {
+            seg = seg.child(apple_seg_item(
+                "指定设备…",
+                mode == RemoteTargetMode::SpecificPeer,
+                move || {
+                    if selected_peer_y.get_untracked().is_none() {
+                        selected_peer_y.set(first_other);
+                    }
+                    target_mode.set(RemoteTargetMode::SpecificPeer);
+                },
+                p,
+            ));
+        }
+
+        let peer_pills = (mode == RemoteTargetMode::SpecificPeer).then(|| {
+            if others.is_empty() {
+                text("当前网络暂无其他成员设备可选。")
+                    .text_size(px(11.5))
+                    .text_color(p.text_3)
+                    .into_element()
+            } else {
+                others
+                    .into_iter()
+                    .fold(
+                        view().flex_row().flex_wrap().items_center().gap(px(6.0)),
+                        |row, (peer_nid, peer_name)| {
+                            let active = current_peer == Some(peer_nid);
+                            row.child(
+                                button()
+                                    .accessibility_label(Some(SharedString::from(format!(
+                                        "选择被授权设备 {peer_name}"
+                                    ))))
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(if active {
+                                        p.accent_border
+                                    } else {
+                                        p.border
+                                    })
+                                    .bg(if active {
+                                        p.accent_soft
+                                    } else {
+                                        p.bg_subtle
+                                    })
+                                    .on_press(move || selected_peer_y.set(Some(peer_nid)))
+                                    .child(
+                                        text(if active {
+                                            format!("✓ {peer_name}")
+                                        } else {
+                                            peer_name
+                                        })
+                                        .text_size(px(12.0))
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if active { p.accent } else { p.text_2 }),
+                                    ),
+                            )
+                        },
+                    )
+                    .into_element()
+            }
+        });
+
+        view()
+            .flex_col()
+            .gap(px(6.0))
+            .child(seg)
+            .child(peer_pills)
+    });
+
+    let policy_items: [(AclService, &'static str); 9] = [
         (AclService::DesktopStream, "桌面被观看"),
+        (AclService::DesktopInput, "共享键鼠"),
+        (AclService::Clipboard, "通用剪贴板"),
+        (AclService::Files, "接收文件"),
+        (AclService::Notifications, "通知同步"),
         (AclService::Terminal, "远程终端"),
-        (AclService::Web, "内网网页代理"),
         (AclService::TcpForward, "TCP 端口转发"),
         (AclService::UdpForward, "UDP 端口转发"),
+        (AclService::Web, "内网网页代理"),
     ];
 
     let mut policies_card = apple_group_card(p);
@@ -2112,6 +2951,8 @@ fn render_device_governance_subpage(
                                 let Some(pid) = provider_id else {
                                     return "节点 ID 无效".to_owned();
                                 };
+                                let target_opt = active_target.get();
+                                let members = non_provider_members.get();
                                 ui.state.with(|s| {
                                     let row = s
                                         .host_features
@@ -2123,15 +2964,69 @@ fn render_device_governance_subpage(
                                             })
                                         });
                                     match row {
-                                        None => "尚未观察到此项服务记录".to_owned(),
+                                        None => {
+                                            "尚未签发账本规则（拨动开关将直接写入初始规则）"
+                                                .to_owned()
+                                        }
                                         Some(r) if r.supported == Some(false) => {
-                                            "对端平台不支持".to_owned()
+                                            "对方平台不支持".to_owned()
                                         }
-                                        Some(r) if r.enabled == Some(false) => {
-                                            "对端未开启此服务".to_owned()
+                                        Some(r) => {
+                                            let auth_text = match target_opt {
+                                                Some(RemotePolicyTarget::LocalHost) => {
+                                                    if r.allowed {
+                                                        "已授权本机".to_owned()
+                                                    } else {
+                                                        "未授权本机".to_owned()
+                                                    }
+                                                }
+                                                Some(RemotePolicyTarget::AllMembers) => {
+                                                    let total = members.len();
+                                                    let allowed_cnt = members
+                                                        .iter()
+                                                        .filter(|(m, is_own, _)| {
+                                                            if *is_own {
+                                                                r.allowed
+                                                                    || r.peer_rules.get(m)
+                                                                        == Some(&true)
+                                                            } else {
+                                                                r.peer_rules.get(m) == Some(&true)
+                                                            }
+                                                        })
+                                                        .count();
+                                                    if total == 0 {
+                                                        "暂无其他成员".to_owned()
+                                                    } else if allowed_cnt == total {
+                                                        "已授权全部其他成员".to_owned()
+                                                    } else if allowed_cnt == 0 {
+                                                        "未授权其他成员".to_owned()
+                                                    } else {
+                                                        format!(
+                                                            "已授权 {allowed_cnt} / {total} 台成员"
+                                                        )
+                                                    }
+                                                }
+                                                Some(RemotePolicyTarget::Peer(y)) => {
+                                                    let y_name = members
+                                                        .iter()
+                                                        .find(|(m, _, _)| *m == y)
+                                                        .map(|(_, _, n)| n.as_str())
+                                                        .unwrap_or("该设备");
+                                                    if r.peer_rules.get(&y) == Some(&true) {
+                                                        format!("已授权 {y_name}")
+                                                    } else {
+                                                        format!("未授权 {y_name}")
+                                                    }
+                                                }
+                                                None => "请先选择授权目标".to_owned(),
+                                            };
+                                            let host_suffix = match r.enabled {
+                                                Some(true) => " · 对方本地已开启",
+                                                Some(false) => " · 对方本地总开关关闭",
+                                                None => " · 等待对方在线宣告状态",
+                                            };
+                                            format!("{auth_text}{host_suffix}")
                                         }
-                                        Some(r) if r.allowed => "已授权本机访问".to_owned(),
-                                        Some(_) => "未授权本机访问".to_owned(),
                                     }
                                 })
                             })
@@ -2141,6 +3036,8 @@ fn render_device_governance_subpage(
                 )
                 .child(dynamic(move || {
                     let (_, can_manage, _) = gov_state.get();
+                    let target_opt = active_target.get();
+                    let members = non_provider_members.get();
                     let row = provider_id.and_then(|pid| {
                         ui.state.with(|s| {
                             s.host_features
@@ -2153,9 +3050,31 @@ fn render_device_governance_subpage(
                                 .cloned()
                         })
                     });
-                    let allowed = row.as_ref().is_some_and(|r| r.allowed);
+                    let allowed = match target_opt {
+                        Some(RemotePolicyTarget::LocalHost) => {
+                            row.as_ref().is_some_and(|r| r.allowed)
+                        }
+                        Some(RemotePolicyTarget::Peer(y)) => {
+                            row.as_ref().is_some_and(|r| r.peer_rules.get(&y) == Some(&true))
+                        }
+                        Some(RemotePolicyTarget::AllMembers) => {
+                            !members.is_empty()
+                                && row.as_ref().is_some_and(|r| {
+                                    members.iter().all(|(m, is_own, _)| {
+                                        if *is_own {
+                                            r.allowed || r.peer_rules.get(m) == Some(&true)
+                                        } else {
+                                            r.peer_rules.get(m) == Some(&true)
+                                        }
+                                    })
+                                })
+                        }
+                        None => false,
+                    };
                     let disabled = !can_manage
-                        || row.is_none()
+                        || target_opt.is_none()
+                        || (matches!(target_opt, Some(RemotePolicyTarget::AllMembers))
+                            && members.is_empty())
                         || row.as_ref().is_some_and(|r| r.supported == Some(false));
                     let rev = row.as_ref().and_then(|r| r.saved_revision);
                     ios_switch(
@@ -2164,10 +3083,11 @@ fn render_device_governance_subpage(
                         disabled,
                         false,
                         move |next| {
-                            if let Some(pid) = provider_id {
+                            if let (Some(pid), Some(target)) = (provider_id, target_opt) {
                                 ui.send(Action::SetRemoteProviderPolicy {
                                     provider: pid,
                                     service,
+                                    target,
                                     allowed: next,
                                     expected_revision: rev,
                                 });
@@ -2178,6 +3098,31 @@ fn render_device_governance_subpage(
                 })),
         );
     }
+
+    // 2b. Jump directly to delegated virtual network firewall rules for this provider
+    let mesh_acl_card = apple_group_card(p).child(
+        button()
+            .w_full()
+            .bg(Color::TRANSPARENT)
+            .hover(|s| s.bg(p.bg_subtle))
+            .disabled(provider_id.is_none())
+            .on_press(move || {
+                if let Some(pid) = provider_id {
+                    let vk_id = VerifyingKeyId::from_bytes(*pid.as_bytes());
+                    ui.jump_to_mesh_rules(Some(vk_id));
+                }
+            })
+            .child(
+                apple_list_row(p, false)
+                    .w_full()
+                    .child(row_title_desc(
+                        format!("代管「{dev_name}」的私网防火墙规则"),
+                        "配置谁能通过虚拟 IP 或子网路由访问该设备",
+                        p,
+                    ))
+                    .child(text("›").text_size(px(15.0)).text_color(p.text_3)),
+            ),
+    );
 
     // 3. Link diagnostics & throughput jump -> Overlay::Diag
     let diag_card = apple_group_card(p).child(
@@ -2289,20 +3234,28 @@ fn render_device_governance_subpage(
     .child(
         view()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .child(
                 view()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .child(section_label(
-                        format!("远程调整「{dev_name}」对外开启的服务"),
+                        format!("代管「{dev_name}」的访问授权策略（管理员）"),
                         p,
                     ))
                     .child(action_button_sm("刷新", ButtonVariant::Ghost, p, move || {
                         ui.send(Action::QueryRemoteProviderPolicies);
                     })),
             )
+            .child(inline_note(
+                format!(
+                    "宿主机本地总开关由该设备自己掌控；管理员在此签发谁被允许访问「{dev_name}」的签名账本规则。"
+                ),
+                Tone::Blue,
+                p,
+            ))
+            .child(target_selector_bar)
             .child(policies_card)
             .child(
                 text("修改后会写入已签名策略账本；若对端当前离线，下次上线自动生效。")
@@ -2310,6 +3263,7 @@ fn render_device_governance_subpage(
                     .text_color(p.text_3),
             ),
     )
+    .child(mesh_acl_card)
     .child(diag_card)
     .child(remove_section)
     .into_element()

@@ -1443,6 +1443,7 @@ impl NativeClient {
         selection: Option<WifiSelection>,
         cidr: String,
         label: Option<String>,
+        route_id: Option<String>,
         backup_for: Option<String>,
     ) -> Result<miocube_types::DigestId, ClientError> {
         use crate::virtual_network::tun::android::wifi_epoch;
@@ -1453,7 +1454,7 @@ impl NativeClient {
             &runtime.node,
             runtime
                 .virtual_network
-                .advertise_offer(cidr, label, None, backup_for),
+                .advertise_offer(cidr, label, route_id, backup_for),
         )
         .await
     }

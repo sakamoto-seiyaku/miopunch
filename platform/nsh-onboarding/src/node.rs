@@ -9,8 +9,8 @@ use miocube_types::host_ipc::LocalApiAccessTier;
 pub use miocube_types::host_ipc::{
     AclService, AclServiceSummary, ForwardProtocol, ForwardRuleSummary, GuestSummary,
     HostFeaturesSnapshot, LocalAclSnapshot, NetcheckReport, PrecodeState, PrecodeSummary,
-    RemoteAclServiceSummary, RemoteAclSnapshot, ServeRuleProtocol, ServeRuleSummary,
-    VerifyRecoveryOutcome,
+    RemoteAclServiceSummary, RemoteAclSnapshot, RemotePolicyTarget, ServeRuleProtocol,
+    ServeRuleSummary, VerifyRecoveryOutcome,
 };
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 use miocube_types::links::LinkThroughputMode;
@@ -324,6 +324,7 @@ pub struct Snapshot {
     #[cfg(any(target_os = "android", test))]
     pub(crate) downloads_export: std::collections::BTreeMap<String, DownloadExportState>,
     pub stage: Stage,
+    pub removed_reason: RemovedReason,
     pub runtime_mode: RuntimeMode,
     pub(crate) service_access_tier: Option<LocalApiAccessTier>,
     pub network_paused: bool,
@@ -536,6 +537,14 @@ impl<'a> ProviderAclView<'a> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RemovedReason {
+    #[default]
+    Unknown,
+    SelfLeft,
+    Kicked,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(not(feature = "host-runtime"), allow(dead_code))] // Most stages are produced by the host.
 pub enum Stage {
@@ -589,6 +598,14 @@ pub enum RecoveryFileOrigin {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitialSubnetRuleSpec {
+    pub peers: Vec<VerifyingKeyId>,
+    pub sub_prefix: Option<String>,
+    pub selector: VirtualNetworkSelectorDto,
+    pub effect: VirtualNetworkRuleEffect,
+}
+
 #[cfg_attr(not(feature = "host-runtime"), allow(dead_code))]
 pub enum Action {
     #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
@@ -613,8 +630,11 @@ pub enum Action {
         #[cfg(all(feature = "host-runtime", target_os = "android"))]
         selection: Option<miocube_native::native_client::WifiSelection>,
         cidr: String,
+        route_id: Option<String>,
         label: Option<String>,
         backup_for: Option<String>,
+        auto_approve: bool,
+        initial_rules: Vec<InitialSubnetRuleSpec>,
     },
     #[cfg(all(feature = "host-runtime", target_os = "android"))]
     ReconfirmSubnetRoute {
@@ -626,8 +646,10 @@ pub enum Action {
     },
     ApproveSubnetRoute {
         offer_id: DigestId,
+        provider: Option<VerifyingKeyId>,
         route_id: Option<String>,
         priority: Option<u16>,
+        initial_rules: Vec<InitialSubnetRuleSpec>,
     },
     RevokeSubnetRoute {
         offer_id: DigestId,
@@ -670,6 +692,7 @@ pub enum Action {
     SetRemoteProviderPolicy {
         provider: NodeId,
         service: AclService,
+        target: RemotePolicyTarget,
         allowed: bool,
         expected_revision: Option<DigestId>,
     },
@@ -751,6 +774,7 @@ pub enum Action {
     },
     Pair(String),
     CancelPair,
+    CancelJoin,
     Invite,
     Deliver(String),
     Decide(String, String, bool),
@@ -786,6 +810,7 @@ pub enum Action {
     MemberDataRelayEnabled(bool),
     #[cfg(windows)]
     ControlBackgroundService(bool),
+    RestartBackgroundService,
     #[cfg(any(windows, test, feature = "linux-gui", not(feature = "host-runtime")))]
     Quit(oneshot::Sender<Result<(), String>>),
 }
@@ -1575,6 +1600,10 @@ pub(super) mod linux {
             next = project_attached(&mut attached, &view) => next,
         };
         publish(&view, snapshot.clone());
+        // Linux 伴随模式下 UDS LocalAPI 暂未提供撤回已提交入网请求的 RPC；
+        // 用户点击「取消申请」时在本地停止等待并退回 Stage::New，直到发起新操作或守护进程离开等待阶段。
+        let mut join_cancelled = false;
+        const LINUX_CANCEL_JOIN_NOTE: &str = "已取消加入申请（Linux 伴随模式下如请求已送达守护进程或管理员，无法从服务端撤回，当前已停止本地等待并返回首页）。";
         loop {
             let action = tokio::select! {
                 biased;
@@ -1592,6 +1621,19 @@ pub(super) mod linux {
                 Some(submission) => Some(submission),
                 None => None,
             };
+            if matches!(
+                &action,
+                Some(Submission {
+                    action: Action::Create(_)
+                        | Action::Join { .. }
+                        | Action::Pair(_)
+                        | Action::Retry
+                        | Action::ResumeNetwork,
+                    ..
+                })
+            ) {
+                join_cancelled = false;
+            }
             let conflict_query = match &action {
                 Some(Submission {
                     action: Action::SubnetConflicts(query),
@@ -1599,19 +1641,34 @@ pub(super) mod linux {
                 }) => Some(query.clone()),
                 _ => None,
             };
-            let result = match action {
-                // Once local delivery begins, finish it and report its receipt.
-                Some(submission)
-                    if matches!(submission.action, Action::SaveRecoveryFile { .. }) =>
-                {
-                    Some(dispatch(&mut attached, submission).await)
+            let local_cancel_join = matches!(
+                &action,
+                Some(Submission {
+                    action: Action::CancelJoin,
+                    ..
+                })
+            ) && attached
+                .view()
+                .is_some_and(|v| matches!(v.status.stage, Phase::Contacting | Phase::WaitingApproval));
+            let result = if local_cancel_join {
+                join_cancelled = true;
+                snapshot.message = LINUX_CANCEL_JOIN_NOTE.into();
+                None
+            } else {
+                match action {
+                    // Once local delivery begins, finish it and report its receipt.
+                    Some(submission)
+                        if matches!(submission.action, Action::SaveRecoveryFile { .. }) =>
+                    {
+                        Some(dispatch(&mut attached, submission).await)
+                    }
+                    Some(submission) => tokio::select! {
+                        biased;
+                        _ = exit.notified() => break,
+                        result = dispatch_command(&mut attached, &mut snapshot, submission) => Some(result),
+                    },
+                    None => None,
                 }
-                Some(submission) => tokio::select! {
-                    biased;
-                    _ = exit.notified() => break,
-                    result = dispatch_command(&mut attached, &mut snapshot, submission) => Some(result),
-                },
-                None => None,
             };
             let refresh = tokio::select! {
                 biased;
@@ -1622,6 +1679,7 @@ pub(super) mod linux {
                 super::linux_feed::retire(&view);
             }
             if let Err(error) = refresh {
+                join_cancelled = false;
                 snapshot = disconnected(error);
             } else {
                 if let Some(query) = conflict_query {
@@ -1640,6 +1698,19 @@ pub(super) mod linux {
                     next = project_attached(&mut attached, &view) => next,
                 };
                 snapshot = merge_reply(snapshot, next, result);
+                if join_cancelled {
+                    if matches!(snapshot.stage, Stage::Contacting | Stage::AwaitingApproval) {
+                        snapshot.stage = Stage::New;
+                        snapshot.code.clear();
+                        snapshot.devices.clear();
+                        snapshot.requests.clear();
+                        if snapshot.message.is_empty() {
+                            snapshot.message = LINUX_CANCEL_JOIN_NOTE.into();
+                        }
+                    } else {
+                        join_cancelled = false;
+                    }
+                }
             }
             if *view.lock().unwrap_or_else(|e| e.into_inner()) != snapshot {
                 publish(&view, snapshot.clone());
@@ -1875,6 +1946,24 @@ pub(super) mod linux {
             },
             Pair(name) => Request::PairStart { alias: alias(name) },
             CancelPair => Request::PairCancel,
+            CancelJoin => {
+                if companion
+                    .view()
+                    .is_some_and(|v| v.status.stage == Phase::Pairing)
+                {
+                    Request::PairCancel
+                } else {
+                    return Err(
+                        "当前处于 Linux 伴随模式，如需清理或更换原网络配置，请在守护进程端重置节点目录后重试。"
+                            .into(),
+                    );
+                }
+            }
+            RestartBackgroundService => {
+                return Err(
+                    "Linux 伴随模式下请使用 systemctl 或 miocube CLI 重启后台守护进程。".into(),
+                );
+            }
             PrepareRecoveryFile {
                 passphrase,
                 receipt,
@@ -1961,24 +2050,137 @@ pub(super) mod linux {
             },
             AdvertiseSubnetRoute {
                 cidr,
+                route_id,
                 label,
                 backup_for,
-            } => Request::AdvertiseSubnetRoute {
-                prefix: cidr,
-                label,
-                route_id: None,
-                backup_for_route_id: backup_for,
-            },
+                auto_approve,
+                initial_rules,
+                ..
+            } => {
+                if tier == Tier::ReadOnly {
+                    return Err("仅可查看诊断信息，需要本机操作员权限。".into());
+                }
+                if auto_approve && tier != Tier::Admin {
+                    return Err("此操作需要本机管理员权限。".into());
+                }
+                let offer_response = companion
+                    .dispatch(
+                        scope,
+                        Request::AdvertiseSubnetRoute {
+                            prefix: cidr,
+                            label,
+                            route_id,
+                            backup_for_route_id: backup_for.clone(),
+                        },
+                    )
+                    .await
+                    .map_err(|_| "连接或权限已变化，请刷新后重试。".to_owned())?;
+                if !auto_approve {
+                    return Ok(offer_response);
+                }
+                let offer_id = match offer_response {
+                    Response::SubnetOfferCreated { offer_id } => offer_id,
+                    Response::Error { message, .. } => return Err(message),
+                    other => return Ok(other),
+                };
+                let approve_response = companion
+                    .dispatch(
+                        scope,
+                        Request::ApproveSubnetRoute {
+                            offer_id,
+                            approve_as_backup_for: backup_for,
+                            priority: None,
+                        },
+                    )
+                    .await
+                    .map_err(|_| "连接或权限已变化，请刷新后重试。".to_owned())?;
+                if initial_rules.is_empty() {
+                    return Ok(approve_response);
+                }
+                let approved_route_id = match &approve_response {
+                    Response::SubnetRouteApproved { route_id, .. } => route_id.clone(),
+                    Response::Error { message, .. } => return Err(message.clone()),
+                    _ => return Ok(approve_response),
+                };
+                for rule in initial_rules {
+                    for peer in rule.peers {
+                        let rule_response = companion
+                            .dispatch(
+                                scope,
+                                Request::SetSubnetRule {
+                                    provider: None,
+                                    route_id: approved_route_id.clone(),
+                                    peer,
+                                    sub_prefix: rule.sub_prefix.clone(),
+                                    selector: rule.selector.clone(),
+                                    effect: Some(rule.effect),
+                                },
+                            )
+                            .await
+                            .map_err(|_| "连接或权限已变化，请刷新后重试。".to_owned())?;
+                        if let Response::Error { message, .. } = rule_response {
+                            return Err(message);
+                        }
+                    }
+                }
+                return Ok(approve_response);
+            }
             WithdrawSubnetRoute { offer_id } => Request::WithdrawSubnetRoute { offer_id },
             ApproveSubnetRoute {
                 offer_id,
+                provider,
                 route_id,
                 priority,
-            } => Request::ApproveSubnetRoute {
-                offer_id,
-                approve_as_backup_for: route_id,
-                priority,
-            },
+                initial_rules,
+            } => {
+                if tier == Tier::ReadOnly {
+                    return Err("仅可查看诊断信息，需要本机操作员权限。".into());
+                }
+                if tier != Tier::Admin {
+                    return Err("此操作需要本机管理员权限。".into());
+                }
+                let approve_response = companion
+                    .dispatch(
+                        scope,
+                        Request::ApproveSubnetRoute {
+                            offer_id,
+                            approve_as_backup_for: route_id,
+                            priority,
+                        },
+                    )
+                    .await
+                    .map_err(|_| "连接或权限已变化，请刷新后重试。".to_owned())?;
+                if initial_rules.is_empty() {
+                    return Ok(approve_response);
+                }
+                let approved_route_id = match &approve_response {
+                    Response::SubnetRouteApproved { route_id, .. } => route_id.clone(),
+                    Response::Error { message, .. } => return Err(message.clone()),
+                    _ => return Ok(approve_response),
+                };
+                for rule in initial_rules {
+                    for peer in rule.peers {
+                        let rule_response = companion
+                            .dispatch(
+                                scope,
+                                Request::SetSubnetRule {
+                                    provider,
+                                    route_id: approved_route_id.clone(),
+                                    peer,
+                                    sub_prefix: rule.sub_prefix.clone(),
+                                    selector: rule.selector.clone(),
+                                    effect: Some(rule.effect),
+                                },
+                            )
+                            .await
+                            .map_err(|_| "连接或权限已变化，请刷新后重试。".to_owned())?;
+                        if let Response::Error { message, .. } = rule_response {
+                            return Err(message);
+                        }
+                    }
+                }
+                return Ok(approve_response);
+            }
             RevokeSubnetRoute { offer_id } => Request::RevokeSubnetRoute { offer_id },
             AcceptSubnetRoute {
                 route_id,

@@ -87,9 +87,9 @@ miocube route unaccept <ROUTE_ID>
 
 `route list` 是 `route ls` 的别名。发布新站点用 `--site-route-id` 命名；`--label` 仅作显示。提供端以 `--backup-for` 申请加入现有路由，管理员须用 approve 的 `--route-id` 显式确认同一目标；名称或 CIDR 相同不构成确认。
 
-approve／withdraw 同时按逻辑 ID 与摘要解析裸输入；不同候选返回 `ambiguous_peer`（退出码 5），零匹配返回 `not_found`（1），均不写入。可用 `offer:<64 位十六进制摘要>` 强制精确选择；如指定 `--provider`，两种语法都必须匹配提供端。撤销批准只接收 offer 摘要。本机接受绑定逻辑路由，当前 LocalAPI 不接受 `route accept --provider` 指定主提供者，返回的路由视图显示 `local_accepted`、`installed` 和 `blocked_reason`。Windows 裸 IPv4 接受但不能安装时改用 `--via6`；`off` 回报取消接受，不得同时指定模式。
+approve／withdraw 同时按逻辑 ID 与摘要解析裸输入；不同候选返回 `ambiguous_peer`（退出码 5），零匹配返回 `not_found`（1），均不写入。可用 `offer:<64 位十六进制摘要>` 强制精确选择；如指定 `--provider`，两种语法都必须匹配提供端。撤销批准只接收 offer 摘要。本机接受绑定逻辑路由，CLI `LocalAPI` 当前不通过 `route accept --provider` 指定主提供者，宿主 UI 控制通道（含 Windows UI 服务模式）支持为已接受路由指定首选提供端（`preferred_provider`），返回的路由视图显示 `local_accepted`、`installed`、`preferred_provider` 和 `blocked_reason`。Windows 裸 IPv4 接受但不能安装时改用 `--via6`；`off` 回报取消接受，不得同时指定模式。
 
-Windows UI 服务模式不提供冲突地址重新申领；使用 CLI 提交 salt。
+宿主 UI 控制通道（含 Windows UI 服务模式）支持触发冲突虚拟 IP 重新申领（`ClaimVirtualIp`）；CLI 可通过 `--vnet-claim-ipv4-salt`／`--vnet-claim-ipv6-salt` 提交 salt。
 
 本地入口权限见[宿主规范](../client/hosts.md#本地控制面与权限)。本地授权不代替网络签名：池修改还须 `anchor.root`，远端规则与审批还须相应网络权限。
 

@@ -1,7 +1,7 @@
 //! Private interactive feed. Only capability and count data cross Snapshot.
 //! A card key includes its revision so a replacement never inherits a draft.
 use crate::{
-    Action, DeviceDetailTab, Overlay, Route, Snapshot, Ui,
+    Action, NotifSheetPage, Overlay, Snapshot, Ui,
     device_services_v3::service_switch,
     devices_v3, node,
     recovery_v3::{button_row, text_field},
@@ -97,6 +97,31 @@ fn now_ms() -> u64 {
             .elapsed()
             .as_millis() as u64
     }
+}
+
+const MUTE_DURATION_MS: u64 = 30 * 60 * 1000;
+
+fn wall_clock_now_ms() -> u64 {
+    #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+    return js_sys::Date::now() as u64;
+    #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+}
+
+fn is_muted_at(until_ms: Option<u64>, now_ms: u64) -> bool {
+    until_ms.is_some_and(|until| until > now_ms)
+}
+
+fn remaining_minutes_at(until_ms: Option<u64>, now_ms: u64) -> u64 {
+    until_ms
+        .and_then(|until| until.checked_sub(now_ms))
+        .filter(|&remaining| remaining > 0)
+        .map_or(0, |remaining| remaining.div_ceil(60_000))
 }
 
 pub(crate) struct Feed {
@@ -522,11 +547,22 @@ impl Choices {
         true
     }
 
+    #[cfg(test)]
     fn subscriptions(
         &self,
         s: &Snapshot,
         user_session: Counter,
         preview: Preview,
+    ) -> Subscriptions {
+        self.subscriptions_with_mute(s, user_session, preview, false)
+    }
+
+    fn subscriptions_with_mute(
+        &self,
+        s: &Snapshot,
+        user_session: Counter,
+        preview: Preview,
+        muted: bool,
     ) -> Subscriptions {
         let mut desired = Subscriptions::new();
         let base = Preferences {
@@ -536,7 +572,7 @@ impl Choices {
             allow_dismiss: self.dismiss,
             ..Default::default()
         };
-        if self.receive {
+        if self.receive && !muted {
             for &peer in &self.peers {
                 #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
                 if crate::web_host::unavailable(s, &peer.to_string(), "notifications").is_some() {
@@ -585,6 +621,7 @@ type Subscriptions = BTreeMap<(NodeId, bool), Preferences>;
 pub(super) struct Panel {
     pub preview: Signal<Preview>,
     pub suspended: Signal<bool>,
+    pub(crate) muted_until_ms: Signal<Option<u64>>,
     prefs: Signal<Choices>,
     pub(super) drawer: Signal<Drawer>,
     sent: Signal<Subscriptions>,
@@ -597,6 +634,7 @@ impl Panel {
         Self {
             preview: signal(Preview::default()),
             suspended: signal(false),
+            muted_until_ms: signal(None),
             prefs: signal(Choices::default()),
             drawer: signal(Drawer::default()),
             sent: signal(Subscriptions::new()),
@@ -733,9 +771,60 @@ impl Ui {
         }
     }
 
+    pub(crate) fn is_muted_now(self) -> bool {
+        is_muted_at(self.notifications.muted_until_ms.get(), wall_clock_now_ms())
+    }
+
+    pub(crate) fn muted_remaining_minutes(self) -> u64 {
+        remaining_minutes_at(self.notifications.muted_until_ms.get(), wall_clock_now_ms())
+    }
+
+    pub(crate) fn set_muted_until_ms(self, until: Option<u64>) {
+        let now = wall_clock_now_ms();
+        let active_until = until.filter(|&ts| ts > now);
+        self.notifications.muted_until_ms.set(active_until);
+        if until.is_some()
+            && active_until.is_none()
+            && self.preferences.with_untracked(Option::is_some)
+        {
+            self.save_preference(|p| p.notif_muted_until_ms = None);
+        }
+    }
+
+    pub(crate) fn toggle_mute_30m(self) {
+        let now = wall_clock_now_ms();
+        let currently_muted = is_muted_at(self.notifications.muted_until_ms.get_untracked(), now);
+        let next = if currently_muted {
+            None
+        } else {
+            Some(now.saturating_add(MUTE_DURATION_MS))
+        };
+        self.notifications.muted_until_ms.set(next);
+        if self.preferences.with_untracked(Option::is_some) {
+            self.save_preference(|p| p.notif_muted_until_ms = next);
+        }
+        self.refresh_notifications(None);
+    }
+
+    fn check_mute_expiry(self) -> bool {
+        let now = wall_clock_now_ms();
+        match self.notifications.muted_until_ms.get_untracked() {
+            Some(until) if now >= until => {
+                self.notifications.muted_until_ms.set(None);
+                if self.preferences.with_untracked(Option::is_some) {
+                    self.save_preference(|p| p.notif_muted_until_ms = None);
+                }
+                false
+            }
+            Some(_) => true,
+            None => false,
+        }
+    }
+
     pub(crate) fn refresh_notifications(self, command: Option<Command>) {
         let scope = self.state.with_untracked(|s| s.scope);
         let ui = Self { scope, ..self };
+        let muted_now = ui.check_mute_expiry();
         let n = ui.notifications;
         if n.suspended.get_untracked() || !ui.state.with_untracked(active) {
             ui.clear_notifications(false);
@@ -775,7 +864,7 @@ impl Ui {
             n.sent.set(Subscriptions::new());
             n.notice.set(None);
         }
-        let desired = ui.sync_preferences(feed.session);
+        let desired = ui.sync_preferences(feed.session, muted_now);
         let target = drawer.apply_feed(feed, command, now);
         drawer.expire(now);
         let prefs = n.prefs.get_untracked();
@@ -811,12 +900,12 @@ impl Ui {
         }
     }
 
-    fn sync_preferences(self, user_session: Counter) -> Subscriptions {
+    fn sync_preferences(self, user_session: Counter, muted: bool) -> Subscriptions {
         let n = self.notifications;
         let prefs = n.prefs.get_untracked();
-        let desired = self
-            .state
-            .with_untracked(|s| prefs.subscriptions(s, user_session, n.preview.get_untracked()));
+        let desired = self.state.with_untracked(|s| {
+            prefs.subscriptions_with_mute(s, user_session, n.preview.get_untracked(), muted)
+        });
         let previous = n.sent.get_untracked();
         #[cfg(feature = "host-runtime")]
         if let Some(error) = desired
@@ -906,8 +995,11 @@ impl Ui {
         }) else {
             return;
         };
-        // Keep the detail behind the viewer, including when opening fails.
-        self.open_detail(device.id.clone(), DeviceDetailTab::Overview);
+        // Keep the device options sheet behind the viewer, including when opening fails.
+        self.overlay.set(Some(Overlay::DeviceSheet {
+            id: device.id.clone(),
+            governance: false,
+        }));
         if input_intent != Some(ViewerInputIntent::ViewOnly) {
             return;
         }
@@ -1111,7 +1203,10 @@ impl Ui {
                 "通知设置",
                 ButtonVariant::Ghost,
                 p,
-                move || self.navigate(Route::Settings),
+                move || {
+                    self.overlay
+                        .set(Some(Overlay::NotifOpts(NotifSheetPage::Root)))
+                },
             ))
             .into_element()
     }
@@ -1373,6 +1468,203 @@ impl Ui {
         .into_element()
     }
 
+    /// Deduplicated controls for `daily_sheets_v4::render_notif_sheet` (`NotifSheetPage::Root`):
+    /// only renders host channel/provide controls, provider app blocklist, and receiver hidden-app
+    /// list (never duplicates mute, preview policy, dismiss, or reply controls).
+    pub(crate) fn notification_app_and_provider_controls(self, p: UiPalette) -> AnyElement {
+        let n = self.notifications;
+        let provider_card = ui_kit::apple_group_card(p).child(
+            ui_kit::apple_list_row(p, false)
+                .flex_col()
+                .items_stretch()
+                .gap(px(6.0))
+                .child(
+                    text(move || {
+                        n.status.with(|s| {
+                            format!(
+                                "接收：{} · 系统提示：{}",
+                                capability(s.receive),
+                                capability(s.popup)
+                            )
+                        })
+                    })
+                    .text_color(p.text_2)
+                    .text_size(px(12.5)),
+                )
+                .child(dynamic(move || {
+                    self.notification_capabilities(n.status.get(), p)
+                }))
+                .child(dynamic(move || n.notice.get().map(|msg| caption(msg, p)))),
+        );
+        #[cfg(all(feature = "host-runtime", target_os = "linux"))]
+        let provider_card = {
+            let enabled = signal(node::linux_feed::monitoring());
+            provider_card.child(
+                ui_kit::apple_list_row(p, true)
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                text("允许本次运行监听本机应用通知")
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_1),
+                            ),
+                    )
+                    .child(ui_kit::ios_switch(
+                        Some(SharedString::from("允许本次运行监听本机应用通知")),
+                        move || enabled.get(),
+                        false,
+                        false,
+                        move |value| {
+                            node::linux_feed::set_monitoring(value);
+                            enabled.set(value);
+                            self.clear_notifications(false);
+                        },
+                        p,
+                    )),
+            )
+        };
+        #[cfg(feature = "host-runtime")]
+        let provider_card = provider_card.child(when(
+            move || n.status.with(|s| s.capture == Capability::Ready),
+            move || {
+                view()
+                    .flex_col()
+                    .w_full()
+                    .child(
+                        ui_kit::apple_list_row(p, true)
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        text("本次会话对外分享本机通知")
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_1),
+                                    )
+                                    .child(
+                                        text("向已授权的成员设备转发本机应用通知")
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_3),
+                                    ),
+                            )
+                            .child(ui_kit::ios_switch(
+                                Some(SharedString::from("本次会话对外分享本机通知")),
+                                move || n.prefs.with(|v| v.provide.is_some()),
+                                false,
+                                false,
+                                move |enabled| {
+                                    let session = n.drawer.with_untracked(|d| d.session);
+                                    if enabled && session.is_none() {
+                                        n.notice
+                                            .set(Some("请等待本机通知通道就绪后再开启共享。"));
+                                        return;
+                                    }
+                                    self.change_notifications(|v| {
+                                        v.provide = if enabled { session } else { None };
+                                    });
+                                },
+                                p,
+                            )),
+                    )
+                    .child(
+                        ui_kit::apple_list_row(p, true)
+                            .flex_col()
+                            .items_stretch()
+                            .child(self.notification_app_filter_body(p)),
+                    )
+            },
+        ));
+
+        let hidden_card = ui_kit::apple_group_card(p).child(dynamic(move || {
+            let hidden: Vec<(NodeId, String)> = n.prefs.get().muted.into_iter().collect();
+            if hidden.is_empty() {
+                return ui_kit::apple_list_row(p, false)
+                    .child(caption(
+                        "暂无按应用名隐藏的远端通知；可在通知卡片上点击「按名称隐藏」添加。",
+                        p,
+                    ))
+                    .into_element();
+            }
+            let mut list = view().flex_col().w_full();
+            for (idx, (peer, app)) in hidden.into_iter().enumerate() {
+                let peer_name = self
+                    .state
+                    .with_untracked(|s| crate::peer_label(&s.devices, &peer.to_string()));
+                let app_remove = app.clone();
+                list = list.child(
+                    ui_kit::apple_list_row(p, idx > 0)
+                        .child(
+                            view()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
+                                    text(app)
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_1),
+                                )
+                                .child(
+                                    text(format!("来自 {peer_name} · 仅本机本次会话隐藏"))
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_3),
+                                ),
+                        )
+                        .child(action_button_xs(
+                            "取消隐藏",
+                            ButtonVariant::Ghost,
+                            p,
+                            move || {
+                                self.change_notifications(|v| {
+                                    v.muted.remove(&(peer, app_remove.clone()));
+                                });
+                            },
+                        )),
+                );
+            }
+            list.into_element()
+        }));
+
+        view()
+            .flex_col()
+            .gap(px(12.0))
+            .w_full()
+            .child(
+                view()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        text("本机分享与来源屏蔽")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_2),
+                    )
+                    .child(provider_card),
+            )
+            .child(
+                view()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        text("接收端按应用名隐藏")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_2),
+                    )
+                    .child(hidden_card),
+            )
+            .into_element()
+    }
+
     pub(super) fn notification_settings(self, p: UiPalette) -> View {
         let n = self.notifications;
         let mut preview = ui_kit::segmented_bar(p);
@@ -1563,11 +1855,21 @@ impl Ui {
 
     #[cfg(feature = "host-runtime")]
     fn notification_app_filter(self, p: UiPalette) -> View {
-        let n = self.notifications;
-        let entry = signal(String::new());
         ui_kit::row_item(p, false)
             .flex_col()
             .items_start()
+            .child(self.notification_app_filter_body(p))
+    }
+
+    #[cfg(feature = "host-runtime")]
+    fn notification_app_filter_body(self, p: UiPalette) -> View {
+        let n = self.notifications;
+        let entry = signal(String::new());
+        view()
+            .flex_col()
+            .items_start()
+            .gap(px(8.0))
+            .w_full()
             .child(text_field(
                 "不共享这些 App 的通知",
                 "本机 App 标识（如包名）",
@@ -1748,5 +2050,68 @@ mod tests {
             assert!(drawer.apply(command, 10).is_none());
         }
         assert!(drawer.pending.is_empty() && drawer.feedback.is_none());
+    }
+
+    #[test]
+    fn timed_mute_helpers_and_receive_suppression() {
+        let now = 1_700_000_000_000u64;
+        assert!(!is_muted_at(None, now));
+        assert_eq!(remaining_minutes_at(None, now), 0);
+        assert!(!is_muted_at(Some(now), now));
+        assert_eq!(remaining_minutes_at(Some(now), now), 0);
+        assert!(!is_muted_at(Some(now - 1), now));
+        assert_eq!(remaining_minutes_at(Some(now - 1), now), 0);
+
+        assert!(is_muted_at(Some(now + 1), now));
+        assert_eq!(remaining_minutes_at(Some(now + 1), now), 1);
+        assert_eq!(remaining_minutes_at(Some(now + 60_000), now), 1);
+        assert_eq!(remaining_minutes_at(Some(now + 60_001), now), 2);
+        assert_eq!(remaining_minutes_at(Some(now + MUTE_DURATION_MS), now), 30);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let peer = NodeId::from_bytes([9; 32]);
+            let s = Snapshot {
+                stage: crate::Stage::Ready,
+                notifications: Status {
+                    enabled: true,
+                    capture: Capability::Ready,
+                    ..Default::default()
+                },
+                devices: vec![node::Device {
+                    id: peer.to_string(),
+                    display_name: None,
+                    own: false,
+                    administrator: false,
+                }],
+                host_features: Some(node::HostFeaturesSnapshot {
+                    local_acl: Some(node::LocalAclSnapshot {
+                        provider: NodeId::from_bytes([8; 32]),
+                        services: vec![node::AclServiceSummary {
+                            service: AclService::Notifications,
+                            enabled: true,
+                            supported: true,
+                            active: None,
+                            peer_rules: [(peer, true)].into(),
+                        }],
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let choices = Choices {
+                provide: Some(Counter(1)),
+                receive: true,
+                peers: [peer].into(),
+                ..Default::default()
+            };
+            let muted = choices.subscriptions_with_mute(&s, Counter(1), Preview::Always, true);
+            assert!(!muted.contains_key(&(peer, false)));
+            assert!(muted.contains_key(&(peer, true)));
+
+            let unmuted = choices.subscriptions_with_mute(&s, Counter(1), Preview::Always, false);
+            assert!(unmuted.contains_key(&(peer, false)));
+            assert!(unmuted.contains_key(&(peer, true)));
+        }
     }
 }

@@ -4054,6 +4054,7 @@ impl NativeVirtualNetwork {
                 accept_mode: None,
                 installed: false,
                 active_provider: None,
+                preferred_provider: None,
                 ..previous
             }))
     }
@@ -4518,19 +4519,33 @@ impl NativeVirtualNetwork {
                         candidate.block(SubnetRouteBlockReason::UnsupportedPlatform, Vec::new());
                     }
                 }
-                let overlapping_local_subnets = accepted
-                    .and_then(|choice| {
-                        let current = match choice.mode {
-                            SubnetAcceptMode::BareIpv4 => &bare_ipv4_preflight,
-                            SubnetAcceptMode::Via6 => &via6_preflight,
-                        };
-                        current
-                            .blockers()
-                            .iter()
-                            .find(|blocker| blocker.reason == SubnetRouteBlockReason::LocalOverlap)
-                    })
-                    .map(|blocker| blocker.conflicts.clone())
-                    .unwrap_or_default();
+                let mut overlapping_local_subnets = Vec::new();
+                let mut push_overlaps = |preflight: &SubnetRoutePreflightDto| {
+                    if let Some(blocker) = preflight
+                        .blockers()
+                        .iter()
+                        .find(|blocker| blocker.reason == SubnetRouteBlockReason::LocalOverlap)
+                    {
+                        for cidr in &blocker.conflicts {
+                            let described = state.exits.describe_local_subnet(cidr);
+                            if !overlapping_local_subnets.contains(&described) {
+                                overlapping_local_subnets.push(described);
+                            }
+                        }
+                    }
+                };
+                push_overlaps(
+                    route
+                        .map(|r| &r.bare_ipv4_preflight)
+                        .unwrap_or(&bare_ipv4_preflight),
+                );
+                if accepted.is_some_and(|choice| choice.mode == SubnetAcceptMode::Via6) {
+                    push_overlaps(
+                        route
+                            .map(|r| &r.via6_preflight)
+                            .unwrap_or(&via6_preflight),
+                    );
+                }
                 SubnetRouteViewDto {
                     site_id,
                     prefix: prefix.to_string(),
@@ -4544,6 +4559,10 @@ impl NativeVirtualNetwork {
                         .then(|| select_provider(state, &id, online))
                         .flatten()
                         .map(|binding| key_id(binding.provider)),
+                    preferred_provider: choice
+                        .saved
+                        .and_then(|saved| saved.preferred_provider)
+                        .map(key_id),
                     offers: offers
                         .iter()
                         .map(|offer| {

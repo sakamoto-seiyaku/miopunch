@@ -3311,6 +3311,7 @@ impl UserControlBackend for ServiceNodeHost {
                 | UserControlRequest::SubnetConflicts { .. }
                 | UserControlRequest::VirtualNetworkAcl { .. }
                 | UserControlRequest::SetVirtualNetworkEnabled { .. }
+                | UserControlRequest::ClaimVirtualIp { .. }
                 | UserControlRequest::AcceptSubnetRoute { .. }
                 | UserControlRequest::SetVirtualNetworkPool { .. }
                 | UserControlRequest::SetVirtualIpRule { .. }
