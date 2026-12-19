@@ -1,0 +1,2557 @@
+//! Shell-level overlays and floating widgets (v4):
+//! - `render_status_popover`: lightweight top-left popover anchored below status pill
+//! - `render_diag_sheet`: 620px three-tier self-diagnostics sheet
+//! - `render_add_device_sheet`: 480px three-subpage add-device / approval / invites sheet
+//! - `render_live_pill`: floating dark-charcoal bottom activity capsule + expandable queue drawer
+
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use miocube_types::host_ipc::{LocalApiAccessTier, LocalApiNetcheckSummary, LocalApiSecret};
+use nsh_base::input;
+use nsh_base::button;
+use nsh_core::{
+    Color,
+    element::{clipboard_string, dynamic, each, set_clipboard, set_interval, when},
+    prelude::*,
+};
+
+use crate::{
+    AddDeviceSheetPage, Overlay, SettingsSheetPage, Ui,
+    devices_v3::device_connection,
+    diagnostics::{self, Summary},
+    node::{
+        AclService, Action, HostFeaturesSnapshot, NetcheckState, OneShotSecretKind, PrecodeState,
+        RuntimeMode, Snapshot,
+    },
+    onboarding_v3::{QrCallbacks, camera_button, load_qr_button, received_link},
+    recovery_v3::button_row,
+    ui_icons::{UiIcon, icon_view},
+    ui_kit::{
+        ButtonVariant, Tone, UiPalette, action_button, action_button_sm, action_button_xs,
+        apple_group_card, apple_list_row, apple_seg_bar, apple_seg_item, apple_sheet, badge,
+        copy_local_only_secret, inline_note, section_block_header, short_node_id, status_dot,
+    },
+};
+
+// ===========================================================================
+// 1. Status Popover (`render_status_popover`)
+// ===========================================================================
+
+/// Transparent click-away scrim + 310px top-left floating popover card.
+pub(crate) fn render_status_popover(ui: Ui, p: UiPalette) -> AnyElement {
+    let state = ui.state;
+    let self_name = computed(move || {
+        state.with(|s| {
+            s.display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| "本机".to_owned())
+        })
+    });
+    let paused = computed(move || state.with(|s| s.network_paused));
+    let status_meta = computed(move || {
+        state.with(|s| {
+            let reconnecting = matches!(
+                s.runtime_mode,
+                RuntimeMode::ServiceAttached {
+                    pipe_connected: false,
+                    ..
+                }
+            );
+            if reconnecting {
+                return ("后台服务重连中".to_owned(), Tone::Red);
+            }
+            if s.network_paused {
+                return ("同步已暂停".to_owned(), Tone::Amber);
+            }
+            let online = s
+                .devices
+                .iter()
+                .filter(|d| !d.own && device_connection(s, d).1)
+                .count();
+            let total = s.devices.iter().filter(|d| !d.own).count();
+            if total == 0 {
+                ("仅本机 · 尚未添加其他设备".to_owned(), Tone::Neutral)
+            } else if online > 0 {
+                (format!("{online} 台设备在线"), Tone::Green)
+            } else {
+                ("当前无其他在线设备".to_owned(), Tone::Neutral)
+            }
+        })
+    });
+
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    let controlling_target = computed(move || {
+        state.with(|s| {
+            s.desktop_input
+                .status()
+                .controlling
+                .map(|peer| crate::peer_label(&s.devices, &peer.to_string()))
+        })
+    });
+
+    let popover_card = view()
+        .absolute()
+        .top(px(56.0))
+        .left(px(16.0))
+        .w(px(310.0))
+        .max_w(relative(0.92))
+        .flex_col()
+        .gap(px(10.0))
+        .p(px(12.0))
+        .rounded(px(16.0))
+        .bg(p.bg_canvas)
+        .border_1()
+        .border_color(p.border_strong)
+        .shadow([BoxShadow {
+            offset_y: px(16.0),
+            blur: px(40.0),
+            color: Color::rgba(15, 23, 42, 48),
+            ..BoxShadow::default()
+        }])
+        // Header: self device name + online/paused subtitle + status dot
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .px(px(4.0))
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            text(move || format!("本机 · {}", self_name.get()))
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_1),
+                        )
+                        .child(
+                            text(move || status_meta.get().0)
+                                .text_size(px(12.0))
+                                .text_color(p.text_2),
+                        ),
+                )
+                .child(dynamic(move || status_dot(Some(status_meta.get().1), p))),
+        );
+
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    let popover_card = popover_card.child(dynamic(move || {
+        controlling_target.get().map(|target| {
+            action_button(
+                format!("收回鼠标到本机（当前在 {target}）"),
+                ButtonVariant::Primary,
+                true,
+                move || {
+                    ui.send(Action::DesktopInput(
+                        crate::desktop_input::Action::ForceRelease,
+                    ));
+                    ui.close_overlay();
+                },
+                p,
+            )
+            .w_full()
+        })
+    }));
+
+    let mut action_card = apple_group_card(p)
+        // Row 1: Connection health check -> Diag Sheet
+        .child(
+            button()
+                .accessibility_label(Some(SharedString::from("连接体检")))
+                .w_full()
+                .bg(Color::TRANSPARENT)
+                .hover(|s| s.bg(p.bg_hover))
+                .on_press(move || {
+                    ui.overlay.set(Some(Overlay::Diag));
+                    ui.send(Action::RunNetcheck);
+                })
+                .child(
+                    apple_list_row(p, false)
+                        .w_full()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(icon_view(UiIcon::Activity, 15.0, p.accent))
+                                .child(
+                                    text("连接体检")
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_1),
+                                ),
+                        )
+                        .child(text("›").text_size(px(15.0)).text_color(p.text_3)),
+                ),
+        )
+        // Row 2: Pause / Resume all sync
+        .child(
+            apple_list_row(p, true)
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(1.0))
+                        .child(
+                            text(move || {
+                                if paused.get() {
+                                    "同步已暂停"
+                                } else {
+                                    "全部同步运行中"
+                                }
+                            })
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_1),
+                        )
+                        .child(
+                            text(move || {
+                                if paused.get() {
+                                    "本机已断开联网协作"
+                                } else {
+                                    "临时暂停所有跨设备连接"
+                                }
+                            })
+                            .text_size(px(11.5))
+                            .text_color(p.text_3),
+                        ),
+                )
+                .child(dynamic(move || {
+                    if paused.get() {
+                        action_button_xs("恢复同步", ButtonVariant::Primary, p, move || {
+                            ui.send(Action::ResumeNetwork);
+                        })
+                    } else {
+                        action_button_xs("暂停同步", ButtonVariant::Secondary, p, move || {
+                            ui.send(Action::PauseNetwork);
+                        })
+                    }
+                })),
+        );
+
+    #[cfg(windows)]
+    {
+        let show_service_row = computed(move || {
+            state.with(|s| s.runtime_mode.background_service_controls())
+        });
+        let pipe_up = computed(move || {
+            state.with(|s| {
+                matches!(
+                    s.runtime_mode,
+                    RuntimeMode::ServiceAttached {
+                        pipe_connected: true,
+                        ..
+                    }
+                )
+            })
+        });
+        action_card = action_card.child(when(show_service_row, move || {
+            apple_list_row(p, true)
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(1.0))
+                        .child(
+                            text("桌面后台服务")
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_1),
+                        )
+                        .child(
+                            text(move || {
+                                if pipe_up.get() {
+                                    "系统服务运行中"
+                                } else {
+                                    "服务未连接"
+                                }
+                            })
+                            .text_size(px(11.5))
+                            .text_color(p.text_3),
+                        ),
+                )
+                .child(dynamic(move || {
+                    if pipe_up.get() {
+                        action_button_xs("停止服务", ButtonVariant::Secondary, p, move || {
+                            ui.send(Action::ControlBackgroundService(false));
+                        })
+                    } else {
+                        action_button_xs("启动服务", ButtonVariant::Primary, p, move || {
+                            ui.send(Action::ControlBackgroundService(true));
+                        })
+                    }
+                }))
+        }));
+    }
+
+    let popover_card = popover_card.child(action_card);
+
+    view()
+        .absolute()
+        .inset_0()
+        .child(
+            view()
+                .absolute()
+                .inset_0()
+                .bg(Color::TRANSPARENT)
+                .focusable(false)
+                .accessible(false)
+                .on_press(move || ui.close_overlay()),
+        )
+        .child(popover_card)
+        .into_element()
+}
+
+// ===========================================================================
+// 2. Self-Diagnostics Sheet (`render_diag_sheet`)
+// ===========================================================================
+
+#[derive(Clone, PartialEq, Eq)]
+enum DiagFix {
+    ResumeNetwork,
+    RetryConnect,
+    #[cfg(windows)]
+    StartBackgroundService,
+    RunNetcheck,
+    OpenRelaySettings,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DiagIssue {
+    tone: Tone,
+    title: String,
+    detail: String,
+    fix: Option<(&'static str, DiagFix)>,
+}
+
+/// 620px three-tier funnel self-diagnostics sheet.
+pub(crate) fn render_diag_sheet(ui: Ui, p: UiPalette) -> AnyElement {
+    let state = ui.state;
+    let details_open = signal(false);
+    let summary = computed(move || state.with(Summary::from_snapshot));
+    let issues = computed(move || state.with(collect_diag_issues));
+    let netcheck_running = computed(move || state.with(|s| s.netcheck == NetcheckState::Running));
+
+    // Tier 1: Verdict card + real issue list
+    let verdict_card = dynamic(move || {
+        let current_issues = issues.get();
+        let has_red = current_issues.iter().any(|i| i.tone == Tone::Red);
+        let has_any = !current_issues.is_empty();
+        let (icon, tone, headline) = if has_red {
+            (
+                UiIcon::Warning,
+                Tone::Red,
+                format!("检测到 {} 项连接或服务异常", current_issues.len()),
+            )
+        } else if has_any {
+            (
+                UiIcon::Activity,
+                Tone::Amber,
+                format!("发现 {} 项可优化提示", current_issues.len()),
+            )
+        } else {
+            (UiIcon::Check, Tone::Green, "连接状态良好".to_owned())
+        };
+        let (icon_bg, icon_fg) = match tone {
+            Tone::Green => (p.green_soft, p.green),
+            Tone::Amber => (p.amber_soft, p.amber),
+            Tone::Red => (p.red_soft, p.red),
+            _ => (p.accent_soft, p.accent),
+        };
+        let mode_line = summary.with(|s| s.mode_line().to_owned());
+        let link_line = summary.with(|s| s.link_line().to_owned());
+        let running = netcheck_running.get();
+
+        apple_group_card(p).child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .p(px(14.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            view()
+                                .size(px(40.0))
+                                .flex_shrink_0()
+                                .rounded(px(12.0))
+                                .bg(icon_bg)
+                                .items_center()
+                                .justify_center()
+                                .child(icon_view(icon, 20.0, icon_fg)),
+                        )
+                        .child(
+                            view()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(3.0))
+                                .child(
+                                    text(headline)
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_1),
+                                )
+                                .child(text(mode_line).text_size(px(12.0)).text_color(p.text_2))
+                                .child(text(link_line).text_size(px(11.5)).text_color(p.text_3)),
+                        ),
+                )
+                .child(
+                    action_button_sm(
+                        if running { "体检中…" } else { "重新体检" },
+                        ButtonVariant::Primary,
+                        p,
+                        move || ui.send(Action::RunNetcheck),
+                    )
+                    .disabled(running),
+                ),
+        )
+    });
+
+    let issues_list = dynamic(move || {
+        let current = issues.get();
+        if current.is_empty() {
+            return None;
+        }
+        let mut list = view().flex_col().gap(px(8.0));
+        for issue in current {
+            let border = match issue.tone {
+                Tone::Red => p.red_border,
+                Tone::Amber => p.amber_border,
+                _ => p.border,
+            };
+            let bg = match issue.tone {
+                Tone::Red => p.red_soft,
+                Tone::Amber => p.amber_soft,
+                _ => p.bg_card,
+            };
+            let fix_btn = issue.fix.map(|(label, fix)| {
+                action_button_xs(label, ButtonVariant::Secondary, p, move || match fix {
+                    DiagFix::ResumeNetwork => ui.send(Action::ResumeNetwork),
+                    DiagFix::RetryConnect => ui.send(Action::Retry),
+                    #[cfg(windows)]
+                    DiagFix::StartBackgroundService => {
+                        ui.send(Action::ControlBackgroundService(true))
+                    }
+                    DiagFix::RunNetcheck => ui.send(Action::RunNetcheck),
+                    DiagFix::OpenRelaySettings => {
+                        ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Relay)))
+                    }
+                })
+            });
+            list = list.child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .p(px(12.0))
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(border)
+                    .bg(bg)
+                    .child(
+                        view()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(
+                                text(issue.title)
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_1),
+                            )
+                            .child(
+                                text(issue.detail)
+                                    .text_size(px(12.0))
+                                    .text_color(p.text_2),
+                            ),
+                    )
+                    .child(fix_btn),
+            );
+        }
+        Some(list)
+    });
+
+    // Tier 2: Expand/collapse toggle
+    let toggle_details = dynamic(move || {
+        let open = details_open.get();
+        button()
+            .accessibility_label(Some(SharedString::from("查看详细测速与诊断数据")))
+            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px(px(14.0))
+            .py(px(10.0))
+            .rounded(px(12.0))
+            .bg(p.bg_card)
+            .border_1()
+            .border_color(p.border)
+            .hover(|s| s.bg(p.bg_hover))
+            .on_press(move || details_open.set(!open))
+            .child(
+                text(if open {
+                    "收起详细测速与诊断数据"
+                } else {
+                    "查看详细测速与诊断数据"
+                })
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.accent),
+            )
+            .child(
+                text(if open { "▴" } else { "▾" })
+                    .text_size(px(13.0))
+                    .text_color(p.text_3),
+            )
+    });
+
+    // Tier 3: Expanded details (per-device links + Ping + 4-mode throughput + Netcheck + Relay + Service + Logs)
+    let expanded_body = when(
+        move || details_open.get(),
+        move || diag_details_section(ui, summary, p),
+    );
+
+    apple_sheet("连接体检与自诊断", 620.0, None, move || ui.close_overlay(), p)
+        .child(verdict_card)
+        .child(issues_list)
+        .child(toggle_details)
+        .child(expanded_body)
+        .into_element()
+}
+
+fn diag_details_section(ui: Ui, summary: Memo<Summary>, p: UiPalette) -> AnyElement {
+    let mut ops_card = apple_group_card(p)
+        // P2P Relay settings shortcut
+        .child(
+            button()
+                .accessibility_label(Some(SharedString::from("P2P 中继服务器")))
+                .w_full()
+                .bg(Color::TRANSPARENT)
+                .hover(|s| s.bg(p.bg_hover))
+                .on_press(move || {
+                    ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Relay)));
+                })
+                .child(
+                    apple_list_row(p, false)
+                        .w_full()
+                        .child(
+                            view()
+                                .flex_col()
+                                .flex_1()
+                                .gap(px(2.0))
+                                .child(
+                                    text("P2P 中继服务器")
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_1),
+                                )
+                                .child(
+                                    text("查看当前中继延迟状态与成员协助转发设置")
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_2),
+                                ),
+                        )
+                        .child(text("›").text_size(px(15.0)).text_color(p.text_3)),
+                ),
+        );
+
+    // Desktop background service controls (Windows only)
+    #[cfg(windows)]
+    {
+        let show_service = computed(move || {
+            ui.state
+                .with(|s| s.runtime_mode.background_service_controls())
+        });
+        let service_connected = computed(move || {
+            ui.state.with(|s| {
+                matches!(
+                    s.runtime_mode,
+                    RuntimeMode::ServiceAttached {
+                        pipe_connected: true,
+                        ..
+                    }
+                )
+            })
+        });
+        ops_card = ops_card.child(when(show_service, move || {
+            apple_list_row(p, true)
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            text("桌面后台系统服务")
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_1),
+                        )
+                        .child(
+                            text(move || summary.with(|s| s.mode_line().to_owned()))
+                                .text_size(px(11.5))
+                                .text_color(p.text_2),
+                        ),
+                )
+                .child(dynamic(move || {
+                    if service_connected.get() {
+                        action_button_xs("停止后台服务", ButtonVariant::Secondary, p, move || {
+                            ui.send(Action::ControlBackgroundService(false));
+                        })
+                    } else {
+                        action_button_xs("启动后台服务", ButtonVariant::Primary, p, move || {
+                            ui.send(Action::ControlBackgroundService(true));
+                        })
+                    }
+                }))
+        }));
+    }
+
+    // Export redacted diagnostic log + copy summary
+    let log_row = apple_list_row(p, true)
+        .child(
+            view()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(
+                    text("脱敏诊断日志与摘要")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_1),
+                )
+                .child(
+                    text(move || summary.with(Summary::services_line))
+                        .text_size(px(11.5))
+                        .text_color(p.text_2),
+                ),
+        )
+        .child(
+            button_row()
+                .child(action_button_xs(
+                    "复制脱敏摘要",
+                    ButtonVariant::Secondary,
+                    p,
+                    move || {
+                        set_clipboard(summary.with_untracked(Summary::to_clipboard_text));
+                        ui.show_toast("已复制脱敏诊断摘要".to_owned());
+                    },
+                ))
+                .child(when(
+                    move || diagnostics::log_available(ui),
+                    move || {
+                        action_button_xs("导出脱敏日志", ButtonVariant::Primary, p, move || {
+                            diagnostics::open_log(ui);
+                        })
+                    },
+                )),
+        );
+    ops_card = ops_card.child(log_row);
+
+    view()
+        .flex_col()
+        .gap(px(14.0))
+        .child(diag_peer_links_section(ui, p))
+        .child(crate::settings_v3::netcheck_panel(ui, ui.netcheck_expanded))
+        .child(
+            view()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_block_header("中继、服务与脱敏日志", p))
+                .child(ops_card),
+        )
+        .into_element()
+}
+
+fn diag_peer_links_section(ui: Ui, p: UiPalette) -> AnyElement {
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+    {
+        let selected_peer = signal(None::<String>);
+        let peers = computed(move || {
+            ui.state.with(|s| {
+                s.devices
+                    .iter()
+                    .filter(|d| !d.own)
+                    .map(|d| (d.id.clone(), crate::devices_v3::device_name(d)))
+                    .collect::<Vec<_>>()
+            })
+        });
+
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(section_block_header("设备链路、持续 Ping 与 4 模式测速", p))
+            .child(dynamic(move || {
+                let list = peers.get();
+                if list.is_empty() {
+                    return inline_note("当前网络还没有其他已准入成员设备。", Tone::Neutral, p)
+                        .into_element();
+                }
+                let active = selected_peer.get();
+                let mut pills = view().flex_row().flex_wrap().items_center().gap(px(6.0));
+                pills = pills.child(peer_filter_pill(
+                    "全部设备",
+                    active.is_none(),
+                    move || selected_peer.set(None),
+                    p,
+                ));
+                for (id, name) in &list {
+                    let is_active = active.as_deref() == Some(id.as_str());
+                    let id_clone = id.clone();
+                    pills = pills.child(peer_filter_pill(
+                        name,
+                        is_active,
+                        move || selected_peer.set(Some(id_clone.clone())),
+                        p,
+                    ));
+                }
+
+                let mut body = view().flex_col().gap(px(10.0)).child(pills);
+                match active {
+                    Some(peer_id) => {
+                        body = body.child(crate::links::peer_links_view(ui, peer_id));
+                    }
+                    None => {
+                        for (id, _) in list {
+                            body = body.child(crate::links::peer_links_view(ui, id));
+                        }
+                    }
+                }
+                body.into_element()
+            }))
+            .into_element()
+    }
+
+    #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
+    {
+        let _ = ui;
+        inline_note("当前平台宿主未开放实时链路探测与 4 模式测速。", Tone::Neutral, p).into_element()
+    }
+}
+
+fn peer_filter_pill(
+    label: &str,
+    active: bool,
+    on_press: impl Fn() + 'static,
+    p: UiPalette,
+) -> AnyElement {
+    let label = label.to_owned();
+    button()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded_full()
+        .border_1()
+        .border_color(if active { p.accent_border } else { p.border })
+        .bg(if active { p.accent_soft } else { p.bg_card })
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(if active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active { p.accent } else { p.text_2 }),
+        )
+        .into_element()
+}
+
+fn collect_diag_issues(state: &Snapshot) -> Vec<DiagIssue> {
+    let mut out = Vec::new();
+
+    if let RuntimeMode::ServiceAttached {
+        pipe_connected: false,
+        service_name,
+        ..
+    } = &state.runtime_mode
+    {
+        out.push(DiagIssue {
+            tone: Tone::Red,
+            title: format!("后台服务连接中断（{service_name}）"),
+            detail: "界面无法连接到后台服务，控制与同步功能暂停。".to_owned(),
+            #[cfg(windows)]
+            fix: Some(("启动后台服务", DiagFix::StartBackgroundService)),
+            #[cfg(not(windows))]
+            fix: Some(("立即重连", DiagFix::RetryConnect)),
+        });
+    } else if let RuntimeMode::ServiceAttached {
+        pipe_connected: true,
+        agent_active: false,
+        ..
+    } = &state.runtime_mode
+    {
+        out.push(DiagIssue {
+            tone: Tone::Amber,
+            title: "桌面交互代理当前离线".to_owned(),
+            detail: "后台网络服务在线，但跨屏键鼠/桌面画面代理尚未就绪。".to_owned(),
+            fix: Some(("立即重连", DiagFix::RetryConnect)),
+        });
+    }
+
+    if state.network_paused {
+        out.push(DiagIssue {
+            tone: Tone::Amber,
+            title: "全部同步已手动暂停".to_owned(),
+            detail: "当前不会与其他成员建立连接，也不会对外执行探测。".to_owned(),
+            fix: Some(("恢复联网", DiagFix::ResumeNetwork)),
+        });
+    }
+
+    match &state.netcheck {
+        NetcheckState::Failed(err) => out.push(DiagIssue {
+            tone: Tone::Red,
+            title: "网络体检执行失败".to_owned(),
+            detail: crate::sanitize_diagnostic_text(err),
+            fix: Some(("重跑体检", DiagFix::RunNetcheck)),
+        }),
+        NetcheckState::Ready(report) => match report.summary_code {
+            LocalApiNetcheckSummary::Offline => out.push(DiagIssue {
+                tone: Tone::Red,
+                title: "未观测到外网连接".to_owned(),
+                detail: "本机当前可能离线或出站网络被完全拦截。".to_owned(),
+                fix: Some(("重跑体检", DiagFix::RunNetcheck)),
+            }),
+            LocalApiNetcheckSummary::UdpRestricted => out.push(DiagIssue {
+                tone: Tone::Amber,
+                title: "UDP 流量受限".to_owned(),
+                detail: "当前网络限制 UDP 打洞，连接将依赖中继节点转发。".to_owned(),
+                fix: Some(("查看中继设置", DiagFix::OpenRelaySettings)),
+            }),
+            LocalApiNetcheckSummary::RelayOnly | LocalApiNetcheckSummary::SymmetricNatRelayFallback => {
+                out.push(DiagIssue {
+                    tone: Tone::Amber,
+                    title: "当前网络 NAT 较严格，可能回落中继".to_owned(),
+                    detail: "对称 NAT 或严格防火墙环境下将自动通过就近中继保障连通性。".to_owned(),
+                    fix: Some(("查看中继设置", DiagFix::OpenRelaySettings)),
+                })
+            }
+            LocalApiNetcheckSummary::DirectReady => {}
+        },
+        _ => {}
+    }
+
+    let summary = Summary::from_snapshot(state);
+    let err_line = summary.error_line();
+    if let Some(reason) = err_line.strip_prefix("最近错误：")
+        && reason != "无"
+        && !reason.is_empty()
+    {
+        out.push(DiagIssue {
+            tone: Tone::Red,
+            title: "节点或服务报告最近错误".to_owned(),
+            detail: reason.to_owned(),
+            fix: None,
+        });
+    }
+
+    out
+}
+
+// ===========================================================================
+// 3. Add Device Sheet (`render_add_device_sheet`)
+// ===========================================================================
+
+/// 480px single-layer Add Device Sheet with 3 subpages (`Root`, `Deliver`, `MoreInvites`).
+pub(crate) fn render_add_device_sheet(
+    ui: Ui,
+    page: AddDeviceSheetPage,
+    qr: QrCallbacks,
+    p: UiPalette,
+) -> AnyElement {
+    let title = match page {
+        AddDeviceSheetPage::Root => "添加设备",
+        AddDeviceSheetPage::Deliver => "粘贴配对链接",
+        AddDeviceSheetPage::MoreInvites => "入网码与临时访客",
+    };
+
+    let back: Option<(String, Rc<dyn Fn()>)> = match page {
+        AddDeviceSheetPage::Root => None,
+        _ => Some((
+            "添加设备".to_owned(),
+            Rc::new(move || ui.overlay.set(Some(Overlay::AddDevice(AddDeviceSheetPage::Root)))),
+        )),
+    };
+
+    let body = match page {
+        AddDeviceSheetPage::Root => add_device_root(ui, qr, p),
+        AddDeviceSheetPage::Deliver => add_device_deliver(ui, qr, p),
+        AddDeviceSheetPage::MoreInvites => add_device_more_invites(ui, p),
+    };
+
+    apple_sheet(title, 480.0, back, move || ui.close_overlay(), p)
+        .child(body)
+        .into_element()
+}
+
+fn can_approve(snapshot: &Snapshot) -> bool {
+    snapshot.administrator
+        && !matches!(
+            snapshot.service_access_tier,
+            Some(LocalApiAccessTier::ReadOnly)
+        )
+}
+
+fn add_device_root(ui: Ui, qr: QrCallbacks, p: UiPalette) -> AnyElement {
+    let state = ui.state;
+    let admin = computed(move || state.with(can_approve));
+    let requests = computed(move || {
+        state.with(|s| {
+            if can_approve(s) {
+                s.requests.clone()
+            } else {
+                Vec::new()
+            }
+        })
+    });
+    let invite_code = computed(move || {
+        state.with(|s| {
+            if can_approve(s) {
+                Some(s.code.clone())
+            } else {
+                None
+            }
+        })
+    });
+    let copied_invite = signal(None::<Result<(), &'static str>>);
+
+    // Inline collapsible one-time precode (15 min, 1 use)
+    let precode_open = signal(false);
+    let active_precode: Signal<Option<Rc<RefCell<Option<LocalApiSecret>>>>> =
+        signal_with(None, SignalEquals::Never);
+    let copied_precode = signal(None::<Result<(), &'static str>>);
+
+    effect(move || {
+        if !precode_open.get() {
+            return;
+        }
+        let secret = state.with(|s| {
+            s.one_shot_secret
+                .as_ref()
+                .filter(|r| r.kind == OneShotSecretKind::Precode)
+                .cloned()
+        });
+        if let Some(receipt) = secret
+            && let Some(value) = receipt.take()
+        {
+            active_precode.set(Some(Rc::new(RefCell::new(Some(value)))));
+            copied_precode.set(None);
+        }
+    });
+
+    let active_counts = computed(move || {
+        let now = now_ms();
+        state.with(|s| {
+            let precodes = s
+                .precodes
+                .as_ref()
+                .map(|list| {
+                    list.iter()
+                        .filter(|c| c.state == PrecodeState::Active && c.expires_at_unix_ms > now)
+                        .count()
+                })
+                .unwrap_or(0);
+            let guests = s
+                .host_features
+                .as_ref()
+                .and_then(|f| f.guests.as_ref())
+                .map(|list| {
+                    list.iter()
+                        .filter(|g| !g.ended && g.expires_at_unix_ms > now)
+                        .count()
+                })
+                .unwrap_or(0);
+            (precodes, guests)
+        })
+    });
+
+    // Section 1: Pending requests in-place approval
+    let pending_section = when(
+        move || !requests.with(Vec::is_empty),
+        move || {
+            view()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    text(move || format!("待你批准（{}）", requests.with(Vec::len)))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.accent),
+                )
+                .child(
+                    apple_group_card(p)
+                        .border_color(p.accent_border)
+                        .child(each(
+                            requests,
+                            |req| (req.applicant.clone(), req.id.clone()),
+                            move |req, index| {
+                                let applicant = req.with_untracked(|r| r.applicant.clone());
+                                let req_id = req.with_untracked(|r| r.id.clone());
+                                let name = req.with_untracked(|r| {
+                                    r.display_name
+                                        .clone()
+                                        .unwrap_or_else(|| short_node_id(&r.applicant))
+                                });
+                                let short = short_node_id(&applicant);
+                                let a_reject = applicant.clone();
+                                let id_reject = req_id.clone();
+                                let a_approve = applicant.clone();
+                                let id_approve = req_id.clone();
+                                apple_list_row(p, index.get_untracked() > 0)
+                                    .child(
+                                        view()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .gap(px(1.0))
+                                            .child(
+                                                text(name)
+                                                    .text_size(px(13.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_1),
+                                            )
+                                            .child(
+                                                text(format!("节点 {short}"))
+                                                    .font_family("Consolas, monospace")
+                                                    .text_size(px(11.0))
+                                                    .text_color(p.text_3),
+                                            ),
+                                    )
+                                    .child(
+                                        button_row()
+                                            .child(action_button_xs(
+                                                "拒绝",
+                                                ButtonVariant::Secondary,
+                                                p,
+                                                move || {
+                                                    ui.send(Action::Decide(
+                                                        a_reject.clone(),
+                                                        id_reject.clone(),
+                                                        false,
+                                                    ));
+                                                },
+                                            ))
+                                            .child(action_button_xs(
+                                                "批准",
+                                                ButtonVariant::Primary,
+                                                p,
+                                                move || {
+                                                    ui.send(Action::Decide(
+                                                        a_approve.clone(),
+                                                        id_approve.clone(),
+                                                        true,
+                                                    ));
+                                                },
+                                            )),
+                                    )
+                            },
+                        )),
+                )
+        },
+    );
+
+    // Section 2: Direct invitation QR card + collapsible 15-min one-shot precode
+    let qr_card = apple_group_card(p)
+        .child(
+            view()
+                .flex_col()
+                .items_center()
+                .gap(px(12.0))
+                .p(px(16.0))
+                .child(
+                    text("用新设备扫码或粘贴邀请链接加入")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_1),
+                )
+                .child(dynamic(move || match invite_code.get() {
+                    None => {
+                        let is_readonly_admin = state.with(|s| {
+                            s.administrator
+                                && matches!(
+                                    s.service_access_tier,
+                                    Some(LocalApiAccessTier::ReadOnly)
+                                )
+                        });
+                        if is_readonly_admin {
+                            inline_note(
+                                "本机是管理员，但当前 Windows 会话处于只读模式。请在管理员命令行运行 `miocube set --operator <当前用户名>` 后再签发邀请。",
+                                Tone::Amber,
+                                p,
+                            )
+                            .into_element()
+                        } else {
+                            inline_note(
+                                "只有管理员设备可以签发入网邀请。请在管理员设备上添加新设备。",
+                                Tone::Blue,
+                                p,
+                            )
+                            .into_element()
+                        }
+                    }
+                    Some(code) if code.is_empty() => view()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            text("正在准备邀请二维码…")
+                                .text_size(px(12.5))
+                                .text_color(p.text_2),
+                        )
+                        .child(action_button_sm(
+                            "生成邀请二维码",
+                            ButtonVariant::Primary,
+                            p,
+                            move || ui.send(Action::Invite),
+                        ))
+                        .into_element(),
+                    Some(code) => {
+                        let rendered = qr.image.and_then(|render| render(&code));
+                        let shareable = LocalApiSecret::from(code);
+                        view()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(rendered.map(|src| {
+                                view()
+                                    .p(px(10.0))
+                                    .rounded(px(12.0))
+                                    .bg(Color::rgba(255, 255, 255, 255))
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .child(
+                                        image(src)
+                                            .w(px(188.0))
+                                            .aspect_ratio(1.0)
+                                            .label("设备邀请二维码"),
+                                    )
+                            }))
+                            .child(dynamic(move || {
+                                let shareable = shareable.clone();
+                                action_button_sm(
+                                    if copied_invite.get() == Some(Ok(())) {
+                                        "已复制邀请链接"
+                                    } else {
+                                        "复制邀请链接"
+                                    },
+                                    ButtonVariant::Secondary,
+                                    p,
+                                    move || {
+                                        let res = copy_local_only_secret(shareable.as_str());
+                                        if res.is_ok() {
+                                            ui.show_toast("已复制邀请链接".to_owned());
+                                        }
+                                        copied_invite.set(Some(res));
+                                    },
+                                )
+                            }))
+                            .child(dynamic(move || {
+                                copied_invite
+                                    .get()
+                                    .and_then(Result::err)
+                                    .map(|err| inline_note(err, Tone::Red, p))
+                            }))
+                            .into_element()
+                    }
+                })),
+        )
+        // Collapsible one-shot precode for unattended devices
+        .child(when(
+            move || admin.get() && state.with(|s| s.precodes.is_some()),
+            move || {
+                view()
+                    .flex_col()
+                    .border_t_1()
+                    .border_t_color(p.border)
+                    .child(
+                        button()
+                            .accessibility_label(Some(SharedString::from(
+                                "无值守设备：改用一次性免审批入网码",
+                            )))
+                            .w_full()
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .bg(Color::TRANSPARENT)
+                            .hover(|s| s.bg(p.bg_hover))
+                            .on_press(move || {
+                                let next = !precode_open.get_untracked();
+                                precode_open.set(next);
+                                if next {
+                                    active_precode.set(None);
+                                    copied_precode.set(None);
+                                    ui.send(Action::CreatePrecode {
+                                        note: None,
+                                        ttl_secs: 900,
+                                        max_uses: 1,
+                                    });
+                                } else {
+                                    active_precode.set(None);
+                                    copied_precode.set(None);
+                                    ui.send(Action::ClearOneShotSecret);
+                                }
+                            })
+                            .child(
+                                text("无值守设备：改用一次性免审批入网码")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.accent),
+                            )
+                            .child(
+                                text(move || if precode_open.get() { "▴" } else { "▾" })
+                                    .text_size(px(12.5))
+                                    .text_color(p.text_3),
+                            ),
+                    )
+                    .child(when(
+                        move || precode_open.get(),
+                        move || {
+                            view()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .px(px(14.0))
+                                .pb(px(14.0))
+                                .child(
+                                    text("有效期 15 分钟 · 单次使用，新设备凭此码可直接加入，无需二次点击批准。")
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_2),
+                                )
+                                .child(dynamic(move || match active_precode.get() {
+                                    None => text("正在生成一次性免审批入网码…")
+                                        .text_size(px(12.0))
+                                        .text_color(p.text_3)
+                                        .into_element(),
+                                    Some(holder) => {
+                                        let copy_holder = holder.clone();
+                                        button_row()
+                                            .child(dynamic(move || {
+                                                let copy_holder = copy_holder.clone();
+                                                action_button_xs(
+                                                    if copied_precode.get() == Some(Ok(())) {
+                                                        "已复制 · 再次复制"
+                                                    } else {
+                                                        "复制一次性入网码"
+                                                    },
+                                                    ButtonVariant::Primary,
+                                                    p,
+                                                    move || {
+                                                        if let Some(secret) =
+                                                            copy_holder.borrow().as_ref()
+                                                        {
+                                                            let res = copy_local_only_secret(
+                                                                secret.as_str(),
+                                                            );
+                                                            if res.is_ok() {
+                                                                ui.show_toast("已复制一次性入网码".to_owned());
+                                                            }
+                                                            copied_precode.set(Some(res));
+                                                        }
+                                                    },
+                                                )
+                                            }))
+                                            .child(action_button_xs(
+                                                "换一个",
+                                                ButtonVariant::Secondary,
+                                                p,
+                                                move || {
+                                                    active_precode.set(None);
+                                                    copied_precode.set(None);
+                                                    ui.send(Action::ClearOneShotSecret);
+                                                    ui.send(Action::CreatePrecode {
+                                                        note: None,
+                                                        ttl_secs: 900,
+                                                        max_uses: 1,
+                                                    });
+                                                },
+                                            ))
+                                            .into_element()
+                                    }
+                                }))
+                                .child(dynamic(move || {
+                                    copied_precode
+                                        .get()
+                                        .and_then(Result::err)
+                                        .map(|err| inline_note(err, Tone::Red, p))
+                                }))
+                        },
+                    ))
+            },
+        ));
+
+    // Section 3: Two subpage navigation rows (Deliver & MoreInvites)
+    let subpage_card = apple_group_card(p)
+        .child(
+            button()
+                .accessibility_label(Some(SharedString::from("扫描或粘贴新设备的配对链接")))
+                .w_full()
+                .bg(Color::TRANSPARENT)
+                .hover(|s| s.bg(p.bg_hover))
+                .on_press(move || {
+                    ui.overlay
+                        .set(Some(Overlay::AddDevice(AddDeviceSheetPage::Deliver)));
+                })
+                .child(
+                    apple_list_row(p, false)
+                        .w_full()
+                        .child(
+                            view()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(2.0))
+                                .child(
+                                    text("扫描或粘贴新设备的配对链接")
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_1),
+                                )
+                                .child(
+                                    text("新设备展示配对二维码时，由本机主动送达邀请")
+                                        .text_size(px(12.0))
+                                        .text_color(p.text_2),
+                                ),
+                        )
+                        .child(text("›").text_size(px(16.0)).text_color(p.text_3)),
+                ),
+        )
+        .child(
+            button()
+                .accessibility_label(Some(SharedString::from("入网码与临时访客管理")))
+                .w_full()
+                .bg(Color::TRANSPARENT)
+                .hover(|s| s.bg(p.bg_hover))
+                .on_press(move || {
+                    ui.overlay
+                        .set(Some(Overlay::AddDevice(AddDeviceSheetPage::MoreInvites)));
+                })
+                .child(
+                    apple_list_row(p, true)
+                        .w_full()
+                        .child(
+                            view()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(2.0))
+                                .child(
+                                    text("入网码与临时访客管理")
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_1),
+                                )
+                                .child(
+                                    text("管理多次免审批入网码与单服务临时访客链接")
+                                        .text_size(px(12.0))
+                                        .text_color(p.text_2),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    text(move || {
+                                        let (pc, gs) = active_counts.get();
+                                        if pc == 0 && gs == 0 {
+                                            "无有效凭证".to_owned()
+                                        } else {
+                                            format!("{pc} 码 · {gs} 访客")
+                                        }
+                                    })
+                                    .text_size(px(12.0))
+                                    .text_color(p.text_3),
+                                )
+                                .child(text("›").text_size(px(16.0)).text_color(p.text_3)),
+                        ),
+                ),
+        );
+
+    view()
+        .flex_col()
+        .gap(px(12.0))
+        .child(pending_section)
+        .child(qr_card)
+        .child(subpage_card)
+        .into_element()
+}
+
+fn add_device_deliver(ui: Ui, qr: QrCallbacks, p: UiPalette) -> AnyElement {
+    let draft = signal(String::new());
+    let error = signal(String::new());
+    let delivered = signal(false);
+
+    effect(move || {
+        draft.with(|_| ());
+        error.set(String::new());
+    });
+
+    let host_error = computed(move || {
+        ui.state.with(|s| {
+            s.last_error
+                .as_ref()
+                .or(s.service_last_error.as_ref())
+                .map(|e| crate::sanitize_diagnostic_text(&e.text))
+        })
+    });
+
+    dynamic(move || {
+        if delivered.get() {
+            return apple_group_card(p)
+                .child(
+                    view()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(12.0))
+                        .p(px(22.0))
+                        .child(
+                            view()
+                                .size(px(44.0))
+                                .rounded(px(14.0))
+                                .bg(p.green_soft)
+                                .items_center()
+                                .justify_center()
+                                .child(icon_view(UiIcon::Check, 22.0, p.green)),
+                        )
+                        .child(
+                            text("已向新设备发送邀请")
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_1),
+                        )
+                        .child(
+                            text("新设备收到邀请后会发起入网请求；如需批准，返回上一页即可一键通过。")
+                                .text_size(px(12.5))
+                                .text_color(p.text_2),
+                        )
+                        .child(dynamic(move || {
+                            host_error
+                                .get()
+                                .filter(|m| !m.is_empty())
+                                .map(|msg| inline_note(msg, Tone::Red, p))
+                        }))
+                        .child(
+                            button_row()
+                                .child(action_button_sm(
+                                    "继续粘贴其他设备",
+                                    ButtonVariant::Secondary,
+                                    p,
+                                    move || {
+                                        draft.set(String::new());
+                                        delivered.set(false);
+                                    },
+                                ))
+                                .child(action_button_sm(
+                                    "返回添加设备",
+                                    ButtonVariant::Primary,
+                                    p,
+                                    move || {
+                                        ui.overlay.set(Some(Overlay::AddDevice(
+                                            AddDeviceSheetPage::Root,
+                                        )));
+                                    },
+                                )),
+                        ),
+                )
+                .into_element();
+        }
+
+        apple_group_card(p)
+            .child(
+                view()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .p(px(16.0))
+                    .child(
+                        text("在新设备打开「加入已有网络」后，读取其配对二维码或粘贴配对链接，由本机主动送达邀请。")
+                            .text_size(px(12.5))
+                            .text_color(p.text_2),
+                    )
+                    .child(
+                        button_row()
+                            .child(qr.decode.map(|decode| {
+                                load_qr_button(draft, error, decode, "miocube://pair/", p)
+                            }))
+                            .child(camera_button(error, p))
+                            .child(action_button_sm(
+                                "从剪贴板粘贴",
+                                ButtonVariant::Secondary,
+                                p,
+                                move || {
+                                    spawn(async move {
+                                        let value = clipboard_string().await;
+                                        let link = received_link(&value);
+                                        let _ = draft.try_set(link);
+                                    });
+                                },
+                            )),
+                    )
+                    .child(
+                        input()
+                            .w_full()
+                            .h(px(36.0))
+                            .px(px(10.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(p.border_strong)
+                            .bg(p.bg_card)
+                            .text_color(p.text_1)
+                            .focus(|s| s.border_color(p.accent))
+                            .label("配对链接")
+                            .placeholder("粘贴 miocube://pair/… 配对链接")
+                            .value(move || draft.get())
+                            .on_change(move |v: &str| draft.set(v.to_owned())),
+                    )
+                    .child(dynamic(move || {
+                        let msg = error.get();
+                        (!msg.is_empty()).then(|| inline_note(msg, Tone::Red, p))
+                    }))
+                    .child(dynamic(move || {
+                        let ready = !draft.with(|v| v.trim().is_empty());
+                        action_button(
+                            "发送邀请",
+                            ButtonVariant::Primary,
+                            ready,
+                            move || {
+                                let code = received_link(&draft.get_untracked());
+                                if code.is_empty() {
+                                    return;
+                                }
+                                ui.send(Action::Deliver(code));
+                                delivered.set(true);
+                            },
+                            p,
+                        )
+                        .w_full()
+                    })),
+            )
+            .into_element()
+    })
+}
+
+fn add_device_more_invites(ui: Ui, p: UiPalette) -> AnyElement {
+    let state = ui.state;
+    let now = signal(now_ms());
+    set_interval(Duration::from_secs(30), move || now.set(now_ms()));
+
+    // Inline one-shot receipt banner (zero nested modal!)
+    let receipt_banner = one_shot_inline_banner(ui, p);
+
+    // Part 1: Precodes
+    let precode_form_open = signal(false);
+    let precode_note = signal(String::new());
+    let precode_ttl = signal(3_600_u64);
+    let precode_uses = signal(1_u32);
+
+    let can_create_precode =
+        computed(move || state.with(|s| can_approve(s) && s.precodes.is_some()));
+    let precodes = computed(move || {
+        state.with(|s| s.precodes.as_ref().map(|v| (**v).clone()).unwrap_or_default())
+    });
+    let own_id = computed(move || {
+        state.with(|s| s.devices.iter().find(|d| d.own).map(|d| d.id.clone()))
+    });
+
+    let precodes_section = view()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text(move || format!("免审批入网码（{}）", precodes.with(Vec::len)))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_3),
+                )
+                .child(when(can_create_precode, move || {
+                    dynamic(move || {
+                        action_button_xs(
+                            if precode_form_open.get() {
+                                "收起"
+                            } else {
+                                "+ 新建入网码"
+                            },
+                            if precode_form_open.get() {
+                                ButtonVariant::Ghost
+                            } else {
+                                ButtonVariant::Secondary
+                            },
+                            p,
+                            move || precode_form_open.set(!precode_form_open.get_untracked()),
+                        )
+                    })
+                })),
+        )
+        .child(when(
+            move || precode_form_open.get(),
+            move || {
+                apple_group_card(p).child(
+                    view()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .p(px(14.0))
+                        .child(
+                            input()
+                                .w_full()
+                                .h(px(34.0))
+                                .px(px(10.0))
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(p.border_strong)
+                                .bg(p.bg_card)
+                                .text_color(p.text_1)
+                                .label("入网码备注")
+                                .placeholder("备注（可选，例如：办公室台式机）")
+                                .value(move || precode_note.get())
+                                .on_change(move |v: &str| precode_note.set(v.to_owned())),
+                        )
+                        .child(dynamic(move || {
+                            apple_seg_bar(p)
+                                .child(apple_seg_item(
+                                    "15 分钟",
+                                    precode_ttl.get() == 900,
+                                    move || precode_ttl.set(900),
+                                    p,
+                                ))
+                                .child(apple_seg_item(
+                                    "1 小时",
+                                    precode_ttl.get() == 3_600,
+                                    move || precode_ttl.set(3_600),
+                                    p,
+                                ))
+                                .child(apple_seg_item(
+                                    "24 小时",
+                                    precode_ttl.get() == 86_400,
+                                    move || precode_ttl.set(86_400),
+                                    p,
+                                ))
+                        }))
+                        .child(dynamic(move || {
+                            apple_seg_bar(p)
+                                .child(apple_seg_item(
+                                    "单次使用",
+                                    precode_uses.get() == 1,
+                                    move || precode_uses.set(1),
+                                    p,
+                                ))
+                                .child(apple_seg_item(
+                                    "限用 5 次",
+                                    precode_uses.get() == 5,
+                                    move || precode_uses.set(5),
+                                    p,
+                                ))
+                        }))
+                        .child(
+                            button_row()
+                                .child(action_button_sm(
+                                    "生成入网码",
+                                    ButtonVariant::Primary,
+                                    p,
+                                    move || {
+                                        let note = precode_note.get_untracked().trim().to_owned();
+                                        ui.send(Action::CreatePrecode {
+                                            note: (!note.is_empty()).then_some(note),
+                                            ttl_secs: precode_ttl.get_untracked(),
+                                            max_uses: precode_uses.get_untracked(),
+                                        });
+                                        precode_note.set(String::new());
+                                        precode_form_open.set(false);
+                                    },
+                                ))
+                                .child(action_button_sm("取消", ButtonVariant::Ghost, p, move || {
+                                    precode_form_open.set(false);
+                                })),
+                        ),
+                )
+            },
+        ))
+        .child(
+            when(
+                move || precodes.with(Vec::is_empty),
+                move || {
+                    apple_group_card(p).child(
+                        view().p(px(14.0)).child(
+                            text("暂无免审批入网码。")
+                                .text_size(px(12.5))
+                                .text_color(p.text_3),
+                        ),
+                    )
+                },
+            )
+            .otherwise(move || {
+                apple_group_card(p).child(each(
+                    precodes,
+                    |c| c.id,
+                    move |code, index| {
+                        dynamic(move || {
+                            let c = code.get();
+                            let latest = now.get();
+                            let status = match c.state {
+                                PrecodeState::Active if c.expires_at_unix_ms <= latest => {
+                                    PrecodeState::Expired
+                                }
+                                other => other,
+                            };
+                            let (status_label, status_tone) = match status {
+                                PrecodeState::Active => ("生效中", Tone::Green),
+                                PrecodeState::Revoked => ("已撤销", Tone::Red),
+                                PrecodeState::Expired => ("已过期", Tone::Neutral),
+                                PrecodeState::Exhausted => ("已用尽", Tone::Neutral),
+                                PrecodeState::Stopped => ("已停用", Tone::Amber),
+                            };
+                            let uses = match (c.count_trusted, c.saved_uses, c.max_uses) {
+                                (true, Some(used), Some(max)) => format!("已用 {used}/{max} 次"),
+                                (true, Some(used), None) => format!("已用 {used} 次"),
+                                _ => "用量待确认".to_owned(),
+                            };
+                            let redeemer = c.redeemer.to_string();
+                            let can_revoke = status == PrecodeState::Active
+                                && own_id.with(|id| id.as_ref() == Some(&redeemer))
+                                && state.with(can_approve);
+                            let id = c.id;
+                            apple_list_row(p, index.get_untracked() > 0)
+                                .child(
+                                    view()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .gap(px(3.0))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    text(
+                                                        c.note
+                                                            .clone()
+                                                            .unwrap_or_else(|| {
+                                                                masked_id(&id.to_string())
+                                                            }),
+                                                    )
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text_1),
+                                                )
+                                                .child(badge(status_label, status_tone, p)),
+                                        )
+                                        .child(
+                                            text(format!(
+                                                "{uses} · {}",
+                                                remaining_label(c.expires_at_unix_ms, latest)
+                                            ))
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_2),
+                                        ),
+                                )
+                                .child(can_revoke.then(|| {
+                                    action_button_xs("撤销", ButtonVariant::Danger, p, move || {
+                                        ui.send(Action::RevokePrecode { id });
+                                    })
+                                }))
+                        })
+                    },
+                ))
+            }),
+        );
+
+    // Part 2: Temporary Guest Credentials (inline top creation form + list)
+    let guest_alias = signal(String::new());
+    let guest_service = signal(None::<AclService>);
+    let guest_ttl = signal(3_600_u64);
+
+    let available_guest_services = computed(move || {
+        state.with(|s| {
+            s.host_features
+                .as_ref()
+                .map(guest_services)
+                .unwrap_or_default()
+        })
+    });
+    let guests = computed(move || {
+        state.with(|s| {
+            s.host_features
+                .as_ref()
+                .and_then(|f| f.guests.as_ref())
+                .cloned()
+                .unwrap_or_default()
+        })
+    });
+
+    let guests_section = view()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            text(move || format!("临时访客凭证（{}）", guests.with(Vec::len)))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_3),
+        )
+        // Inline top form (no nested modal, only real supported `guest_services()`)
+        .child(apple_group_card(p).child(
+            view()
+                .flex_col()
+                .gap(px(10.0))
+                .p(px(14.0))
+                .child(dynamic(move || {
+                    let choices = available_guest_services.get();
+                    if choices.is_empty() {
+                        return view()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(inline_note(
+                                "当前没有已开启且支持临时访客的单向服务（文件 / 剪贴板 / 端口转发 / Web / 终端）。",
+                                Tone::Neutral,
+                                p,
+                            ))
+                            .child(
+                                action_button_xs(
+                                    "前往开启本机共享服务 ›",
+                                    ButtonVariant::Secondary,
+                                    p,
+                                    move || {
+                                        ui.overlay.set(Some(Overlay::Settings(
+                                            SettingsSheetPage::LocalServices,
+                                        )));
+                                    },
+                                )
+                                .self_start(),
+                            )
+                            .into_element();
+                    }
+                    let current = guest_service
+                        .get()
+                        .filter(|s| choices.contains(s))
+                        .or_else(|| choices.first().copied());
+                    let mut bar = apple_seg_bar(p);
+                    for svc in choices {
+                        bar = bar.child(apple_seg_item(
+                            guest_service_label(svc),
+                            current == Some(svc),
+                            move || guest_service.set(Some(svc)),
+                            p,
+                        ));
+                    }
+                    bar.into_element()
+                }))
+                .child(
+                    input()
+                        .w_full()
+                        .h(px(34.0))
+                        .px(px(10.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .bg(p.bg_card)
+                        .text_color(p.text_1)
+                        .label("访客备注")
+                        .placeholder("备注（可选，例如：临时传文件）")
+                        .value(move || guest_alias.get())
+                        .on_change(move |v: &str| guest_alias.set(v.to_owned())),
+                )
+                .child(dynamic(move || {
+                    apple_seg_bar(p)
+                        .child(apple_seg_item(
+                            "1 小时",
+                            guest_ttl.get() == 3_600,
+                            move || guest_ttl.set(3_600),
+                            p,
+                        ))
+                        .child(apple_seg_item(
+                            "24 小时",
+                            guest_ttl.get() == 86_400,
+                            move || guest_ttl.set(86_400),
+                            p,
+                        ))
+                }))
+                .child(dynamic(move || {
+                    let choices = available_guest_services.get();
+                    let chosen = guest_service
+                        .get()
+                        .filter(|s| choices.contains(s))
+                        .or_else(|| choices.first().copied());
+                    let ttl_label = if guest_ttl.get() == 3_600 {
+                        "生成 1 小时访客码"
+                    } else {
+                        "生成 24 小时访客码"
+                    };
+                    action_button(
+                        ttl_label,
+                        ButtonVariant::Primary,
+                        chosen.is_some(),
+                        move || {
+                            if let Some(service) = chosen {
+                                let alias = guest_alias.get_untracked().trim().to_owned();
+                                ui.send(Action::CreateGuest {
+                                    alias: (!alias.is_empty()).then_some(alias),
+                                    service,
+                                    ttl_secs: guest_ttl.get_untracked(),
+                                });
+                                guest_alias.set(String::new());
+                            }
+                        },
+                        p,
+                    )
+                    .w_full()
+                })),
+        ))
+        .child(when(
+            move || !guests.with(Vec::is_empty),
+            move || {
+                apple_group_card(p).child(each(
+                    guests,
+                    |g| g.id,
+                    move |guest, index| {
+                        dynamic(move || {
+                            let g = guest.get();
+                            let latest = now.get();
+                            let expired = g.expires_at_unix_ms <= latest;
+                            let (status_label, status_tone) = if g.ended {
+                                ("已结束", Tone::Neutral)
+                            } else if expired {
+                                ("已过期", Tone::Neutral)
+                            } else if g.active {
+                                ("生效中", Tone::Green)
+                            } else if g.node.is_none() {
+                                ("待绑定", Tone::Blue)
+                            } else {
+                                ("已绑定", Tone::Amber)
+                            };
+                            let id = g.id;
+                            let expires = g.expires_at_unix_ms;
+                            apple_list_row(p, index.get_untracked() > 0)
+                                .child(
+                                    view()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .gap(px(3.0))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    text(
+                                                        g.alias
+                                                            .as_deref()
+                                                            .unwrap_or("临时访客")
+                                                            .to_owned(),
+                                                    )
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text_1),
+                                                )
+                                                .child(badge(status_label, status_tone, p)),
+                                        )
+                                        .child(
+                                            text(format!(
+                                                "{} · {}",
+                                                guest_service_label(g.service),
+                                                remaining_label(expires, latest)
+                                            ))
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_2),
+                                        ),
+                                )
+                                .child((!expired && !g.ended).then(|| {
+                                    action_button_xs("撤销", ButtonVariant::Danger, p, move || {
+                                        if now_ms() < expires {
+                                            ui.send(Action::RevokeGuest { id });
+                                        }
+                                    })
+                                }))
+                        })
+                    },
+                ))
+            },
+        ));
+
+    view()
+        .flex_col()
+        .gap(px(14.0))
+        .child(receipt_banner)
+        .child(precodes_section)
+        .child(guests_section)
+        .into_element()
+}
+
+fn one_shot_inline_banner(ui: Ui, p: UiPalette) -> AnyElement {
+    let receipt = computed(move || ui.state.with(|s| s.one_shot_secret.clone()));
+    dynamic(move || {
+        let receipt = receipt.get()?;
+        let secret = Rc::new(RefCell::new(Some(receipt.take()?)));
+        let open = signal(true);
+        let copied = signal(None::<Result<(), &'static str>>);
+        let (title, copy_label) = match receipt.kind {
+            OneShotSecretKind::Precode => ("新入网码已生成", "复制入网码"),
+            OneShotSecretKind::Guest => ("临时访客链接已生成", "复制访客链接"),
+        };
+        Some(when(
+            move || open.get(),
+            move || {
+                let copy_ref = secret.clone();
+                let dismiss_ref = secret.clone();
+                view()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(14.0))
+                    .rounded(px(14.0))
+                    .border_1()
+                    .border_color(p.accent_border)
+                    .bg(p.accent_soft)
+                    .child(
+                        text(title)
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_1),
+                    )
+                    .child(
+                        text("完整凭证仅显示一次，请立即复制发送给对应设备。")
+                            .text_size(px(12.0))
+                            .text_color(p.text_2),
+                    )
+                    .child(
+                        button_row()
+                            .child(dynamic(move || {
+                                let copy_ref = copy_ref.clone();
+                                action_button_xs(
+                                    if copied.get() == Some(Ok(())) {
+                                        "已复制 · 再次复制"
+                                    } else {
+                                        copy_label
+                                    },
+                                    ButtonVariant::Primary,
+                                    p,
+                                    move || {
+                                        if let Some(s) = copy_ref.borrow().as_ref() {
+                                            let res = copy_local_only_secret(s.as_str());
+                                            if res.is_ok() {
+                                                ui.show_toast("已复制到剪贴板".to_owned());
+                                            }
+                                            copied.set(Some(res));
+                                        }
+                                    },
+                                )
+                            }))
+                            .child(action_button_xs("收起", ButtonVariant::Ghost, p, move || {
+                                drop(dismiss_ref.borrow_mut().take());
+                                open.set(false);
+                                ui.send(Action::ClearOneShotSecret);
+                            })),
+                    )
+                    .child(dynamic(move || {
+                        copied
+                            .get()
+                            .and_then(Result::err)
+                            .map(|err| inline_note(err, Tone::Red, p))
+                    }))
+            },
+        ))
+    })
+}
+
+fn guest_services(features: &HostFeaturesSnapshot) -> Vec<AclService> {
+    features
+        .local_acl
+        .as_ref()
+        .into_iter()
+        .flat_map(|acl| &acl.services)
+        .filter(|entry| {
+            entry.supported
+                && entry.enabled
+                && matches!(
+                    entry.service,
+                    AclService::Files
+                        | AclService::Clipboard
+                        | AclService::TcpForward
+                        | AclService::UdpForward
+                        | AclService::Web
+                        | AclService::Terminal
+                )
+        })
+        .map(|entry| entry.service)
+        .collect()
+}
+
+fn guest_service_label(service: AclService) -> &'static str {
+    match service {
+        AclService::Files => "仅传文件",
+        AclService::Clipboard => "剪贴板",
+        AclService::TcpForward => "TCP 转发",
+        AclService::UdpForward => "UDP 转发",
+        AclService::Web => "仅访问网页",
+        AclService::Terminal => "终端",
+        AclService::DesktopInput => "键鼠共享",
+        AclService::DesktopStream => "桌面串流",
+        AclService::Notifications => "通知同步",
+    }
+}
+
+fn masked_id(id: &str) -> String {
+    format!("{}…", id.chars().take(6).collect::<String>())
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn remaining_label(until: u64, now: u64) -> String {
+    let mins = until.saturating_sub(now).div_ceil(60_000);
+    match mins {
+        0 => "已到期".to_owned(),
+        1..=59 => format!("剩余 {mins} 分钟"),
+        _ => format!("剩余 {} 小时 {} 分钟", mins / 60, mins % 60),
+    }
+}
+
+// ===========================================================================
+// 4. Floating Live Activity Pill (`render_live_pill`)
+// ===========================================================================
+
+/// Bottom-center floating dark-charcoal activity capsule:
+/// - Minimized desktop stream keepalive (`[回到画面]` `[断开]`)
+/// - Inbound file offer in-place `[拒收]` `[接收]`
+/// - Active transfer count + speed + expandable queue drawer (`shares::panel`)
+/// - Failed file transfer alert + drawer access for continue/verify/clear/abandon
+pub(crate) fn render_live_pill(ui: Ui, p: UiPalette) -> AnyElement {
+    let drawer_open = signal(false);
+
+    let viewing_peer = computed(move || {
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
+        {
+            let on_stream_route = ui.route.get() == crate::Route::Stream;
+            if on_stream_route {
+                return None;
+            }
+            ui.state.with(|s| {
+                s.desktop_stream
+                    .viewing_peer()
+                    .map(|peer| (peer.to_owned(), crate::peer_label(&s.devices, peer)))
+            })
+        }
+        #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+        {
+            let _ = ui;
+            None::<(String, String)>
+        }
+    });
+
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+    let inbound_offer = computed(move || ui.state.with(|s| s.files.inbound_offer()));
+    #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
+    let inbound_offer = computed(move || None::<crate::devices_v3::InboundFileOffer>);
+
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+    let file_activity = computed(move || {
+        ui.state.with(|s| {
+            let active = s.files.active_transfer_count();
+            let rate = s.files.active_rate();
+            let diag = s.files.diagnostic();
+            let err = diag.error.map(|e| e.text);
+            (active, rate, err)
+        })
+    });
+    #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
+    let file_activity = computed(move || (0usize, 0u64, None::<String>));
+
+    let visible = computed(move || {
+        viewing_peer.with(Option::is_some)
+            || inbound_offer.with(Option::is_some)
+            || {
+                let (active, _, ref err) = file_activity.get();
+                active > 0 || err.is_some()
+            }
+            || drawer_open.get()
+    });
+
+    let pill_bg = Color::rgba(24, 24, 27, 242);
+    let pill_border = Color::rgba(255, 255, 255, 34);
+    let pill_subtle = Color::rgba(255, 255, 255, 22);
+
+    when(visible, move || {
+        view()
+            .flex_col()
+            .items_center()
+            .gap(px(8.0))
+            .mb(px(14.0))
+            .max_w(relative(0.94))
+            // Expandable transfer queue drawer floating directly above the pill
+            .child(when(
+                move || drawer_open.get(),
+                move || transfer_queue_drawer(ui, drawer_open, p),
+            ))
+            // Floating dark-charcoal capsule
+            .child(
+                view()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(16.0))
+                    .bg(pill_bg)
+                    .border_1()
+                    .border_color(pill_border)
+                    .shadow([BoxShadow {
+                        offset_y: px(12.0),
+                        blur: px(32.0),
+                        color: Color::rgba(15, 23, 42, 80),
+                        ..BoxShadow::default()
+                    }])
+                    // Row A: Minimized desktop stream keepalive
+                    .child(dynamic(move || {
+                        let (_, peer_name) = viewing_peer.get()?;
+                        Some(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(status_dot(Some(Tone::Green), p))
+                                        .child(
+                                            text(format!("正在查看 {peer_name} 桌面"))
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(Color::rgba(255, 255, 255, 255)),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(dark_pill_btn(
+                                            "回到画面",
+                                            p.accent,
+                                            Color::rgba(255, 255, 255, 255),
+                                            move || {
+                                                #[cfg(any(
+                                                    windows,
+                                                    test,
+                                                    not(feature = "host-runtime")
+                                                ))]
+                                                ui.navigate(crate::Route::Stream);
+                                            },
+                                        ))
+                                        .child(dark_pill_btn(
+                                            "断开",
+                                            pill_subtle,
+                                            Color::rgba(255, 255, 255, 255),
+                                            move || {
+                                                #[cfg(any(
+                                                    windows,
+                                                    test,
+                                                    not(feature = "host-runtime")
+                                                ))]
+                                                ui.send(Action::DesktopStream(
+                                                    crate::desktop_stream::Action::Close,
+                                                ));
+                                            },
+                                        )),
+                                ),
+                        )
+                    }))
+                    // Row B: Inbound file offer pending approval (in-place accept/reject)
+                    .child(dynamic(move || {
+                        let offer = inbound_offer.get()?;
+                        let peer_name = ui
+                            .state
+                            .with(|s| crate::peer_label(&s.devices, &offer.peer_id));
+                        let size_text = format_bytes(offer.size_bytes);
+                        let task_reject = offer.task_id.clone();
+                        let task_accept = offer.task_id.clone();
+                        Some(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(icon_view(UiIcon::File, 14.0, p.accent))
+                                        .child(
+                                            text(format!(
+                                                "{peer_name} 发来「{}」({size_text})",
+                                                offer.name
+                                            ))
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(Color::rgba(255, 255, 255, 255)),
+                                        ),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(dark_pill_btn(
+                                            "拒收",
+                                            pill_subtle,
+                                            Color::rgba(255, 255, 255, 255),
+                                            move || {
+                                                #[cfg(any(
+                                                    windows,
+                                                    target_os = "android",
+                                                    test,
+                                                    not(feature = "host-runtime")
+                                                ))]
+                                                ui.send(Action::Files(
+                                                    crate::shares::Action::Decide {
+                                                        task: task_reject.clone(),
+                                                        approve: false,
+                                                    },
+                                                ));
+                                                #[cfg(not(any(
+                                                    windows,
+                                                    target_os = "android",
+                                                    test,
+                                                    not(feature = "host-runtime")
+                                                )))]
+                                                let _ = &task_reject;
+                                            },
+                                        ))
+                                        .child(dark_pill_btn(
+                                            "接收",
+                                            p.accent,
+                                            Color::rgba(255, 255, 255, 255),
+                                            move || {
+                                                #[cfg(any(
+                                                    windows,
+                                                    target_os = "android",
+                                                    test,
+                                                    not(feature = "host-runtime")
+                                                ))]
+                                                ui.send(Action::Files(
+                                                    crate::shares::Action::Decide {
+                                                        task: task_accept.clone(),
+                                                        approve: true,
+                                                    },
+                                                ));
+                                                #[cfg(not(any(
+                                                    windows,
+                                                    target_os = "android",
+                                                    test,
+                                                    not(feature = "host-runtime")
+                                                )))]
+                                                let _ = &task_accept;
+                                            },
+                                        )),
+                                ),
+                        )
+                    }))
+                    // Row C: Active file transfers or transfer failure alert + queue drawer toggle
+                    .child(dynamic(move || {
+                        let (active, rate, err) = file_activity.get();
+                        if active == 0 && err.is_none() && !drawer_open.get() {
+                            return None;
+                        }
+                        let (dot_tone, label) = if active > 0 {
+                            let speed = if rate > 0 {
+                                #[cfg(any(
+                                    windows,
+                                    target_os = "android",
+                                    test,
+                                    not(feature = "host-runtime")
+                                ))]
+                                {
+                                    format!(" · {}", crate::shares::format_rate(rate))
+                                }
+                                #[cfg(not(any(
+                                    windows,
+                                    target_os = "android",
+                                    test,
+                                    not(feature = "host-runtime")
+                                )))]
+                                {
+                                    String::new()
+                                }
+                            } else {
+                                String::new()
+                            };
+                            (Tone::Blue, format!("正在传输 {active} 个文件{speed}"))
+                        } else if let Some(err_text) = err {
+                            (Tone::Red, format!("传输异常：{err_text}"))
+                        } else {
+                            (Tone::Neutral, "文件传输队列".to_owned())
+                        };
+                        let is_open = drawer_open.get();
+                        Some(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(status_dot(Some(dot_tone), p))
+                                        .child(
+                                            text(label)
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(Color::rgba(255, 255, 255, 255)),
+                                        ),
+                                )
+                                .child(dark_pill_btn(
+                                    if is_open {
+                                        "收起队列"
+                                    } else if active > 0 {
+                                        "传输队列"
+                                    } else {
+                                        "继续 / 清理"
+                                    },
+                                    if dot_tone == Tone::Red {
+                                        p.red
+                                    } else {
+                                        pill_subtle
+                                    },
+                                    Color::rgba(255, 255, 255, 255),
+                                    move || drawer_open.set(!is_open),
+                                )),
+                        )
+                    })),
+            )
+    })
+    .into_element()
+}
+
+fn transfer_queue_drawer(ui: Ui, drawer_open: Signal<bool>, p: UiPalette) -> AnyElement {
+    let body: AnyElement = {
+        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+        {
+            crate::shares::panel(ui)
+        }
+        #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
+        {
+            let _ = ui;
+            inline_note("当前宿主未启用本地文件传输队列。", Tone::Neutral, p).into_element()
+        }
+    };
+
+    view()
+        .w(px(520.0))
+        .max_w(relative(0.94))
+        .max_h(px(420.0))
+        .flex_col()
+        .rounded(px(16.0))
+        .bg(p.bg_canvas)
+        .border_1()
+        .border_color(p.border_strong)
+        .overflow_hidden()
+        .shadow([BoxShadow {
+            offset_y: px(16.0),
+            blur: px(44.0),
+            color: Color::rgba(15, 23, 42, 64),
+            ..BoxShadow::default()
+        }])
+        .child(
+            view()
+                .flex_row()
+                .flex_shrink_0()
+                .items_center()
+                .justify_between()
+                .px(px(16.0))
+                .py(px(11.0))
+                .bg(p.bg_card)
+                .border_b_1()
+                .border_b_color(p.border)
+                .child(
+                    text("文件传输队列（续传 / 校验 / 清理 / 取消）")
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_1),
+                )
+                .child(action_button_xs("收起", ButtonVariant::Ghost, p, move || {
+                    drawer_open.set(false);
+                })),
+        )
+        .child(
+            scroll()
+                .min_h(px(0.0))
+                .flex_shrink(1.0)
+                .child(view().p(px(14.0)).child(body)),
+        )
+        .into_element()
+}
+
+fn dark_pill_btn(
+    label: &'static str,
+    bg: Color,
+    fg: Color,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    button()
+        .accessibility_label(Some(SharedString::from(label)))
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded_full()
+        .bg(bg)
+        .items_center()
+        .justify_center()
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg),
+        )
+        .into_element()
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if value < MIB {
+        format!("{:.1} KB", value / KIB)
+    } else if value < GIB {
+        format!("{:.2} MB", value / MIB)
+    } else {
+        format!("{:.2} GB", value / GIB)
+    }
+}

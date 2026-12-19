@@ -749,7 +749,10 @@ fn compact_strip(ui: Ui, summary: Memo<Summary>, p: ui_kit::UiPalette) -> AnyEle
                     "实时诊断",
                     p.text_2,
                     p,
-                    move || ui.navigate(crate::Route::Diagnostics),
+                    move || {
+                        ui.overlay.set(Some(crate::Overlay::Diag));
+                        ui.send(crate::node::Action::RunNetcheck);
+                    },
                 ))
                 .child(ui_kit::action_button_xs(
                     "复制诊断摘要",
@@ -765,104 +768,77 @@ fn compact_strip(ui: Ui, summary: Memo<Summary>, p: ui_kit::UiPalette) -> AnyEle
 }
 
 fn desktop_strip(ui: Ui, summary: Memo<Summary>, p: ui_kit::UiPalette) -> AnyElement {
+    let tun_text = computed(move || {
+        ui.state.with(|s| match s.virtual_network.as_ref() {
+            Some(vn) if vn.enabled => format!("TUN:{}", vn.pool.ipv4_cidr),
+            _ => "TUN:OFF".to_owned(),
+        })
+    });
+    let svc_up = computed(move || {
+        ui.state.with(|s| {
+            !matches!(
+                s.runtime_mode,
+                crate::node::RuntimeMode::ServiceAttached {
+                    pipe_connected: false,
+                    ..
+                }
+            ) && !s.network_paused
+        })
+    });
     view()
         .w_full()
+        .h(px(30.0))
         .flex_shrink_0()
         .bg(p.bg_subtle)
         .border_t_1()
         .border_color(p.border)
         .px(px(16.0))
-        .py(px(6.0))
-        .flex_col()
-        .gap(px(3.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .justify_between()
-                .gap(px(8.0))
+                .gap(px(10.0))
+                .flex_1()
+                .min_w(px(0.0))
                 .child(
                     view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(
-                            view()
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .bg(p.accent_soft)
-                                .child(
-                                    text(move || summary.with(|s| format!("[{}]", s.mode_badge())))
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.accent_ink),
-                                ),
-                        )
-                        .child(
-                            text(move || summary.with(|s| s.link_line().to_owned()))
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .text_size(px(11.5))
-                                .text_color(p.text_2)
-                                .truncate(),
-                        ),
+                        .size(px(7.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(move || if svc_up.get() { p.green } else { p.amber }),
                 )
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .flex_shrink_0()
-                        .child(ui_kit::link_button(
-                            "实时诊断",
-                            p.text_2,
-                            p,
-                            move || ui.navigate(crate::Route::Diagnostics),
-                        ))
-                        .child(ui_kit::action_button_xs(
-                            "复制诊断摘要",
-                            ButtonVariant::Secondary,
-                            p,
-                            move || {
-                                element::set_clipboard(
-                                    summary.with_untracked(Summary::to_clipboard_text),
-                                );
-                                ui.message.set("已复制诊断摘要（不含敏感信息）。".into());
-                            },
-                        )),
+                    text(move || {
+                        let svc = if svc_up.get() { "SVC:UP" } else { "SVC:DOWN" };
+                        let tun = tun_text.get();
+                        summary.with(|s| format!("{svc}  ·  {}  ·  {tun}", s.link_line()))
+                    })
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_size(px(11.0))
+                    .text_color(p.text_2)
+                    .truncate(),
                 ),
         )
         .child(
             view()
                 .flex_row()
-                .flex_wrap()
                 .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    text(move || summary.with(Summary::services_line))
-                        .text_size(px(11.0))
-                        .text_color(p.text_3)
-                        .flex_1()
-                        .min_w(px(180.0))
-                        .truncate(),
-                )
-                .child(
-                    text(move || summary.with(Summary::error_line))
-                        .max_w(relative(1.0))
-                        .text_size(px(11.0))
-                        .text_color(p.text_3)
-                        .font_weight(FontWeight::NORMAL)
-                        .style_when(
-                            move || summary.with(|s| s.last_error.is_some()),
-                            |style| style.text_color(p.red).font_weight(FontWeight::SEMIBOLD),
-                        )
-                        .truncate(),
-                ),
+                .gap(px(6.0))
+                .flex_shrink_0()
+                .child(ui_kit::action_button_xs(
+                    "打开自诊断",
+                    ButtonVariant::Secondary,
+                    p,
+                    move || {
+                        ui.overlay.set(Some(crate::Overlay::Diag));
+                        ui.send(crate::node::Action::RunNetcheck);
+                    },
+                )),
         )
         .into_element()
 }

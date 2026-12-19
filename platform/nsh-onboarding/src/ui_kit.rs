@@ -1122,6 +1122,213 @@ pub fn modal_backdrop_card(
     }
 }
 
+/// Apple-style centered Sheet with paper-canvas body (`#F5F5F7`), customizable desktop width
+/// (`480.0` standard, `620.0` diagnostics, `860.0` desk mat), and optional `‹ Back` subpage button.
+pub fn apple_sheet(
+    title: impl AsRef<str>,
+    desktop_width: f32,
+    back: Option<(String, Rc<dyn Fn()>)>,
+    on_close: impl Fn() + 'static,
+    p: UiPalette,
+) -> ModalBackdropCard {
+    let title = title.as_ref().to_owned();
+    let on_close = Rc::new(on_close);
+    let cancel = on_close.clone();
+    let backdrop_press = on_close.clone();
+    let compact = element::untracked(|| ViewportTier::from_width(element::window().width.0))
+        == ViewportTier::Compact;
+
+    let mut head_left = view().flex_row().items_center().gap(px(8.0));
+    if let Some((back_label, on_back)) = back {
+        head_left = head_left.child(
+            button()
+                .accessibility_label(Some(SharedString::from(format!("返回 {back_label}"))))
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(8.0))
+                .hover(|s| s.bg(p.bg_hover))
+                .on_press(move || on_back())
+                .child(ui_text(format!("‹ {back_label}"), 13.5, FontWeight::MEDIUM, p.accent)),
+        );
+    }
+    head_left = head_left.child(ui_text(title.clone(), 15.0, FontWeight::SEMIBOLD, p.text_1));
+
+    ModalBackdropCard {
+        compact,
+        modal: dialog()
+            .label(title)
+            .animation(ModalAnimation::None)
+            .on_cancel(move || cancel()),
+        backdrop: view()
+            .absolute()
+            .inset_0()
+            .bg(Color::rgba(15, 23, 42, 92))
+            .focusable(false)
+            .accessible(false)
+            .on_press(move || backdrop_press()),
+        panel: view()
+            .when(compact, |panel| {
+                panel.w_full().max_h(relative(0.88)).rounded_t(px(18.0))
+            })
+            .when(!compact, |panel| {
+                panel
+                    .w(px(desktop_width))
+                    .max_h(relative(0.88))
+                    .rounded(px(18.0))
+            })
+            .max_w(relative(0.96))
+            .flex_col()
+            .border_1()
+            .border_color(p.border_strong)
+            .bg(p.bg_canvas)
+            .overflow_hidden()
+            .shadow([BoxShadow {
+                offset_y: px(24.0),
+                blur: px(60.0),
+                color: Color::rgba(15, 23, 42, 64),
+                ..BoxShadow::default()
+            }])
+            .child(
+                view()
+                    .flex_row()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(18.0))
+                    .py(px(13.0))
+                    .bg(p.bg_card)
+                    .border_b_1()
+                    .border_b_color(p.border)
+                    .child(head_left)
+                    .child(
+                        button()
+                            .accessibility_label(Some(SharedString::from("关闭")))
+                            .size(px(28.0))
+                            .rounded_full()
+                            .bg(p.bg_subtle)
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(p.bg_hover))
+                            .on_press(move || on_close())
+                            .child(icon_view(UiIcon::Close, 13.0, p.text_2)),
+                    ),
+            ),
+        body: view().flex_col().gap(px(12.0)).px(px(18.0)).py(px(16.0)),
+    }
+}
+
+/// Standard 40x24 Apple iOS Switch (green `#34C759` or blue `#007AFF`).
+pub fn ios_switch(
+    label: Option<SharedString>,
+    checked: impl Fn() -> bool + 'static,
+    disabled: bool,
+    blue: bool,
+    on_toggle: impl Fn(bool) + 'static,
+    p: UiPalette,
+) -> AnyElement {
+    let checked = Rc::new(checked);
+    let checked_bg = checked.clone();
+    let checked_knob = checked.clone();
+    let checked_press = checked.clone();
+    let on_color = if blue { p.accent } else { p.green };
+    let off_color = Color::rgba(229, 229, 234, 255);
+    let mut btn = button()
+        .w(px(40.0))
+        .h(px(24.0))
+        .p(px(2.0))
+        .rounded_full()
+        .flex_row()
+        .items_center()
+        .bg(move || if checked_bg() { on_color } else { off_color })
+        .disabled(disabled)
+        .on_press(move || {
+            if !disabled {
+                on_toggle(!checked_press());
+            }
+        });
+    if let Some(a11y) = label {
+        btn = btn.accessibility_label(Some(a11y));
+    }
+    btn.child(
+        view()
+            .size(px(20.0))
+            .rounded_full()
+            .bg(Color::rgba(255, 255, 255, 255))
+            .ml(move || px(if checked_knob() { 16.0 } else { 0.0 }))
+            .shadow([BoxShadow {
+                offset_y: px(1.0),
+                blur: px(3.0),
+                color: Color::rgba(0, 0, 0, 42),
+                ..BoxShadow::default()
+            }]),
+    )
+    .into_element()
+}
+
+/// Pure-white Inset Grouped card container (`#FFFFFF`, 14px radius, hairline border).
+pub fn apple_group_card(p: UiPalette) -> View {
+    view()
+        .flex_col()
+        .w_full()
+        .rounded(px(14.0))
+        .bg(p.bg_card)
+        .border_1()
+        .border_color(p.border)
+        .overflow_hidden()
+}
+
+/// Inset Grouped list row inside `apple_group_card`.
+pub fn apple_list_row(p: UiPalette, border_top: bool) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .px(px(14.0))
+        .py(px(11.0))
+        .when(border_top, |v| v.border_t_1().border_t_color(p.border))
+}
+
+/// Apple-style rounded segmented control container.
+pub fn apple_seg_bar(p: UiPalette) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(px(2.0))
+        .p(px(3.0))
+        .rounded(px(10.0))
+        .bg(p.bg_subtle)
+}
+
+pub fn apple_seg_item(
+    label: impl AsRef<str>,
+    active: bool,
+    on_press: impl Fn() + 'static,
+    p: UiPalette,
+) -> AnyElement {
+    let label = label.as_ref().to_owned();
+    button()
+        .flex_1()
+        .h(px(28.0))
+        .px(px(10.0))
+        .rounded(px(8.0))
+        .items_center()
+        .justify_center()
+        .bg(if active { p.bg_card } else { Color::TRANSPARENT })
+        .on_press(on_press)
+        .child(ui_text(
+            label,
+            12.5,
+            if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM },
+            if active { p.text_1 } else { p.text_2 },
+        ))
+        .into_element()
+}
+
 pub fn short_node_id(id: &str) -> String {
     let mut chars = id.chars();
     let len = chars.clone().count();

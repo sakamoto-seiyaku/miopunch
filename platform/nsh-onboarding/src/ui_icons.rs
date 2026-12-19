@@ -40,6 +40,7 @@ pub enum UiIcon {
     Monitor,
     Link,
     Activity,
+    Bell,
     Refresh,
     Warning,
     Close,
@@ -236,6 +237,12 @@ fn artwork(icon: UiIcon) -> (f32, &'static [Shape]) {
             )],
         ),
         UiIcon::Activity => (1.8, &[Path("M2 12h4l3-7 5 14 3-7h5")]),
+        UiIcon::Bell => (
+            1.8,
+            &[Path(
+                "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0",
+            )],
+        ),
         UiIcon::Refresh => (
             1.8,
             &[Path(
@@ -373,7 +380,7 @@ mod tests {
     #[test]
     fn every_icon_has_native_strokes_and_outline_svg() {
         use UiIcon::*;
-        let icons: [UiIcon; 38] = [
+        let icons: [UiIcon; 39] = [
             Devices,
             Laptop,
             Desktop,
@@ -396,6 +403,7 @@ mod tests {
             Monitor,
             Link,
             Activity,
+            Bell,
             Refresh,
             Warning,
             Close,

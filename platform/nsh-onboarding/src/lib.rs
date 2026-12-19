@@ -7,6 +7,7 @@ pub(crate) mod android_stream_viewer;
 mod clipboard;
 mod cross_v3;
 mod daily_lens_v4;
+mod daily_sheets_v4;
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 mod desktop_input;
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
@@ -29,7 +30,9 @@ mod node;
 mod notifications_v3;
 mod onboarding_v3;
 mod recovery_v3;
+mod settings_sheet_v4;
 mod settings_v3;
+mod shell_overlays_v4;
 pub use node::{RuntimeMode, WorkerOptions, configure_worker_options};
 #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
 mod shares;
@@ -216,12 +219,51 @@ impl Route {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Overlay {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsSheetPage {
+    Root,
+    LocalServices,
+    Relay,
+    Backup,
+    Advanced,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AddDeviceSheetPage {
+    Root,
+    Deliver,
+    MoreInvites,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotifSheetPage {
+    Root,
+    Recent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Overlay {
     Notifications,
     AddOrShare,
     Invite,
     AlreadyJoined,
+    StatusPopover,
+    Diag,
+    Settings(SettingsSheetPage),
+    AddDevice(AddDeviceSheetPage),
+    DeskMat,
+    ClipboardOpts,
+    NotifOpts(NotifSheetPage),
+    DeviceSheet { id: String, governance: bool },
+    SendFile { peer: Option<String> },
+    DevNewTerminal { peer: String },
+    DevKillTmux { peer: String, workspace: String },
+    DevAddForward,
+    DevAddServe,
+    MeshNetConfig,
+    MeshPublishSubnet,
+    MeshCalc4via6,
+    MeshAddRule,
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -631,8 +673,15 @@ impl Ui {
 
     #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
     fn screen_region(self) -> AnyElement {
+        let p = UiPalette::light();
         let gallery = computed(move || self.shows_onboarding());
-        when(gallery, move || {
+        #[cfg(target_os = "android")]
+        let compact =
+            computed(move || ui_kit::compact_android(true, self.devices_home.width.get()));
+        #[cfg(not(target_os = "android"))]
+        let compact = computed(move || false);
+
+        let main_area = when(gallery, move || {
             onboarding_v3::onboarding_view(
                 self,
                 move || {
@@ -645,11 +694,59 @@ impl Ui {
                     }
                 },
                 QR,
-                UiPalette::light(),
+                p,
             )
         })
-        .otherwise(move || self.workbench())
-        .into_element()
+        .otherwise(move || {
+            view()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(dynamic(move || self.route_page(self.route.get(), p)))
+                .into_element()
+        });
+
+        let body = view()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .bg(p.bg_canvas)
+            .child(self.unified_titlebar(gallery, p))
+            .child(main_area)
+            .child(when(
+                move || !gallery.get() && self.developer_debug.get(),
+                move || diagnostics::strip(self),
+            ));
+
+        view()
+            .relative()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .bg(p.bg_canvas)
+            .child(body)
+            .child(when(
+                move || {
+                    !gallery.get()
+                        && compact.get()
+                        && (self.dev_lens_enabled.get() || self.mesh_lens_enabled.get())
+                },
+                move || self.adaptive_mobile_tabbar(p),
+            ))
+            .child(when(
+                move || !gallery.get(),
+                move || shell_overlays_v4::render_live_pill(self, p),
+            ))
+            .child(self.floating_toast(p))
+            .child(self.global_privacy_layer(p))
+            .child(dynamic(move || {
+                self.overlay
+                    .get()
+                    .map(|overlay| self.overlay_view(overlay, p))
+            }))
+            .into_element()
     }
 
     fn render_rail(self, p: UiPalette) -> View {
@@ -836,6 +933,7 @@ impl Ui {
 
     fn workbench(self) -> AnyElement {
         let p = UiPalette::light();
+        let never_gallery = computed(|| false);
         #[cfg(target_os = "android")]
         let compact =
             computed(move || ui_kit::compact_android(true, self.devices_home.width.get()));
@@ -853,7 +951,7 @@ impl Ui {
             .min_w(px(0.0))
             .min_h(px(0.0))
             .bg(p.bg_canvas)
-            .child(self.unified_titlebar(p))
+            .child(self.unified_titlebar(never_gallery, p))
             .child(
                 view()
                     .flex_col()
@@ -862,7 +960,6 @@ impl Ui {
                     .overflow_hidden()
                     .child(dynamic(move || self.route_page(self.route.get(), p))),
             )
-            .child(self.live_activity_and_toast(p))
             .child(when(self.developer_debug, move || diagnostics::strip(self)));
 
         view()
@@ -878,6 +975,9 @@ impl Ui {
                 },
                 move || self.adaptive_mobile_tabbar(p),
             ))
+            .child(shell_overlays_v4::render_live_pill(self, p))
+            .child(self.floating_toast(p))
+            .child(self.global_privacy_layer(p))
             .child(dynamic(move || {
                 self.overlay
                     .get()
@@ -886,35 +986,204 @@ impl Ui {
             .into_element()
     }
 
-    fn unified_titlebar(self, p: UiPalette) -> View {
+    fn floating_toast(self, p: UiPalette) -> AnyElement {
+        let active_text = computed(move || {
+            let toast = self.toast_message.get();
+            if let Some(msg) = toast.filter(|m| !m.trim().is_empty()) {
+                return Some(msg);
+            }
+            let local = self.message.get();
+            if !local.trim().is_empty() {
+                return Some(sanitize_diagnostic_text(&local));
+            }
+            None
+        });
+        when(
+            move || active_text.with(Option::is_some),
+            move || {
+                view()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(18.0))
+                    .items_center()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(14.0))
+                            .py(px(8.0))
+                            .rounded_full()
+                            .bg(p.terminal_bg)
+                            .border_1()
+                            .border_color(p.terminal_border)
+                            .shadow([nsh_core::BoxShadow {
+                                offset_y: px(8.0),
+                                blur: px(24.0),
+                                color: Color::rgba(0, 0, 0, 52),
+                                ..nsh_core::BoxShadow::default()
+                            }])
+                            .child(
+                                text(move || active_text.get().unwrap_or_default())
+                                    .text_size(px(12.5))
+                                    .text_color(p.terminal_text),
+                            )
+                            .child(
+                                button()
+                                    .accessibility_label(Some(SharedString::from("关闭提示")))
+                                    .px(px(4.0))
+                                    .bg(Color::TRANSPARENT)
+                                    .on_press(move || {
+                                        self.toast_message.set(None);
+                                        self.message.set(String::new());
+                                    })
+                                    .child(text("×").text_size(px(13.0)).text_color(p.terminal_muted)),
+                            ),
+                    )
+            },
+        )
+        .into_element()
+    }
+
+    fn global_privacy_layer(self, p: UiPalette) -> AnyElement {
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
+        {
+            let active_viewer = computed(move || {
+                self.state.with(|s| {
+                    let narrow = self.devices_home.width.get() < 640.0;
+                    if !narrow {
+                        return None;
+                    }
+                    s.desktop_stream
+                        .host_active_viewer()
+                        .map(|peer| peer_label(&s.devices, peer))
+                })
+            });
+            when(
+                move || active_viewer.with(Option::is_some),
+                move || {
+                    view()
+                        .absolute()
+                        .top(px(8.0))
+                        .left_0()
+                        .right_0()
+                        .items_center()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded_full()
+                                .bg(p.terminal_bg)
+                                .border_1()
+                                .border_color(p.terminal_border)
+                                .child(view().size(px(7.0)).rounded_full().bg(p.red))
+                                .child(
+                                    text(move || {
+                                        format!(
+                                            "{} 正在查看你的屏幕",
+                                            active_viewer.get().unwrap_or_default()
+                                        )
+                                    })
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.terminal_text),
+                                )
+                                .child(
+                                    button()
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(p.red)
+                                        .on_press(move || {
+                                            self.send(Action::DesktopStream(
+                                                desktop_stream::Action::DisconnectViewer,
+                                            ));
+                                            self.show_toast("已断开远端桌面观看会话".into());
+                                        })
+                                        .child(
+                                            text("断开")
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.on_red),
+                                        ),
+                                ),
+                        )
+                },
+            )
+            .into_element()
+        }
+        #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+        {
+            let _ = p;
+            view().into_element()
+        }
+    }
+
+    fn unified_titlebar(self, in_onboarding: Memo<bool>, p: UiPalette) -> View {
         let requests = computed(move || self.state.with(|s| s.requests.len()));
-        let unread_notifs = computed(move || self.notification_badge_count());
-        let status = computed(move || {
+        let top_title = computed(move || match self.route.with(Route::root) {
+            Route::Dev => "远程开发",
+            Route::Mesh => "虚拟私网",
+            _ => "我的设备",
+        });
+
+        let status_info = computed(move || {
             self.state.with(|s| {
-                #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
-                if s.web["offline"] == true {
-                    return ("离线", p.red);
+                if in_onboarding.get() {
+                    if matches!(s.stage, Stage::Removed) {
+                        return ("已离开或被移出网络".to_owned(), p.amber, false, 0usize);
+                    }
+                    return ("仅本机".to_owned(), p.dot_offline, false, 0usize);
+                }
+                let mut faults = 0usize;
+                if s.service_last_error.is_some() {
+                    faults += 1;
+                }
+                if matches!(
+                    s.runtime_mode,
+                    RuntimeMode::ServiceAttached {
+                        pipe_connected: false,
+                        ..
+                    }
+                ) {
+                    faults += 1;
+                }
+                if matches!(s.stage, Stage::Down) {
+                    faults += 1;
+                }
+                if faults > 0 {
+                    return (format!("连接异常 ({faults}) · 点此体检"), p.amber, true, faults);
                 }
                 if s.network_paused {
-                    ("暂停", p.amber)
-                } else if devices_v3::host_ready(s) {
-                    ("在线", p.green)
-                } else {
-                    ("离线", p.red)
+                    return ("同步已暂停".to_owned(), p.amber, false, 0);
                 }
+                #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                if let Some(target) = s.desktop_input.status().controlling {
+                    let name = peer_label(&s.devices, &target.to_string());
+                    return (format!("正在跨屏 · {name}"), p.accent, false, 0);
+                }
+                let online_count = s
+                    .devices
+                    .iter()
+                    .filter(|d| !d.own && devices_v3::device_connection(s, d).1)
+                    .count();
+                (format!("{online_count} 台在线"), p.green, false, 0)
             })
         });
 
-        let privacy_pill = dynamic(move || {
+        let status_slot = dynamic(move || {
             #[cfg(any(windows, test, not(feature = "host-runtime")))]
             {
-                let active_stream_viewer = self
-                    .state
-                    .with(|s| {
-                        let st = s.desktop_stream.host_active_viewer();
-                        st.map(|peer| (peer.to_owned(), peer_label(&s.devices, peer)))
-                    });
-                if let Some((_peer_id, peer_name)) = active_stream_viewer {
+                let active_stream_viewer = self.state.with(|s| {
+                    s.desktop_stream
+                        .host_active_viewer()
+                        .map(|peer| peer_label(&s.devices, peer))
+                });
+                if let Some(peer_name) = active_stream_viewer {
                     return view()
                         .flex_row()
                         .items_center()
@@ -925,9 +1194,9 @@ impl Ui {
                         .bg(p.terminal_bg)
                         .border_1()
                         .border_color(p.terminal_border)
-                        .child(view().size(px(7.0)).rounded_full().bg(p.accent))
+                        .child(view().size(px(7.0)).rounded_full().bg(p.red))
                         .child(
-                            text(format!("正在共享屏幕给 {peer_name}"))
+                            text(format!("{peer_name} 正在查看屏幕"))
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.terminal_text),
@@ -953,75 +1222,44 @@ impl Ui {
                         )
                         .into_element();
                 }
-
-                let kvm_controller = self.state.with(|s| {
-                    s.desktop_input
-                        .status()
-                        .controlled_by
-                        .map(|peer| peer_label(&s.devices, &peer.to_string()))
-                });
-                if let Some(peer_name) = kvm_controller {
-                    return view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded_full()
-                        .bg(p.terminal_bg)
-                        .border_1()
-                        .border_color(p.terminal_border)
-                        .child(view().size(px(7.0)).rounded_full().bg(p.amber))
-                        .child(
-                            text(format!("键鼠由 {peer_name} 控制"))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.terminal_text),
-                        )
-                        .child(
-                            button()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded_full()
-                                .bg(p.red)
-                                .on_press(move || {
-                                    self.send(Action::DesktopInput(
-                                        desktop_input::Action::ForceRelease,
-                                    ));
-                                })
-                                .child(
-                                    text("收回")
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.on_red),
-                                ),
-                        )
-                        .into_element();
-                }
             }
 
+            let (label, dot_color, is_fault, _) = status_info.get();
             button()
+                .accessibility_label(Some(SharedString::from("状态与快捷控制")))
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
                 .px(px(10.0))
                 .py(px(4.0))
                 .rounded_full()
-                .bg(p.bg_subtle)
+                .bg(if is_fault { p.amber_soft } else { p.bg_subtle })
                 .border_1()
-                .border_color(p.border)
-                .on_press(move || self.navigate(Route::Diagnostics))
-                .child(view().size(px(7.0)).rounded_full().bg(move || status.get().1))
+                .border_color(if is_fault { p.amber_border } else { p.border })
+                .on_press(move || {
+                    if is_fault {
+                        self.overlay.set(Some(Overlay::Diag));
+                        self.send(Action::RunNetcheck);
+                    } else if self.overlay.get_untracked() == Some(Overlay::StatusPopover) {
+                        self.overlay.set(None);
+                    } else {
+                        self.overlay.set(Some(Overlay::StatusPopover));
+                    }
+                })
+                .child(view().size(px(7.0)).rounded_full().bg(dot_color))
                 .child(
-                    text(move || status.get().0)
+                    text(label)
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text_2),
+                        .text_color(if is_fault { p.amber } else { p.text_2 }),
                 )
                 .into_element()
         });
 
         let lens_switcher = dynamic(move || {
+            if in_onboarding.get() {
+                return view().into_element();
+            }
             let show_dev = self.dev_lens_enabled.get();
             let show_mesh = self.mesh_lens_enabled.get();
             if !show_dev && !show_mesh {
@@ -1079,129 +1317,64 @@ impl Ui {
         let right_actions = view()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
-            .child(
-                button()
-                    .accessibility_label(Some(SharedString::from("添加设备")))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .h(px(30.0))
-                    .px(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(p.accent_soft)
-                    .border_1()
-                    .border_color(p.accent_border)
-                    .on_press(move || self.overlay.set(Some(Overlay::AddOrShare)))
-                    .child(
-                        text("+ 添加设备")
+            .gap(px(8.0))
+            .child(when(
+                move || !in_onboarding.get(),
+                move || {
+                    button()
+                        .accessibility_label(Some(SharedString::from("添加设备")))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .h(px(30.0))
+                        .px(px(11.0))
+                        .rounded_full()
+                        .bg(p.accent_soft)
+                        .border_1()
+                        .border_color(p.accent_border)
+                        .on_press(move || {
+                            self.overlay.set(Some(Overlay::AddDevice(AddDeviceSheetPage::Root)));
+                            let can_invite = self.state.with_untracked(|s| {
+                                s.administrator
+                                    && !matches!(
+                                        s.service_access_tier,
+                                        Some(miocube_types::host_ipc::LocalApiAccessTier::ReadOnly)
+                                    )
+                            });
+                            if can_invite {
+                                self.send(Action::Invite);
+                            }
+                        })
+                        .child(
+                            text(move || {
+                                let n = requests.get();
+                                if n > 0 {
+                                    format!("+ 添加设备 ({n})")
+                                } else {
+                                    "+ 添加设备".to_owned()
+                                }
+                            })
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.accent),
-                    )
-                    .child(when(
-                        move || requests.get() > 0,
-                        move || {
-                            view()
-                                .min_w(px(16.0))
-                                .h(px(16.0))
-                                .px(px(4.0))
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(p.red)
-                                .child(
-                                    text(move || requests.get().to_string())
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(p.on_red),
-                                )
-                        },
-                    )),
-            )
-            .child(when(
-                move || self.state.with(notifications_v3::active),
-                move || {
-                    button()
-                        .accessibility_label(Some(SharedString::from("通知")))
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .h(px(30.0))
-                        .px(px(9.0))
-                        .rounded(px(8.0))
-                        .bg(p.bg_subtle)
-                        .border_1()
-                        .border_color(p.border)
-                        .on_press(move || self.overlay.set(Some(Overlay::Notifications)))
-                        .child(icon_view(UiIcon::Activity, 14.0, p.text_2))
-                        .child(text("通知").text_size(px(12.0)).text_color(p.text_1))
-                        .child(when(
-                            move || unread_notifs.get() > 0,
-                            move || {
-                                text(move || unread_notifs.get().to_string())
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.accent)
-                            },
-                        ))
+                        )
                 },
             ))
             .child(
                 button()
-                    .accessibility_label(Some(SharedString::from("网络")))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .h(px(30.0))
-                    .px(px(9.0))
-                    .rounded(px(8.0))
-                    .bg(move || {
-                        if self.route.with(Route::root) == Route::Network {
-                            p.accent_soft
-                        } else {
-                            p.bg_subtle
-                        }
-                    })
-                    .border_1()
-                    .border_color(move || {
-                        if self.route.with(Route::root) == Route::Network {
-                            p.accent_border
-                        } else {
-                            p.border
-                        }
-                    })
-                    .on_press(move || self.navigate(Route::Network))
-                    .child(icon_view(UiIcon::Network, 14.0, p.text_2))
-                    .child(text("网络").text_size(px(12.0)).text_color(p.text_1)),
-            )
-            .child(
-                button()
                     .accessibility_label(Some(SharedString::from("设置")))
-                    .flex_row()
+                    .size(px(30.0))
                     .items_center()
-                    .gap(px(4.0))
-                    .h(px(30.0))
-                    .px(px(9.0))
-                    .rounded(px(8.0))
-                    .bg(move || {
-                        if self.route.with(Route::root) == Route::Settings {
-                            p.accent_soft
-                        } else {
-                            p.bg_subtle
-                        }
-                    })
+                    .justify_center()
+                    .rounded_full()
+                    .bg(p.bg_subtle)
                     .border_1()
-                    .border_color(move || {
-                        if self.route.with(Route::root) == Route::Settings {
-                            p.accent_border
-                        } else {
-                            p.border
-                        }
+                    .border_color(p.border)
+                    .hover(|s| s.bg(p.bg_hover))
+                    .on_press(move || {
+                        self.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Root)));
                     })
-                    .on_press(move || self.navigate(Route::Settings))
-                    .child(icon_view(UiIcon::Settings, 14.0, p.text_2))
-                    .child(text("设置").text_size(px(12.0)).text_color(p.text_1)),
+                    .child(icon_view(UiIcon::Settings, 15.0, p.text_2)),
             );
 
         #[cfg(windows)]
@@ -1257,7 +1430,7 @@ impl Ui {
             .items_center()
             .justify_between()
             .h(px(52.0))
-            .px(px(16.0))
+            .px(px(18.0))
             .gap(px(10.0))
             .bg(p.bg_card)
             .border_b_1()
@@ -1268,21 +1441,12 @@ impl Ui {
                     .items_center()
                     .gap(px(10.0))
                     .child(
-                        button()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(7.0))
-                            .bg(Color::TRANSPARENT)
-                            .on_press(move || self.navigate(Route::Devices))
-                            .child(icon_view(UiIcon::Devices, 18.0, p.accent))
-                            .child(
-                                text("MioCube")
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_1),
-                            ),
+                        text(move || top_title.get())
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_1),
                     )
-                    .child(privacy_pill),
+                    .child(status_slot),
             )
             .child(
                 view()
@@ -1584,39 +1748,30 @@ impl Ui {
         let close = move || self.close_overlay();
         match overlay {
             Overlay::Notifications => self.notification_drawer(p),
-            Overlay::AddOrShare => modal_backdrop_card("添加设备或分享", close, p)
-                .child(when(
-                    move || self.state.with(|state| state.administrator),
-                    move || view()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(action_button("邀请新设备", ButtonVariant::Primary, true, move || {
-                            self.show_invitation(String::new());
-                        }, p))
-                        .child(action_button("入网码与访客", ButtonVariant::Secondary, true, move || {
-                            self.open_network(NetworkTab::Invites);
-                        }, p)),
-                ))
-                .child(action_button("成员与审批", ButtonVariant::Secondary, true, move || {
-                    self.open_network(NetworkTab::Members);
-                }, p).self_start())
-                .child({
-                    #[cfg(any(windows, test, not(feature = "host-runtime")))]
-                    let files = Some(action_button("发送文件", ButtonVariant::Secondary, true, move || {
-                        self.open_files(None);
-                    }, p).self_start());
-                    #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
-                    let files = None::<nsh_base::ButtonElement>;
-                    files
-                })
-                .into_element(),
-            Overlay::Invite => when(
-                move || self.state.with(|state| state.administrator),
-                move || network_v3::invitation_dialog(
-                    self.state, self.dispatch(), QR, self.pairing_draft, close, p,
-                ),
-            ).into_element(),
+            Overlay::AddOrShare | Overlay::Invite => {
+                shell_overlays_v4::render_add_device_sheet(self, AddDeviceSheetPage::Root, QR, p)
+            }
+            Overlay::StatusPopover => shell_overlays_v4::render_status_popover(self, p),
+            Overlay::Diag => shell_overlays_v4::render_diag_sheet(self, p),
+            Overlay::Settings(page) => settings_sheet_v4::render(self, page, p),
+            Overlay::AddDevice(page) => shell_overlays_v4::render_add_device_sheet(self, page, QR, p),
+            Overlay::DeskMat => daily_sheets_v4::render_desk_mat_sheet(self, p),
+            Overlay::ClipboardOpts => daily_sheets_v4::render_clip_sheet(self, p),
+            Overlay::NotifOpts(page) => daily_sheets_v4::render_notif_sheet(self, page, p),
+            Overlay::DeviceSheet { id, governance } => {
+                daily_sheets_v4::render_device_sheet(self, id, governance, p)
+            }
+            Overlay::SendFile { peer } => daily_sheets_v4::render_send_file_sheet(self, peer, p),
+            Overlay::DevNewTerminal { peer } => dev_lens_v4::render_new_terminal_sheet(self, peer, p),
+            Overlay::DevKillTmux { peer, workspace } => {
+                dev_lens_v4::render_kill_tmux_sheet(self, peer, workspace, p)
+            }
+            Overlay::DevAddForward => dev_lens_v4::render_add_forward_sheet(self, p),
+            Overlay::DevAddServe => dev_lens_v4::render_add_serve_sheet(self, p),
+            Overlay::MeshNetConfig => mesh_lens_v4::render_net_config_sheet(self, p),
+            Overlay::MeshPublishSubnet => mesh_lens_v4::render_publish_subnet_sheet(self, p),
+            Overlay::MeshCalc4via6 => mesh_lens_v4::render_calc_4via6_sheet(self, p),
+            Overlay::MeshAddRule => mesh_lens_v4::render_add_rule_sheet(self, p),
             Overlay::AlreadyJoined => modal_backdrop_card("本机已在私有网中", close, p)
                 .child(inline_note(
                     "本机已加入一个私有网，不能直接使用其他网络的邀请。请先在网络设置中确认是否需要退出当前私有网。",
@@ -1624,7 +1779,7 @@ impl Ui {
                     p,
                 ))
                 .child(action_button("安全与恢复", ButtonVariant::Secondary, true, move || {
-                    self.open_network(NetworkTab::Recovery);
+                    self.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Backup)));
                 }, p).self_start())
                 .into_element(),
         }
@@ -1937,7 +2092,9 @@ pub fn App(_props: AppProps) -> impl IntoElement {
     #[cfg(feature = "host-runtime")]
     {
         let panel = computed(move || {
-            (ui.route.get() == Route::Network && ui.network_tab.get() == NetworkTab::VirtualNetwork)
+            let route = ui.route.get();
+            (route == Route::Mesh
+                || (route == Route::Network && ui.network_tab.get() == NetworkTab::VirtualNetwork))
                 .then(|| {
                     ui.state
                         .with(|s| s.virtual_network_member().ok().map(|_| s.scope))
@@ -2038,14 +2195,6 @@ pub fn App(_props: AppProps) -> impl IntoElement {
     });
 
     let p = UiPalette::light();
-    let feedback = computed(move || {
-        let local = ui.message.get();
-        if local.is_empty() {
-            ui.state.with(|state| state.message.clone())
-        } else {
-            local
-        }
-    });
     view()
         .flex_1()
         .flex_col()
@@ -2054,22 +2203,6 @@ pub fn App(_props: AppProps) -> impl IntoElement {
         .bg(p.bg_canvas)
         .text_color(p.text_1)
         .text_size(px(13.5))
-        .child(when(
-            move || !feedback.with(String::is_empty),
-            move || {
-                view()
-                    .flex_shrink_0()
-                    .px(px(18.0))
-                    .py(px(7.0))
-                    .border_b_1()
-                    .border_b_color(p.border)
-                    .bg(p.bg_card)
-                    .child(
-                        text(move || sanitize_diagnostic_text(&feedback.get()))
-                            .text_color(p.text_2),
-                    )
-            },
-        ))
         .child(ui.scoped_screen())
 }
 
