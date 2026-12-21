@@ -1,14 +1,29 @@
-//! Cross-platform geometry, VSync present-mode rules, Parsec overlay state
-//! machine, layout, hit-testing, and telemetry formatting for the desktop
-//! stream viewer.
+//! Cross-platform geometry, VSync present-mode rules, unified MioCube floating
+//! orb + dropdown menu state machine, click-through performance OSD layout,
+//! hit-testing, and telemetry formatting for the desktop stream viewer.
 
 use crate::path_selection::MemberPathKind;
 
 use super::{
     AudioHostState, Codec, CtrlAltDelOutcome, DisplayDescriptor, EncodeResolutionCap,
     HostDisplayMode, MaxBitrate, StreamIssue, TargetFps, ViewerPhase, ViewerPrefs,
-    ViewerPrefsPatch, ViewerStatus, display_routing::short_display_label,
+    ViewerPrefsPatch, ViewerStatus,
 };
+
+/// Logical (96-DPI) diameter of the circular Mio floating orb.
+pub const ORB_DIAMETER_LOGICAL: i32 = 34;
+/// Default logical margin from the viewer client edges for orb, menu, and OSD.
+pub const ORB_MARGIN_LOGICAL: i32 = 12;
+/// Pointer travel distance (`<= 5px`) treated as a click instead of a drag.
+pub const ORB_DRAG_THRESHOLD_PX: i32 = 5;
+/// Logical width of the unified dropdown menu panel.
+pub const MENU_WIDTH_LOGICAL: i32 = 248;
+/// Logical vertical gap between the floating orb and its anchored dropdown menu.
+pub const MENU_GAP_LOGICAL: i32 = 8;
+/// Logical margin from client edges for the click-through performance OSD strip.
+pub const OSD_MARGIN_LOGICAL: i32 = 12;
+/// Logical height of the single-line performance OSD strip.
+pub const OSD_HEIGHT_LOGICAL: i32 = 24;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PixelRect {
@@ -38,6 +53,41 @@ impl PixelRect {
 
     pub const fn contains(self, x: i32, y: i32) -> bool {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+
+    pub const fn translated(self, dx: i32, dy: i32) -> Self {
+        Self {
+            left: self.left + dx,
+            top: self.top + dy,
+            right: self.right + dx,
+            bottom: self.bottom + dy,
+        }
+    }
+}
+
+#[inline]
+fn scale_px(logical: i32, dpi: u32) -> i32 {
+    let dpi = i64::from(dpi.max(96));
+    ((i64::from(logical) * dpi + 48) / 96).max(1) as i32
+}
+
+#[inline]
+fn scale_coord(logical: i32, dpi: u32) -> i32 {
+    let dpi = i64::from(dpi.max(96));
+    if logical >= 0 {
+        ((i64::from(logical) * dpi + 48) / 96) as i32
+    } else {
+        ((i64::from(logical) * dpi - 48) / 96) as i32
+    }
+}
+
+#[inline]
+fn unscale_px(physical: i32, dpi: u32) -> i32 {
+    let dpi = i64::from(dpi.max(96));
+    if physical >= 0 {
+        ((i64::from(physical) * 96 + dpi / 2) / dpi) as i32
+    } else {
+        ((i64::from(physical) * 96 - dpi / 2) / dpi) as i32
     }
 }
 
@@ -128,34 +178,123 @@ pub fn present_params(vsync: bool, tearing_supported: bool) -> PresentParams {
     }
 }
 
+/// Horizontal edge the circular Mio floating orb snaps to after dragging.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OrbDockSide {
+    #[default]
+    Left,
+    Right,
+}
+
+/// Active navigation page inside the unified dropdown menu.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OverlayMenuPage {
+    #[default]
+    Root,
+    Displays,
+    Quality,
+}
+
+/// Corner hosting the independent click-through performance OSD strip.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OsdCorner {
+    TopRight,
+    TopLeft,
+}
+
+/// Local keyboard shortcut recognized by the overlay layer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OverlayShortcut {
+    ToggleFullscreen,
+    ToggleMenu,
+    ToggleOsd,
+}
+
+/// Outcome of inspecting a local `Ctrl+Alt+Shift+S` key event.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OsdHotkeyDecision {
+    /// Not our shortcut — forward the key event normally to the remote host.
+    Forward,
+    /// Consume locally without toggling (key auto-repeat or held key-up).
+    Swallow,
+    /// Consume locally and toggle `OverlayState::osd_enabled`.
+    ToggleOsd,
+}
+
+/// Tracks a `Ctrl+Alt+Shift+S` press so auto-repeat and key-up stay local
+/// and never leak `S` to the remote host even if modifiers are released first.
+pub fn handle_osd_hotkey(
+    local_osd_key: &mut bool,
+    down: bool,
+    repeat: bool,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+) -> OsdHotkeyDecision {
+    if down && !repeat {
+        *local_osd_key = false;
+    }
+    if *local_osd_key {
+        *local_osd_key = down;
+        return OsdHotkeyDecision::Swallow;
+    }
+    if down && ctrl && alt && shift {
+        if repeat {
+            OsdHotkeyDecision::Swallow
+        } else {
+            *local_osd_key = true;
+            OsdHotkeyDecision::ToggleOsd
+        }
+    } else {
+        OsdHotkeyDecision::Forward
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OverlayDisplay {
     /// Popup window is hidden (`SW_HIDE`) so borderless fullscreen (`F11`)
     /// runs unobstructed in DWM Independent Flip mode.
     Hidden,
-    /// Only the compact top-left floating pill button is displayed.
+    /// Only the compact `34×34` circular Mio floating orb is displayed.
     FloatingPill,
-    /// Full expandable Parsec-style semi-transparent control bar is displayed.
+    /// Circular Mio floating orb + anchored `248px` dropdown menu are displayed.
     ExpandedBar,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OverlayState {
     pub expanded: bool,
+    pub menu_page: OverlayMenuPage,
     pub fullscreen: bool,
     pub hide_floating_button: bool,
     pub minimized: bool,
     pub owner_visible: bool,
+    /// Independent click-through performance OSD toggle (`Ctrl+Alt+Shift+S`).
+    pub osd_enabled: bool,
+    /// Logical (96-DPI) top-left X coordinate of the floating orb inside the viewer client area.
+    pub orb_x: i32,
+    /// Logical (96-DPI) top-left Y coordinate of the floating orb inside the viewer client area.
+    pub orb_y: i32,
+    /// Horizontal edge the floating orb is docked to when not actively dragging.
+    pub dock_side: OrbDockSide,
+    /// True while the user is actively dragging the floating orb.
+    pub orb_dragging: bool,
 }
 
 impl OverlayState {
     pub fn new(hide_floating_button: bool) -> Self {
         Self {
             expanded: false,
+            menu_page: OverlayMenuPage::Root,
             fullscreen: false,
             hide_floating_button,
             minimized: false,
             owner_visible: true,
+            osd_enabled: false,
+            orb_x: ORB_MARGIN_LOGICAL,
+            orb_y: ORB_MARGIN_LOGICAL,
+            dock_side: OrbDockSide::Left,
+            orb_dragging: false,
         }
     }
 
@@ -171,18 +310,38 @@ impl OverlayState {
         }
     }
 
+    /// True when the independent click-through performance OSD should be rendered.
+    pub fn show_osd(&self) -> bool {
+        self.owner_visible && !self.minimized && self.osd_enabled
+    }
+
     pub fn toggle_expanded(&mut self) {
         self.expanded = !self.expanded;
+        self.menu_page = OverlayMenuPage::Root;
     }
 
     pub fn set_expanded(&mut self, expanded: bool) {
         self.expanded = expanded;
+        self.menu_page = OverlayMenuPage::Root;
+    }
+
+    pub fn set_menu_page(&mut self, page: OverlayMenuPage) {
+        self.menu_page = page;
+    }
+
+    pub fn toggle_osd(&mut self) {
+        self.osd_enabled = !self.osd_enabled;
+    }
+
+    pub fn set_osd_enabled(&mut self, enabled: bool) {
+        self.osd_enabled = enabled;
     }
 
     pub fn set_fullscreen(&mut self, fullscreen: bool) {
         self.fullscreen = fullscreen;
         if fullscreen {
             self.expanded = false;
+            self.menu_page = OverlayMenuPage::Root;
         }
     }
 
@@ -195,16 +354,118 @@ impl OverlayState {
         self.minimized = minimized;
     }
 
-    /// True when the viewer is in borderless fullscreen with no overlay popup
-    /// shown over the swap chain, enabling DWM Independent Flip.
-    pub fn is_independent_flip_ready(&self) -> bool {
-        self.fullscreen && self.display() == OverlayDisplay::Hidden
+    /// Returns `true` when pointer delta `(dx, dy)` exceeds the click threshold
+    /// (`> 5px`) and should initiate an orb drag rather than a click toggle.
+    pub const fn is_drag_distance(dx: i32, dy: i32) -> bool {
+        let dist_sq = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+        dist_sq > ORB_DRAG_THRESHOLD_PX * ORB_DRAG_THRESHOLD_PX
     }
+
+    /// Updates the floating orb position while dragging, clamped inside the
+    /// viewer client area. Collapses any open dropdown menu as soon as dragging starts.
+    pub fn drag_orb_to(
+        &mut self,
+        client_x: i32,
+        client_y: i32,
+        client_w: i32,
+        client_h: i32,
+        dpi: u32,
+    ) {
+        let orb_px = scale_px(ORB_DIAMETER_LOGICAL, dpi);
+        let max_x = (client_w - orb_px).max(0);
+        let max_y = (client_h - orb_px).max(0);
+        let clamped_x = client_x.clamp(0, max_x);
+        let clamped_y = client_y.clamp(0, max_y);
+        self.orb_x = unscale_px(clamped_x, dpi);
+        self.orb_y = unscale_px(clamped_y, dpi);
+        self.orb_dragging = true;
+        if self.expanded {
+            self.expanded = false;
+            self.menu_page = OverlayMenuPage::Root;
+        }
+    }
+
+    /// Completes an orb drag: snaps horizontally to the nearer Left/Right edge
+    /// and clamps vertically inside the visible viewer client margin.
+    pub fn finish_orb_drag(&mut self, client_w: i32, client_h: i32, dpi: u32) {
+        let orb_px = scale_px(ORB_DIAMETER_LOGICAL, dpi);
+        let margin = scale_px(ORB_MARGIN_LOGICAL, dpi);
+        let center_x = scale_coord(self.orb_x, dpi) + orb_px / 2;
+        self.dock_side = if center_x < client_w / 2 {
+            OrbDockSide::Left
+        } else {
+            OrbDockSide::Right
+        };
+        let snapped_x = match self.dock_side {
+            OrbDockSide::Left => margin.min((client_w - orb_px).max(0)),
+            OrbDockSide::Right => (client_w - margin - orb_px).max(0),
+        };
+        let min_y = margin.min((client_h - orb_px).max(0));
+        let max_y = (client_h - margin - orb_px).max(min_y);
+        let clamped_y = scale_coord(self.orb_y, dpi).clamp(min_y, max_y);
+        self.orb_x = unscale_px(snapped_x, dpi);
+        self.orb_y = unscale_px(clamped_y, dpi);
+        self.orb_dragging = false;
+    }
+
+    /// Computes the physical pixel rectangle of the `34×34` floating orb inside
+    /// the viewer client area `(0, 0, client_w, client_h)`.
+    pub fn resolved_orb_rect(&self, client_w: i32, client_h: i32, dpi: u32) -> PixelRect {
+        let orb_px = scale_px(ORB_DIAMETER_LOGICAL, dpi)
+            .min(client_w.max(1))
+            .min(client_h.max(1));
+        let margin = scale_px(ORB_MARGIN_LOGICAL, dpi);
+        let (x, y) = if self.orb_dragging {
+            let max_x = (client_w - orb_px).max(0);
+            let max_y = (client_h - orb_px).max(0);
+            (
+                scale_coord(self.orb_x, dpi).clamp(0, max_x),
+                scale_coord(self.orb_y, dpi).clamp(0, max_y),
+            )
+        } else {
+            let x = match self.dock_side {
+                OrbDockSide::Left => margin.min((client_w - orb_px).max(0)),
+                OrbDockSide::Right => (client_w - margin - orb_px).max(0),
+            };
+            let min_y = margin.min((client_h - orb_px).max(0));
+            let max_y = (client_h - margin - orb_px).max(min_y);
+            let y = scale_coord(self.orb_y, dpi).clamp(min_y, max_y);
+            (x, y)
+        };
+        PixelRect::new(x, y, x + orb_px, y + orb_px)
+    }
+
+    /// Resolves which top corner should host the click-through performance OSD.
+    /// Defaults to `TopRight`, automatically dodging to `TopLeft` when the
+    /// floating orb is docked on the right edge in the upper half of the window.
+    pub fn osd_corner(&self, client_w: i32, client_h: i32, dpi: u32) -> OsdCorner {
+        let orb = self.resolved_orb_rect(client_w, client_h, dpi);
+        let orb_center_y = (orb.top + orb.bottom) / 2;
+        if self.dock_side == OrbDockSide::Right && orb_center_y < client_h / 2 {
+            OsdCorner::TopLeft
+        } else {
+            OsdCorner::TopRight
+        }
+    }
+
+    /// True when the viewer is in borderless fullscreen with no overlay popup
+    /// or OSD shown over the swap chain, enabling DWM Independent Flip.
+    pub fn is_independent_flip_ready(&self) -> bool {
+        self.fullscreen && self.display() == OverlayDisplay::Hidden && !self.show_osd()
+    }
+}
+
+/// Returns whether `codec` should be selectable given the host's advertised
+/// `supported_codecs`. An empty list means capability info is unknown (all enabled).
+pub fn is_codec_supported(codec: Codec, supported_codecs: &[Codec]) -> bool {
+    supported_codecs.is_empty() || supported_codecs.contains(&codec)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OverlayHit {
     ToggleBar,
+    OpenPage(OverlayMenuPage),
+    ToggleOsd,
     Codec(Codec),
     ResolutionCap(EncodeResolutionCap),
     TargetFps(TargetFps),
@@ -213,15 +474,10 @@ pub enum OverlayHit {
     /// Switch the captured host display (`DisplayDescriptor::id`).
     Display(u32),
     ToggleVsync,
-    ToggleHideFloatingButton,
     /// Optional immersive system-key passthrough (`沉浸热键`).
     ToggleImmersiveKeys,
     /// Parsec-style constant FPS (`恒定帧率`), hot-applied via `UpdateSettings`.
     ToggleConstantFps,
-    /// Viewer system audio toggle (`声音：开` / `声音：关`), hot-applied without reconnecting.
-    ToggleAudio,
-    /// Viewer local software playback volume step (`25` / `50` / `75` / `100`).
-    AudioVolume(u8),
     /// Send Windows Secure Attention Sequence (`Ctrl+Alt+Del`) to the host.
     SendCtrlAltDel,
     ToggleFullscreen,
@@ -231,6 +487,8 @@ pub enum OverlayHit {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OverlayAction {
     ToggleBar,
+    OpenPage(OverlayMenuPage),
+    ToggleOsd,
     UpdatePrefs(ViewerPrefs),
     SelectDisplay(u32),
     SendCtrlAltDel,
@@ -265,16 +523,12 @@ pub fn host_mute_label(enabled: bool) -> &'static str {
     }
 }
 
-/// Shared label of the viewer sound toggle (overlay and NSH viewer panel).
+/// Shared label of the viewer sound toggle (NSH viewer panel).
 pub fn viewer_sound_label(enabled: bool) -> &'static str {
-    if enabled {
-        "声音：开"
-    } else {
-        "声音：关"
-    }
+    if enabled { "声音：开" } else { "声音：关" }
 }
 
-/// Shared label of a viewer playback volume step.
+/// Shared label of a viewer playback volume step (NSH viewer panel).
 pub fn audio_volume_label(percent: u8) -> &'static str {
     match percent {
         25 => "25%",
@@ -311,16 +565,13 @@ pub fn overlay_hit_patch(prefs: ViewerPrefs, hit: OverlayHit) -> Option<ViewerPr
         OverlayHit::MaxBitrate(bitrate) => Some(ViewerPrefsPatch::MaxBitrate(bitrate)),
         OverlayHit::HostDisplayMode(mode) => Some(ViewerPrefsPatch::HostDisplayMode(mode)),
         OverlayHit::ToggleVsync => Some(ViewerPrefsPatch::Vsync(!prefs.vsync)),
-        OverlayHit::ToggleHideFloatingButton => Some(ViewerPrefsPatch::HideFloatingButton(
-            !prefs.hide_floating_button,
-        )),
         OverlayHit::ToggleImmersiveKeys => {
             Some(ViewerPrefsPatch::ImmersiveKeys(!prefs.immersive_keys))
         }
         OverlayHit::ToggleConstantFps => Some(ViewerPrefsPatch::ConstantFps(!prefs.constant_fps)),
-        OverlayHit::ToggleAudio => Some(ViewerPrefsPatch::AudioEnabled(!prefs.audio_enabled)),
-        OverlayHit::AudioVolume(percent) => Some(ViewerPrefsPatch::AudioVolumePercent(percent)),
         OverlayHit::ToggleBar
+        | OverlayHit::OpenPage(_)
+        | OverlayHit::ToggleOsd
         | OverlayHit::Display(_)
         | OverlayHit::SendCtrlAltDel
         | OverlayHit::ToggleFullscreen
@@ -331,6 +582,8 @@ pub fn overlay_hit_patch(prefs: ViewerPrefs, hit: OverlayHit) -> Option<ViewerPr
 pub fn apply_overlay_hit(mut prefs: ViewerPrefs, hit: OverlayHit) -> OverlayAction {
     match hit {
         OverlayHit::ToggleBar => OverlayAction::ToggleBar,
+        OverlayHit::OpenPage(page) => OverlayAction::OpenPage(page),
+        OverlayHit::ToggleOsd => OverlayAction::ToggleOsd,
         OverlayHit::Codec(codec) => {
             prefs.codec = codec;
             OverlayAction::UpdatePrefs(prefs)
@@ -356,24 +609,12 @@ pub fn apply_overlay_hit(mut prefs: ViewerPrefs, hit: OverlayHit) -> OverlayActi
             prefs.vsync = !prefs.vsync;
             OverlayAction::UpdatePrefs(prefs)
         }
-        OverlayHit::ToggleHideFloatingButton => {
-            prefs.hide_floating_button = !prefs.hide_floating_button;
-            OverlayAction::UpdatePrefs(prefs)
-        }
         OverlayHit::ToggleImmersiveKeys => {
             prefs.immersive_keys = !prefs.immersive_keys;
             OverlayAction::UpdatePrefs(prefs)
         }
         OverlayHit::ToggleConstantFps => {
             prefs.constant_fps = !prefs.constant_fps;
-            OverlayAction::UpdatePrefs(prefs)
-        }
-        OverlayHit::ToggleAudio => {
-            ViewerPrefsPatch::AudioEnabled(!prefs.audio_enabled).apply(&mut prefs);
-            OverlayAction::UpdatePrefs(prefs)
-        }
-        OverlayHit::AudioVolume(percent) => {
-            ViewerPrefsPatch::AudioVolumePercent(percent).apply(&mut prefs);
             OverlayAction::UpdatePrefs(prefs)
         }
         OverlayHit::SendCtrlAltDel => OverlayAction::SendCtrlAltDel,
@@ -388,6 +629,28 @@ pub enum ButtonTone {
     Selected,
     Danger,
     Pill,
+    /// Disabled (greyed-out, non-clickable) option such as an unsupported codec.
+    Disabled,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ButtonKind {
+    /// Circular `34×34` Mio floating orb.
+    Orb,
+    /// Sub-page header back button (`‹ 返回`).
+    Back,
+    /// Full-width menu row (left primary label + optional right secondary value / chevron).
+    MenuRow { chevron: bool },
+    /// Two-line vertical display row (name + resolution/refresh subtitle + right checkmark).
+    DisplayRow,
+    /// Full-width menu row with an iOS-style pill toggle switch on the right.
+    SwitchRow { checked: bool },
+    /// Item inside a segmented control track.
+    Segment,
+    /// Bitrate chip button.
+    Chip,
+    /// Centered red danger action row (`断开连接`).
+    DangerRow,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -395,524 +658,997 @@ pub struct OverlayButton {
     pub hit: OverlayHit,
     pub rect: PixelRect,
     pub label: String,
+    pub secondary: Option<String>,
     pub tone: ButtonTone,
+    pub kind: ButtonKind,
+    pub disabled: bool,
+    pub checked: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LabelStyle {
+    HeaderTitle,
+    HeaderMeta,
+    SectionTitle,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OverlayLabel {
     pub rect: PixelRect,
     pub text: String,
+    pub style: LabelStyle,
+}
+
+/// Independent click-through performance OSD strip layout in viewer client coordinates.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OsdLayout {
+    pub corner: OsdCorner,
+    pub rect: PixelRect,
+    pub text: String,
+    pub codec_label: String,
+    pub route: Option<MemberPathKind>,
+}
+
+impl OsdLayout {
+    /// Builds the single-line performance OSD layout when `state.show_osd()` is enabled.
+    /// Returns `None` when OSD is disabled or the viewer window is hidden/minimized.
+    pub fn build(
+        state: &OverlayState,
+        client_w: i32,
+        client_h: i32,
+        dpi: u32,
+        status: &ViewerStatus,
+        fallback_codec: Codec,
+    ) -> Option<Self> {
+        if !state.show_osd() || client_w <= 0 || client_h <= 0 {
+            return None;
+        }
+        let margin = scale_px(OSD_MARGIN_LOGICAL, dpi);
+        let height = scale_px(OSD_HEIGHT_LOGICAL, dpi).min(client_h.max(1));
+        let text = format_osd_strip(status, fallback_codec);
+        let codec_label = status.codec.unwrap_or(fallback_codec).label().to_owned();
+        let estimated_logical_w = estimate_osd_logical_width(&text);
+        let max_w = (client_w - margin * 2).max(1);
+        let width = scale_px(estimated_logical_w, dpi).min(max_w);
+        let corner = state.osd_corner(client_w, client_h, dpi);
+        let top = margin.min((client_h - height).max(0));
+        let left = match corner {
+            OsdCorner::TopRight => (client_w - margin - width).max(0),
+            OsdCorner::TopLeft => margin.min((client_w - width).max(0)),
+        };
+        Some(Self {
+            corner,
+            rect: PixelRect::new(left, top, left + width, top + height),
+            text,
+            codec_label,
+            route: status.route,
+        })
+    }
+}
+
+fn estimate_osd_logical_width(text: &str) -> i32 {
+    let body = text.strip_prefix("● ").unwrap_or(text);
+    let mut width_tenths: i32 = 280; // left dot + horizontal padding (28 logical px)
+    for ch in body.chars() {
+        if ch.is_ascii() {
+            width_tenths += 68;
+        } else {
+            width_tenths += 116;
+        }
+    }
+    ((width_tenths + 9) / 10).max(120)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OverlayLayout {
     pub display: OverlayDisplay,
+    pub menu_page: OverlayMenuPage,
+    pub dock_side: OrbDockSide,
     pub offset_x: i32,
     pub offset_y: i32,
     pub width: i32,
     pub height: i32,
+    /// Floating orb rectangle in overlay-local coordinates.
+    pub orb_rect: PixelRect,
+    /// Dropdown menu panel rectangle in overlay-local coordinates (`Some` when `ExpandedBar`).
+    pub menu_rect: Option<PixelRect>,
+    /// Horizontal divider lines inside the dropdown menu (overlay-local coordinates).
+    pub separators: Vec<PixelRect>,
+    /// Background tracks behind segmented controls (overlay-local coordinates).
+    pub segment_tracks: Vec<PixelRect>,
+    /// Optional status dot in the root menu header: `(cx, cy, route)` in overlay-local coordinates.
+    pub header_dot: Option<(i32, i32, Option<MemberPathKind>)>,
     pub buttons: Vec<OverlayButton>,
     pub labels: Vec<OverlayLabel>,
+    /// Independent click-through OSD layout in viewer client coordinates (never hit-tested).
+    pub osd: Option<OsdLayout>,
     pub telemetry_rect: Option<PixelRect>,
     pub telemetry_text: String,
 }
 
 impl OverlayLayout {
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
-        display: OverlayDisplay,
+        state: &OverlayState,
         client_w: i32,
         client_h: i32,
         dpi: u32,
         prefs: ViewerPrefs,
-        fullscreen: bool,
-        telemetry_text: String,
-        displays: &[DisplayDescriptor],
+        status: &ViewerStatus,
+        host_name: &str,
         active_display_id: Option<u32>,
     ) -> Option<Self> {
+        let display = state.display();
         if display == OverlayDisplay::Hidden || client_w <= 0 || client_h <= 0 {
             return None;
         }
-        let scale = |logical: i32| -> i32 {
-            let dpi = dpi.max(96) as i64;
-            ((i64::from(logical) * dpi + 48) / 96).max(1) as i32
-        };
-        let margin = scale(12);
-        let max_w = (client_w - margin * 2).max(scale(140));
+        let scale = |logical: i32| scale_px(logical, dpi);
+        let margin = scale(ORB_MARGIN_LOGICAL);
+        let client_orb = state.resolved_orb_rect(client_w, client_h, dpi);
+        let osd = OsdLayout::build(state, client_w, client_h, dpi, status, prefs.codec);
+        let telemetry_text = format_overlay_telemetry(status, prefs.codec);
 
         match display {
             OverlayDisplay::Hidden => None,
             OverlayDisplay::FloatingPill => {
-                let width = scale(112).min(max_w);
-                let height = scale(34).min(client_h.max(1));
+                let orb_local = PixelRect::new(0, 0, client_orb.width(), client_orb.height());
                 Some(Self {
                     display,
-                    offset_x: margin,
-                    offset_y: margin,
-                    width,
-                    height,
+                    menu_page: OverlayMenuPage::Root,
+                    dock_side: state.dock_side,
+                    offset_x: client_orb.left,
+                    offset_y: client_orb.top,
+                    width: client_orb.width(),
+                    height: client_orb.height(),
+                    orb_rect: orb_local,
+                    menu_rect: None,
+                    separators: Vec::new(),
+                    segment_tracks: Vec::new(),
+                    header_dot: None,
                     buttons: vec![OverlayButton {
                         hit: OverlayHit::ToggleBar,
-                        rect: PixelRect::new(0, 0, width, height),
-                        label: "Mio · 控制".into(),
+                        rect: orb_local,
+                        label: String::new(),
+                        secondary: None,
                         tone: ButtonTone::Pill,
+                        kind: ButtonKind::Orb,
+                        disabled: false,
+                        checked: false,
                     }],
                     labels: Vec::new(),
+                    osd,
                     telemetry_rect: None,
                     telemetry_text,
                 })
             }
             OverlayDisplay::ExpandedBar => {
-                let max_panel_h = (client_h - margin * 2).max(1);
-                let build_expanded = |panel_w: i32,
-                                      pad_x: i32,
-                                      pad_y: i32,
-                                      row_h: i32,
-                                      row_gap: i32,
-                                      chip_gap: i32,
-                                      group_gap: i32,
-                                      compact: bool| {
-                    let right_limit = panel_w - pad_x;
-
-                    let mut buttons = Vec::new();
-                    let mut labels = Vec::new();
-
-                    // Row 0: Collapse pill + compact live telemetry
-                    let row0_y = pad_y;
-                    let pill_w = scale(82).min((panel_w - pad_x * 2).max(1));
-                    buttons.push(OverlayButton {
-                        hit: OverlayHit::ToggleBar,
-                        rect: PixelRect::new(pad_x, row0_y, pad_x + pill_w, row0_y + row_h),
-                        label: "Mio · 收起".into(),
-                        tone: ButtonTone::Pill,
-                    });
-                    let telemetry_left = pad_x + pill_w + scale(10);
-                    let telemetry_rect = (right_limit > telemetry_left + scale(40)).then_some(
-                        PixelRect::new(telemetry_left, row0_y, right_limit, row0_y + row_h),
-                    );
-
-                    // Flowing button rows for settings and actions
-                    let mut cursor_x = pad_x;
-                    let mut cursor_y = row0_y + row_h + row_gap;
-
-                    let advance_line = |cx: &mut i32, cy: &mut i32| {
-                        *cx = pad_x;
-                        *cy += row_h + row_gap;
-                    };
-
-                    let mut place_group =
-                        |new_line: bool,
-                         title: &str,
-                         title_logical_w: i32,
-                         items: &[(OverlayHit, &str, i32, ButtonTone)]| {
-                            if new_line && !compact && cursor_x > pad_x {
-                                advance_line(&mut cursor_x, &mut cursor_y);
-                            }
-                            let label_w = scale(title_logical_w);
-                            let first_btn_w = items.first().map(|item| scale(item.2)).unwrap_or(0);
-                            if cursor_x > pad_x
-                                && cursor_x + label_w + chip_gap + first_btn_w > right_limit
-                            {
-                                advance_line(&mut cursor_x, &mut cursor_y);
-                            }
-                            labels.push(OverlayLabel {
-                                rect: PixelRect::new(
-                                    cursor_x,
-                                    cursor_y,
-                                    (cursor_x + label_w).min(right_limit),
-                                    cursor_y + row_h,
-                                ),
-                                text: title.to_owned(),
-                            });
-                            cursor_x += label_w + chip_gap;
-                            for &(hit, label, logical_w, tone) in items {
-                                let btn_w = scale(logical_w)
-                                    .min((right_limit - pad_x).max(1))
-                                    .max(scale(28));
-                                if cursor_x > pad_x && cursor_x + btn_w > right_limit {
-                                    advance_line(&mut cursor_x, &mut cursor_y);
-                                }
-                                buttons.push(OverlayButton {
-                                    hit,
-                                    rect: PixelRect::new(
-                                        cursor_x,
-                                        cursor_y,
-                                        (cursor_x + btn_w).min(right_limit),
-                                        cursor_y + row_h,
-                                    ),
-                                    label: label.to_owned(),
-                                    tone,
-                                });
-                                cursor_x += btn_w + chip_gap;
-                            }
-                            cursor_x += group_gap - chip_gap;
-                        };
-
-                    let tone_if = |selected: bool| {
-                        if selected {
-                            ButtonTone::Selected
-                        } else {
-                            ButtonTone::Normal
-                        }
-                    };
-
-                    place_group(
-                        false,
-                        "编码",
-                        34,
-                        &[
-                            (
-                                OverlayHit::Codec(Codec::Av1),
-                                "AV1",
-                                46,
-                                tone_if(prefs.codec == Codec::Av1),
-                            ),
-                            (
-                                OverlayHit::Codec(Codec::Hevc),
-                                "HEVC",
-                                52,
-                                tone_if(prefs.codec == Codec::Hevc),
-                            ),
-                            (
-                                OverlayHit::Codec(Codec::H264),
-                                "H.264",
-                                56,
-                                tone_if(prefs.codec == Codec::H264),
-                            ),
-                        ],
-                    );
-                    place_group(
-                        false,
-                        "分辨率上限",
-                        70,
-                        &[
-                            (
-                                OverlayHit::ResolutionCap(EncodeResolutionCap::Original),
-                                "原画",
-                                48,
-                                tone_if(prefs.resolution_cap == EncodeResolutionCap::Original),
-                            ),
-                            (
-                                OverlayHit::ResolutionCap(EncodeResolutionCap::P1440),
-                                "1440p",
-                                54,
-                                tone_if(prefs.resolution_cap == EncodeResolutionCap::P1440),
-                            ),
-                            (
-                                OverlayHit::ResolutionCap(EncodeResolutionCap::P1080),
-                                "1080p",
-                                54,
-                                tone_if(prefs.resolution_cap == EncodeResolutionCap::P1080),
-                            ),
-                            (
-                                OverlayHit::ResolutionCap(EncodeResolutionCap::P720),
-                                "720p",
-                                48,
-                                tone_if(prefs.resolution_cap == EncodeResolutionCap::P720),
-                            ),
-                        ],
-                    );
-                    place_group(
-                        false,
-                        "帧率",
-                        34,
-                        &[
-                            (
-                                OverlayHit::TargetFps(TargetFps::Fps30),
-                                "30",
-                                36,
-                                tone_if(prefs.target_fps == TargetFps::Fps30),
-                            ),
-                            (
-                                OverlayHit::TargetFps(TargetFps::Fps60),
-                                "60",
-                                36,
-                                tone_if(prefs.target_fps == TargetFps::Fps60),
-                            ),
-                            (
-                                OverlayHit::TargetFps(TargetFps::Fps120),
-                                "120",
-                                42,
-                                tone_if(prefs.target_fps == TargetFps::Fps120),
-                            ),
-                        ],
-                    );
-
-                    // Force bitrate & display controls onto a fresh tidy row
-                    place_group(
-                        true,
-                        "码率",
-                        34,
-                        &[
-                            (
-                                OverlayHit::MaxBitrate(MaxBitrate::Auto),
-                                "自动",
-                                44,
-                                tone_if(prefs.max_bitrate == MaxBitrate::Auto),
-                            ),
-                            (
-                                OverlayHit::MaxBitrate(MaxBitrate::Mbps3),
-                                "3M",
-                                36,
-                                tone_if(prefs.max_bitrate == MaxBitrate::Mbps3),
-                            ),
-                            (
-                                OverlayHit::MaxBitrate(MaxBitrate::Mbps5),
-                                "5M",
-                                36,
-                                tone_if(prefs.max_bitrate == MaxBitrate::Mbps5),
-                            ),
-                            (
-                                OverlayHit::MaxBitrate(MaxBitrate::Mbps10),
-                                "10M",
-                                42,
-                                tone_if(prefs.max_bitrate == MaxBitrate::Mbps10),
-                            ),
-                            (
-                                OverlayHit::MaxBitrate(MaxBitrate::Mbps20),
-                                "20M",
-                                42,
-                                tone_if(prefs.max_bitrate == MaxBitrate::Mbps20),
-                            ),
-                            (
-                                OverlayHit::MaxBitrate(MaxBitrate::Mbps30),
-                                "30M",
-                                42,
-                                tone_if(prefs.max_bitrate == MaxBitrate::Mbps30),
-                            ),
-                            (
-                                OverlayHit::MaxBitrate(MaxBitrate::Mbps50),
-                                "50M",
-                                42,
-                                tone_if(prefs.max_bitrate == MaxBitrate::Mbps50),
-                            ),
-                        ],
-                    );
-                    place_group(
-                        true,
-                        "主机分辨率",
-                        70,
-                        &[
-                            (
-                                OverlayHit::HostDisplayMode(HostDisplayMode::KeepHost),
-                                HostDisplayMode::KeepHost.label(),
-                                72,
-                                tone_if(prefs.host_display_mode == HostDisplayMode::KeepHost),
-                            ),
-                            (
-                                OverlayHit::HostDisplayMode(HostDisplayMode::UseClient),
-                                HostDisplayMode::UseClient.label(),
-                                88,
-                                tone_if(prefs.host_display_mode == HostDisplayMode::UseClient),
-                            ),
-                        ],
-                    );
-                    if !displays.is_empty() {
-                        let display_labels: Vec<String> =
-                            displays.iter().map(short_display_label).collect();
-                        let display_items: Vec<(OverlayHit, &str, i32, ButtonTone)> = displays
-                            .iter()
-                            .zip(&display_labels)
-                            .map(|(display, label)| {
-                                (
-                                    OverlayHit::Display(display.id),
-                                    label.as_str(),
-                                    112,
-                                    tone_if(active_display_id == Some(display.id)),
-                                )
-                            })
-                            .collect();
-                        place_group(true, "显示器 (Ctrl+Shift+D)", 124, &display_items);
-                    }
-                    let sound_label = viewer_sound_label(prefs.audio_enabled);
-                    place_group(
-                        true,
-                        "音频",
-                        34,
-                        &[
-                            (
-                                OverlayHit::ToggleAudio,
-                                sound_label,
-                                68,
-                                tone_if(prefs.audio_enabled),
-                            ),
-                            (
-                                OverlayHit::AudioVolume(25),
-                                "25%",
-                                42,
-                                tone_if(prefs.audio_volume_percent == 25),
-                            ),
-                            (
-                                OverlayHit::AudioVolume(50),
-                                "50%",
-                                42,
-                                tone_if(prefs.audio_volume_percent == 50),
-                            ),
-                            (
-                                OverlayHit::AudioVolume(75),
-                                "75%",
-                                42,
-                                tone_if(prefs.audio_volume_percent == 75),
-                            ),
-                            (
-                                OverlayHit::AudioVolume(100),
-                                "100%",
-                                48,
-                                tone_if(prefs.audio_volume_percent == 100),
-                            ),
-                        ],
-                    );
-                    let vsync_label = if prefs.vsync {
-                        "VSync 开"
+                let displays = &status.displays.displays;
+                let effective_page =
+                    if state.menu_page == OverlayMenuPage::Displays && displays.len() <= 1 {
+                        OverlayMenuPage::Root
                     } else {
-                        "VSync 关"
+                        state.menu_page
                     };
-                    let hide_label = if prefs.hide_floating_button {
-                        "隐藏悬浮 开"
-                    } else {
-                        "隐藏悬浮 关"
-                    };
-                    let immersive_label = immersive_keys_label(prefs.immersive_keys);
-                    let constant_label = constant_fps_label(prefs.constant_fps);
-                    let full_label = if fullscreen {
-                        "退出全屏 (F11)"
-                    } else {
-                        "全屏 (F11)"
-                    };
-                    place_group(
-                        false,
-                        "控制",
-                        34,
-                        &[
-                            (
-                                OverlayHit::ToggleVsync,
-                                vsync_label,
-                                72,
-                                tone_if(prefs.vsync),
-                            ),
-                            (
-                                OverlayHit::ToggleHideFloatingButton,
-                                hide_label,
-                                88,
-                                tone_if(prefs.hide_floating_button),
-                            ),
-                            (
-                                OverlayHit::ToggleImmersiveKeys,
-                                immersive_label,
-                                136,
-                                tone_if(prefs.immersive_keys),
-                            ),
-                            (
-                                OverlayHit::ToggleConstantFps,
-                                constant_label,
-                                136,
-                                tone_if(prefs.constant_fps),
-                            ),
-                            (
-                                OverlayHit::SendCtrlAltDel,
-                                "Ctrl+Alt+Del",
-                                96,
-                                ButtonTone::Normal,
-                            ),
-                            (
-                                OverlayHit::ToggleFullscreen,
-                                full_label,
-                                96,
-                                tone_if(fullscreen),
-                            ),
-                            (OverlayHit::Disconnect, "断开连接", 74, ButtonTone::Danger),
-                        ],
-                    );
+                let gap = scale(MENU_GAP_LOGICAL);
+                let max_menu_w = (client_w - margin * 2).max(scale(160).min(client_w));
+                let menu_w = scale(MENU_WIDTH_LOGICAL).min(max_menu_w);
 
-                    let needed_h = cursor_y + row_h + pad_y;
-                    (needed_h, buttons, labels, telemetry_rect)
+                // Place the dropdown menu directly below the orb when in the upper half,
+                // or above the orb when docked in the lower half of the window.
+                let orb_center_y = (client_orb.top + client_orb.bottom) / 2;
+                let place_below = orb_center_y <= client_h / 2;
+                let avail_menu_h = if place_below {
+                    (client_h - margin - (client_orb.bottom + gap)).max(scale(120).min(client_h))
+                } else {
+                    (client_orb.top - gap - margin).max(scale(120).min(client_h))
                 };
 
-                let mut panel_w = scale(820).min(max_w);
-                let (mut needed_h, mut buttons, mut labels, mut telemetry_rect) = build_expanded(
-                    panel_w,
-                    scale(12),
-                    scale(10),
-                    scale(28),
-                    scale(8),
-                    scale(6),
-                    scale(14),
-                    false,
-                );
+                let build_menu = |compact: bool| {
+                    build_menu_contents(
+                        effective_page,
+                        menu_w,
+                        dpi,
+                        prefs,
+                        state.fullscreen,
+                        state.osd_enabled,
+                        status,
+                        host_name,
+                        active_display_id,
+                        compact,
+                    )
+                };
 
-                // In short or high-DPI windows, switch to compact inline packing
-                // and widen up to `max_w` so audio controls + disconnect stay visible.
-                if needed_h > max_panel_h {
-                    panel_w = max_w;
-                    let compact_pass = build_expanded(
-                        panel_w,
-                        scale(8).max(4),
-                        scale(6).max(3),
-                        scale(22).max(16),
-                        scale(4).max(2),
-                        scale(4).max(2),
-                        scale(10).max(4),
-                        true,
-                    );
-                    needed_h = compact_pass.0;
-                    buttons = compact_pass.1;
-                    labels = compact_pass.2;
-                    telemetry_rect = compact_pass.3;
+                let mut built = build_menu(false);
+                if built.height > avail_menu_h {
+                    built = build_menu(true);
                 }
 
-                // Final mathematical guarantee for ultra-short viewports: scale
-                // vertical coordinates proportionally into `max_panel_h` so every
-                // control remains strictly inside `[0..panel_h]` and clickable.
-                let panel_h = if needed_h > max_panel_h {
-                    let ratio = max_panel_h as f64 / needed_h.max(1) as f64;
+                // Proportional safeguard for ultra-short viewports so every control
+                // remains strictly inside `[0..menu_h]` and clickable.
+                let menu_h = if built.height > avail_menu_h {
+                    let ratio = avail_menu_h as f64 / built.height.max(1) as f64;
                     let rescale_rect = |rect: &mut PixelRect| {
                         let top = ((rect.top as f64 * ratio).floor() as i32)
-                            .clamp(0, (max_panel_h - 1).max(0));
+                            .clamp(0, (avail_menu_h - 1).max(0));
                         let bottom = ((rect.bottom as f64 * ratio).floor() as i32)
                             .max(top + 1)
-                            .min(max_panel_h);
+                            .min(avail_menu_h);
                         rect.top = top;
                         rect.bottom = bottom;
                     };
-                    for button in &mut buttons {
+                    for button in &mut built.buttons {
                         rescale_rect(&mut button.rect);
                     }
-                    for label in &mut labels {
+                    for label in &mut built.labels {
                         rescale_rect(&mut label.rect);
                     }
-                    if let Some(rect) = telemetry_rect.as_mut() {
-                        rescale_rect(rect);
+                    for sep in &mut built.separators {
+                        rescale_rect(sep);
                     }
-                    max_panel_h
+                    for track in &mut built.segment_tracks {
+                        rescale_rect(track);
+                    }
+                    if let Some((_, cy, _)) = built.header_dot.as_mut() {
+                        *cy = ((*cy as f64 * ratio).round() as i32)
+                            .clamp(1, (avail_menu_h - 1).max(1));
+                    }
+                    avail_menu_h
                 } else {
-                    needed_h
+                    built.height
                 };
 
-                let offset_y = margin.min((client_h - panel_h).max(0));
-                let offset_x = margin.min((client_w - panel_w).max(0));
+                let menu_client_x = match state.dock_side {
+                    OrbDockSide::Left => margin.min((client_w - menu_w).max(0)),
+                    OrbDockSide::Right => (client_w - margin - menu_w).max(0),
+                };
+                let menu_client_y = if place_below {
+                    (client_orb.bottom + gap).min((client_h - menu_h).max(0))
+                } else {
+                    (client_orb.top - gap - menu_h).max(0)
+                };
+                let client_menu = PixelRect::new(
+                    menu_client_x,
+                    menu_client_y,
+                    menu_client_x + menu_w,
+                    menu_client_y + menu_h,
+                );
+
+                // Tight popup bounding box covering both the orb and the dropdown menu.
+                let offset_x = client_orb.left.min(client_menu.left);
+                let offset_y = client_orb.top.min(client_menu.top);
+                let right = client_orb.right.max(client_menu.right);
+                let bottom = client_orb.bottom.max(client_menu.bottom);
+                let width = right - offset_x;
+                let height = bottom - offset_y;
+
+                let orb_local = client_orb.translated(-offset_x, -offset_y);
+                let menu_local = client_menu.translated(-offset_x, -offset_y);
+                let menu_dx = menu_local.left;
+                let menu_dy = menu_local.top;
+
+                let mut buttons = Vec::with_capacity(built.buttons.len() + 1);
+                buttons.push(OverlayButton {
+                    hit: OverlayHit::ToggleBar,
+                    rect: orb_local,
+                    label: String::new(),
+                    secondary: None,
+                    tone: ButtonTone::Selected,
+                    kind: ButtonKind::Orb,
+                    disabled: false,
+                    checked: true,
+                });
+                for mut button in built.buttons {
+                    button.rect = button.rect.translated(menu_dx, menu_dy);
+                    buttons.push(button);
+                }
+
+                let labels = built
+                    .labels
+                    .into_iter()
+                    .map(|mut l| {
+                        l.rect = l.rect.translated(menu_dx, menu_dy);
+                        l
+                    })
+                    .collect();
+                let separators = built
+                    .separators
+                    .into_iter()
+                    .map(|r| r.translated(menu_dx, menu_dy))
+                    .collect();
+                let segment_tracks = built
+                    .segment_tracks
+                    .into_iter()
+                    .map(|r| r.translated(menu_dx, menu_dy))
+                    .collect();
+                let header_dot = built
+                    .header_dot
+                    .map(|(cx, cy, route)| (cx + menu_dx, cy + menu_dy, route));
+
                 Some(Self {
                     display,
+                    menu_page: effective_page,
+                    dock_side: state.dock_side,
                     offset_x,
                     offset_y,
-                    width: panel_w,
-                    height: panel_h,
+                    width,
+                    height,
+                    orb_rect: orb_local,
+                    menu_rect: Some(menu_local),
+                    separators,
+                    segment_tracks,
+                    header_dot,
                     buttons,
                     labels,
-                    telemetry_rect,
+                    osd,
+                    telemetry_rect: None,
                     telemetry_text,
                 })
             }
         }
     }
 
+    /// Hit-tests interactive controls in overlay-local coordinates.
+    /// Disabled controls (such as unsupported codecs) are never clickable.
     pub fn hit_test(&self, x: i32, y: i32) -> Option<OverlayHit> {
         self.buttons
             .iter()
-            .find(|button| button.rect.contains(x, y))
+            .find(|button| !button.disabled && button.rect.contains(x, y))
             .map(|button| button.hit)
+    }
+
+    /// Hit-tests interactive controls in viewer client coordinates.
+    /// The click-through performance OSD region ALWAYS returns `None`.
+    pub fn hit_test_client(&self, client_x: i32, client_y: i32) -> Option<OverlayHit> {
+        if let Some(osd) = &self.osd
+            && osd.rect.contains(client_x, client_y)
+        {
+            return None;
+        }
+        self.hit_test(client_x - self.offset_x, client_y - self.offset_y)
     }
 }
 
-/// Formats compact live telemetry for the expanded Parsec overlay bar:
+struct BuiltMenu {
+    height: i32,
+    buttons: Vec<OverlayButton>,
+    labels: Vec<OverlayLabel>,
+    separators: Vec<PixelRect>,
+    segment_tracks: Vec<PixelRect>,
+    header_dot: Option<(i32, i32, Option<MemberPathKind>)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_menu_contents(
+    page: OverlayMenuPage,
+    menu_w: i32,
+    dpi: u32,
+    prefs: ViewerPrefs,
+    fullscreen: bool,
+    osd_enabled: bool,
+    status: &ViewerStatus,
+    host_name: &str,
+    active_display_id: Option<u32>,
+    compact: bool,
+) -> BuiltMenu {
+    let scale = |logical: i32| scale_px(logical, dpi);
+    let head_h = scale(if compact { 32 } else { 38 });
+    let pad_x = scale(6);
+    let pad_y = scale(if compact { 4 } else { 6 });
+    let row_h = scale(if compact { 26 } else { 32 });
+    let row_gap = scale(2);
+    let inner_left = pad_x;
+    let inner_right = (menu_w - pad_x).max(inner_left + 1);
+
+    let mut buttons = Vec::new();
+    let mut labels = Vec::new();
+    let mut separators = Vec::new();
+    let mut segment_tracks = Vec::new();
+    let mut header_dot = None;
+
+    // Header separator at bottom of the 38px header bar.
+    separators.push(PixelRect::new(0, head_h - 1, menu_w, head_h));
+
+    let mut y = head_h + pad_y;
+    let active_codec = status.codec.unwrap_or(prefs.codec);
+
+    match page {
+        OverlayMenuPage::Root => {
+            let dot_x = scale(15);
+            let dot_y = head_h / 2;
+            header_dot = Some((dot_x, dot_y, status.route));
+
+            let meta_text = format_menu_header_meta(status);
+            let meta_w = scale(96).min((menu_w / 2).max(scale(60)));
+            let title_left = scale(25);
+            let title_right = (menu_w - scale(12) - meta_w - scale(6)).max(title_left + 1);
+            let display_host = if host_name.trim().is_empty() {
+                "MioCube"
+            } else {
+                host_name.trim()
+            };
+            labels.push(OverlayLabel {
+                rect: PixelRect::new(title_left, 0, title_right, head_h),
+                text: display_host.to_owned(),
+                style: LabelStyle::HeaderTitle,
+            });
+            labels.push(OverlayLabel {
+                rect: PixelRect::new(menu_w - scale(12) - meta_w, 0, menu_w - scale(12), head_h),
+                text: meta_text,
+                style: LabelStyle::HeaderMeta,
+            });
+
+            // 1) Displays entry — strictly only shown when multiple displays exist.
+            let displays = &status.displays.displays;
+            if displays.len() > 1 {
+                let active_label = active_display_short_label(displays, active_display_id);
+                let secondary = format!("{active_label} / {}", displays.len());
+                buttons.push(OverlayButton {
+                    hit: OverlayHit::OpenPage(OverlayMenuPage::Displays),
+                    rect: PixelRect::new(inner_left, y, inner_right, y + row_h),
+                    label: "显示器".to_owned(),
+                    secondary: Some(secondary),
+                    tone: ButtonTone::Normal,
+                    kind: ButtonKind::MenuRow { chevron: true },
+                    disabled: false,
+                    checked: false,
+                });
+                y += row_h + row_gap;
+            }
+
+            // 2) Quality & Codec entry
+            let quality_summary = format!(
+                "{} · {} · {}",
+                active_codec.label(),
+                prefs.target_fps.as_u16(),
+                bitrate_short_label(prefs.max_bitrate),
+            );
+            buttons.push(OverlayButton {
+                hit: OverlayHit::OpenPage(OverlayMenuPage::Quality),
+                rect: PixelRect::new(inner_left, y, inner_right, y + row_h),
+                label: "画质与编码".to_owned(),
+                secondary: Some(quality_summary),
+                tone: ButtonTone::Normal,
+                kind: ButtonKind::MenuRow { chevron: true },
+                disabled: false,
+                checked: false,
+            });
+            y += row_h + row_gap;
+
+            // 3) Performance OSD toggle switch
+            buttons.push(OverlayButton {
+                hit: OverlayHit::ToggleOsd,
+                rect: PixelRect::new(inner_left, y, inner_right, y + row_h),
+                label: "性能 OSD".to_owned(),
+                secondary: None,
+                tone: ButtonTone::Normal,
+                kind: ButtonKind::SwitchRow {
+                    checked: osd_enabled,
+                },
+                disabled: false,
+                checked: osd_enabled,
+            });
+            y += row_h + scale(4);
+
+            // Separator
+            separators.push(PixelRect::new(
+                scale(12),
+                y,
+                (menu_w - scale(12)).max(scale(13)),
+                y + 1,
+            ));
+            y += scale(5);
+
+            // 4) Immersive hotkeys toggle switch
+            buttons.push(OverlayButton {
+                hit: OverlayHit::ToggleImmersiveKeys,
+                rect: PixelRect::new(inner_left, y, inner_right, y + row_h),
+                label: "沉浸热键".to_owned(),
+                secondary: None,
+                tone: ButtonTone::Normal,
+                kind: ButtonKind::SwitchRow {
+                    checked: prefs.immersive_keys,
+                },
+                disabled: false,
+                checked: prefs.immersive_keys,
+            });
+            y += row_h + row_gap;
+
+            // 5) Borderless fullscreen (F11)
+            buttons.push(OverlayButton {
+                hit: OverlayHit::ToggleFullscreen,
+                rect: PixelRect::new(inner_left, y, inner_right, y + row_h),
+                label: if fullscreen {
+                    "退出全屏".to_owned()
+                } else {
+                    "无边框全屏".to_owned()
+                },
+                secondary: Some("F11".to_owned()),
+                tone: ButtonTone::Normal,
+                kind: ButtonKind::MenuRow { chevron: false },
+                disabled: false,
+                checked: fullscreen,
+            });
+            y += row_h + row_gap;
+
+            // 6) Send Ctrl+Alt+Del
+            let cad_feedback = status.ctrl_alt_del_feedback.as_ref().and_then(|fb| {
+                (fb.at.elapsed() < std::time::Duration::from_secs(8)).then_some(match fb.outcome {
+                    CtrlAltDelOutcome::Sent => "已发送".to_owned(),
+                    CtrlAltDelOutcome::PolicyBlocked => "策略阻止".to_owned(),
+                    CtrlAltDelOutcome::Unavailable => "不支持".to_owned(),
+                })
+            });
+            buttons.push(OverlayButton {
+                hit: OverlayHit::SendCtrlAltDel,
+                rect: PixelRect::new(inner_left, y, inner_right, y + row_h),
+                label: "发送 Ctrl+Alt+Del".to_owned(),
+                secondary: cad_feedback,
+                tone: ButtonTone::Normal,
+                kind: ButtonKind::MenuRow { chevron: false },
+                disabled: false,
+                checked: false,
+            });
+            y += row_h + scale(4);
+
+            // Separator
+            separators.push(PixelRect::new(
+                scale(12),
+                y,
+                (menu_w - scale(12)).max(scale(13)),
+                y + 1,
+            ));
+            y += scale(5);
+
+            // 7) Disconnect (danger red)
+            buttons.push(OverlayButton {
+                hit: OverlayHit::Disconnect,
+                rect: PixelRect::new(inner_left, y, inner_right, y + row_h),
+                label: "断开连接".to_owned(),
+                secondary: None,
+                tone: ButtonTone::Danger,
+                kind: ButtonKind::DangerRow,
+                disabled: false,
+                checked: false,
+            });
+            y += row_h;
+        }
+        OverlayMenuPage::Displays => {
+            let back_w = scale(52);
+            buttons.push(OverlayButton {
+                hit: OverlayHit::OpenPage(OverlayMenuPage::Root),
+                rect: PixelRect::new(scale(6), scale(4), scale(6) + back_w, head_h - scale(4)),
+                label: "返回".to_owned(),
+                secondary: None,
+                tone: ButtonTone::Normal,
+                kind: ButtonKind::Back,
+                disabled: false,
+                checked: false,
+            });
+            let meta_w = scale(74);
+            labels.push(OverlayLabel {
+                rect: PixelRect::new(
+                    scale(6) + back_w + scale(4),
+                    0,
+                    (menu_w - scale(10) - meta_w).max(scale(6) + back_w + scale(8)),
+                    head_h,
+                ),
+                text: "切换显示器".to_owned(),
+                style: LabelStyle::HeaderTitle,
+            });
+            labels.push(OverlayLabel {
+                rect: PixelRect::new(menu_w - scale(10) - meta_w, 0, menu_w - scale(10), head_h),
+                text: "Ctrl+Shift+D".to_owned(),
+                style: LabelStyle::HeaderMeta,
+            });
+
+            let disp_row_h = scale(if compact { 34 } else { 42 });
+            for display in &status.displays.displays {
+                let checked = active_display_id == Some(display.id);
+                let title = format_display_row_title(display);
+                let subtitle = format_display_row_meta(display);
+                buttons.push(OverlayButton {
+                    hit: OverlayHit::Display(display.id),
+                    rect: PixelRect::new(inner_left, y, inner_right, y + disp_row_h),
+                    label: title,
+                    secondary: Some(subtitle),
+                    tone: if checked {
+                        ButtonTone::Selected
+                    } else {
+                        ButtonTone::Normal
+                    },
+                    kind: ButtonKind::DisplayRow,
+                    disabled: false,
+                    checked,
+                });
+                y += disp_row_h + row_gap;
+            }
+            if !status.displays.displays.is_empty() {
+                y -= row_gap;
+            }
+        }
+        OverlayMenuPage::Quality => {
+            let back_w = scale(52);
+            buttons.push(OverlayButton {
+                hit: OverlayHit::OpenPage(OverlayMenuPage::Root),
+                rect: PixelRect::new(scale(6), scale(4), scale(6) + back_w, head_h - scale(4)),
+                label: "返回".to_owned(),
+                secondary: None,
+                tone: ButtonTone::Normal,
+                kind: ButtonKind::Back,
+                disabled: false,
+                checked: false,
+            });
+            labels.push(OverlayLabel {
+                rect: PixelRect::new(
+                    scale(6) + back_w + scale(6),
+                    0,
+                    menu_w - scale(12),
+                    head_h,
+                ),
+                text: "画质与编码".to_owned(),
+                style: LabelStyle::HeaderTitle,
+            });
+
+            let sec_h = scale(if compact { 15 } else { 18 });
+            let seg_h = scale(if compact { 24 } else { 30 });
+            let seg_pad = scale(2);
+            let seg_gap = scale(2);
+            let seg_left = scale(12);
+            let seg_right = (menu_w - scale(12)).max(seg_left + 1);
+
+            let mut add_section = |title: &str, cursor_y: &mut i32| {
+                labels.push(OverlayLabel {
+                    rect: PixelRect::new(scale(14), *cursor_y, menu_w - scale(12), *cursor_y + sec_h),
+                    text: title.to_owned(),
+                    style: LabelStyle::SectionTitle,
+                });
+                *cursor_y += sec_h + scale(2);
+            };
+
+            let mut add_segmented = |buttons: &mut Vec<OverlayButton>,
+                                     items: &[(OverlayHit, &str, bool, bool)],
+                                     cursor_y: &mut i32| {
+                    let track = PixelRect::new(seg_left, *cursor_y, seg_right, *cursor_y + seg_h);
+                    segment_tracks.push(track);
+                    let count = items.len().max(1) as i32;
+                    let usable_w = (track.width() - seg_pad * 2 - seg_gap * (count - 1)).max(count);
+                    let mut x = track.left + seg_pad;
+                    for (idx, &(hit, label, selected, disabled)) in items.iter().enumerate() {
+                        let w = if idx + 1 == items.len() {
+                            (track.right - seg_pad - x).max(1)
+                        } else {
+                            (usable_w / count).max(1)
+                        };
+                        let tone = if disabled {
+                            ButtonTone::Disabled
+                        } else if selected {
+                            ButtonTone::Selected
+                        } else {
+                            ButtonTone::Normal
+                        };
+                        buttons.push(OverlayButton {
+                            hit,
+                            rect: PixelRect::new(
+                                x,
+                                track.top + seg_pad,
+                                x + w,
+                                track.bottom - seg_pad,
+                            ),
+                            label: label.to_owned(),
+                            secondary: None,
+                            tone,
+                            kind: ButtonKind::Segment,
+                            disabled,
+                            checked: selected && !disabled,
+                        });
+                        x += w + seg_gap;
+                    }
+                    *cursor_y += seg_h + scale(if compact { 3 } else { 5 });
+                };
+
+            // 1) Video Codec (AV1 | HEVC | H.264) with `supported_codecs` disablement
+            add_section("视频编码", &mut y);
+            let supported = &status.supported_codecs;
+            let codec_items = [
+                (
+                    OverlayHit::Codec(Codec::Av1),
+                    "AV1",
+                    active_codec == Codec::Av1,
+                    !is_codec_supported(Codec::Av1, supported),
+                ),
+                (
+                    OverlayHit::Codec(Codec::Hevc),
+                    "HEVC",
+                    active_codec == Codec::Hevc,
+                    !is_codec_supported(Codec::Hevc, supported),
+                ),
+                (
+                    OverlayHit::Codec(Codec::H264),
+                    "H.264",
+                    active_codec == Codec::H264,
+                    !is_codec_supported(Codec::H264, supported),
+                ),
+            ];
+            add_segmented(&mut buttons, &codec_items, &mut y);
+
+            // 2) Resolution Cap (原画 | 1440p | 1080p | 720p)
+            add_section("分辨率上限", &mut y);
+            add_segmented(
+                &mut buttons,
+                &[
+                    (
+                        OverlayHit::ResolutionCap(EncodeResolutionCap::Original),
+                        "原画",
+                        prefs.resolution_cap == EncodeResolutionCap::Original,
+                        false,
+                    ),
+                    (
+                        OverlayHit::ResolutionCap(EncodeResolutionCap::P1440),
+                        "1440p",
+                        prefs.resolution_cap == EncodeResolutionCap::P1440,
+                        false,
+                    ),
+                    (
+                        OverlayHit::ResolutionCap(EncodeResolutionCap::P1080),
+                        "1080p",
+                        prefs.resolution_cap == EncodeResolutionCap::P1080,
+                        false,
+                    ),
+                    (
+                        OverlayHit::ResolutionCap(EncodeResolutionCap::P720),
+                        "720p",
+                        prefs.resolution_cap == EncodeResolutionCap::P720,
+                        false,
+                    ),
+                ],
+                &mut y,
+            );
+
+            // 3) Target FPS (30 | 60 | 120)
+            add_section("目标帧率", &mut y);
+            add_segmented(
+                &mut buttons,
+                &[
+                    (
+                        OverlayHit::TargetFps(TargetFps::Fps30),
+                        "30 FPS",
+                        prefs.target_fps == TargetFps::Fps30,
+                        false,
+                    ),
+                    (
+                        OverlayHit::TargetFps(TargetFps::Fps60),
+                        "60 FPS",
+                        prefs.target_fps == TargetFps::Fps60,
+                        false,
+                    ),
+                    (
+                        OverlayHit::TargetFps(TargetFps::Fps120),
+                        "120 FPS",
+                        prefs.target_fps == TargetFps::Fps120,
+                        false,
+                    ),
+                ],
+                &mut y,
+            );
+
+            // 4) Max Bitrate chips (2 tidy rows: 自动/3M/5M/10M + 20M/30M/50M)
+            add_section("码率上限", &mut y);
+            let chip_h = scale(if compact { 21 } else { 25 });
+            let chip_gap = scale(4);
+            let bitrate_rows: [&[(MaxBitrate, &str)]; 2] = [
+                &[
+                    (MaxBitrate::Auto, "自动"),
+                    (MaxBitrate::Mbps3, "3M"),
+                    (MaxBitrate::Mbps5, "5M"),
+                    (MaxBitrate::Mbps10, "10M"),
+                ],
+                &[
+                    (MaxBitrate::Mbps20, "20M"),
+                    (MaxBitrate::Mbps30, "30M"),
+                    (MaxBitrate::Mbps50, "50M"),
+                ],
+            ];
+            for row in bitrate_rows {
+                let cols = 4;
+                let total_w = (seg_right - seg_left).max(cols);
+                let cell_w = ((total_w - chip_gap * (cols - 1)) / cols).max(1);
+                let mut cx = seg_left;
+                for (idx, &(bitrate, label)) in row.iter().enumerate() {
+                    let w = if idx + 1 == 4 {
+                        (seg_right - cx).max(1)
+                    } else {
+                        cell_w
+                    };
+                    let selected = prefs.max_bitrate == bitrate;
+                    buttons.push(OverlayButton {
+                        hit: OverlayHit::MaxBitrate(bitrate),
+                        rect: PixelRect::new(cx, y, cx + w, y + chip_h),
+                        label: label.to_owned(),
+                        secondary: None,
+                        tone: if selected {
+                            ButtonTone::Selected
+                        } else {
+                            ButtonTone::Normal
+                        },
+                        kind: ButtonKind::Chip,
+                        disabled: false,
+                        checked: selected,
+                    });
+                    cx += w + chip_gap;
+                }
+                y += chip_h + chip_gap;
+            }
+            y += scale(1);
+
+            // 5) Host Display Mode (保持主机 | 匹配本机)
+            add_section("主机分辨率", &mut y);
+            add_segmented(
+                &mut buttons,
+                &[
+                    (
+                        OverlayHit::HostDisplayMode(HostDisplayMode::KeepHost),
+                        "保持主机",
+                        prefs.host_display_mode == HostDisplayMode::KeepHost,
+                        false,
+                    ),
+                    (
+                        OverlayHit::HostDisplayMode(HostDisplayMode::UseClient),
+                        "匹配本机",
+                        prefs.host_display_mode == HostDisplayMode::UseClient,
+                        false,
+                    ),
+                ],
+                &mut y,
+            );
+
+            // Separator
+            separators.push(PixelRect::new(
+                scale(12),
+                y,
+                (menu_w - scale(12)).max(scale(13)),
+                y + 1,
+            ));
+            y += scale(5);
+
+            // 6) VSync switch
+            buttons.push(OverlayButton {
+                hit: OverlayHit::ToggleVsync,
+                rect: PixelRect::new(inner_left, y, inner_right, y + row_h),
+                label: "垂直同步 (VSync)".to_owned(),
+                secondary: None,
+                tone: ButtonTone::Normal,
+                kind: ButtonKind::SwitchRow {
+                    checked: prefs.vsync,
+                },
+                disabled: false,
+                checked: prefs.vsync,
+            });
+            y += row_h + row_gap;
+
+            // 7) Constant FPS (CFR) switch
+            buttons.push(OverlayButton {
+                hit: OverlayHit::ToggleConstantFps,
+                rect: PixelRect::new(inner_left, y, inner_right, y + row_h),
+                label: "恒定帧率 (CFR)".to_owned(),
+                secondary: None,
+                tone: ButtonTone::Normal,
+                kind: ButtonKind::SwitchRow {
+                    checked: prefs.constant_fps,
+                },
+                disabled: false,
+                checked: prefs.constant_fps,
+            });
+            y += row_h;
+        }
+    }
+
+    BuiltMenu {
+        height: y + pad_y,
+        buttons,
+        labels,
+        separators,
+        segment_tracks,
+        header_dot,
+    }
+}
+
+fn bitrate_short_label(bitrate: MaxBitrate) -> &'static str {
+    match bitrate {
+        MaxBitrate::Auto => "自动",
+        MaxBitrate::Mbps3 => "3M",
+        MaxBitrate::Mbps5 => "5M",
+        MaxBitrate::Mbps10 => "10M",
+        MaxBitrate::Mbps20 => "20M",
+        MaxBitrate::Mbps30 => "30M",
+        MaxBitrate::Mbps50 => "50M",
+    }
+}
+
+fn active_display_short_label(
+    displays: &[DisplayDescriptor],
+    active_display_id: Option<u32>,
+) -> String {
+    let active = active_display_id
+        .and_then(|id| displays.iter().find(|d| d.id == id))
+        .or_else(|| displays.iter().find(|d| d.primary))
+        .or_else(|| displays.first());
+    match active {
+        Some(display) if !display.name.trim().is_empty() => display.name.trim().to_owned(),
+        Some(display) => format!("显示器 {}", display.id),
+        None => "显示器 1".to_owned(),
+    }
+}
+
+fn format_display_row_title(display: &DisplayDescriptor) -> String {
+    let base = if display.name.trim().is_empty() {
+        format!("显示器 {}", display.id)
+    } else {
+        display.name.trim().to_owned()
+    };
+    if display.primary && !base.contains("主屏") {
+        format!("{base}（主屏）")
+    } else {
+        base
+    }
+}
+
+fn format_display_row_meta(display: &DisplayDescriptor) -> String {
+    if display.refresh_hz > 0 {
+        format!("{}×{} · {}Hz", display.width, display.height, display.refresh_hz)
+    } else {
+        format!("{}×{}", display.width, display.height)
+    }
+}
+
+fn format_route_label(status: &ViewerStatus) -> &'static str {
+    match status.route {
+        Some(MemberPathKind::Direct) => "直连",
+        Some(MemberPathKind::Relay) => "中继",
+        None => match status.phase {
+            ViewerPhase::Connecting | ViewerPhase::WaitingForKeyframe => "连接中",
+            ViewerPhase::Switching => "切换中",
+            ViewerPhase::Reconnecting => "重连中",
+            ViewerPhase::Live => "路径未知",
+            ViewerPhase::Closed => "已关闭",
+        },
+    }
+}
+
+/// Formats the root menu header right-side metadata: `<RTT>ms · 直连/中继`.
+pub fn format_menu_header_meta(status: &ViewerStatus) -> String {
+    let rtt = match status.rtt_ms {
+        Some(ms) => format!("{ms}ms"),
+        None => "--ms".to_owned(),
+    };
+    let route = format_route_label(status);
+    format!("{rtt} · {route}")
+}
+
+/// Formats the independent single-line performance OSD strip:
+/// `● <Codec> <fps>fps · <Mbps>M · 解<ms>ms · RTT <ms>ms · 直连/中继`
+pub fn format_osd_strip(status: &ViewerStatus, fallback_codec: Codec) -> String {
+    let codec = status.codec.unwrap_or(fallback_codec).label();
+    let fps = format!("{}fps", status.fps);
+    let bitrate = if status.kbps >= 1000 {
+        format!("{:.1}M", status.kbps as f64 / 1000.0)
+    } else if status.kbps > 0 {
+        format!("{}k", status.kbps)
+    } else {
+        "--M".to_owned()
+    };
+    let decode = match status.decode_present_ms {
+        Some(ms) => format!("解{ms}ms"),
+        None => "解--ms".to_owned(),
+    };
+    let rtt = match status.rtt_ms {
+        Some(ms) => format!("RTT {ms}ms"),
+        None => "RTT --ms".to_owned(),
+    };
+    let route = format_route_label(status);
+    format!("● {codec} {fps} · {bitrate} · {decode} · {rtt} · {route}")
+}
+
+/// Formats compact live telemetry for diagnostics and status reporting:
 /// `codec · FPS · bitrate · decode+present ms · RTT · route | Ctrl+Alt+~`
 pub fn format_overlay_telemetry(status: &ViewerStatus, fallback_codec: Codec) -> String {
     let codec = status.codec.unwrap_or(fallback_codec).label();
@@ -932,17 +1668,7 @@ pub fn format_overlay_telemetry(status: &ViewerStatus, fallback_codec: Codec) ->
         Some(ms) => format!("RTT {ms} ms"),
         None => "RTT --".to_owned(),
     };
-    let route = match status.route {
-        Some(MemberPathKind::Direct) => "直连",
-        Some(MemberPathKind::Relay) => "中继",
-        None => match status.phase {
-            ViewerPhase::Connecting | ViewerPhase::WaitingForKeyframe => "连接中",
-            ViewerPhase::Switching => "切换中",
-            ViewerPhase::Reconnecting => "重连中",
-            ViewerPhase::Live => "路径未知",
-            ViewerPhase::Closed => "已关闭",
-        },
-    };
+    let route = format_route_label(status);
     let route = match status.displays.mode_notice.as_deref() {
         Some(notice) => format!("{route} · {notice}"),
         None => route.to_owned(),
@@ -1063,6 +1789,7 @@ fn format_overlay_audio_segment(status: &ViewerStatus) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop_stream::DisplayTopology;
 
     #[test]
     fn live_overlay_does_not_infer_a_direct_path() {
@@ -1089,7 +1816,6 @@ mod tests {
             source_crop_rect(2560, 1440, 2560, 1440),
             PixelRect::new(0, 0, 2560, 1440)
         );
-        // Oversized visible clamps to coded bounds.
         assert_eq!(
             source_crop_rect(1280, 720, 1920, 1080),
             PixelRect::new(0, 0, 1280, 720)
@@ -1098,22 +1824,18 @@ mod tests {
 
     #[test]
     fn desktop_stream_letterbox_preserves_aspect_ratio_and_centers() {
-        // Exact 16:9 fit
         assert_eq!(
             letterbox_rect(1920, 1080, 1920, 1080),
             PixelRect::new(0, 0, 1920, 1080)
         );
-        // 16:9 content in 21:9 ultrawide -> pillarbox left/right
         assert_eq!(
             letterbox_rect(2560, 1080, 1920, 1080),
             PixelRect::new(320, 0, 2240, 1080)
         );
-        // 16:9 content in 4:3 window -> letterbox top/bottom
         assert_eq!(
             letterbox_rect(1280, 960, 1920, 1080),
             PixelRect::new(0, 120, 1280, 840)
         );
-        // Pointer normalization aligns edges with letterbox bounds
         let rect = letterbox_rect(2560, 1080, 1920, 1080);
         assert_eq!(normalize_video_point(0, 0, rect), Some((0, 0)));
         assert_eq!(normalize_video_point(320, 0, rect), Some((0, 0)));
@@ -1160,111 +1882,426 @@ mod tests {
     }
 
     #[test]
-    fn desktop_stream_overlay_state_machine_supports_independent_flip_and_hotkey() {
+    fn desktop_stream_overlay_state_machine_supports_independent_flip_and_f11() {
         let mut state = OverlayState::new(false);
         assert_eq!(state.display(), OverlayDisplay::FloatingPill);
+        assert!(!state.osd_enabled);
+        assert!(!state.show_osd());
         assert!(!state.is_independent_flip_ready());
 
-        // Click pill / Ctrl+Alt+~ expands bar
+        // Click orb / Ctrl+Alt+~ expands dropdown menu on Root page
         state.toggle_expanded();
         assert_eq!(state.display(), OverlayDisplay::ExpandedBar);
+        assert_eq!(state.menu_page, OverlayMenuPage::Root);
+        state.set_menu_page(OverlayMenuPage::Quality);
+        assert_eq!(state.menu_page, OverlayMenuPage::Quality);
 
-        // Enabling hide_floating_button while expanded keeps bar visible until collapsed
+        // Enabling hide_floating_button while expanded keeps menu visible until collapsed
         state.set_hide_floating_button(true);
         assert_eq!(state.display(), OverlayDisplay::ExpandedBar);
 
-        // Entering F11 fullscreen collapses bar and hides popup -> Independent Flip ready!
+        // Entering F11 fullscreen collapses menu and resets sub-page -> Independent Flip ready
         state.set_fullscreen(true);
         assert_eq!(state.display(), OverlayDisplay::Hidden);
+        assert_eq!(state.menu_page, OverlayMenuPage::Root);
         assert!(state.is_independent_flip_ready());
 
-        // Ctrl+Alt+~ still summons the bar even in fullscreen with hide_floating_button ON
+        // Enabling OSD breaks Independent Flip until turned off again
+        state.toggle_osd();
+        assert!(state.show_osd());
+        assert!(!state.is_independent_flip_ready());
+        state.toggle_osd();
+        assert!(state.is_independent_flip_ready());
+
+        // Ctrl+Alt+~ still summons the dropdown even in fullscreen with hide_floating_button ON
         state.toggle_expanded();
         assert_eq!(state.display(), OverlayDisplay::ExpandedBar);
         assert!(!state.is_independent_flip_ready());
-
-        // Ctrl+Alt+~ again dismisses back to Hidden (Independent Flip)
         state.toggle_expanded();
         assert_eq!(state.display(), OverlayDisplay::Hidden);
         assert!(state.is_independent_flip_ready());
 
-        // Minimizing always hides overlay, restoring returns previous state
+        // Minimizing hides both orb and OSD; restoring returns previous state
         state.set_fullscreen(false);
         state.set_hide_floating_button(false);
+        state.set_osd_enabled(true);
         assert_eq!(state.display(), OverlayDisplay::FloatingPill);
+        assert!(state.show_osd());
         state.set_owner_visibility(true, true);
         assert_eq!(state.display(), OverlayDisplay::Hidden);
+        assert!(!state.show_osd());
         state.set_owner_visibility(true, false);
         assert_eq!(state.display(), OverlayDisplay::FloatingPill);
+        assert!(state.show_osd());
     }
 
     #[test]
-    fn desktop_stream_overlay_layout_hit_tests_all_controls_and_applies_updates() {
-        let prefs = ViewerPrefs::default();
-        let telemetry = format_overlay_telemetry(
-            &ViewerStatus {
-                phase: ViewerPhase::Live,
-                codec: Some(Codec::Av1),
-                fps: 60,
-                kbps: 10_200,
-                decode_present_ms: Some(2),
-                route: Some(MemberPathKind::Direct),
-                rtt_ms: Some(1),
-                ..Default::default()
-            },
-            Codec::Av1,
-        );
-        assert!(telemetry.contains("AV1"));
-        assert!(telemetry.contains("60 FPS"));
-        assert!(telemetry.contains("10.2 Mbps"));
-        assert!(telemetry.contains("2 ms"));
-        assert!(telemetry.contains("RTT 1 ms"));
-        assert!(telemetry.contains("直连"));
-        assert!(telemetry.contains("Ctrl+Alt+~"));
-        assert!(
-            !telemetry.contains("重置"),
-            "no reset suffix without resets"
-        );
-        let with_resets = format_overlay_telemetry(
-            &ViewerStatus {
-                phase: ViewerPhase::Live,
-                route: Some(MemberPathKind::Direct),
-                media_resets: 3,
-                ..Default::default()
-            },
-            Codec::Av1,
-        );
-        assert!(with_resets.contains("直连 · 重置 3"));
+    fn floating_orb_drag_threshold_clamping_and_edge_snapping() {
+        // Movement <= 5px is treated as a click; > 5px initiates drag
+        assert!(!OverlayState::is_drag_distance(0, 0));
+        assert!(!OverlayState::is_drag_distance(5, 0));
+        assert!(!OverlayState::is_drag_distance(3, 4));
+        assert!(OverlayState::is_drag_distance(4, 4));
+        assert!(OverlayState::is_drag_distance(6, 0));
 
-        let displays = vec![test_display(1, 0, 0, true), test_display(2, 1920, 0, false)];
-        let pill = OverlayLayout::build(
-            OverlayDisplay::FloatingPill,
+        let mut state = OverlayState::new(false);
+        assert_eq!(state.dock_side, OrbDockSide::Left);
+        assert_eq!(
+            state.resolved_orb_rect(1280, 720, 96),
+            PixelRect::new(12, 12, 46, 46)
+        );
+
+        // Dragging past horizontal midpoint snaps to Right edge on release
+        state.toggle_expanded();
+        state.drag_orb_to(900, 180, 1280, 720, 96);
+        assert!(state.orb_dragging);
+        assert!(!state.expanded, "dragging collapses an open menu");
+        assert_eq!(
+            state.resolved_orb_rect(1280, 720, 96),
+            PixelRect::new(900, 180, 934, 214)
+        );
+        state.finish_orb_drag(1280, 720, 96);
+        assert!(!state.orb_dragging);
+        assert_eq!(state.dock_side, OrbDockSide::Right);
+        assert_eq!(
+            state.resolved_orb_rect(1280, 720, 96),
+            PixelRect::new(1280 - 12 - 34, 180, 1280 - 12, 214)
+        );
+
+        // Dragging outside window bounds clamps cleanly and snaps back to Left edge
+        state.drag_orb_to(-50, 9999, 1280, 720, 96);
+        let during = state.resolved_orb_rect(1280, 720, 96);
+        assert_eq!(during.left, 0);
+        assert_eq!(during.bottom, 720);
+        state.finish_orb_drag(1280, 720, 96);
+        assert_eq!(state.dock_side, OrbDockSide::Left);
+        let snapped = state.resolved_orb_rect(1280, 720, 96);
+        assert_eq!(snapped, PixelRect::new(12, 720 - 12 - 34, 46, 720 - 12));
+    }
+
+    #[test]
+    fn osd_is_click_through_independent_and_dodges_upper_right_orb() {
+        let mut state = OverlayState::new(false);
+        let status = ViewerStatus {
+            phase: ViewerPhase::Live,
+            codec: Some(Codec::Av1),
+            fps: 60,
+            kbps: 10_200,
+            decode_present_ms: Some(2),
+            route: Some(MemberPathKind::Direct),
+            rtt_ms: Some(12),
+            ..Default::default()
+        };
+
+        // Disabled by default
+        assert!(OsdLayout::build(&state, 1280, 720, 96, &status, Codec::Av1).is_none());
+
+        // Ctrl+Alt+Shift+S toggles OSD and consumes autorepeat + key-up locally
+        let mut local_osd_key = false;
+        assert_eq!(
+            handle_osd_hotkey(&mut local_osd_key, true, false, true, false, true),
+            OsdHotkeyDecision::Forward
+        );
+        assert_eq!(
+            handle_osd_hotkey(&mut local_osd_key, true, false, true, true, true),
+            OsdHotkeyDecision::ToggleOsd
+        );
+        state.toggle_osd();
+        assert_eq!(
+            handle_osd_hotkey(&mut local_osd_key, true, true, true, true, true),
+            OsdHotkeyDecision::Swallow
+        );
+        assert_eq!(
+            handle_osd_hotkey(&mut local_osd_key, false, false, false, false, false),
+            OsdHotkeyDecision::Swallow
+        );
+        assert_eq!(
+            handle_osd_hotkey(&mut local_osd_key, false, false, false, false, false),
+            OsdHotkeyDecision::Forward
+        );
+
+        // Enabled with left-docked orb -> TopRight corner, exact text format
+        let osd_tr = OsdLayout::build(&state, 1280, 720, 96, &status, Codec::Av1).expect("osd");
+        assert_eq!(osd_tr.corner, OsdCorner::TopRight);
+        assert_eq!(osd_tr.text, "● AV1 60fps · 10.2M · 解2ms · RTT 12ms · 直连");
+        assert!(osd_tr.rect.right <= 1280 - 12 && osd_tr.rect.top == 12);
+
+        // Click-through guarantee: hit_test_client never swallows points inside OSD
+        let collapsed = OverlayLayout::build(
+            &state,
             1280,
             720,
             96,
-            prefs,
-            false,
-            telemetry.clone(),
-            &[],
+            ViewerPrefs::default(),
+            &status,
+            "LAPTOP",
             None,
         )
-        .expect("pill layout");
-        assert_eq!(pill.hit_test(10, 10), Some(OverlayHit::ToggleBar));
+        .expect("collapsed orb layout");
+        assert_eq!(collapsed.width, 34);
+        assert_eq!(collapsed.height, 34);
+        let osd_cx = (osd_tr.rect.left + osd_tr.rect.right) / 2;
+        let osd_cy = (osd_tr.rect.top + osd_tr.rect.bottom) / 2;
+        assert_eq!(collapsed.hit_test_client(osd_cx, osd_cy), None);
+        assert_eq!(
+            collapsed.hit_test_client(12 + 17, 12 + 17),
+            Some(OverlayHit::ToggleBar)
+        );
 
-        let bar = OverlayLayout::build(
-            OverlayDisplay::ExpandedBar,
+        // Even when menu is hidden (hide_floating_button = true), OSD still renders independently
+        state.set_hide_floating_button(true);
+        assert!(
+            OverlayLayout::build(
+                &state,
+                1280,
+                720,
+                96,
+                ViewerPrefs::default(),
+                &status,
+                "LAPTOP",
+                None,
+            )
+            .is_none()
+        );
+        assert!(OsdLayout::build(&state, 1280, 720, 96, &status, Codec::Av1).is_some());
+        state.set_hide_floating_button(false);
+
+        // Dock orb on right edge in upper half -> OSD dodges to TopLeft!
+        state.drag_orb_to(1200, 24, 1280, 720, 96);
+        state.finish_orb_drag(1280, 720, 96);
+        assert_eq!(state.dock_side, OrbDockSide::Right);
+        let osd_tl = OsdLayout::build(&state, 1280, 720, 96, &status, Codec::Av1).expect("osd");
+        assert_eq!(osd_tl.corner, OsdCorner::TopLeft);
+        assert_eq!(osd_tl.rect.left, 12);
+        assert_eq!(osd_tl.rect.top, 12);
+
+        // Dock orb on right edge in lower half -> OSD returns to TopRight!
+        state.drag_orb_to(1200, 560, 1280, 720, 96);
+        state.finish_orb_drag(1280, 720, 96);
+        let osd_back = OsdLayout::build(&state, 1280, 720, 96, &status, Codec::Av1).expect("osd");
+        assert_eq!(osd_back.corner, OsdCorner::TopRight);
+
+        // Relay route label
+        let relay_status = ViewerStatus {
+            route: Some(MemberPathKind::Relay),
+            rtt_ms: Some(42),
+            ..status
+        };
+        assert_eq!(
+            format_osd_strip(&relay_status, Codec::Hevc),
+            "● AV1 60fps · 10.2M · 解2ms · RTT 42ms · 中继"
+        );
+    }
+
+    #[test]
+    fn root_menu_has_no_audio_controls_and_hides_display_entry_for_single_monitor() {
+        let mut state = OverlayState::new(false);
+        state.toggle_expanded();
+        let prefs = ViewerPrefs::default();
+
+        // Single display: no "显示器" entry in Root menu
+        let single_status = ViewerStatus {
+            phase: ViewerPhase::Live,
+            route: Some(MemberPathKind::Direct),
+            rtt_ms: Some(12),
+            displays: DisplayTopology {
+                displays: vec![test_display(1, 0, 0, true)],
+                active_display_id: Some(1),
+                mode_notice: None,
+            },
+            ..Default::default()
+        };
+        let root_single =
+            OverlayLayout::build(&state, 1280, 720, 96, prefs, &single_status, "LAPTOP", Some(1))
+                .expect("root single");
+        assert_eq!(root_single.width, MENU_WIDTH_LOGICAL);
+        assert!(
+            !root_single
+                .buttons
+                .iter()
+                .any(|b| b.hit == OverlayHit::OpenPage(OverlayMenuPage::Displays)),
+            "single-display session must not show Displays entry"
+        );
+        // Zero audio/volume buttons or labels
+        for button in &root_single.buttons {
+            assert!(
+                !button.label.contains("声音")
+                    && !button.label.contains("音量")
+                    && !button.label.contains("25%")
+                    && !button.label.contains("50%")
+                    && !button.label.contains("75%")
+                    && !button.label.contains("100%"),
+                "unexpected audio control in root menu: {}",
+                button.label
+            );
+        }
+        assert!(root_single.labels.iter().any(|l| l.text == "LAPTOP"));
+        assert!(root_single.labels.iter().any(|l| l.text == "12ms · 直连"));
+
+        // Verify all 6 single-display root rows + orb are clickable
+        for required in [
+            OverlayHit::ToggleBar,
+            OverlayHit::OpenPage(OverlayMenuPage::Quality),
+            OverlayHit::ToggleOsd,
+            OverlayHit::ToggleImmersiveKeys,
+            OverlayHit::ToggleFullscreen,
+            OverlayHit::SendCtrlAltDel,
+            OverlayHit::Disconnect,
+        ] {
+            let btn = root_single
+                .buttons
+                .iter()
+                .find(|b| b.hit == required)
+                .unwrap_or_else(|| panic!("missing root button {required:?}"));
+            let cx = (btn.rect.left + btn.rect.right) / 2;
+            let cy = (btn.rect.top + btn.rect.bottom) / 2;
+            assert_eq!(root_single.hit_test(cx, cy), Some(required));
+        }
+
+        // If Displays sub-page is active and displays shrinks to 1, falls back to Root
+        state.set_menu_page(OverlayMenuPage::Displays);
+        let fallback =
+            OverlayLayout::build(&state, 1280, 720, 96, prefs, &single_status, "LAPTOP", Some(1))
+                .expect("fallback root");
+        assert_eq!(fallback.menu_page, OverlayMenuPage::Root);
+    }
+
+    #[test]
+    fn multi_display_subpage_lists_all_displays_vertically_without_squeezing() {
+        let mut state = OverlayState::new(false);
+        state.toggle_expanded();
+        let prefs = ViewerPrefs::default();
+        let displays = vec![
+            test_display(1, 0, 0, true),
+            test_display(2, 1920, 0, false),
+            test_display(3, 3840, 0, false),
+            test_display(4, 5760, 0, false),
+        ];
+        let status = ViewerStatus {
+            phase: ViewerPhase::Live,
+            route: Some(MemberPathKind::Direct),
+            rtt_ms: Some(9),
+            displays: DisplayTopology {
+                displays: displays.clone(),
+                active_display_id: Some(2),
+                mode_notice: None,
+            },
+            ..Default::default()
+        };
+
+        // Root menu shows Displays entry with active label & total count
+        let root = OverlayLayout::build(&state, 1280, 720, 96, prefs, &status, "LAPTOP", Some(2))
+            .expect("root");
+        let disp_entry = root
+            .buttons
+            .iter()
+            .find(|b| b.hit == OverlayHit::OpenPage(OverlayMenuPage::Displays))
+            .expect("displays entry");
+        assert_eq!(disp_entry.secondary.as_deref(), Some("显示器 2 / 4"));
+
+        // Drill into Displays vertical sub-page
+        state.set_menu_page(OverlayMenuPage::Displays);
+        let sub = OverlayLayout::build(&state, 1280, 720, 96, prefs, &status, "LAPTOP", Some(2))
+            .expect("displays subpage");
+        assert_eq!(sub.menu_page, OverlayMenuPage::Displays);
+        assert!(
+            sub.buttons
+                .iter()
+                .any(|b| b.hit == OverlayHit::OpenPage(OverlayMenuPage::Root))
+        );
+
+        let mut prev_bottom = 0;
+        for id in 1..=4 {
+            let btn = sub
+                .buttons
+                .iter()
+                .find(|b| b.hit == OverlayHit::Display(id))
+                .unwrap_or_else(|| panic!("missing display row {id}"));
+            assert!(
+                btn.rect.top >= prev_bottom,
+                "display rows must stack vertically without overlap"
+            );
+            assert!(btn.rect.width() >= 200, "full-width display row");
+            assert!(btn.rect.height() >= 34, "comfortable display row height");
+            prev_bottom = btn.rect.bottom;
+            if id == 1 {
+                assert!(btn.label.contains("主屏"));
+            }
+            assert_eq!(btn.checked, id == 2);
+            assert!(
+                btn.secondary
+                    .as_deref()
+                    .is_some_and(|s| s.contains("1920×1080") && s.contains("60Hz"))
+            );
+            let cx = (btn.rect.left + btn.rect.right) / 2;
+            let cy = (btn.rect.top + btn.rect.bottom) / 2;
+            assert_eq!(sub.hit_test(cx, cy), Some(OverlayHit::Display(id)));
+        }
+    }
+
+    #[test]
+    fn quality_subpage_disables_unsupported_codecs_and_keeps_all_controls_clickable() {
+        let mut state = OverlayState::new(false);
+        state.toggle_expanded();
+        state.set_menu_page(OverlayMenuPage::Quality);
+        let prefs = ViewerPrefs::default();
+
+        // Host only supports H.264 and HEVC (AV1 unsupported)
+        let status = ViewerStatus {
+            phase: ViewerPhase::Live,
+            supported_codecs: vec![Codec::H264, Codec::Hevc],
+            ..Default::default()
+        };
+        let quality =
+            OverlayLayout::build(&state, 1280, 720, 96, prefs, &status, "LAPTOP", None)
+                .expect("quality subpage");
+
+        let av1 = quality
+            .buttons
+            .iter()
+            .find(|b| b.hit == OverlayHit::Codec(Codec::Av1))
+            .expect("AV1 segment");
+        assert!(av1.disabled);
+        assert_eq!(av1.tone, ButtonTone::Disabled);
+        assert_eq!(
+            quality.hit_test(
+                (av1.rect.left + av1.rect.right) / 2,
+                (av1.rect.top + av1.rect.bottom) / 2,
+            ),
+            None,
+            "unsupported codec must not trigger hit_test"
+        );
+
+        let hevc = quality
+            .buttons
+            .iter()
+            .find(|b| b.hit == OverlayHit::Codec(Codec::Hevc))
+            .expect("HEVC segment");
+        assert!(!hevc.disabled);
+        assert_eq!(
+            quality.hit_test(
+                (hevc.rect.left + hevc.rect.right) / 2,
+                (hevc.rect.top + hevc.rect.bottom) / 2,
+            ),
+            Some(OverlayHit::Codec(Codec::Hevc))
+        );
+
+        // Empty supported_codecs means unknown capability -> all three codecs clickable
+        let unknown_status = ViewerStatus::default();
+        let all_open = OverlayLayout::build(
+            &state,
             1280,
             720,
             96,
             prefs,
-            false,
-            telemetry,
-            &displays,
-            Some(2),
+            &unknown_status,
+            "LAPTOP",
+            None,
         )
-        .expect("expanded bar layout");
+        .expect("quality subpage unknown caps");
+
         let expected_hits = [
-            OverlayHit::ToggleBar,
+            OverlayHit::OpenPage(OverlayMenuPage::Root),
             OverlayHit::Codec(Codec::Av1),
             OverlayHit::Codec(Codec::Hevc),
             OverlayHit::Codec(Codec::H264),
@@ -1284,37 +2321,27 @@ mod tests {
             OverlayHit::MaxBitrate(MaxBitrate::Mbps50),
             OverlayHit::HostDisplayMode(HostDisplayMode::KeepHost),
             OverlayHit::HostDisplayMode(HostDisplayMode::UseClient),
-            OverlayHit::Display(1),
-            OverlayHit::Display(2),
-            OverlayHit::ToggleAudio,
-            OverlayHit::AudioVolume(25),
-            OverlayHit::AudioVolume(50),
-            OverlayHit::AudioVolume(75),
-            OverlayHit::AudioVolume(100),
             OverlayHit::ToggleVsync,
-            OverlayHit::ToggleHideFloatingButton,
-            OverlayHit::ToggleImmersiveKeys,
             OverlayHit::ToggleConstantFps,
-            OverlayHit::ToggleFullscreen,
-            OverlayHit::Disconnect,
         ];
         for hit in expected_hits {
-            let btn = bar
+            let btn = all_open
                 .buttons
                 .iter()
-                .find(|button| button.hit == hit)
-                .unwrap_or_else(|| panic!("missing button for {hit:?}"));
+                .find(|b| b.hit == hit)
+                .unwrap_or_else(|| panic!("missing quality button {hit:?}"));
+            assert!(!btn.disabled);
             let cx = (btn.rect.left + btn.rect.right) / 2;
             let cy = (btn.rect.top + btn.rect.bottom) / 2;
-            assert_eq!(bar.hit_test(cx, cy), Some(hit));
-            assert!(btn.rect.right <= bar.width && btn.rect.bottom <= bar.height);
+            assert_eq!(all_open.hit_test(cx, cy), Some(hit));
+            assert!(btn.rect.right <= all_open.width && btn.rect.bottom <= all_open.height);
         }
 
-        // Verify button actions mutate ViewerPrefs cleanly.
+        // Verify preference mutations
         assert_eq!(
             apply_overlay_hit(prefs, OverlayHit::ToggleVsync),
             OverlayAction::UpdatePrefs(ViewerPrefs {
-                vsync: false,
+                vsync: !prefs.vsync,
                 ..prefs
             })
         );
@@ -1332,86 +2359,6 @@ mod tests {
                 ..prefs
             })
         );
-        assert_eq!(constant_fps_label(false), "恒定帧率 · 已关闭");
-        assert_eq!(constant_fps_label(true), "恒定帧率 · 已开启");
-        assert_eq!(immersive_keys_label(false), "沉浸热键 · 已关闭");
-        assert_eq!(immersive_keys_label(true), "沉浸热键 · 已开启");
-        assert_eq!(host_mute_label(true), "被观看时自动静音本机扬声器 · 已开启");
-        assert_eq!(
-            host_mute_label(false),
-            "被观看时自动静音本机扬声器 · 已关闭"
-        );
-        assert_eq!(viewer_sound_label(true), "声音：开");
-        assert_eq!(viewer_sound_label(false), "声音：关");
-        assert_eq!(
-            apply_overlay_hit(prefs, OverlayHit::ToggleAudio),
-            OverlayAction::UpdatePrefs(ViewerPrefs {
-                audio_enabled: false,
-                ..prefs
-            })
-        );
-        assert_eq!(
-            apply_overlay_hit(prefs, OverlayHit::AudioVolume(50)),
-            OverlayAction::UpdatePrefs(ViewerPrefs {
-                audio_volume_percent: 50,
-                ..prefs
-            })
-        );
-        let audio_telemetry = format_overlay_telemetry(
-            &ViewerStatus {
-                phase: ViewerPhase::Live,
-                codec: Some(Codec::Av1),
-                fps: 60,
-                kbps: 10_200,
-                audio_state: AudioHostState::ProcessLoopback,
-                audio_bitrate_kbps: 96,
-                audio_jitter_ms: 24,
-                audio_underruns: 1,
-                host_muted: true,
-                audio_enabled: true,
-                audio_volume_percent: 75,
-                ..Default::default()
-            },
-            Codec::Av1,
-        );
-        assert!(audio_telemetry.contains("音频 96k"), "{audio_telemetry}");
-        assert!(audio_telemetry.contains("抖动 24ms"), "{audio_telemetry}");
-        assert!(audio_telemetry.contains("欠载 1"), "{audio_telemetry}");
-        assert!(audio_telemetry.contains("主机已静音"), "{audio_telemetry}");
-        let legacy_telemetry = format_overlay_telemetry(
-            &ViewerStatus {
-                phase: ViewerPhase::Live,
-                audio_state: AudioHostState::EndpointLoopbackNoMute,
-                host_muted: false,
-                audio_enabled: true,
-                ..Default::default()
-            },
-            Codec::H264,
-        );
-        assert!(
-            legacy_telemetry.contains("兼容回环(不静音主机)"),
-            "{legacy_telemetry}"
-        );
-        let no_audio_telemetry = format_overlay_telemetry(
-            &ViewerStatus {
-                phase: ViewerPhase::Live,
-                audio_state: AudioHostState::Unavailable,
-                audio_enabled: true,
-                ..Default::default()
-            },
-            Codec::H264,
-        );
-        assert!(
-            no_audio_telemetry.contains("无音频(仅画面)"),
-            "{no_audio_telemetry}"
-        );
-        assert_eq!(
-            apply_overlay_hit(prefs, OverlayHit::ToggleHideFloatingButton),
-            OverlayAction::UpdatePrefs(ViewerPrefs {
-                hide_floating_button: true,
-                ..prefs
-            })
-        );
         assert_eq!(
             apply_overlay_hit(prefs, OverlayHit::MaxBitrate(MaxBitrate::Mbps50)),
             OverlayAction::UpdatePrefs(ViewerPrefs {
@@ -1419,11 +2366,6 @@ mod tests {
                 ..prefs
             })
         );
-        assert_eq!(
-            apply_overlay_hit(prefs, OverlayHit::Disconnect),
-            OverlayAction::Disconnect
-        );
-        // Host resolution mode is independent of the encode-resolution cap.
         assert_eq!(
             apply_overlay_hit(
                 prefs,
@@ -1435,110 +2377,75 @@ mod tests {
             })
         );
         assert_eq!(
+            apply_overlay_hit(prefs, OverlayHit::ToggleOsd),
+            OverlayAction::ToggleOsd
+        );
+        assert_eq!(
+            apply_overlay_hit(prefs, OverlayHit::Disconnect),
+            OverlayAction::Disconnect
+        );
+        assert_eq!(
             apply_overlay_hit(prefs, OverlayHit::Display(2)),
             OverlayAction::SelectDisplay(2)
         );
-        let active = bar
-            .buttons
-            .iter()
-            .find(|button| button.hit == OverlayHit::Display(2))
-            .expect("display button");
-        assert_eq!(active.tone, ButtonTone::Selected);
-        assert!(bar.labels.iter().any(|label| label.text == "主机分辨率"));
-        assert!(bar.labels.iter().any(|label| label.text == "分辨率上限"));
     }
 
     #[test]
-    fn expanded_overlay_keeps_audio_and_disconnect_inside_bounds_on_compact_and_high_dpi_viewports()
-    {
+    fn dropdown_menu_stays_within_bounds_on_compact_and_high_dpi_viewports() {
         let prefs = ViewerPrefs::default();
-        let displays = vec![test_display(1, 0, 0, true), test_display(2, 1920, 0, false)];
         let status = ViewerStatus {
             phase: ViewerPhase::Live,
             codec: Some(Codec::H264),
             fps: 60,
             kbps: 12_000,
-            audio_state: AudioHostState::ProcessLoopback,
-            audio_bitrate_kbps: 128,
-            audio_buffer_ms: 40,
-            audio_jitter_ms: 12,
-            audio_underruns: 0,
-            host_muted: true,
-            audio_enabled: true,
-            audio_volume_percent: 100,
+            route: Some(MemberPathKind::Direct),
+            rtt_ms: Some(8),
+            displays: DisplayTopology {
+                displays: vec![test_display(1, 0, 0, true), test_display(2, 1920, 0, false)],
+                active_display_id: Some(1),
+                mode_notice: None,
+            },
             ..Default::default()
         };
-        let telemetry = format_overlay_telemetry(&status, Codec::H264);
-        assert!(telemetry.contains("缓冲 40ms"), "{telemetry}");
 
-        // Local viewer audio degradation is reported distinctly while keeping remote host mute.
-        let local_err = format_overlay_telemetry(
-            &ViewerStatus {
-                audio_playback_error: Some("no speaker".into()),
-                ..status.clone()
-            },
-            Codec::H264,
-        );
-        assert!(
-            local_err.contains("本地音频异常(仅画面 · 主机已静音)"),
-            "{local_err}"
-        );
-
-        for (w, h, dpi) in [(800, 420, 96), (960, 540, 144), (640, 320, 144)] {
-            let layout = OverlayLayout::build(
-                OverlayDisplay::ExpandedBar,
-                w,
-                h,
-                dpi,
-                prefs,
-                false,
-                telemetry.clone(),
-                &displays,
-                Some(1),
-            )
-            .expect("expanded layout");
-            assert!(
-                layout.offset_y + layout.height <= h,
-                "panel height overflow at {w}x{h}@{dpi}: offset_y={} height={}",
-                layout.offset_y,
-                layout.height
-            );
-            assert!(
-                layout.offset_x + layout.width <= w,
-                "panel width overflow at {w}x{h}@{dpi}: offset_x={} width={}",
-                layout.offset_x,
-                layout.width
-            );
-            for required in [
-                OverlayHit::ToggleAudio,
-                OverlayHit::AudioVolume(25),
-                OverlayHit::AudioVolume(100),
-                OverlayHit::SendCtrlAltDel,
-                OverlayHit::Disconnect,
-            ] {
-                let btn = layout
-                    .buttons
-                    .iter()
-                    .find(|b| b.hit == required)
-                    .unwrap_or_else(|| panic!("missing {required:?} at {w}x{h}@{dpi}"));
+        for page in [
+            OverlayMenuPage::Root,
+            OverlayMenuPage::Displays,
+            OverlayMenuPage::Quality,
+        ] {
+            let mut state = OverlayState::new(false);
+            state.toggle_expanded();
+            state.set_menu_page(page);
+            for (w, h, dpi) in [(800, 420, 96), (960, 540, 144), (640, 320, 144)] {
+                let layout =
+                    OverlayLayout::build(&state, w, h, dpi, prefs, &status, "LAPTOP", Some(1))
+                        .expect("expanded layout");
                 assert!(
-                    btn.rect.left >= 0
-                        && btn.rect.right <= layout.width
-                        && btn.rect.top >= 0
-                        && btn.rect.bottom <= layout.height
-                        && btn.rect.bottom > btn.rect.top,
-                    "button {required:?} out of bounds at {w}x{h}@{dpi}: {:?} vs {}x{}",
-                    btn.rect,
-                    layout.width,
+                    layout.offset_y >= 0 && layout.offset_y + layout.height <= h,
+                    "height overflow on {page:?} at {w}x{h}@{dpi}: y={} h={}",
+                    layout.offset_y,
                     layout.height
                 );
-                let cx = (btn.rect.left + btn.rect.right) / 2;
-                let cy = (btn.rect.top + btn.rect.bottom) / 2;
-                assert_eq!(
-                    layout.hit_test(cx, cy),
-                    Some(required),
-                    "button {required:?} not clickable at center ({cx},{cy}) for {w}x{h}@{dpi}"
+                assert!(
+                    layout.offset_x >= 0 && layout.offset_x + layout.width <= w,
+                    "width overflow on {page:?} at {w}x{h}@{dpi}: x={} w={}",
+                    layout.offset_x,
+                    layout.width
                 );
+                for btn in &layout.buttons {
+                    assert!(
+                        btn.rect.left >= 0
+                            && btn.rect.right <= layout.width
+                            && btn.rect.top >= 0
+                            && btn.rect.bottom <= layout.height
+                            && btn.rect.bottom > btn.rect.top,
+                        "button {:?} out of bounds on {page:?} at {w}x{h}@{dpi}: {:?} vs {}x{}",
+                        btn.hit,
+                        btn.rect,
+                        layout.width,
+                        layout.height
+                    );
+                }
             }
         }
     }
@@ -1600,6 +2507,75 @@ mod tests {
             unavailable.contains("当前主机不支持 Ctrl+Alt+Del"),
             "{unavailable}"
         );
+    }
+
+    #[test]
+    fn fallback_codec_highlights_active_stream_codec_in_root_and_quality_pages() {
+        let mut state = OverlayState::new(false);
+        state.toggle_expanded();
+        let prefs = ViewerPrefs {
+            codec: Codec::Av1,
+            ..ViewerPrefs::default()
+        };
+        let status = ViewerStatus {
+            phase: ViewerPhase::Live,
+            codec: Some(Codec::Hevc),
+            supported_codecs: vec![Codec::Hevc, Codec::H264],
+            ..Default::default()
+        };
+
+        let root = OverlayLayout::build(&state, 1280, 720, 96, prefs, &status, "LAPTOP", None)
+            .expect("root menu");
+        let quality_row = root
+            .buttons
+            .iter()
+            .find(|b| b.hit == OverlayHit::OpenPage(OverlayMenuPage::Quality))
+            .expect("quality entry");
+        assert!(
+            quality_row
+                .secondary
+                .as_deref()
+                .is_some_and(|s| s.starts_with("HEVC · ")),
+            "root quality summary should show active fallback codec HEVC, got {:?}",
+            quality_row.secondary
+        );
+
+        state.set_menu_page(OverlayMenuPage::Quality);
+        let quality = OverlayLayout::build(&state, 1280, 720, 96, prefs, &status, "LAPTOP", None)
+            .expect("quality subpage");
+        let av1 = quality
+            .buttons
+            .iter()
+            .find(|b| b.hit == OverlayHit::Codec(Codec::Av1))
+            .expect("AV1 segment");
+        assert!(av1.disabled);
+        assert_eq!(av1.tone, ButtonTone::Disabled);
+        assert!(!av1.checked);
+        assert_eq!(
+            quality.hit_test(
+                (av1.rect.left + av1.rect.right) / 2,
+                (av1.rect.top + av1.rect.bottom) / 2,
+            ),
+            None
+        );
+
+        let hevc = quality
+            .buttons
+            .iter()
+            .find(|b| b.hit == OverlayHit::Codec(Codec::Hevc))
+            .expect("HEVC segment");
+        assert!(!hevc.disabled);
+        assert_eq!(hevc.tone, ButtonTone::Selected);
+        assert!(hevc.checked);
+
+        let h264 = quality
+            .buttons
+            .iter()
+            .find(|b| b.hit == OverlayHit::Codec(Codec::H264))
+            .expect("H.264 segment");
+        assert!(!h264.disabled);
+        assert_eq!(h264.tone, ButtonTone::Normal);
+        assert!(!h264.checked);
     }
 
     fn test_display(id: u32, x: i32, y: i32, primary: bool) -> DisplayDescriptor {

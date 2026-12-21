@@ -229,7 +229,8 @@ impl Service {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceRule {
-    /// Retained in signed history and on the wire. Never grants access.
+    /// When `true`, every formal network member is allowed unless explicitly listed in `denied`.
+    /// Never grants access to guests.
     pub members: bool,
     /// Permits scoped invitations. A signed binding to the guest's device
     /// is still required; this bit alone never grants access.
@@ -239,15 +240,24 @@ pub struct ServiceRule {
     pub denied: BTreeSet<VerifyingKey>,
 }
 impl ServiceRule {
+    pub fn all_members() -> Self {
+        Self {
+            members: true,
+            ..Self::default()
+        }
+    }
+
     pub fn allows_member(&self, peer: VerifyingKey) -> bool {
-        self.allowed.contains(&peer) && !self.denied.contains(&peer)
+        (self.members || self.allowed.contains(&peer)) && !self.denied.contains(&peer)
     }
 
     /// Replace this device's explicit exception, including in overlapping legacy lists.
     pub fn set_peer_allowed(&mut self, peer: VerifyingKey, allowed: bool) {
         if allowed {
             self.denied.remove(&peer);
-            self.allowed.insert(peer);
+            if !self.members {
+                self.allowed.insert(peer);
+            }
         } else {
             self.allowed.remove(&peer);
             self.denied.insert(peer);
@@ -427,7 +437,8 @@ struct RuleHistory {
 impl RuleHistory {
     fn closing_cost(&self) -> (usize, usize) {
         let r = &self.reduced;
-        let grants = usize::from(r.guests) + r.allowed.difference(&r.denied).count();
+        let grants =
+            usize::from(r.guests) + usize::from(r.members) + r.allowed.difference(&r.denied).count();
         if grants == 0 {
             (0, 0)
         } else {
@@ -476,8 +487,8 @@ impl RuleHistory {
             return ServiceRule::default();
         };
         let mut result = first.clone();
-        result.members = false;
         for head in heads {
+            result.members &= head.members;
             result.guests &= head.guests;
             result.allowed.retain(|peer| head.allowed.contains(peer));
             result.denied.extend(head.denied.iter().copied());
@@ -613,6 +624,7 @@ impl RuleHistory {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuleTarget {
     Peer(VerifyingKey),
+    Members,
     Guests,
 }
 
@@ -2354,6 +2366,12 @@ impl ServiceLedger {
                     rule.guests = false;
                 }
             }
+            RuleTarget::Members => {
+                rule.members = allowed;
+                if !service.guest_supported() {
+                    rule.guests = false;
+                }
+            }
             RuleTarget::Guests => rule.guests = allowed,
         }
         let command = ServiceAction::SetRule {
@@ -3655,6 +3673,9 @@ impl ServiceLedger {
         if current.heads.len() > next.heads.len() && old == rule {
             return true;
         }
+        if (!old.members && rule.members) || (!old.guests && rule.guests) {
+            return false;
+        }
         let allowed = |r: &ServiceRule| {
             r.allowed
                 .difference(&r.denied)
@@ -3662,12 +3683,34 @@ impl ServiceLedger {
                 .copied()
                 .collect::<BTreeSet<_>>()
         };
+        let denied_members = |r: &ServiceRule| {
+            r.denied
+                .iter()
+                .filter(|peer| self.virtual_network.member(**peer))
+                .copied()
+                .collect::<BTreeSet<_>>()
+        };
         let (before, after) = (allowed(old), allowed(rule));
-        if !after.is_subset(&before) || (!old.guests && rule.guests) {
-            return false;
+        let mut shrinks = (old.guests && !rule.guests) || (old.members && !rule.members);
+        if old.members && rule.members {
+            let (before_denied, after_denied) = (denied_members(old), denied_members(rule));
+            if !before_denied.is_subset(&after_denied) {
+                return false;
+            }
+            shrinks |= before_denied != after_denied;
+        } else if !old.members && !rule.members {
+            if !after.is_subset(&before) {
+                return false;
+            }
+            shrinks |= before != after;
+        } else {
+            // Transitioning from `members: true` to `members: false`: any peer kept in `after`
+            // must not have been explicitly denied under `old`.
+            if after.iter().any(|peer| old.denied.contains(peer)) {
+                return false;
+            }
         }
         let now = now();
-        let mut shrinks = before != after || (old.guests && !rule.guests);
         for guest in self
             .guests
             .values()

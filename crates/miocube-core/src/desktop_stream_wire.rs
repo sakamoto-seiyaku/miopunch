@@ -281,6 +281,9 @@ pub struct HostReady {
     /// Whether host local audio playback is currently muted.
     #[serde(default)]
     pub host_muted: bool,
+    /// Codecs the host hardware encoder can serve in this session (empty from older hosts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_codecs: Vec<Codec>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1566,6 +1569,7 @@ mod tests {
             audio_state: AudioHostState::Unavailable,
             audio_epoch: 0,
             host_muted: false,
+            supported_codecs: Vec::new(),
         });
         let json = serde_json::to_value(&handshake).unwrap();
         assert_eq!(json["video_capture"], "linux_x11");

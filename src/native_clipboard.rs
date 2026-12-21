@@ -5533,6 +5533,8 @@ impl NativeClient {
         relay
             .enable_with_host_locked(&runtime, host, changes, renders, wake)
             .await?;
+        self.ensure_members_default_allow(crate::service_policy::Service::Clipboard)
+            .await;
         self.clipboard_status().await
     }
 

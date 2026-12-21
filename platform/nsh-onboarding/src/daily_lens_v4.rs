@@ -1,12 +1,13 @@
 //! Scheme E2 Daily Lens (1:1 aligned with scheme-3-full.html):
 //! - Conditional priority ribbons: pending join approval (full grouped NodeId + approve/reject),
 //!   inbound file offer, and network-paused amber ribbon (click to resume)
-//! - 3 Apple Control Center Continuity tiles (`1.32fr 1fr 1fr` on wide viewports):
-//!   Shared Mouse/Keyboard (green switch + 54px mini topology + `编排屏幕 ›`),
-//!   Universal Clipboard (blue switch + blue active highlight + `选项 ›`),
-//!   Cross-Device Notifications (green switch + live preview summary + `选项 ›`)
+//! - Symmetric 4-up slim Continuity control bar (3-up on Android without KVM):
+//!   Shared Mouse/Keyboard (green switch + `编排 ›`),
+//!   Remote Desktop (blue switch + `选项 ›`),
+//!   Universal Clipboard (blue switch + `选项 ›`),
+//!   Cross-Device Notifications (green switch + `选项 ›`)
 //! - Apple Home Hardware Gallery of remote online desktop devices:
-//!   156px dark-bezel gradient screen stage (1-click Parsec stream), meta row (name + IP pill + exception chips),
+//!   156px dark-bezel gradient screen stage (1-click Parsec stream), meta row (name + IP pill + subtractive exception chips),
 //!   full-width `[↑ 发文件]` + optional Dev `[终端]` + `[•••]` actions, Windows file drag-and-drop overlay
 //! - 60px compact bars for headless servers (`DesktopStream.supported == Some(false)`)
 //! - Collapsed single-line capsule for offline devices (`当前离线 (N 台) ▾`) with keyed `each(...)` expansion
@@ -25,11 +26,8 @@ use nsh_core::{
     prelude::*,
 };
 
-#[cfg(any(windows, test, not(feature = "host-runtime")))]
-use miocube_types::desktop_input::Rect as DeskRect;
-
 use crate::{
-    AddDeviceSheetPage, NotifSheetPage, Overlay, Route, Ui,
+    AddDeviceSheetPage, NotifSheetPage, Overlay, Route, SettingsSheetPage, Ui,
     devices_v3::InboundFileOffer,
     node::{Action, Device, PendingRequest, Snapshot},
     terminal_launch::{self, LaunchOutcome},
@@ -50,8 +48,11 @@ struct RemoteDeviceCard {
     can_terminal: bool,
     can_stream: bool,
     is_headless: bool,
-    kvm_disabled: bool,
-    clip_disabled: bool,
+    kvm_denied: bool,
+    stream_denied: bool,
+    clip_denied: bool,
+    files_denied: bool,
+    notif_denied: bool,
     ws_count: usize,
     top_ws: Option<String>,
 }
@@ -109,46 +110,26 @@ fn peer_is_headless(snapshot: &Snapshot, device: &Device) -> bool {
         .is_some_and(|row| row.supported == Some(false))
 }
 
-fn peer_clipboard_explicitly_off(snapshot: &Snapshot, device: &Device) -> bool {
+fn peer_local_service_denied(snapshot: &Snapshot, device: &Device, service: AclService) -> bool {
     let Ok(node_id) = device.id.parse::<NodeId>() else {
         return false;
     };
-    let clip_on = snapshot.clipboard.as_ref().is_some_and(|c| c.enabled());
-    if !clip_on {
-        return false;
-    }
     snapshot
         .host_features
         .as_ref()
         .and_then(|f| f.local_acl.as_ref())
-        .and_then(|acl| {
-            acl.services
-                .iter()
-                .find(|s| s.service == AclService::Clipboard)
-        })
+        .and_then(|acl| acl.services.iter().find(|s| s.service == service))
         .is_some_and(|row| row.peer_rules.get(&node_id) == Some(&false))
 }
 
-fn peer_kvm_explicitly_off(snapshot: &Snapshot, device: &Device) -> bool {
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
-    {
-        let st = snapshot.desktop_input.status();
-        if !st.enabled {
-            return false;
-        }
-        let Ok(node_id) = device.id.parse::<NodeId>() else {
-            return false;
-        };
-        let Ok(vk) = device.id.parse() else {
-            return false;
-        };
-        !st.permitted_members.contains(&vk)
-    }
-    #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
-    {
-        let _ = (snapshot, device);
-        false
-    }
+fn local_service_denied_count(snapshot: &Snapshot, service: AclService) -> usize {
+    snapshot
+        .host_features
+        .as_ref()
+        .and_then(|f| f.local_acl.as_ref())
+        .and_then(|acl| acl.services.iter().find(|s| s.service == service))
+        .map(|row| row.peer_rules.values().filter(|&&allowed| !allowed).count())
+        .unwrap_or(0)
 }
 
 fn peer_exit_route_label(snapshot: &Snapshot, device: &Device) -> Option<String> {
@@ -310,8 +291,14 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
                     let can_terminal = peer_can_service(snapshot, device, AclService::Terminal);
                     let can_stream = peer_can_service(snapshot, device, AclService::DesktopStream);
                     let is_headless = peer_is_headless(snapshot, device);
-                    let kvm_disabled = !is_headless && peer_kvm_explicitly_off(snapshot, device);
-                    let clip_disabled = peer_clipboard_explicitly_off(snapshot, device);
+                    let kvm_denied =
+                        !is_headless && peer_local_service_denied(snapshot, device, AclService::DesktopInput);
+                    let stream_denied =
+                        !is_headless && peer_local_service_denied(snapshot, device, AclService::DesktopStream);
+                    let clip_denied = peer_local_service_denied(snapshot, device, AclService::Clipboard);
+                    let files_denied = peer_local_service_denied(snapshot, device, AclService::Files);
+                    let notif_denied =
+                        peer_local_service_denied(snapshot, device, AclService::Notifications);
                     let (ws_count, top_ws) = snapshot
                         .terminal_workspaces
                         .get(&device.id)
@@ -327,8 +314,11 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
                         can_terminal,
                         can_stream,
                         is_headless,
-                        kvm_disabled,
-                        clip_disabled,
+                        kvm_denied,
+                        stream_denied,
+                        clip_denied,
+                        files_denied,
+                        notif_denied,
                         ws_count,
                         top_ws,
                     }
@@ -391,6 +381,50 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
     });
     let padding_x = move || px(if ui.devices_home.width.get() < 780.0 { 14.0 } else { 20.0 });
 
+    #[cfg(not(target_os = "android"))]
+    let continuity_bar = view()
+        .grid()
+        .grid_template_columns(move || {
+            let w = ui.devices_home.width.get();
+            SharedString::from(if w >= 900.0 {
+                "1fr 1fr 1fr 1fr"
+            } else if w >= 520.0 {
+                "1fr 1fr"
+            } else {
+                "1fr"
+            })
+        })
+        .gap(px(12.0))
+        .child(kvm_tile(ui, paused, p))
+        .child(remote_desktop_tile(ui, paused, p))
+        .child(clipboard_tile(ui, paused, p))
+        .child(notifications_tile(ui, paused, p));
+
+    #[cfg(target_os = "android")]
+    let continuity_bar = view()
+        .grid()
+        .grid_template_columns(move || {
+            let w = ui.devices_home.width.get();
+            SharedString::from(if w >= 720.0 {
+                "1fr 1fr 1fr"
+            } else if w >= 360.0 {
+                "1fr 1fr"
+            } else {
+                "1fr"
+            })
+        })
+        .gap(px(10.0))
+        .child(clipboard_tile(ui, paused, p))
+        .child(notifications_tile(ui, paused, p))
+        .child(remote_desktop_tile(ui, paused, p).col_span(move || {
+            let w = ui.devices_home.width.get();
+            if (360.0..720.0).contains(&w) {
+                2u16
+            } else {
+                1u16
+            }
+        }));
+
     scroll()
         .flex_1()
         .min_h(px(0.0))
@@ -406,36 +440,8 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
                 .pb(px(88.0))
                 // 1. Conditional Priority Ribbons (Join approvals, Inbound file offer, Network paused)
                 .child(priority_strip(ui, requests, inbound, paused, p))
-                // 2. 3 Apple Control Center Continuity Tiles (1.32fr 1fr 1fr on desktop)
-                .child(
-                    view()
-                        .grid()
-                        .grid_template_columns(move || {
-                            let w = ui.devices_home.width.get();
-                            SharedString::from(if w >= 960.0 {
-                                "1.32fr 1fr 1fr"
-                            } else if w >= 760.0 {
-                                "1.25fr 1fr 1fr"
-                            } else if w >= 580.0 {
-                                "1fr 1fr"
-                            } else {
-                                "1fr"
-                            })
-                        })
-                        .gap(px(14.0))
-                        .child(
-                            kvm_tile(ui, paused, p).col_span(move || {
-                                let w = ui.devices_home.width.get();
-                                if (580.0..760.0).contains(&w) {
-                                    2u16
-                                } else {
-                                    1u16
-                                }
-                            }),
-                        )
-                        .child(clipboard_tile(ui, paused, p))
-                        .child(notifications_tile(ui, paused, p)),
-                )
+                // 2. Symmetric 4-Up Slim Continuity Control Bar (3-Up on Android without KVM)
+                .child(continuity_bar)
                 // 3. Hardware Device Gallery + Headless Bars + Collapsed Offline Bar
                 .child(
                     view()
@@ -792,19 +798,19 @@ fn bento_icon_box(icon: UiIcon, active: bool, soft: bool, p: UiPalette) -> View 
         (rgb(0xf0f1f5).to_packed(), p.text_2)
     };
     view()
-        .size(px(28.0))
-        .rounded(px(9.0))
+        .size(px(26.0))
+        .rounded(px(8.0))
         .flex_shrink_0()
         .items_center()
         .justify_center()
         .bg(bg)
-        .child(icon_view(icon, 15.0, stroke))
+        .child(icon_view(icon, 14.0, stroke))
 }
 
 fn bento_footer_link(label: &'static str, p: UiPalette, on_press: impl Fn() + 'static) -> AnyElement {
     button()
         .accessibility_label(Some(SharedString::from(label)))
-        .px(px(6.0))
+        .px(px(5.0))
         .py(px(2.0))
         .rounded(px(6.0))
         .bg(Color::TRANSPARENT)
@@ -812,19 +818,21 @@ fn bento_footer_link(label: &'static str, p: UiPalette, on_press: impl Fn() + 's
         .on_press(on_press)
         .child(
             text(label)
-                .text_size(px(12.0))
+                .text_size(px(11.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.accent),
         )
         .into_element()
 }
 
+#[cfg(not(target_os = "android"))]
 fn kvm_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     {
         let kvm = computed(move || {
             ui.state.with(|s| {
                 let st = s.desktop_input.status();
+                let denied = local_service_denied_count(s, AclService::DesktopInput);
                 (
                     st.capable,
                     st.enabled,
@@ -834,6 +842,7 @@ fn kvm_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                         .as_ref()
                         .map(|a| a.placements().len())
                         .unwrap_or(0),
+                    denied,
                 )
             })
         });
@@ -841,16 +850,16 @@ fn kvm_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
         view()
             .flex_col()
             .justify_between()
-            .min_h(px(116.0))
-            .px(px(15.0))
-            .py(px(13.0))
-            .rounded(px(18.0))
+            .min_h(px(76.0))
+            .gap(px(8.0))
+            .px(px(13.0))
+            .py(px(11.0))
+            .rounded(px(16.0))
             .bg(p.bg_card)
             .border_1()
             .border_color(p.border)
             .shadow([card_shadow()])
             .opacity(move || if paused.get() { 0.62_f32 } else { 1.0_f32 })
-            // Header row: left clickable title + right independent green Switch
             .child(
                 view()
                     .flex_row()
@@ -862,6 +871,8 @@ fn kvm_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
+                            .flex_1()
+                            .min_w(px(0.0))
                             .bg(Color::TRANSPARENT)
                             .on_press(move || ui.overlay.set(Some(Overlay::DeskMat)))
                             .child(dynamic(move || {
@@ -869,13 +880,14 @@ fn kvm_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                             }))
                             .child(
                                 text("共享键鼠")
-                                    .text_size(px(14.0))
+                                    .text_size(px(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_1),
+                                    .text_color(p.text_1)
+                                    .truncate(),
                             ),
                     )
                     .child(dynamic(move || {
-                        let (capable, _, _, _, _) = kvm.get();
+                        let (capable, ..) = kvm.get();
                         let disabled = paused.get() || !capable;
                         ios_switch(
                             Some(SharedString::from("开关共享键鼠")),
@@ -891,22 +903,18 @@ fn kvm_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                         )
                     })),
             )
-            // Middle 54px mini topology canvas (clickable -> DeskMat)
-            .child(mini_topology_preview(ui, active_on, p))
-            // Bottom footer: left status micro-text + right ONLY `编排屏幕 ›`
             .child(
                 view()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
-                    .mt(px(6.0))
+                    .gap(px(6.0))
                     .child(
                         text(move || {
                             if paused.get() {
                                 return "已暂停".to_owned();
                             }
-                            let (_, enabled, controlling, controlled_by, docked) = kvm.get();
+                            let (_, enabled, controlling, controlled_by, docked, denied) = kvm.get();
                             if let Some(peer) = controlled_by {
                                 let name = ui
                                     .state
@@ -916,21 +924,25 @@ fn kvm_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                                 let name = ui
                                     .state
                                     .with_untracked(|s| crate::peer_label(&s.devices, &peer));
-                                format!("鼠标正在 {name} 屏幕")
+                                format!("光标在 {name}")
                             } else if !enabled {
-                                "已关闭 · 轻点右上角开启".to_owned()
+                                "已关闭 · 点右侧开启".to_owned()
+                            } else if docked > 0 && denied > 0 {
+                                format!("已排齐 {docked} 台 · 排除 {denied} 台")
                             } else if docked > 0 {
-                                format!("已排齐 {docked} 台电脑 · 滑过边缘跨屏")
+                                format!("已排齐 {docked} 台 · 滑边跨屏")
+                            } else if denied > 0 {
+                                format!("同网互通 · 已排除 {denied} 台")
                             } else {
-                                "点击右侧编排多屏布局".to_owned()
+                                "已开启 · 点击编排屏幕".to_owned()
                             }
                         })
-                        .text_size(px(11.0))
+                        .text_size(px(11.5))
                         .text_color(p.text_3)
                         .truncate()
                         .flex_1(),
                     )
-                    .child(bento_footer_link("编排屏幕 ›", p, move || {
+                    .child(bento_footer_link("编排 ›", p, move || {
                         ui.overlay.set(Some(Overlay::DeskMat));
                     })),
             )
@@ -940,10 +952,11 @@ fn kvm_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
         view()
             .flex_col()
             .justify_between()
-            .min_h(px(116.0))
-            .px(px(15.0))
-            .py(px(13.0))
-            .rounded(px(18.0))
+            .min_h(px(76.0))
+            .gap(px(8.0))
+            .px(px(13.0))
+            .py(px(11.0))
+            .rounded(px(16.0))
             .bg(p.bg_card)
             .border_1()
             .border_color(p.border)
@@ -960,12 +973,15 @@ fn kvm_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
+                            .flex_1()
+                            .min_w(px(0.0))
                             .child(bento_icon_box(UiIcon::CrossScreen, false, false, p))
                             .child(
                                 text("共享键鼠")
-                                    .text_size(px(14.0))
+                                    .text_size(px(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_1),
+                                    .text_color(p.text_1)
+                                    .truncate(),
                             ),
                     )
                     .child(ios_switch(
@@ -979,356 +995,64 @@ fn kvm_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
             )
             .child(
                 view()
-                    .h(px(54.0))
-                    .mt(px(6.0))
-                    .rounded(px(12.0))
-                    .bg(rgb(0xf1f3f7).to_packed())
-                    .border_1()
-                    .border_color(Color::rgba(15, 23, 42, 16))
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        text("Windows 桌面端支持多屏键鼠共享")
-                            .text_size(px(11.5))
-                            .text_color(p.text_3),
-                    ),
-            )
-            .child(
-                view()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .mt(px(6.0))
+                    .gap(px(6.0))
                     .child(
-                        text("当前平台暂未启用")
-                            .text_size(px(11.0))
-                            .text_color(p.text_3),
+                        text("当前平台暂不支持")
+                            .text_size(px(11.5))
+                            .text_color(p.text_3)
+                            .truncate()
+                            .flex_1(),
                     )
-                    .child(bento_footer_link("编排屏幕 ›", p, move || {
+                    .child(bento_footer_link("编排 ›", p, move || {
                         ui.overlay.set(Some(Overlay::DeskMat));
                     })),
             )
     }
 }
 
-#[cfg(any(windows, test, not(feature = "host-runtime")))]
-#[derive(Clone, PartialEq)]
-struct MiniTopoHost {
-    id: String,
-    label: String,
-    is_local: bool,
-    is_target: bool,
-    group_rect: DeskRect,
-    monitors: Vec<DeskRect>,
-}
-
-#[cfg(any(windows, test, not(feature = "host-runtime")))]
-#[derive(Clone, PartialEq)]
-struct MiniTopoModel {
-    hosts: Vec<MiniTopoHost>,
-    seams: Vec<DeskRect>,
-    bounds: DeskRect,
-}
-
-#[cfg(any(windows, test, not(feature = "host-runtime")))]
-fn mini_topology_preview(ui: Ui, active_on: Memo<bool>, p: UiPalette) -> AnyElement {
-    let model = computed(move || {
+fn remote_desktop_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
+    let stream_info = computed(move || {
         ui.state.with(|s| {
-            let st = s.desktop_input.status();
-            let local_id = s.devices.iter().find(|d| d.own).map(|d| d.id.clone());
-            let mut hosts = Vec::new();
-            let mut seams = Vec::new();
-            let mut all_rects = Vec::new();
-
-            if let Some(arrangement) = &st.arrangement {
-                let placements = arrangement.placements();
-                for pl in placements {
-                    let phys: Vec<DeskRect> = pl.physical_monitors().collect();
-                    let Some(group_rect) = DeskRect::bounds(&phys) else {
-                        continue;
-                    };
-                    let id = pl.node.to_string();
-                    let is_local = local_id.as_deref() == Some(id.as_str());
-                    let is_target = st.controlling == Some(pl.node);
-                    let label = if is_local {
-                        "本机".to_owned()
-                    } else {
-                        crate::peer_label(&s.devices, &id)
-                    };
-                    all_rects.push(group_rect);
-                    hosts.push(MiniTopoHost {
-                        id,
-                        label,
-                        is_local,
-                        is_target,
-                        group_rect,
-                        monitors: phys,
-                    });
-                }
-                for (i, a) in placements.iter().enumerate() {
-                    for b in &placements[i + 1..] {
-                        seams.extend(a.shared_edges(b));
-                    }
-                }
-            } else if let Some(lid) = local_id.as_deref()
-                && let Ok(vk) = lid.parse()
-                && let Some(monitors) = st.display_sizes.get(&vk)
-                && let Some(group_rect) = DeskRect::bounds(monitors)
-            {
-                all_rects.push(group_rect);
-                hosts.push(MiniTopoHost {
-                    id: lid.to_owned(),
-                    label: "本机".to_owned(),
-                    is_local: true,
-                    is_target: false,
-                    group_rect,
-                    monitors: monitors.clone(),
-                });
-            }
-
-            let bounds = DeskRect::bounds(&all_rects)?;
-            Some(MiniTopoModel {
-                hosts,
-                seams,
-                bounds,
-            })
-        })
-    });
-
-    let box_width = signal(240.0_f32);
-
-    button()
-        .accessibility_label(Some(SharedString::from("点击展开多屏刚体桌垫")))
-        .w_full()
-        .h(px(54.0))
-        .mt(px(6.0))
-        .rounded(px(12.0))
-        .bg(rgb(0xf1f3f7).to_packed())
-        .border_1()
-        .border_color(Color::rgba(15, 23, 42, 16))
-        .shadow([BoxShadow {
-            inset: true,
-            offset_y: px(1.0),
-            blur: px(4.0),
-            color: Color::rgba(15, 23, 42, 14),
-            ..BoxShadow::default()
-        }])
-        .hover(|s| {
-            s.bg(rgb(0xeef4fd).to_packed())
-                .border_color(Color::rgba(0, 122, 255, 72))
-        })
-        .overflow_hidden()
-        .relative()
-        .items_center()
-        .justify_center()
-        .on_layout(move |b: &Bounds<Points>| {
-            if b.size.width.0 >= 40.0 && (box_width.get_untracked() - b.size.width.0).abs() > 1.0 {
-                box_width.set(b.size.width.0);
-            }
-        })
-        .on_press(move || ui.overlay.set(Some(Overlay::DeskMat)))
-        .child(dynamic(move || {
-            let Some(m) = model.get() else {
-                return text("点击编排屏幕布局")
-                    .text_size(px(11.5))
-                    .text_color(p.text_3)
-                    .into_element();
-            };
-            let on = active_on.get();
-            let cw = box_width.get().max(120.0);
-            let ch = 54.0_f32;
-            let bw = (m.bounds.right - m.bounds.left).max(1) as f32;
-            let bh = (m.bounds.bottom - m.bounds.top).max(1) as f32;
-            // Leave room at bottom for compact host labels
-            let usable_w = (cw - 24.0).max(40.0);
-            let usable_h = 30.0_f32;
-            let scale = (usable_w / bw).min(usable_h / bh);
-            let origin_x = (cw - bw * scale) * 0.5;
-            let origin_y = 6.0 + (usable_h - bh * scale) * 0.5;
-
-            let mut stage = view()
-                .w_full()
-                .h_full()
-                .relative()
-                .pointer_events(PointerEvents::None);
-
-            for host in &m.hosts {
-                let gx = origin_x + (host.group_rect.left - m.bounds.left) as f32 * scale;
-                let gy = origin_y + (host.group_rect.top - m.bounds.top) as f32 * scale;
-                let gw = ((host.group_rect.right - host.group_rect.left) as f32 * scale).max(12.0);
-                let gh = ((host.group_rect.bottom - host.group_rect.top) as f32 * scale).max(8.0);
-
-                // Subtle host group outer halo
-                let grp_bg = if !on {
-                    Color::rgba(0, 0, 0, 8)
-                } else if host.is_local {
-                    Color::rgba(0, 122, 255, 26)
-                } else {
-                    Color::rgba(255, 255, 255, 195)
-                };
-                let grp_border = if !on {
-                    Color::rgba(0, 0, 0, 16)
-                } else if host.is_target {
-                    p.accent
-                } else if host.is_local {
-                    Color::rgba(0, 122, 255, 86)
-                } else {
-                    Color::rgba(15, 23, 42, 22)
-                };
-
-                stage = stage.child(
-                    view()
-                        .absolute()
-                        .left(px(gx - 2.0))
-                        .top(px(gy - 2.0))
-                        .w(px(gw + 4.0))
-                        .h(px(gh + 4.0))
-                        .rounded(px(5.0))
-                        .bg(grp_bg)
-                        .border_1()
-                        .border_color(grp_border),
-                );
-
-                let (c1, c2, c3) = wallpaper_palette(&host.id);
-                let mon_border = if !on {
-                    rgb(0xb8bfc9).to_packed()
-                } else if host.is_target {
-                    p.accent
-                } else if host.is_local {
-                    rgb(0x1d4f91).to_packed()
-                } else {
-                    rgb(0x262b36).to_packed()
-                };
-
-                for (mi, mon) in host.monitors.iter().enumerate() {
-                    let mx = origin_x + (mon.left - m.bounds.left) as f32 * scale;
-                    let my = origin_y + (mon.top - m.bounds.top) as f32 * scale;
-                    let mw = ((mon.right - mon.left) as f32 * scale).max(10.0);
-                    let mh = ((mon.bottom - mon.top) as f32 * scale).max(8.0);
-                    let mut screen = view()
-                        .absolute()
-                        .left(px(mx))
-                        .top(px(my))
-                        .w(px(mw))
-                        .h(px(mh))
-                        .rounded(px(3.5))
-                        .border_1()
-                        .border_color(mon_border)
-                        .overflow_hidden();
-                    if on {
-                        screen = screen
-                            .bg_linear_to_br()
-                            .gradient_from(c1)
-                            .gradient_via(c2)
-                            .gradient_to(c3)
-                            .child(
-                                view()
-                                    .absolute()
-                                    .left(px(mw * 0.16))
-                                    .top(px(mh * 0.24))
-                                    .w(px((mw * 0.68).max(3.0)))
-                                    .h(px((mh * 0.44).max(2.0)))
-                                    .rounded(px(1.5))
-                                    .bg(Color::rgba(255, 255, 255, 48)),
-                            );
-                        if host.is_target && mi == 0 {
-                            screen = screen.child(
-                                view()
-                                    .absolute()
-                                    .left(px((mw * 0.62).max(2.0)))
-                                    .top(px((mh * 0.26).max(2.0)))
-                                    .size(px(6.0))
-                                    .rounded_full()
-                                    .bg(Color::rgba(255, 255, 255, 255))
-                                    .border_2()
-                                    .border_color(p.accent),
-                            );
-                        }
-                    } else {
-                        screen = screen.bg(rgb(0xd5dae2).to_packed());
-                    }
-                    stage = stage.child(screen);
-                }
-
-                // Host label below monitor group
-                let label_w = (gw + 22.0).max(40.0);
-                stage = stage.child(
-                    view()
-                        .absolute()
-                        .left(px(gx + gw * 0.5 - label_w * 0.5))
-                        .top(px((gy + gh + 3.0).min(ch - 13.0)))
-                        .w(px(label_w))
-                        .items_center()
-                        .child(
-                            text(host.label.clone())
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if !on {
-                                    p.text_3
-                                } else if host.is_local || host.is_target {
-                                    p.accent
-                                } else {
-                                    p.text_2
-                                })
-                                .truncate(),
-                        ),
-                );
-            }
-
-            // Glowing blue shared-edge seams when active
-            if on {
-                for seam in &m.seams {
-                    let sx = origin_x + (seam.left - m.bounds.left) as f32 * scale;
-                    let sy = origin_y + (seam.top - m.bounds.top) as f32 * scale;
-                    let sw = ((seam.right - seam.left) as f32 * scale).max(2.5);
-                    let sh = ((seam.bottom - seam.top) as f32 * scale).max(2.5);
-                    stage = stage
-                        .child(
-                            view()
-                                .absolute()
-                                .left(px(sx - 2.0))
-                                .top(px(sy - 2.0))
-                                .w(px(sw + 4.0))
-                                .h(px(sh + 4.0))
-                                .rounded_full()
-                                .bg(Color::rgba(0, 122, 255, 70)),
-                        )
-                        .child(
-                            view()
-                                .absolute()
-                                .left(px(sx - 0.5))
-                                .top(px(sy - 0.5))
-                                .w(px(sw + 1.0))
-                                .h(px(sh + 1.0))
-                                .rounded_full()
-                                .bg(p.accent),
-                        );
-                }
-            }
-
-            stage.into_element()
-        }))
-        .into_element()
-}
-
-fn clipboard_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
-    let clip = computed(move || {
-        ui.state.with(|s| {
-            s.clipboard
+            let acl_row = s
+                .host_features
                 .as_ref()
-                .map(|c| (true, c.enabled(), c.allowed_count()))
-                .unwrap_or((false, false, 0))
+                .and_then(|f| f.local_acl.as_ref())
+                .and_then(|acl| {
+                    acl.services
+                        .iter()
+                        .find(|r| r.service == AclService::DesktopStream)
+                });
+            let supported = acl_row.map(|r| r.supported).unwrap_or(true);
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            let enabled = acl_row
+                .map(|r| r.enabled)
+                .unwrap_or_else(|| s.desktop_stream.host_enabled_state());
+            #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+            let enabled = acl_row.map(|r| r.enabled).unwrap_or(false);
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            let viewer = s
+                .desktop_stream
+                .host_active_viewer()
+                .map(|peer| crate::peer_label(&s.devices, peer));
+            #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+            let viewer: Option<String> = None;
+            let denied = local_service_denied_count(s, AclService::DesktopStream);
+            (supported, enabled, viewer, denied)
         })
     });
-    let active_blue = computed(move || !paused.get() && clip.with(|v| v.1));
+    let active_blue = computed(move || !paused.get() && stream_info.with(|v| v.1));
 
     view()
         .flex_col()
         .justify_between()
-        .min_h(px(116.0))
-        .px(px(15.0))
-        .py(px(13.0))
-        .rounded(px(18.0))
+        .min_h(px(76.0))
+        .gap(px(8.0))
+        .px(px(13.0))
+        .py(px(11.0))
+        .rounded(px(16.0))
         .bg(move || {
             if active_blue.get() {
                 rgb(0xedf5ff).to_packed()
@@ -1357,6 +1081,149 @@ fn clipboard_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .bg(Color::TRANSPARENT)
+                        .on_press(move || {
+                            ui.overlay
+                                .set(Some(Overlay::Settings(SettingsSheetPage::LocalServices)));
+                        })
+                        .child(dynamic(move || {
+                            bento_icon_box(UiIcon::Monitor, active_blue.get(), false, p)
+                        }))
+                        .child(
+                            text("远程桌面")
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_1)
+                                .truncate(),
+                        ),
+                )
+                .child(dynamic(move || {
+                    let (supported, ..) = stream_info.get();
+                    let disabled = paused.get() || !supported;
+                    ios_switch(
+                        Some(SharedString::from("开关远程桌面")),
+                        move || active_blue.get(),
+                        disabled,
+                        true,
+                        move |next| {
+                            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                            ui.send(Action::DesktopStream(
+                                crate::desktop_stream::Action::HostEnabled(next),
+                            ));
+                            #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+                            ui.send(Action::SetLocalServiceEnabled {
+                                service: AclService::DesktopStream,
+                                enabled: next,
+                            });
+                        },
+                        p,
+                    )
+                })),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    text(move || {
+                        if paused.get() {
+                            return "已暂停".to_owned();
+                        }
+                        let (supported, enabled, viewer, denied) = stream_info.get();
+                        if !supported {
+                            "当前平台暂不支持".to_owned()
+                        } else if let Some(who) = viewer {
+                            format!("{who} 正在观看")
+                        } else if !enabled {
+                            "已关闭 · 点右侧开启".to_owned()
+                        } else if denied > 0 {
+                            format!("同网可连 · 已排除 {denied} 台")
+                        } else {
+                            "已开启 · 同网成员可连".to_owned()
+                        }
+                    })
+                    .text_size(px(11.5))
+                    .text_color(move || {
+                        if active_blue.get() {
+                            rgb(0x005ec4).to_packed()
+                        } else {
+                            p.text_3
+                        }
+                    })
+                    .truncate()
+                    .flex_1(),
+                )
+                .child(bento_footer_link("选项 ›", p, move || {
+                    ui.overlay
+                        .set(Some(Overlay::Settings(SettingsSheetPage::LocalServices)));
+                })),
+        )
+}
+
+fn clipboard_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
+    let clip = computed(move || {
+        ui.state.with(|s| {
+            let denied = local_service_denied_count(s, AclService::Clipboard);
+            let default_allow = s
+                .host_features
+                .as_ref()
+                .and_then(|f| f.local_acl.as_ref())
+                .and_then(|acl| {
+                    acl.services
+                        .iter()
+                        .find(|r| r.service == AclService::Clipboard)
+                })
+                .is_some_and(|r| r.members_default_allow);
+            s.clipboard
+                .as_ref()
+                .map(|c| (true, c.enabled(), c.allowed_count(), default_allow, denied))
+                .unwrap_or((false, false, 0, default_allow, denied))
+        })
+    });
+    let active_blue = computed(move || !paused.get() && clip.with(|v| v.1));
+
+    view()
+        .flex_col()
+        .justify_between()
+        .min_h(px(76.0))
+        .gap(px(8.0))
+        .px(px(13.0))
+        .py(px(11.0))
+        .rounded(px(16.0))
+        .bg(move || {
+            if active_blue.get() {
+                rgb(0xedf5ff).to_packed()
+            } else {
+                p.bg_card
+            }
+        })
+        .border_1()
+        .border_color(move || {
+            if active_blue.get() {
+                Color::rgba(0, 122, 255, 56)
+            } else {
+                p.border
+            }
+        })
+        .shadow([card_shadow()])
+        .opacity(move || if paused.get() { 0.62_f32 } else { 1.0_f32 })
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    button()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_1()
+                        .min_w(px(0.0))
                         .bg(Color::TRANSPARENT)
                         .on_press(move || ui.overlay.set(Some(Overlay::ClipboardOpts)))
                         .child(dynamic(move || {
@@ -1364,13 +1231,14 @@ fn clipboard_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                         }))
                         .child(
                             text("通用剪贴板")
-                                .text_size(px(14.0))
+                                .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_1),
+                                .text_color(p.text_1)
+                                .truncate(),
                         ),
                 )
                 .child(dynamic(move || {
-                    let (present, _, _) = clip.get();
+                    let (present, ..) = clip.get();
                     let disabled = paused.get() || !present;
                     ios_switch(
                         Some(SharedString::from("开关通用剪贴板")),
@@ -1383,58 +1251,37 @@ fn clipboard_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                 })),
         )
         .child(
-            button()
-                .w_full()
-                .items_start()
-                .bg(Color::TRANSPARENT)
-                .mt(px(8.0))
-                .on_press(move || ui.overlay.set(Some(Overlay::ClipboardOpts)))
-                .child(
-                    text(move || {
-                        if paused.get() {
-                            return "同步已暂停".to_owned();
-                        }
-                        let (present, enabled, allowed) = clip.get();
-                        if !present {
-                            "剪贴板状态暂不可用".to_owned()
-                        } else if enabled {
-                            if allowed > 0 {
-                                format!("已开启 · {allowed} 台设备双向互通")
-                            } else {
-                                "已开启 · 尚未放行对端设备".to_owned()
-                            }
-                        } else {
-                            "已关闭 · 轻点右上角开启".to_owned()
-                        }
-                    })
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || {
-                        if active_blue.get() {
-                            rgb(0x005ec4).to_packed()
-                        } else {
-                            p.text_2
-                        }
-                    }),
-                ),
-        )
-        .child(
             view()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
-                .mt(px(8.0))
+                .gap(px(6.0))
                 .child(
                     text(move || {
-                        if active_blue.get() {
-                            "文本、HTML、PNG 与文件接力"
+                        if paused.get() {
+                            return "已暂停".to_owned();
+                        }
+                        let (present, enabled, allowed, default_allow, denied) = clip.get();
+                        if !present {
+                            "暂不可用".to_owned()
+                        } else if !enabled {
+                            "已关闭 · 点右侧开启".to_owned()
+                        } else if denied > 0 {
+                            format!("私网互通 · 已排除 {denied} 台")
+                        } else if default_allow || allowed > 0 {
+                            "文本、图片与文件接力".to_owned()
                         } else {
-                            "可按设备设置剪贴板接力权限"
+                            "已开启 · 点选项管理设备".to_owned()
                         }
                     })
-                    .text_size(px(11.0))
-                    .text_color(p.text_3)
+                    .text_size(px(11.5))
+                    .text_color(move || {
+                        if active_blue.get() {
+                            rgb(0x005ec4).to_packed()
+                        } else {
+                            p.text_3
+                        }
+                    })
                     .truncate()
                     .flex_1(),
                 )
@@ -1449,6 +1296,10 @@ fn notifications_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
     let notif_on =
         computed(move || !paused.get() && active.get() && !ui.notifications.suspended.get());
     let unread = computed(move || ui.notification_badge_count());
+    let denied_cnt = computed(move || {
+        ui.state
+            .with(|s| local_service_denied_count(s, AclService::Notifications))
+    });
     let mute_tick = signal(0u64);
     nsh_core::element::set_interval(std::time::Duration::from_secs(30), move || {
         mute_tick.update(|n| *n = n.wrapping_add(1));
@@ -1457,10 +1308,11 @@ fn notifications_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
     view()
         .flex_col()
         .justify_between()
-        .min_h(px(116.0))
-        .px(px(15.0))
-        .py(px(13.0))
-        .rounded(px(18.0))
+        .min_h(px(76.0))
+        .gap(px(8.0))
+        .px(px(13.0))
+        .py(px(11.0))
+        .rounded(px(16.0))
         .bg(p.bg_card)
         .border_1()
         .border_color(p.border)
@@ -1477,6 +1329,8 @@ fn notifications_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
+                        .flex_1()
+                        .min_w(px(0.0))
                         .bg(Color::TRANSPARENT)
                         .on_press(move || {
                             ui.overlay
@@ -1487,9 +1341,10 @@ fn notifications_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                         }))
                         .child(
                             text("跨设备通知")
-                                .text_size(px(14.0))
+                                .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_1),
+                                .text_color(p.text_1)
+                                .truncate(),
                         ),
                 )
                 .child(dynamic(move || {
@@ -1512,59 +1367,39 @@ fn notifications_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                 })),
         )
         .child(
-            button()
-                .w_full()
-                .items_start()
-                .bg(Color::TRANSPARENT)
-                .mt(px(8.0))
-                .on_press(move || {
-                    ui.overlay
-                        .set(Some(Overlay::NotifOpts(NotifSheetPage::Root)));
-                })
-                .child(
-                    text(move || {
-                        if paused.get() {
-                            return "同步已暂停 · 恢复后自动续连".to_owned();
-                        }
-                        if !active.get() {
-                            return "待联机 · 上线后自动就绪".to_owned();
-                        }
-                        if ui.notifications.suspended.get() {
-                            return "已关闭 · 轻点右上角恢复接收".to_owned();
-                        }
-                        let _ = mute_tick.get();
-                        if ui.is_muted_now() {
-                            let mins = ui.muted_remaining_minutes();
-                            return format!("静音中 · 剩余 {mins} 分钟");
-                        }
-                        let preview = preview_policy_label(ui.notifications.preview.get());
-                        let count = unread.get();
-                        if count > 0 {
-                            format!("{count} 条待处理通知 · {preview}")
-                        } else {
-                            format!("接收通道已就绪 · {preview}")
-                        }
-                    })
-                    .text_size(px(12.0))
-                    .text_color(p.text_2),
-                ),
-        )
-        .child(
             view()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
-                .mt(px(8.0))
+                .gap(px(6.0))
                 .child(
                     text(move || {
-                        if notif_on.get() {
-                            "支持快捷回复与双向清除"
+                        if paused.get() {
+                            return "已暂停".to_owned();
+                        }
+                        if !active.get() {
+                            return "待联机 · 上线后就绪".to_owned();
+                        }
+                        if ui.notifications.suspended.get() {
+                            return "已关闭 · 点右侧开启".to_owned();
+                        }
+                        let _ = mute_tick.get();
+                        if ui.is_muted_now() {
+                            let mins = ui.muted_remaining_minutes();
+                            return format!("静音 · 剩 {mins} 分钟");
+                        }
+                        let preview = preview_policy_label(ui.notifications.preview.get());
+                        let count = unread.get();
+                        let denied = denied_cnt.get();
+                        if count > 0 {
+                            format!("{count} 条待处理 · {preview}")
+                        } else if denied > 0 {
+                            format!("{preview} · 排除 {denied} 台")
                         } else {
-                            "点击右侧调整通知方式"
+                            preview.to_owned()
                         }
                     })
-                    .text_size(px(11.0))
+                    .text_size(px(11.5))
                     .text_color(p.text_3)
                     .truncate()
                     .flex_1(),
@@ -1945,12 +1780,24 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
                         .text_color(p.text_2),
                 )
                 .child(when(
-                    move || row.with(|r| r.kvm_disabled),
-                    move || exception_chip("键鼠已关闭", p),
+                    move || row.with(|r| r.kvm_denied),
+                    move || exception_chip("键鼠已禁止", p),
                 ))
                 .child(when(
-                    move || row.with(|r| r.clip_disabled),
-                    move || exception_chip("剪贴板已关闭", p),
+                    move || row.with(|r| r.stream_denied),
+                    move || exception_chip("远程桌面已禁止", p),
+                ))
+                .child(when(
+                    move || row.with(|r| r.clip_denied),
+                    move || exception_chip("剪贴板已禁止", p),
+                ))
+                .child(when(
+                    move || row.with(|r| r.files_denied),
+                    move || exception_chip("收文件已禁止", p),
+                ))
+                .child(when(
+                    move || row.with(|r| r.notif_denied),
+                    move || exception_chip("通知已禁止", p),
                 ))
                 .child(when(
                     move || row.with(|r| !r.can_stream),

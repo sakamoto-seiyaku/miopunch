@@ -158,6 +158,7 @@ pub(crate) struct Ui {
     desktop_input: desktop_input::Panel,
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     desktop_stream: desktop_stream::Panel,
+    last_stream_issue_at: Signal<Option<miocube_types::desktop_stream::IssueTime>>,
     #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     links: links::Panel,
 }
@@ -335,6 +336,7 @@ fn confirms_entry(stage: &Stage) -> bool {
 
 impl Ui {
     fn new(worker: &'static Worker, snapshot: Snapshot) -> Self {
+        let initial_stream_issue_at = snapshot_stream_issue(&snapshot).0;
         Self {
             worker,
             scope: snapshot.scope,
@@ -376,6 +378,7 @@ impl Ui {
             desktop_input: desktop_input::Panel::new(),
             #[cfg(any(windows, test, not(feature = "host-runtime")))]
             desktop_stream: desktop_stream::Panel::new(),
+            last_stream_issue_at: signal(initial_stream_issue_at),
             #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
             links: links::Panel::new(),
         }
@@ -463,6 +466,8 @@ impl Ui {
                 self.navigate(Route::Devices);
                 self.delivered_join_link.set(None);
             }
+            let (issue_at, issue) = snapshot_stream_issue(&next);
+            self.sync_stream_issue_toast(issue_at, issue);
             let scope = next.scope;
             self.state.set(next);
             Self { scope, ..self }.route_deep_link();
@@ -671,6 +676,7 @@ impl Ui {
 
     #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
     fn screen_region(self) -> AnyElement {
+        self.watch_stream_issues();
         let p = UiPalette::light();
         let gallery = computed(move || self.shows_onboarding());
         #[cfg(target_os = "android")]
@@ -930,6 +936,7 @@ impl Ui {
     }
 
     fn workbench(self) -> AnyElement {
+        self.watch_stream_issues();
         let p = UiPalette::light();
         let never_gallery = computed(|| false);
         #[cfg(target_os = "android")]
@@ -1832,6 +1839,26 @@ impl Ui {
         self.toast_message.set(Some(message));
     }
 
+    fn sync_stream_issue_toast(
+        self,
+        issue_at: Option<miocube_types::desktop_stream::IssueTime>,
+        issue: Option<miocube_types::desktop_stream::StreamIssue>,
+    ) {
+        if let (Some(at), Some(issue)) = (issue_at, issue)
+            && self.last_stream_issue_at.get_untracked() != Some(at)
+        {
+            self.last_stream_issue_at.set(Some(at));
+            self.show_toast(stream_issue_toast_message(issue));
+        }
+    }
+
+    fn watch_stream_issues(self) {
+        effect(move || {
+            let (issue_at, issue) = self.state.with(snapshot_stream_issue);
+            self.sync_stream_issue_toast(issue_at, issue);
+        });
+    }
+
     pub(crate) fn set_dev_lens_enabled(self, enabled: bool) {
         self.dev_lens_enabled.set(enabled);
         if !enabled && self.route.get_untracked() == Route::Dev {
@@ -1985,6 +2012,44 @@ impl Ui {
             });
         });
     }
+}
+
+fn snapshot_stream_issue(
+    snapshot: &Snapshot,
+) -> (
+    Option<miocube_types::desktop_stream::IssueTime>,
+    Option<miocube_types::desktop_stream::StreamIssue>,
+) {
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    {
+        let playback = snapshot.desktop_stream.playback();
+        (playback.last_issue_at, playback.last_issue)
+    }
+    #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+    {
+        let _ = snapshot;
+        (None, None)
+    }
+}
+
+pub(crate) fn stream_issue_toast_message(
+    issue: miocube_types::desktop_stream::StreamIssue,
+) -> String {
+    use miocube_types::desktop_stream::StreamIssue;
+    let reason = match issue {
+        StreamIssue::Denied => {
+            "桌面串流未获授权或权限已撤销，请确认对方已开启「远程桌面」并允许本机访问"
+        }
+        StreamIssue::Busy => "被控设备已有其他观看者，请稍后重试",
+        StreamIssue::Interrupted => "桌面串流连接中断或超时",
+        StreamIssue::Hardware => "所选编码的硬件路径不可用，请检查显卡、驱动或媒体组件",
+        StreamIssue::InvalidMedia => "串流编码或首个关键帧无效，请重试或切换编码格式",
+        StreamIssue::HostFailed => "被控设备采集或远控失败，请检查被控端桌面会话状态",
+        StreamIssue::Connection => "无法连接到被控设备的桌面串流服务",
+        StreamIssue::Window => "无法打开或绘制桌面观看窗口",
+        StreamIssue::NoDisplay => "被控端当前没有可用的活动显示器",
+    };
+    format!("远程桌面连接失败：{reason}")
 }
 
 fn normalize_link(link: &str) -> String {

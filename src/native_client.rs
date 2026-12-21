@@ -582,6 +582,22 @@ impl NativeClient {
         Ok((read.status, read.guest, read.view.stage))
     }
 
+    /// Inspect a saved node directory offline without starting networking,
+    /// reporting `MembershipStage::Removed` when this device has already left
+    /// or been removed from its previous network.
+    pub async fn inspect_saved_stage(
+        dir: impl AsRef<Path>,
+    ) -> Result<miocube_core::membership_view::MembershipStage, ClientError> {
+        let node = NativeNetwork::open(dir).await?;
+        let ended = node.membership_ended();
+        node.close().await;
+        if ended {
+            Ok(miocube_core::membership_view::MembershipStage::Removed)
+        } else {
+            Ok(miocube_core::membership_view::MembershipStage::Ready)
+        }
+    }
+
     /// Observe the installed node without advancing admission or mounting host services.
     pub async fn membership_view(
         &self,
@@ -2062,12 +2078,43 @@ impl NativeClient {
         let client_runtime = self.runtime();
         client_runtime.resources.tcp_listen_addrs()
     }
+    /// Ensure formal mesh members are allowed by default when enabling a local
+    /// service whose rule has not been switched to an explicit allowlist.
+    /// Existing per-device subtractive `denied` entries are always preserved.
+    pub(crate) async fn ensure_members_default_allow(
+        &self,
+        service: crate::service_policy::Service,
+    ) {
+        let Ok(snapshot) = self.local_service_snapshot(false, false).await else {
+            return;
+        };
+        let access = &snapshot.access;
+        if !access.member(access.local) {
+            return;
+        }
+        let current = access.ledger.rule(access.local, service);
+        if current.rule.members || !current.rule.allowed.is_empty() {
+            return;
+        }
+        let mut rule = current.rule;
+        rule.members = true;
+        if !service.guest_supported() {
+            rule.guests = false;
+        }
+        let _ = self
+            .set_service_rule(access.local, service, current.revision, rule)
+            .await;
+    }
+
     /// Explicit local opt-in. Membership alone never starts the receiver.
     pub async fn enable_files(&self, directory: impl AsRef<Path>) -> Result<(), ClientError> {
         self.enable_file_receiver(crate::native_file_transfer::ReceiveDirectory::Fixed(
             directory.as_ref().to_owned(),
         ))
-        .await
+        .await?;
+        self.ensure_members_default_allow(crate::service_policy::Service::Files)
+            .await;
+        Ok(())
     }
 
     /// The saved mode and its effective location on this host.

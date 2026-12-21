@@ -48,6 +48,8 @@ pub struct UserViewerOpenInfo {
     pub audio_state: AudioHostState,
     pub host_muted: bool,
     pub codec: Codec,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_codecs: Vec<Codec>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encoder_name: Option<String>,
     pub frame_size: (u32, u32),

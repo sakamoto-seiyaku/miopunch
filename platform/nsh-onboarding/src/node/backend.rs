@@ -24,7 +24,9 @@ use miocube_native::{
     invitation_pairing::PairingInfo,
     local_api::{LocalApiError, host_features, read_recovery_card_file, verify_recovery_card},
     manual_admission::{AdmissionRequest, AdmissionStage},
-    native_client::{ClientError, ClientInvitation, DeviceAlias, NativeClient, ViewScope},
+    native_client::{
+        ClientError, ClientInvitation, DeviceAlias, MembershipStage, NativeClient, ViewScope,
+    },
     native_pairing::{NativePairing, PairingProfile},
     service_policy::{GuestPhase, RuleStatus, Service},
     windows_service::{
@@ -114,6 +116,37 @@ pub(crate) async fn restore_android_stream(client: &NativeClient) {
     {
         eprintln!("恢复 Android 屏幕共享失败：{error}");
     }
+}
+
+/// Best-effort default-on Files service after standalone network creation or admission.
+/// Returns `true` once handled (already configured or enabled), or `false` when the node
+/// is not yet a formal member (e.g. awaiting admission approval) so `advance()` can retry.
+async fn try_auto_enable_standalone_files(
+    client: &NativeClient,
+    data_dir: &std::path::Path,
+) -> bool {
+    let status = client.status().await;
+    if !status.member_ready() {
+        return false;
+    }
+    if client.files_enabled() {
+        return true;
+    }
+    let receive_dir = data_dir.join("received");
+    if tokio::fs::create_dir_all(&receive_dir).await.is_ok()
+        && client.enable_files(&receive_dir).await.is_ok()
+        && let Ok(current) = client.service_rule_status(Service::Files).await
+        && !current.rule.members
+        && current.rule.allowed.is_empty()
+        && current.rule.denied.is_empty()
+    {
+        let mut rule = current.rule;
+        rule.members = true;
+        let _ = client
+            .set_service_rule(status.node.node_id, Service::Files, current.revision, rule)
+            .await;
+    }
+    true
 }
 
 fn standalone_stream_supported() -> bool {
@@ -2010,6 +2043,55 @@ fn left_network_flag_path(node_path: &std::path::Path) -> PathBuf {
         .join(LEFT_NETWORK_FLAG_FILE)
 }
 
+/// Archive a retired standalone node directory (`<base>/node`) to a sibling
+/// `<base>/node-removed-<ms>` directory so `NativeClient::create_named` /
+/// `join_named` / `NativePairing::start_named` see an absent node path while
+/// preserving sibling `received/` / non-node directories and keeping the old
+/// node's identity files (and any inner `received/` files) intact on disk.
+async fn archive_removed_node_dir(path: &std::path::Path) -> Result<(), ClientError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or("无法确定已退出节点目录的父目录")?
+        .to_path_buf();
+    let source = path.to_path_buf();
+    let move_once = |source: PathBuf, parent: PathBuf| async move {
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            if !source.exists() {
+                return Ok(());
+            }
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let mut archive_dir = parent.join(format!("node-removed-{stamp}"));
+            let mut suffix = 1u32;
+            while archive_dir.exists() {
+                archive_dir = parent.join(format!("node-removed-{stamp}-{suffix}"));
+                suffix += 1;
+            }
+            match std::fs::rename(&source, &archive_dir) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            }
+        })
+        .await
+        .map_err(|err| ClientError::from(err.to_string()))?
+        .map_err(ClientError::from)
+    };
+    if let Err(first_err) = move_once(source.clone(), parent.clone()).await {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if let Err(second_err) = move_once(source, parent).await {
+            return Err(format!(
+                "已关闭旧节点，但归档已退出节点目录失败：{second_err}（首次：{first_err}）"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct Controller {
     pub(super) commands: super::CommandLoop<Action>,
     service_identity: Option<ServiceIdentity>,
@@ -2039,6 +2121,8 @@ pub(super) struct Controller {
     /// 服务模式下用户在 Contacting/AwaitingApproval 点击「取消申请」后的本地抑制标记。
     /// Windows 后台服务当前 IPC 协议未提供撤回已提交入网请求的 RPC，本地停止等待并退回 Stage::New。
     service_join_cancelled: bool,
+    /// 独立模式新建/入网保存成功后，待节点正式成为成员后最佳努力开启默认 Files 服务。
+    pending_default_files_init: bool,
     #[cfg(any(windows, test))]
     pub(super) shares: FileController,
     #[cfg(target_os = "android")]
@@ -2090,6 +2174,7 @@ impl Controller {
             sync_job: None,
             self_left,
             service_join_cancelled: false,
+            pending_default_files_init: false,
             #[cfg(any(windows, test))]
             shares: FileController::new(selection_tx),
             #[cfg(target_os = "android")]
@@ -2408,6 +2493,7 @@ impl Controller {
     #[cfg(any(windows, test))]
     pub(super) fn attach_control(&mut self, control: Arc<UserControlClient>) {
         self.advance_epoch();
+        self.pending_default_files_init = false;
         let service_name = self.options.service_name.clone();
         #[cfg(windows)]
         let pipe_name = self.options.service_pipe_name.clone();
@@ -2898,6 +2984,7 @@ impl Controller {
         self.stop_session_work().await;
         let retired = Box::pin(client.retire_runtime()).await;
         self.invitation = None;
+        self.pending_default_files_init = false;
         #[cfg(any(windows, test))]
         let seq = self.links.next_seq().await;
         let mut state = self.state.lock().unwrap();
@@ -4569,19 +4656,124 @@ impl Controller {
         Ok(())
     }
 
-    fn require_new(&self) -> Result<(), ClientError> {
+    async fn require_new(&mut self) -> Result<(), ClientError> {
         #[cfg(not(target_os = "android"))]
         if self.lease.is_none() {
             return Err("节点尚未打开".into());
         }
-        if self.client.is_some() || self.path.exists() {
-            return Err("这份实验数据已经有一个网络节点".into());
+        if let Some(client) = self.client.clone() {
+            let is_removed = client
+                .membership_view(ViewScope::Host)
+                .await
+                .is_ok_and(|snapshot| snapshot.view.stage == MembershipStage::Removed);
+            drop(client);
+            if !is_removed {
+                return Err("这份实验数据已经有一个网络节点".into());
+            }
+            self.retire_and_archive_removed_standalone().await?;
+            return Ok(());
+        }
+        if self.path.exists() {
+            #[cfg(target_os = "android")]
+            let _lease = HostLease::acquire(&self.path)?;
+            let is_removed = match NativeClient::open(&self.path, Ipv4Addr::UNSPECIFIED).await {
+                Ok(client) => {
+                    let removed = client
+                        .membership_view(ViewScope::Host)
+                        .await
+                        .is_ok_and(|snapshot| snapshot.view.stage == MembershipStage::Removed);
+                    let _ = Box::pin(client.retire_runtime()).await;
+                    drop(client);
+                    removed
+                }
+                Err(_) => false,
+            };
+            if !is_removed {
+                return Err("这份实验数据已经有一个网络节点".into());
+            }
+            self.invitation = None;
+            self.pending_default_files_init = false;
+            self.clear_self_left();
+            archive_removed_node_dir(&self.path).await?;
+            self.reset_standalone_snapshot_after_archive().await;
         }
         Ok(())
     }
 
+    async fn retire_and_archive_removed_standalone(&mut self) -> Result<(), ClientError> {
+        self.invitation = None;
+        self.pending_default_files_init = false;
+        self.clear_self_left();
+        #[cfg(not(target_os = "android"))]
+        {
+            let client = self.take_standalone_client();
+            self.stop_session_work().await;
+            if let Some(client) = client {
+                let _ = Box::pin(client.retire_runtime()).await;
+                drop(client);
+            }
+            archive_removed_node_dir(&self.path).await?;
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = self.request_android_host(false).await;
+            drop(self.take_standalone_client());
+            self.stop_session_work().await;
+            let _lease = HostLease::acquire(&self.path)?;
+            archive_removed_node_dir(&self.path).await?;
+        }
+        self.reset_standalone_snapshot_after_archive().await;
+        Ok(())
+    }
+
+    async fn reset_standalone_snapshot_after_archive(&mut self) {
+        self.advance_epoch();
+        let scope = self.commands.epoch();
+        #[cfg(not(target_os = "android"))]
+        {
+            #[cfg(any(windows, test))]
+            let seq = self.links.next_seq().await;
+            let mut state = self.state.lock().expect("onboarding view state");
+            #[cfg(any(windows, test))]
+            self.links.refresh(&mut state.links, seq, None);
+            let runtime_mode = state.runtime_mode.clone();
+            #[cfg(any(windows, test))]
+            let links = std::mem::take(&mut state.links);
+            *state = Snapshot {
+                scope,
+                stage: Stage::New,
+                removed_reason: RemovedReason::Unknown,
+                runtime_mode,
+                #[cfg(windows)]
+                host_selected: true,
+                #[cfg(any(windows, test))]
+                links,
+                ..Snapshot::default()
+            };
+            #[cfg(windows)]
+            if let Some(stream) = &self.desktop_stream {
+                stream.seed_view(&mut state.desktop_stream);
+            }
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.change(|state| {
+                state.scope = scope;
+                state.stage = Stage::New;
+                state.removed_reason = RemovedReason::Unknown;
+                state.network_paused = false;
+                state.android_has_identity = false;
+                state.devices.clear();
+                state.requests.clear();
+                state.code.clear();
+                state.last_error = None;
+                state.message.clear();
+            });
+        }
+    }
+
     async fn create_standalone(&mut self, alias: Option<&DeviceAlias>) -> Result<(), ClientError> {
-        self.require_new()?;
+        self.require_new().await?;
         if self.pairing.is_some() {
             return Err("请先完成或取消配对".into());
         }
@@ -4589,6 +4781,10 @@ impl Controller {
         let _lease = HostLease::acquire(&self.path)?;
         self.change(|state| state.stage = Stage::Starting);
         let result = NativeClient::create_named(&self.path, Ipv4Addr::UNSPECIFIED, alias).await;
+        if let Ok(client) = &result {
+            let done = try_auto_enable_standalone_files(client, &self.path).await;
+            self.pending_default_files_init = !done;
+        }
         self.install(result).await?;
         #[cfg(target_os = "android")]
         self.start_android_after_onboarding(_lease).await?;
@@ -4600,7 +4796,7 @@ impl Controller {
         invitation: ClientInvitation,
         alias: Option<&DeviceAlias>,
     ) -> Result<(), ClientError> {
-        self.require_new()?;
+        self.require_new().await?;
         #[cfg(target_os = "android")]
         let _lease = HostLease::acquire(&self.path)?;
         self.change(|state| {
@@ -4609,6 +4805,10 @@ impl Controller {
         });
         let result =
             NativeClient::join_named(&self.path, &invitation, Ipv4Addr::UNSPECIFIED, alias).await;
+        if let Ok(client) = &result {
+            let done = try_auto_enable_standalone_files(client, &self.path).await;
+            self.pending_default_files_init = !done;
+        }
         self.install(result).await?;
         #[cfg(target_os = "android")]
         self.start_android_after_onboarding(_lease).await?;
@@ -4620,7 +4820,7 @@ impl Controller {
     }
 
     async fn pair_standalone(&mut self, alias: Option<DeviceAlias>) -> Result<String, ClientError> {
-        self.require_new()?;
+        self.require_new().await?;
         if let Some(pairing) = &self.pairing {
             return Ok(pairing.information().text()?);
         }
@@ -4742,6 +4942,8 @@ impl Controller {
                 let (client, invitation) = pairing
                     .activate(Ipv4Addr::UNSPECIFIED, Default::default())
                     .await?;
+                let files_done = try_auto_enable_standalone_files(&client, &self.path).await;
+                self.pending_default_files_init = !files_done;
                 #[cfg(target_os = "android")]
                 {
                     drop(invitation);
@@ -4776,6 +4978,10 @@ impl Controller {
         // not by an ordinary invitation or the standalone guest retry below.
         if status.membership_ended || status.manual_rejected || !status.replacement_ready {
             return;
+        }
+        if self.pending_default_files_init && status.member_ready() {
+            self.pending_default_files_init = false;
+            let _ = try_auto_enable_standalone_files(client, &self.path).await;
         }
         #[cfg(windows)]
         if status.member_ready() {

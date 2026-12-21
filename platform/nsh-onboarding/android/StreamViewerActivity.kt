@@ -28,7 +28,9 @@ import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONArray
 import java.nio.ByteBuffer
+import java.util.Locale
 import kotlin.math.roundToInt
 
 @Suppress("DEPRECATION")
@@ -47,11 +49,42 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
     private lateinit var cursor: TextView
     private lateinit var adjustment: View
     private var toolbar: View? = null
+    private data class HostDisplay(
+        val id: Int,
+        val name: String,
+        val width: Int,
+        val height: Int,
+        val hz: Int,
+        val primary: Boolean,
+        val active: Boolean
+    ) {
+        val shortName: String get() = name.ifBlank { "显示器 $id" }
+        val metaText: String get() = buildString {
+            append("${width}×${height}")
+            if (hz > 0) append(" · ${hz}Hz")
+        }
+    }
+
     private var player: StreamAudioPlayer? = null
     private var audioFailed = false
-    private var muted = false
     private var resolution = 1080
     private var fps = 60
+    private var selectedCodec = 0
+    private var maxBitrateId = 3
+    private var hostDisplayMode = 0
+    private var cfrEnabled = false
+    private var osdEnabled = false
+    private var autoRotateEnabled = false
+    private var viewportZoom = 1f
+    private var supportedCodecsMask = 7
+    private var liveKbps = 0L
+    private var liveRttMs = -1L
+    private var livePathKind = 0
+    private var activeDisplayId = 0
+    private var displays: List<HostDisplay> = emptyList()
+    private var lastDisplaysJson = ""
+    private var lastRenderedFps = 0
+    private var lastDecodePresentMs = -1L
     private var peer = ""
     private lateinit var peerId: String
     // Fixed by the Rust session, not by a display label or changing media capabilities.
@@ -128,6 +161,20 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
     private external fun nativeText(handle: Long, chunks: Array<String>, taps: IntArray): Boolean
     private external fun nativeTouch(handle: Long, gesture: Long, sample: Long, contacts: IntArray)
     private external fun nativeAudio(handle: Long, bytes: ByteBuffer, meta: LongArray): Int
+    private external fun nativeSupportedCodecs(handle: Long): Int
+    private external fun nativeTelemetry(handle: Long): LongArray?
+    private external fun nativeDisplaysJson(handle: Long): String?
+    private external fun nativeSelectDisplay(handle: Long, displayId: Int)
+    private external fun nativePatchPrefs(
+        handle: Long,
+        codec: Int,
+        resCap: Int,
+        fps: Int,
+        maxBitrate: Int,
+        hostDisplayMode: Int,
+        vsync: Int,
+        cfr: Int
+    )
 
     private fun control(kind: Int, a: Int = 0, b: Int = 0) {
         if (handle != 0L && (!viewOnly || kind == QUALITY || kind == AUDIO || kind == AUDIO_RESET)) {
@@ -137,21 +184,141 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
 
     private fun fixed(value: Double) = if (value.isFinite()) (value * 65536).roundToInt() else 0
 
+    private fun codecLabel(id: Int): String = when (id) {
+        CODEC_H264 -> "H.264"
+        CODEC_HEVC -> "HEVC"
+        CODEC_AV1 -> "AV1"
+        else -> "—"
+    }
+
+    private fun bitrateLabel(id: Int): String = when (id) {
+        0 -> "自动"
+        1 -> "3M"
+        2 -> "5M"
+        3 -> "10M"
+        4 -> "20M"
+        5 -> "30M"
+        6 -> "50M"
+        else -> "10M"
+    }
+
+    private fun activeCodecId(): Int = when {
+        selectedCodec in CODEC_H264..CODEC_AV1 -> selectedCodec
+        videoCodec in CODEC_H264..CODEC_AV1 -> videoCodec
+        else -> 0
+    }
+
+    private fun activeDisplay(): HostDisplay? =
+        displays.find { it.id == activeDisplayId }
+            ?: displays.find { it.active }
+            ?: displays.find { it.primary }
+            ?: displays.firstOrNull()
+
+    private fun parseDisplays(json: String): List<HostDisplay> = runCatching {
+        val arr = JSONArray(json)
+        List(arr.length()) { i ->
+            val obj = arr.getJSONObject(i)
+            HostDisplay(
+                id = obj.optInt("id", i + 1),
+                name = obj.optString("name", ""),
+                width = obj.optInt("w", 0),
+                height = obj.optInt("h", 0),
+                hz = obj.optInt("hz", 0),
+                primary = obj.optBoolean("primary", false),
+                active = obj.optBoolean("active", false)
+            )
+        }
+    }.getOrDefault(emptyList())
+
+    private fun pushOsd() {
+        hud.updateOsd(
+            enabled = osdEnabled,
+            codec = codecLabel(activeCodecId()),
+            fps = lastRenderedFps,
+            kbps = liveKbps,
+            decodePresentMs = lastDecodePresentMs,
+            rtt = liveRttMs,
+            path = livePathKind
+        )
+    }
+
+    private fun syncTelemetry(forceRefresh: Boolean = false) {
+        if (handle == 0L) return
+        val newMask = nativeSupportedCodecs(handle)
+        val maskChanged = newMask != supportedCodecsMask
+        supportedCodecsMask = newMask
+
+        var prefsChanged = false
+        val tel = nativeTelemetry(handle)
+        if (tel != null && tel.size >= 12) {
+            liveKbps = tel[0]
+            liveRttMs = tel[1]
+            livePathKind = tel[2].toInt()
+            val nextDisp = tel[3].toInt()
+            if (nextDisp != activeDisplayId) {
+                activeDisplayId = nextDisp
+                prefsChanged = true
+            }
+            val nextCodec = tel[5].toInt()
+            if (nextCodec in CODEC_H264..CODEC_AV1 && nextCodec != selectedCodec) {
+                selectedCodec = nextCodec
+                prefsChanged = true
+            }
+            val nextFps = tel[6].toInt()
+            if (nextFps in listOf(30, 60, 120) && nextFps != fps) {
+                fps = nextFps
+                prefsChanged = true
+            }
+            val nextRes = tel[7].toInt()
+            if (nextRes in listOf(720, 1080, 1440, 2160) && nextRes != resolution) {
+                resolution = nextRes
+                prefsChanged = true
+            }
+            val nextBr = tel[8].toInt()
+            if (nextBr in 0..6 && nextBr != maxBitrateId) {
+                maxBitrateId = nextBr
+                prefsChanged = true
+            }
+            val nextHostMode = tel[9].toInt()
+            if (nextHostMode in 0..1 && nextHostMode != hostDisplayMode) {
+                hostDisplayMode = nextHostMode
+                prefsChanged = true
+            }
+            val nextCfr = tel[11] != 0L
+            if (nextCfr != cfrEnabled) {
+                cfrEnabled = nextCfr
+                prefsChanged = true
+            }
+        }
+
+        val json = nativeDisplaysJson(handle)
+        var displaysChanged = false
+        if (json != null && json != lastDisplaysJson) {
+            displaysChanged = true
+            lastDisplaysJson = json
+            displays = parseDisplays(json)
+            if (displays.size <= 1 && hud.page == StreamMenuPage.Displays) {
+                hud.goBack()
+            }
+        }
+
+        hud.updateHeader(peer.ifBlank { "MioCube" }, liveRttMs, livePathKind)
+        pushOsd()
+        if (forceRefresh || maskChanged || displaysChanged || prefsChanged) {
+            hud.refresh()
+        }
+    }
+
     private val tick = object : Runnable {
         override fun run() {
             if (!resumed || isFinishing) return
             val now = SystemClock.elapsedRealtime()
-            val rate = (renderedFrames * 1000.0 / (now - hudSince).coerceAtLeast(1)).roundToInt()
+            lastRenderedFps = (renderedFrames * 1000.0 / (now - hudSince).coerceAtLeast(1)).roundToInt()
             renderedFrames = 0
             hudSince = now
-            val codec = when (videoCodec) {
-                CODEC_H264 -> "H.264"
-                CODEC_HEVC -> "HEVC"
-                CODEC_AV1 -> "AV1"
-                else -> "—"
-            }
             val flags = nativeCaps(handle)
             val live = StreamCaps(flags and 0x3fff)
+            var capsChanged = false
             if (toolbar != null && live != caps) {
                 releaseAllInputs()
                 caps = live
@@ -159,22 +326,9 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
                 toolbar = editor.toolbar(controls, caps, { sink.click(StreamButton.Right) }, { control(SAS) })
                 mode = caps.resolveMode(preferredMode())
                 pad.visibility = if (mode == StreamMode.OnScreenTouchpad) View.VISIBLE else View.GONE
-                hud.refresh()
+                capsChanged = true
             }
-            val state = when {
-                displayedEpoch == 0L -> if (viewOnly) "仅观看 · 等待画面" else "等待画面"
-                viewOnly -> "仅观看"
-                !StreamMode.entries.any(caps::supports) && !caps.keyboard && !caps.text -> "仅观看"
-                flags and 32768 == 0 -> "等待控制授权"
-                else -> mode.title
-            }
-            val sound = when {
-                !caps.audio || audioFailed -> "无 Opus 解码"
-                muted -> "已静音"
-                flags and 16384 != 0 -> "Opus"
-                else -> "无音频"
-            }
-            hud.status("${peer.ifBlank { "MioCube" }} · $state\n$codec 硬解 · ${videoWidth}×$videoHeight · $rate FPS · $sound")
+            syncTelemetry(forceRefresh = capsChanged)
             resumeControl()
             if (canPoint()) hardware.resume()
             main.postDelayed(this, 1000)
@@ -206,22 +360,26 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
             this, id, main, offer = { mask -> nativeOffer(id, mask) },
             onFormat = { codec, width, height, degrees ->
                 videoCodec = codec
+                selectedCodec = codec
                 videoWidth = width
                 videoHeight = height
                 rotation = degrees
                 fitSurface()
                 if (!negotiatedOnce) negotiated(id)
+                else syncTelemetry(forceRefresh = true)
             },
             onCursor = ::updateCursor,
-            onPresented = { epoch ->
+            onPresented = { epoch, decodePresentMs ->
                 val first = displayedEpoch != epoch
                 displayedEpoch = epoch
+                lastDecodePresentMs = decodePresentMs
                 if (first) resumeControl()
                 renderedFrames++
             },
             onSyncLost = {
                 displayedEpoch = 0
                 renderedFrames = 0
+                lastDecodePresentMs = -1L
                 releaseAllInputs()
             },
             onEnded = { message ->
@@ -261,12 +419,12 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
             player = StreamAudioPlayer(this, { bytes, meta -> nativeAudio(id, bytes, meta) },
                 { control(AUDIO, if (it) 1 else 0) }, { control(AUDIO_RESET) }, {
                     audioFailed = true
-                    notice("无法播放串流音频，已静音")
+                    notice("无法播放串流音频")
                     hud.refresh()
                 }).also { it.start() }
             listen()
         }
-        hud.refresh()
+        syncTelemetry(forceRefresh = true)
     }
 
     private fun buildScreen() {
@@ -343,92 +501,258 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
         }
         controls.addView(editor, FrameLayout.LayoutParams(1, 1))
         pad = StreamOnScreenTouchpad(controls, sink, ::canPoint) { trackpad.route(it) }
-        hud = StreamHudOverlay(controls, { opened ->
-            if (opened) {
-                releaseAllInputs()
-                toolbar?.visibility = View.GONE
-            } else screen.post {
-                resumeControl()
-                if (canPoint()) hardware.resume()
+        osdEnabled = preferences.getBoolean("osdEnabled", false)
+        hud = StreamHudOverlay(
+            parent = controls,
+            onMenu = { opened ->
+                if (opened) {
+                    releaseAllInputs()
+                    toolbar?.visibility = View.GONE
+                    syncTelemetry(forceRefresh = false)
+                } else screen.post {
+                    resumeControl()
+                    if (canPoint()) hardware.resume()
+                }
+            },
+            onOrbLongPress = {
+                if (!viewOnly && (caps.keyboard || caps.sas)) {
+                    shortcuts()
+                } else if (viewOnly) {
+                    notice("此会话仅观看。")
+                }
             }
-        }, ::toggleIme, ::shortcuts) { menu() }
+        ) { page -> menu(page) }
+        hud.updateHeader(peer.ifBlank { "MioCube" }, liveRttMs, livePathKind)
+        pushOsd()
         setContentView(viewport)
         screen.requestFocus()
     }
 
-    private fun StreamHudOverlay.menu() {
-        if (!viewOnly) {
-            for (choice in StreamMode.entries) {
-                val ok = caps.supports(choice)
-                val label = when {
-                    !ok -> "${choice.title} · 对方未提供"
-                    choice == StreamMode.NativeMultiTouch -> "${choice.title} · ${caps.contacts} 指"
-                    else -> choice.title
+    private fun StreamHudOverlay.menu(page: StreamMenuPage) {
+        when (page) {
+            StreamMenuPage.Root -> {
+                if (displays.size > 1) {
+                    val active = activeDisplay()
+                    val idx = (displays.indexOfFirst { it.id == active?.id }.takeIf { it >= 0 } ?: 0) + 1
+                    val dispLabel = "${active?.shortName ?: "显示器 $idx"} / ${displays.size}"
+                    navRow("显示器", dispLabel) { navigate(StreamMenuPage.Displays) }
                 }
-                option(label, ok, ok && mode == choice) {
-                    mode = choice
-                    peerModes.edit().putString(peerId, mode.name).apply()
-                    pad.visibility = if (mode == StreamMode.OnScreenTouchpad) View.VISIBLE else View.GONE
-                    adjustment.visibility = View.GONE
+                val qualitySummary = "${codecLabel(activeCodecId())} · $fps · ${bitrateLabel(maxBitrateId)}"
+                navRow("画质与编码", qualitySummary, mono = true) { navigate(StreamMenuPage.Quality) }
+                switchRow("性能 OSD", osdEnabled) {
+                    osdEnabled = !osdEnabled
+                    preferences.edit().putBoolean("osdEnabled", osdEnabled).apply()
+                    pushOsd()
+                    refresh()
+                }
+                separator()
+                if (!viewOnly) {
+                    navRow("输入与指针", mode.title) { navigate(StreamMenuPage.Input) }
+                    val toolbarShown = toolbar?.visibility == View.VISIBLE
+                    inlineButtonsRow(
+                        "键盘",
+                        listOf(
+                            InlineButtonSpec("输入法", active = editor.editing, enabled = caps.text) {
+                                close()
+                                toggleIme()
+                            },
+                            InlineButtonSpec("快捷条", active = toolbarShown, enabled = caps.keyboard || caps.sas) {
+                                val opening = toolbar?.visibility != View.VISIBLE
+                                if (opening) close()
+                                shortcuts()
+                                if (!opening) refresh()
+                            }
+                        )
+                    )
+                }
+                val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                val orientSummary = buildString {
+                    append(if (landscape) "横屏" else "竖屏")
+                    if (viewportZoom > 1.05f) append(" · ${String.format(Locale.US, "%.1f×", viewportZoom)}")
+                }
+                navRow("画面与方向", orientSummary) { navigate(StreamMenuPage.Screen) }
+                separator()
+                actionRow("断开连接", danger = true) { finish() }
+            }
+
+            StreamMenuPage.Displays -> {
+                for (d in displays) {
+                    val title = if (d.primary && !d.name.contains("主屏")) "${d.shortName}（主屏）" else d.shortName
+                    val selected = if (activeDisplayId > 0) d.id == activeDisplayId else d.active
+                    radioRow(title, d.metaText, selected = selected) {
+                        activeDisplayId = d.id
+                        displays = displays.map { it.copy(active = it.id == d.id) }
+                        nativeSelectDisplay(handle, d.id)
+                        refresh()
+                        notice("已切至 ${d.shortName}")
+                    }
                 }
             }
-            option(if (caps.text) "打开输入法" else "对方不支持文本提交", caps.text) { toggleIme() }
-            option("快捷键", caps.keyboard || caps.sas) { shortcuts() }
-            option("捕获鼠标", caps.relative, hardware.capture) { hardware.capture = !hardware.capture }
-            if (caps.relative) {
-                slider("指针速度", tuning.pointerPercent, 200) {
-                    tuning.pointerPercent = it
-                    preferences.edit().putInt("pointerPercent", it).apply()
-                }
-                slider("滚动速度", tuning.scrollPercent, 400) {
-                    tuning.scrollPercent = it
-                    preferences.edit().putInt("scrollPercent", it).apply()
+
+            StreamMenuPage.Quality -> {
+                section("视频编码")
+                val curCodec = activeCodecId()
+                segmented(
+                    listOf(
+                        Triple("AV1", CODEC_AV1, 4),
+                        Triple("HEVC", CODEC_HEVC, 2),
+                        Triple("H.264", CODEC_H264, 1)
+                    ).map { (label, id, bit) ->
+                        val supportedByHost = (supportedCodecsMask and bit) != 0
+                        SegmentSpec(label, selected = curCodec == id, enabled = supportedByHost) {
+                            if (decoder?.supportsCodec(id) == false) {
+                                notice("此设备不支持 $label 硬件解码")
+                            } else {
+                                selectedCodec = id
+                                nativePatchPrefs(handle, id, -1, -1, -1, -1, -1, -1)
+                                pushOsd()
+                                refresh()
+                            }
+                        }
+                    }
+                )
+                section("分辨率上限")
+                segmented(
+                    listOf("原画" to 2160, "1440p" to 1440, "1080p" to 1080, "720p" to 720).map { (label, cap) ->
+                        SegmentSpec(label, selected = resolution == cap) {
+                            resolution = cap
+                            nativePatchPrefs(handle, -1, cap, -1, -1, -1, -1, -1)
+                            refresh()
+                        }
+                    }
+                )
+                section("目标帧率")
+                segmented(
+                    listOf(30, 60, 120).map { rate ->
+                        SegmentSpec("$rate FPS", selected = fps == rate) {
+                            fps = rate
+                            nativePatchPrefs(handle, -1, -1, rate, -1, -1, -1, -1)
+                            refresh()
+                        }
+                    }
+                )
+                section("码率上限")
+                chips(
+                    listOf(
+                        listOf(0 to "自动", 1 to "3M", 2 to "5M", 3 to "10M"),
+                        listOf(4 to "20M", 5 to "30M", 6 to "50M")
+                    ).map { row ->
+                        row.map { (id, label) ->
+                            SegmentSpec(label, selected = maxBitrateId == id) {
+                                maxBitrateId = id
+                                nativePatchPrefs(handle, -1, -1, -1, id, -1, -1, -1)
+                                refresh()
+                            }
+                        }
+                    }
+                )
+                section("主机分辨率")
+                segmented(
+                    listOf("保持主机" to 0, "匹配本机" to 1).map { (label, m) ->
+                        SegmentSpec(label, selected = hostDisplayMode == m) {
+                            hostDisplayMode = m
+                            nativePatchPrefs(handle, -1, -1, -1, -1, m, -1, -1)
+                            refresh()
+                        }
+                    }
+                )
+                separator()
+                switchRow("恒定帧率 (CFR)", cfrEnabled) {
+                    cfrEnabled = !cfrEnabled
+                    nativePatchPrefs(handle, -1, -1, -1, -1, -1, -1, if (cfrEnabled) 1 else 0)
+                    refresh()
                 }
             }
-            if (caps.windows && caps.keyboard && caps.relative) {
-                val available = Build.VERSION.SDK_INT >= 34
-                val suffix = if (hardware.supportsRaw) "原始触点" else "仅系统转交 · 原始需 Android 17"
-                option("三指切窗 · $suffix", available, hardware.three) {
-                    hardware.three = !hardware.three
-                    preferences.edit().putBoolean("three", hardware.three).apply()
+
+            StreamMenuPage.Input -> {
+                section("触控模式")
+                for (choice in StreamMode.entries) {
+                    val ok = caps.supports(choice)
+                    val desc = when {
+                        !ok -> "对方未提供"
+                        choice == StreamMode.DirectTouch -> "手指点哪鼠标点哪"
+                        choice == StreamMode.TouchTrackpad -> "整屏作为笔记本触控板"
+                        choice == StreamMode.OnScreenTouchpad -> "弹出可拖动虚拟触控板"
+                        else -> "透传多指触控 · ${caps.contacts} 指"
+                    }
+                    radioRow(choice.title, desc, selected = ok && mode == choice, enabled = ok) {
+                        mode = choice
+                        peerModes.edit().putString(peerId, mode.name).apply()
+                        pad.visibility = if (mode == StreamMode.OnScreenTouchpad) View.VISIBLE else View.GONE
+                        adjustment.visibility = View.GONE
+                        refresh()
+                    }
                 }
-                option("四指桌面 · $suffix", available, hardware.four) {
-                    hardware.four = !hardware.four
-                    preferences.edit().putBoolean("four", hardware.four).apply()
+                separator()
+                section("指针与外接键鼠")
+                switchRow("捕获外接鼠标", hardware.capture, enabled = caps.relative) {
+                    hardware.capture = !hardware.capture
+                    refresh()
+                }
+                if (caps.relative) {
+                    slider("指针速度", tuning.pointerPercent, 200) {
+                        tuning.pointerPercent = it
+                        preferences.edit().putInt("pointerPercent", it).apply()
+                    }
+                    slider("滚动速度", tuning.scrollPercent, 400) {
+                        tuning.scrollPercent = it
+                        preferences.edit().putInt("scrollPercent", it).apply()
+                    }
+                }
+                if (caps.windows && caps.keyboard && caps.relative) {
+                    val available = Build.VERSION.SDK_INT >= 34
+                    val suffix = if (hardware.supportsRaw) "原始触点" else "仅系统转交"
+                    switchRow("三指切窗 · $suffix", hardware.three, enabled = available) {
+                        hardware.three = !hardware.three
+                        preferences.edit().putBoolean("three", hardware.three).apply()
+                        refresh()
+                    }
+                    switchRow("四指桌面 · $suffix", hardware.four, enabled = available) {
+                        hardware.four = !hardware.four
+                        preferences.edit().putBoolean("four", hardware.four).apply()
+                        refresh()
+                    }
+                }
+            }
+
+            StreamMenuPage.Screen -> {
+                val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                actionRow("切换横竖屏", if (landscape) "当前横屏" else "当前竖屏") {
+                    autoRotateEnabled = false
+                    requestedOrientation = if (landscape) {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                    } else {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    }
+                    refresh()
+                }
+                switchRow("跟随重力自动旋转", autoRotateEnabled) {
+                    autoRotateEnabled = !autoRotateEnabled
+                    requestedOrientation = when {
+                        autoRotateEnabled -> ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+                        landscape -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                    }
+                    refresh()
+                }
+                val adjusting = adjustment.visibility == View.VISIBLE
+                actionRow(
+                    if (adjusting) "结束画面缩放" else "双指缩放画面",
+                    String.format(Locale.US, "%.1f×", viewportZoom),
+                    mono = true
+                ) {
+                    val entering = adjustment.visibility != View.VISIBLE
+                    adjustment.visibility = if (entering) View.VISIBLE else View.GONE
+                    if (entering) close() else refresh()
                 }
             }
         }
-        option("切换横竖屏") {
-            requestedOrientation = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
-                ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        }
-        option("自动旋转") { requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER }
-        option(if (adjustment.visibility == View.VISIBLE) "结束调整" else "本机调整画面") {
-            adjustment.visibility = if (adjustment.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-        }
-        option(if (muted) "打开声音" else "静音", caps.audio && !audioFailed) {
-            muted = !muted
-            listen()
-        }
-        player?.takeUnless { audioFailed }?.let { audio -> slider("播放音量", (audio.volume * 100).roundToInt(), 100, 1, 0) { audio.volume = it / 100f } }
-        option("清晰度上限 · ${if (resolution == 2160) "原始" else "${resolution}p"}", videoCodec != 0) {
-            val supported = listOf(720, 1080, 1440, 2160).filter { decoder?.supports(videoCodec, it, fps) == true }
-            resolution = supported.firstOrNull { it > resolution } ?: supported.firstOrNull() ?: resolution
-            control(QUALITY, resolution, fps)
-            notice(if (resolution == 2160) "原始分辨率" else "清晰度上限 ${resolution}p")
-        }
-        option("目标帧率 · $fps FPS", videoCodec != 0) {
-            val supported = listOf(30, 60, 120).filter { decoder?.supports(videoCodec, resolution, it) == true }
-            fps = supported.firstOrNull { it > fps } ?: supported.firstOrNull() ?: fps
-            control(QUALITY, resolution, fps)
-            notice("目标帧率 $fps FPS")
-        }
-        option("断开连接") { finish() }
     }
 
     private fun buildAdjustment(): View {
         var zoom = 1f
         fun transform(x: Float, y: Float) {
+            viewportZoom = zoom
             val mx = ((screen.width * zoom - viewport.width) / 2).coerceAtLeast(0f)
             val my = ((screen.height * zoom - viewport.height) / 2).coerceAtLeast(0f)
             screen.scaleX = zoom
@@ -608,12 +932,13 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
         toolbar?.let { it.visibility = if (it.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
     }
 
-    private fun listen() { player?.listen(resumed && hasWindowFocus() && !muted && !isFinishing) }
+    private fun listen() { player?.listen(resumed && hasWindowFocus() && !isFinishing) }
 
     private fun notice(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
 
     private fun back() {
         when {
+            hud.expanded && !hud.isRoot -> hud.goBack()
             hud.expanded -> hud.close()
             editor.editing -> toggleIme()
             toolbar?.visibility == View.VISIBLE -> shortcuts()
@@ -644,6 +969,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
         releaseAllInputs()
         enterFullscreen()
         if (::viewport.isInitialized) viewport.post { fitSurface() }
+        if (::hud.isInitialized && hud.expanded) hud.refresh()
     }
 
     override fun onResume() {
@@ -704,6 +1030,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
 
     override fun onDestroy() {
         releaseAllInputs()
+        if (::hud.isInitialized) hud.destroy()
         player?.close()
         if (::screen.isInitialized) devices.unregisterInputDeviceListener(this)
         val active = decoder
@@ -986,7 +1313,7 @@ private const val CODEC_AV1 = 3
 private const val MAX_FRAME_BYTES = 4 * 1024 * 1024
 
 private fun interface FramePresented {
-    fun onPresented(epoch: Long)
+    fun onPresented(epoch: Long, decodePresentMs: Long)
 }
 
 /**
@@ -1445,6 +1772,8 @@ private class StreamDecoder(
     private fun presented(current: Target, source: MediaCodec, pts: Long) {
         val shownEpoch: Long
         val shownSequence: Long
+        val decodePresentMs: Long
+        val now = SystemClock.elapsedRealtime()
         synchronized(surfaceGate) {
             if (!isCurrentLocked(current) || configuredGeneration != current.generation || renderCodec !== source) return
             // Guard against dropped, duplicate, or stale callbacks, including callbacks after a codec reset.
@@ -1452,10 +1781,11 @@ private class StreamDecoder(
             if (slot < 0) return
             shownEpoch = pending.epochs[slot]
             shownSequence = pending.sequences[slot]
+            decodePresentMs = (now - pending.queuedAt[slot]).coerceAtLeast(0L)
             hasPresentedFrame = true
         }
         viewer.nativePresented(handle, shownEpoch, shownSequence)
-        onPresented.onPresented(shownEpoch)
+        onPresented.onPresented(shownEpoch, decodePresentMs)
     }
 
     private fun checkOutputProgress(current: Target) {
@@ -1526,6 +1856,7 @@ private class StreamDecoder(
     @Volatile private var profiles = emptySet<Triple<Int, Int, Int>>()
 
     fun supports(codec: Int, height: Int, fps: Int) = Triple(codec, height, fps) in profiles
+    fun supportsCodec(codec: Int) = profiles.isEmpty() || profiles.any { it.first == codec }
 
     private fun codecOffer(startup: Boolean): Int {
         val supported = profiles.toMutableSet()
@@ -1593,7 +1924,7 @@ private class PendingFrames {
     private val pts = LongArray(128)
     val epochs = LongArray(pts.size)
     val sequences = LongArray(pts.size)
-    private val queuedAt = LongArray(pts.size)
+    val queuedAt = LongArray(pts.size)
     private val states = ByteArray(pts.size)
     private var next = 0
 

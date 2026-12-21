@@ -63,6 +63,86 @@ unsafe extern "system" {
     fn timeEndPeriod(uperiod: u32) -> u32;
 }
 
+static SUPPORTED_CODEC_CACHE: LazyLock<Mutex<BTreeMap<i64, Vec<Codec>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn probe_supported_codecs<F, E>(
+    luid: i64,
+    active_codec: Codec,
+    desktop: &DesktopCapture,
+    open_factory: &F,
+    desktop_policy: &DesktopSwitchPolicy,
+) -> Vec<Codec>
+where
+    F: Fn(&DesktopCapture, EncoderParameters) -> io::Result<E>,
+    E: WindowsVideoEncoder,
+{
+    if let Some(cached) = SUPPORTED_CODEC_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&luid)
+        .cloned()
+    {
+        let mut codecs = cached;
+        if !codecs.contains(&active_codec) {
+            codecs.push(active_codec);
+        }
+        return codecs;
+    }
+    let mut supported = Vec::with_capacity(3);
+    let mut cacheable = true;
+    for codec in [Codec::Av1, Codec::Hevc, Codec::H264] {
+        if codec == active_codec {
+            supported.push(codec);
+            continue;
+        }
+        let Ok(params) =
+            EncoderConfig::desktop_stream(media_codec(codec), 640, 360, 30, 2_000).parameters()
+        else {
+            cacheable = false;
+            continue;
+        };
+        match open_factory(desktop, params) {
+            Ok(probe_enc) => {
+                let qualified = qualify_capture(
+                    codec,
+                    640,
+                    360,
+                    TargetFps::Fps30,
+                    probe_enc.hardware_session(),
+                )
+                .is_ok();
+                drop(probe_enc);
+                if qualified {
+                    supported.push(codec);
+                }
+            }
+            Err(err) if is_recoverable_encoder_error(&err, desktop_policy) => {
+                // Transient desktop switch / device lost: skip caching incomplete result.
+                if !supported.contains(&active_codec) {
+                    supported.push(active_codec);
+                }
+                return supported;
+            }
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                // Definitive hardware unsupport at 640x360@30 baseline.
+            }
+            Err(_) => {
+                // Transient / non-Unsupported failure (e.g., NVENC concurrent session limit):
+                // avoid permanently negative-caching this adapter.
+                cacheable = false;
+            }
+        }
+    }
+    if cacheable {
+        SUPPORTED_CODEC_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(luid, supported.clone());
+    }
+    supported
+}
+
 const TIMERR_NOERROR: u32 = 0;
 const TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_IDLE_ACQUIRE_WAIT: Duration = Duration::from_millis(33);
@@ -1080,13 +1160,23 @@ where
                                 selected = Some((settings, rate, candidate, active_width, active_height));
                                 break 'offer;
                             }
-                            Err(error) if error.kind() == io::ErrorKind::Unsupported => failure = Some(error),
+                            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                                failure = Some(error);
+                            }
                             Err(error) => return Err(error),
                         }
                     }
                 }
-                let (chosen, mut rate_ctrl, (initial_encoder, initial_params, initial_capture, mut supports_in_place_bitrate), mut active_width, mut active_height) =
+                let (chosen, mut rate_ctrl, (initial_encoder, initial_params, mut initial_capture, mut supports_in_place_bitrate), mut active_width, mut active_height) =
                     selected.ok_or_else(|| failure.unwrap_or_else(|| io::ErrorKind::Unsupported.into()))?;
+                let supported_codecs = probe_supported_codecs(
+                    display.adapter.luid,
+                    chosen.codec,
+                    open_capture(&desktop)?,
+                    &open,
+                    &desktop_policy,
+                );
+                initial_capture = initial_capture.with_supported_codecs(supported_codecs);
                 let mut applied_settings = chosen;
                 let mut active_codec = chosen.codec;
                 let mut encoder_codec = media_codec(active_codec);

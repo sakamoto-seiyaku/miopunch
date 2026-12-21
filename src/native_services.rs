@@ -2159,7 +2159,10 @@ impl crate::native_client::NativeClient {
         runtime
             .policy
             .commit_notifications(&runtime.notifications, true)
-            .await
+            .await?;
+        self.ensure_members_default_allow(crate::service_policy::Service::Notifications)
+            .await;
+        Ok(())
     }
 
     pub async fn disable_notifications(&self) -> Result<(), ClientError> {

@@ -23,51 +23,54 @@ use windows_sys::Win32::{
     Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
         BLENDFUNCTION, BeginPaint, CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleDC,
-        CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER,
-        DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
-        DrawTextW, EndPaint, FW_MEDIUM, FW_NORMAL, GdiFlush, GetDC, GetMonitorInfoW, HBITMAP, HDC,
-        HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, OUT_DEFAULT_PRECIS,
-        PAINTSTRUCT, ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+        CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CALCRECT,
+        DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+        DeleteDC, DeleteObject, DrawTextW, EndPaint, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD, GdiFlush,
+        GetDC, GetMonitorInfoW, HBITMAP, HDC, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+        MonitorFromWindow, OUT_DEFAULT_PRECIS, PAINTSTRUCT, ReleaseDC, ScreenToClient,
+        SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     },
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
         Controls::WM_MOUSELEAVE,
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL,
-            VK_F11, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_OEM_3, VK_PAUSE,
-            VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
+            GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
+            TrackMouseEvent, VK_CONTROL, VK_F11, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+            VK_MENU, VK_OEM_3, VK_PAUSE, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_S, VK_SHIFT,
+            VK_SNAPSHOT,
         },
         WindowsAndMessaging::{
             CREATESTRUCTW, CW_USEDEFAULT, CallNextHookEx, CreateWindowExW, DefWindowProcW,
             DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetCursorPos,
-            GetMessageW, GetWindowLongPtrW, GetWindowPlacement, HHOOK, HTCLIENT, HWND_TOP,
-            IDC_ARROW, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED,
-            LLKHF_INJECTED, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW, PostQuitMessage,
-            RegisterClassW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetTimer,
-            SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, SetWindowsHookExW,
-            ShowWindow, ULW_ALPHA, UnhookWindowsHookEx, UnregisterClassW, UpdateLayeredWindow,
-            WH_KEYBOARD_LL, WINDOWPLACEMENT, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE,
-            WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE,
-            WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-            WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-            WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN,
-            WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WM_SYSKEYDOWN,
-            WM_SYSKEYUP, WM_TIMER, WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
-            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+            GetMessageW, GetWindowLongPtrW, GetWindowPlacement, HHOOK, HTCLIENT, HTTRANSPARENT,
+            HWND_TOP, IDC_ARROW, IDC_SIZEALL, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT,
+            KillTimer, LLKHF_EXTENDED, LLKHF_INJECTED, LoadCursorW, MA_NOACTIVATE, MSG,
+            PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+            SWP_NOZORDER, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
+            SetWindowTextW, SetWindowsHookExW, ShowWindow, ULW_ALPHA, UnhookWindowsHookEx,
+            UnregisterClassW, UpdateLayeredWindow, WH_KEYBOARD_LL, WINDOWPLACEMENT, WM_APP,
+            WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+            WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
+            WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+            WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE,
+            WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+            WM_SETFOCUS, WM_SHOWWINDOW, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+            WM_WINDOWPOSCHANGED, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
             WS_VISIBLE, WindowFromPoint,
         },
     },
 };
 
 use crate::{
-    native_desktop_input::StreamInputSuspension, windows_desktop_input::keymap::ScanCode,
-    windows_service::user_bridge::ViewerInputLease,
+    native_desktop_input::StreamInputSuspension, path_selection::MemberPathKind,
+    windows_desktop_input::keymap::ScanCode, windows_service::user_bridge::ViewerInputLease,
 };
 
 use super::{
-    Codec, DisplayTopology, MouseButton, PlaybackStatus, ViewerEvent,
+    Codec, DisplayTopology, MouseButton, PlaybackStatus, ViewerEvent, ViewerStatus,
     cursor_sync::{CursorUpdate, EffectiveCursor, ViewerCursorState, WinCursorHandle},
     display_routing::next_display_id,
     immersive_keys::{
@@ -75,8 +78,9 @@ use super::{
     },
     viewer_input::{Boundary, LocalAction, LocalKey, ViewerInputState},
     viewer_overlay::{
-        ButtonTone, OverlayAction, OverlayDisplay, OverlayHit, OverlayLayout, OverlayState,
-        PixelRect, apply_overlay_hit, format_overlay_telemetry, letterbox_rect,
+        ButtonKind, ButtonTone, LabelStyle, OSD_MARGIN_LOGICAL, OsdCorner, OsdHotkeyDecision,
+        OsdLayout, OverlayAction, OverlayDisplay, OverlayHit, OverlayLayout, OverlayState,
+        PixelRect, apply_overlay_hit, format_overlay_telemetry, handle_osd_hotkey, letterbox_rect,
         normalize_video_point, overlay_hit_patch,
     },
     viewer_prefs::{ViewerPrefs, ViewerPrefsPatch},
@@ -358,6 +362,7 @@ impl ViewerWindow {
         let (events_tx, events_rx) = channel(EVENT_CAPACITY);
         let (started_tx, started_rx) = mpsc::sync_channel(1);
         let thread_shared = shared.clone();
+        let host_name = extract_host_name(title);
         let title_wide = wide(title);
         let waiting_wide = wide(&format!("{title} — 等待实时画面"));
         let thread = thread::Builder::new()
@@ -367,6 +372,7 @@ impl ViewerWindow {
                     thread_shared.clone(),
                     events_tx,
                     show_overlay,
+                    host_name,
                     title_wide,
                     waiting_wide,
                     started_tx,
@@ -592,13 +598,24 @@ impl WindowPresentation {
     }
 }
 
+#[derive(Clone, Copy)]
+struct OrbDragState {
+    start_screen_x: i32,
+    start_screen_y: i32,
+    initial_orb_x: i32,
+    initial_orb_y: i32,
+    dragging: bool,
+}
+
 struct WindowState {
     pointer_slot: RefCell<Option<PointerSlot>>,
     shared: Arc<Shared>,
     events: Sender<WindowSignal>,
     show_overlay: bool,
+    host_name: String,
     video_hwnd: Cell<HWND>,
     overlay_hwnd: Cell<HWND>,
+    osd_hwnd: Cell<HWND>,
     title: Vec<u16>,
     waiting_title: Vec<u16>,
     generation: Cell<u64>,
@@ -612,6 +629,10 @@ struct WindowState {
     overlay_pressed: Cell<Option<OverlayHit>>,
     overlay_visible: Cell<bool>,
     overlay_last_telemetry: RefCell<String>,
+    osd_visible: Cell<bool>,
+    osd_last_key: RefCell<String>,
+    orb_drag: Cell<Option<OrbDragState>>,
+    local_osd_key: Cell<bool>,
     /// Optimistic display choice awaiting the host's confirmation.
     pending_display: Cell<Option<(u32, Instant)>>,
     /// Last monitor size reported to the session (for `UseClient`).
@@ -620,6 +641,8 @@ struct WindowState {
     error: RefCell<Option<io::Error>>,
     /// Shared `IDC_ARROW`: the local cursor restored outside the video.
     arrow: Cell<*mut c_void>,
+    /// Shared `IDC_SIZEALL`: shown while actively dragging the floating orb.
+    sizeall_cursor: Cell<*mut c_void>,
     /// Viewport/focus/overlay-aware synced remote cursor state.
     cursor: RefCell<ViewerCursorState>,
     /// Current remote shape. Dropped (DestroyIcon) when replaced or on teardown.
@@ -709,6 +732,13 @@ impl WindowState {
         self.immersive_escaped.set(true);
         self.sync_immersive();
         self.release(Boundary::StreamEnded);
+        self.overlay_pressed.set(None);
+        if self.orb_drag.take().is_some() {
+            self.overlay.borrow_mut().orb_dragging = false;
+            unsafe {
+                ReleaseCapture();
+            }
+        }
         let overlay = self.overlay_hwnd.get();
         if !overlay.is_null() {
             unsafe {
@@ -716,6 +746,13 @@ impl WindowState {
             }
         }
         self.overlay_visible.set(false);
+        let osd = self.osd_hwnd.get();
+        if !osd.is_null() {
+            unsafe {
+                ShowWindow(osd, SW_HIDE);
+            }
+        }
+        self.osd_visible.set(false);
         if !window.is_null() {
             unsafe {
                 ShowWindow(window, SW_HIDE);
@@ -1198,13 +1235,16 @@ impl WindowState {
         }
     }
 
-    /// Overlay telemetry plus a redraw key that also covers host display changes.
-    fn overlay_state(&self, prefs: ViewerPrefs) -> (String, String, DisplayTopology, Option<u32>) {
+    /// Overlay snapshot plus a redraw key covering telemetry, displays, codecs, and feedback.
+    fn overlay_state(&self, prefs: ViewerPrefs) -> (ViewerStatus, String, Option<u32>) {
         let snapshot = self.shared.playback.snapshot();
         let telemetry = format_overlay_telemetry(&snapshot, prefs.codec);
         let active = self.effective_display(&snapshot.displays);
-        let key = format!("{telemetry}\u{1}{:?}\u{1}{active:?}", snapshot.displays);
-        (telemetry, key, snapshot.displays, active)
+        let key = format!(
+            "{telemetry}\u{1}{:?}\u{1}{active:?}\u{1}{:?}",
+            snapshot.displays, snapshot.supported_codecs
+        );
+        (snapshot, key, active)
     }
 
     fn handle_overlay_hit(&self, hit: OverlayHit) {
@@ -1238,6 +1278,16 @@ impl WindowState {
                 self.sync_overlay(video, true);
                 self.sync_escape_bar_cursor(video);
             }
+            OverlayAction::OpenPage(page) => {
+                self.overlay.borrow_mut().set_menu_page(page);
+                self.overlay_hovered.set(None);
+                self.overlay_pressed.set(None);
+                self.sync_overlay(video, true);
+            }
+            OverlayAction::ToggleOsd => {
+                self.overlay.borrow_mut().toggle_osd();
+                self.sync_overlay(video, true);
+            }
             OverlayAction::UpdatePrefs(_) => {}
             OverlayAction::ToggleFullscreen => {
                 let enabled = !self.input.borrow().fullscreen();
@@ -1266,26 +1316,120 @@ impl WindowState {
         self.overlay_pressed.set(None);
     }
 
+    fn hide_osd(&self) {
+        let osd = self.osd_hwnd.get();
+        if !osd.is_null() && self.osd_visible.replace(false) {
+            unsafe {
+                ShowWindow(osd, SW_HIDE);
+            }
+        }
+        self.osd_last_key.borrow_mut().clear();
+    }
+
+    /// Synchronizes the independent click-through performance OSD popup window.
+    /// Runs regardless of whether the floating orb/dropdown menu is open or hidden.
+    fn sync_osd(&self, video: HWND, force_redraw: bool) {
+        let osd_hwnd = self.osd_hwnd.get();
+        if osd_hwnd.is_null() || !self.show_overlay {
+            self.hide_osd();
+            return;
+        }
+        let state_copy = *self.overlay.borrow();
+        if !state_copy.show_osd() {
+            self.hide_osd();
+            return;
+        }
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(video, &mut client) } == 0 {
+            self.hide_osd();
+            return;
+        }
+        let client_w = client.right - client.left;
+        let client_h = client.bottom - client.top;
+        if client_w <= 0 || client_h <= 0 {
+            self.hide_osd();
+            return;
+        }
+        let mut origin = POINT { x: 0, y: 0 };
+        if unsafe { ClientToScreen(video, &mut origin) } == 0 {
+            return;
+        }
+        let dpi = unsafe { GetDpiForWindow(video) };
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        let prefs = self.current_prefs();
+        let snapshot = self.shared.playback.snapshot();
+        let Some(osd) = OsdLayout::build(
+            &state_copy,
+            client_w,
+            client_h,
+            dpi,
+            &snapshot,
+            prefs.codec,
+        ) else {
+            self.hide_osd();
+            return;
+        };
+        let key = format!("{}\u{1}{:?}\u{1}{client_w}x{client_h}@{dpi}", osd.text, osd.corner);
+        if !force_redraw && self.osd_visible.get() && *self.osd_last_key.borrow() == key {
+            let (dst_x, dst_y) = paint_osd_origin(origin, client_w, client_h, &osd, dpi);
+            unsafe {
+                SetWindowPos(
+                    osd_hwnd,
+                    HWND_TOP,
+                    dst_x,
+                    dst_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            return;
+        }
+        let (dst_x, dst_y) = paint_osd_layered(osd_hwnd, origin, client_w, client_h, &osd, dpi);
+        *self.osd_last_key.borrow_mut() = key;
+        if !self.osd_visible.replace(true) {
+            unsafe {
+                ShowWindow(osd_hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        unsafe {
+            SetWindowPos(
+                osd_hwnd,
+                HWND_TOP,
+                dst_x,
+                dst_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     fn sync_overlay(&self, video: HWND, force_redraw: bool) {
         let overlay = self.overlay_hwnd.get();
         if overlay.is_null() || !self.show_overlay {
             self.hide_overlay();
+            self.hide_osd();
             return;
         }
         let visible = unsafe { IsWindowVisible(video) != 0 };
         let minimized = unsafe { IsIconic(video) != 0 };
         let prefs = self.current_prefs();
-        let display = {
+        let state_copy = {
             let mut st = self.overlay.borrow_mut();
             st.set_hide_floating_button(prefs.hide_floating_button);
             st.set_owner_visibility(visible, minimized);
-            st.display()
+            *st
         };
+        // Always keep the independent click-through OSD synchronized even when the orb is hidden.
+        self.sync_osd(video, force_redraw);
+
+        let display = state_copy.display();
         if display != OverlayDisplay::ExpandedBar {
             let was_open = self.cursor.borrow().escape_bar_open;
             self.cursor.borrow_mut().set_escape_bar_open(false);
             if was_open {
-                // The bar closed (e.g. minimized): the synced cursor returns now.
+                // The menu closed (e.g. minimized or dragged): the synced cursor returns now.
                 self.refresh_cursor(video);
             }
         }
@@ -1310,15 +1454,19 @@ impl WindowState {
         }
         let dpi = unsafe { GetDpiForWindow(video) };
         let dpi = if dpi == 0 { 96 } else { dpi };
-        let (telemetry, key, topology, active_display) = if display == OverlayDisplay::ExpandedBar {
-            self.overlay_state(prefs)
+        let (snapshot, key, active_display) = if display == OverlayDisplay::ExpandedBar {
+            let (snapshot, base_key, active) = self.overlay_state(prefs);
+            let full_key = format!(
+                "{base_key}\u{1}{client_w}x{client_h}@{dpi}\u{1}{:?}\u{1}{:?}\u{1}{}\u{1}{}\u{1}{}",
+                state_copy.menu_page,
+                state_copy.dock_side,
+                state_copy.orb_y,
+                state_copy.osd_enabled,
+                state_copy.fullscreen,
+            );
+            (snapshot, full_key, active)
         } else {
-            (
-                String::new(),
-                String::new(),
-                DisplayTopology::default(),
-                None,
-            )
+            (ViewerStatus::default(), String::new(), None)
         };
         if !force_redraw
             && self.overlay_visible.get()
@@ -1326,11 +1474,18 @@ impl WindowState {
                 && *self.overlay_last_telemetry.borrow() == key)
                 || display == OverlayDisplay::FloatingPill)
         {
+            let expected_orb = state_copy.resolved_orb_rect(client_w, client_h, dpi);
             let cached = self
                 .overlay_layout
                 .borrow()
                 .as_ref()
-                .filter(|layout| layout.display == display)
+                .filter(|layout| {
+                    layout.display == display
+                        && layout.dock_side == state_copy.dock_side
+                        && (display != OverlayDisplay::FloatingPill
+                            || (layout.offset_x == expected_orb.left
+                                && layout.offset_y == expected_orb.top))
+                })
                 .map(|layout| (layout.offset_x, layout.offset_y));
             if let Some((offset_x, offset_y)) = cached {
                 let dst_x = origin.x + offset_x;
@@ -1350,16 +1505,14 @@ impl WindowState {
             }
         }
 
-        let fullscreen = self.input.borrow().fullscreen();
         let Some(layout) = OverlayLayout::build(
-            display,
+            &state_copy,
             client_w,
             client_h,
             dpi,
             prefs,
-            fullscreen,
-            telemetry.clone(),
-            &topology.displays,
+            &snapshot,
+            &self.host_name,
             active_display,
         ) else {
             self.hide_overlay();
@@ -1374,6 +1527,7 @@ impl WindowState {
             &layout,
             self.overlay_hovered.get(),
             self.overlay_pressed.get(),
+            state_copy.orb_dragging,
             dpi,
         );
         *self.overlay_last_telemetry.borrow_mut() = key;
@@ -1397,15 +1551,17 @@ impl WindowState {
     }
 
     fn refresh_overlay_telemetry(&self, video: HWND) {
-        if !self.overlay_visible.get() {
+        let state_copy = *self.overlay.borrow();
+        if state_copy.show_osd() {
+            self.sync_osd(video, false);
+        }
+        if !self.overlay_visible.get() || state_copy.display() != OverlayDisplay::ExpandedBar {
             return;
         }
         let prefs = self.current_prefs();
-        if self.overlay.borrow().display() != OverlayDisplay::ExpandedBar {
-            return;
-        }
-        let (_, key, _, _) = self.overlay_state(prefs);
-        if *self.overlay_last_telemetry.borrow() != key {
+        let (_, base_key, _) = self.overlay_state(prefs);
+        let prefix = format!("{base_key}\u{1}");
+        if !self.overlay_last_telemetry.borrow().starts_with(&prefix) {
             self.sync_overlay(video, true);
         }
     }
@@ -1415,6 +1571,7 @@ fn run_window(
     shared: Arc<Shared>,
     events: Sender<WindowSignal>,
     show_overlay: bool,
+    host_name: String,
     title: Vec<u16>,
     waiting_title: Vec<u16>,
     started: mpsc::SyncSender<io::Result<()>>,
@@ -1432,8 +1589,10 @@ fn run_window(
         shared,
         events,
         show_overlay,
+        host_name,
         video_hwnd: Cell::new(null_mut()),
         overlay_hwnd: Cell::new(null_mut()),
+        osd_hwnd: Cell::new(null_mut()),
         title,
         waiting_title,
         generation: Cell::new(0),
@@ -1447,11 +1606,16 @@ fn run_window(
         overlay_pressed: Cell::new(None),
         overlay_visible: Cell::new(false),
         overlay_last_telemetry: RefCell::new(String::new()),
+        osd_visible: Cell::new(false),
+        osd_last_key: RefCell::new(String::new()),
+        orb_drag: Cell::new(None),
+        local_osd_key: Cell::new(false),
         pending_display: Cell::new(None),
         monitor_size: Cell::new(None),
         windowed: Cell::new(None),
         error: RefCell::new(None),
         arrow: Cell::new(null_mut()),
+        sizeall_cursor: Cell::new(null_mut()),
         cursor: RefCell::new(ViewerCursorState::new()),
         cursor_handle: RefCell::new(None),
         immersive: RefCell::new(ImmersiveKeyState::new()),
@@ -1463,8 +1627,11 @@ fn run_window(
     let tid = unsafe { GetCurrentThreadId() };
     let video_class = wide(&format!("MioCubeStreamVideo-{tid}"));
     let overlay_class = wide(&format!("MioCubeStreamOverlay-{tid}"));
+    let osd_class = wide(&format!("MioCubeStreamOsd-{tid}"));
     let arrow = unsafe { LoadCursorW(null_mut(), IDC_ARROW) };
+    let sizeall = unsafe { LoadCursorW(null_mut(), IDC_SIZEALL) };
     state.arrow.set(arrow);
+    state.sizeall_cursor.set(sizeall);
 
     let video_def = WNDCLASSW {
         style: 0,
@@ -1497,6 +1664,24 @@ fn run_window(
         return Err(error);
     }
 
+    let osd_def = WNDCLASSW {
+        style: 0,
+        lpfnWndProc: Some(osd_proc),
+        hInstance: instance,
+        hCursor: arrow,
+        lpszClassName: osd_class.as_ptr(),
+        ..Default::default()
+    };
+    if unsafe { RegisterClassW(&osd_def) } == 0 {
+        let error = io::Error::last_os_error();
+        unsafe {
+            UnregisterClassW(overlay_class.as_ptr(), instance);
+            UnregisterClassW(video_class.as_ptr(), instance);
+        }
+        let _ = started.send(Err(io::Error::other(error.to_string())));
+        return Err(error);
+    }
+
     let state_ptr = (&mut *state as *mut WindowState).cast::<c_void>();
     // Main video window: NO WS_EX_LAYERED so DXGI Flip-Model can achieve Independent Flip.
     let window = unsafe {
@@ -1518,6 +1703,7 @@ fn run_window(
     if window.is_null() {
         let error = io::Error::last_os_error();
         unsafe {
+            UnregisterClassW(osd_class.as_ptr(), instance);
             UnregisterClassW(overlay_class.as_ptr(), instance);
             UnregisterClassW(video_class.as_ptr(), instance);
         }
@@ -1526,7 +1712,7 @@ fn run_window(
     }
     state.video_hwnd.set(window);
 
-    // Independent transparent Parsec-style floating overlay popup owned by `window`.
+    // Independent transparent floating orb + dropdown menu popup owned by `window`.
     let overlay = unsafe {
         CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -1547,6 +1733,7 @@ fn run_window(
         let error = io::Error::last_os_error();
         unsafe {
             DestroyWindow(window);
+            UnregisterClassW(osd_class.as_ptr(), instance);
             UnregisterClassW(overlay_class.as_ptr(), instance);
             UnregisterClassW(video_class.as_ptr(), instance);
         }
@@ -1555,11 +1742,46 @@ fn run_window(
     }
     state.overlay_hwnd.set(overlay);
 
+    // Independent click-through performance OSD popup owned by `window`.
+    // WS_EX_TRANSPARENT + WM_NCHITTEST(HTTRANSPARENT) guarantees 100% OS-level click-through.
+    let osd = unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            osd_class.as_ptr(),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            window,
+            null_mut(),
+            instance,
+            state_ptr,
+        )
+    };
+    if osd.is_null() {
+        let error = io::Error::last_os_error();
+        state.overlay_hwnd.set(null_mut());
+        unsafe {
+            DestroyWindow(overlay);
+            DestroyWindow(window);
+            UnregisterClassW(osd_class.as_ptr(), instance);
+            UnregisterClassW(overlay_class.as_ptr(), instance);
+            UnregisterClassW(video_class.as_ptr(), instance);
+        }
+        let _ = started.send(Err(io::Error::other(error.to_string())));
+        return Err(error);
+    }
+    state.osd_hwnd.set(osd);
+
     let result = if unsafe { SetTimer(window, 1, 250, None) } == 0 {
         let error = io::Error::last_os_error();
         let _ = started.send(Err(io::Error::other(error.to_string())));
+        state.osd_hwnd.set(null_mut());
         state.overlay_hwnd.set(null_mut());
         unsafe {
+            DestroyWindow(osd);
             DestroyWindow(overlay);
             DestroyWindow(window);
         }
@@ -1605,6 +1827,7 @@ fn run_window(
     state.uninstall_hook();
     drop(state.cursor_handle.borrow_mut().take());
     unsafe {
+        UnregisterClassW(osd_class.as_ptr(), instance);
         UnregisterClassW(overlay_class.as_ptr(), instance);
         UnregisterClassW(video_class.as_ptr(), instance);
     }
@@ -1652,6 +1875,26 @@ unsafe fn window_proc_inner(window: HWND, message: u32, wparam: WPARAM, lparam: 
 
     // Local hotkeys always execute locally and never leak to the remote host.
     if matches!(message, WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP) {
+        if wparam as u16 == VK_S {
+            let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let repeat = lparam & (1 << 30) != 0;
+            let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) < 0 };
+            let alt = unsafe { GetKeyState(VK_MENU as i32) < 0 };
+            let shift = unsafe { GetKeyState(VK_SHIFT as i32) < 0 };
+            let mut local_osd = state.local_osd_key.get();
+            let decision = handle_osd_hotkey(&mut local_osd, down, repeat, ctrl, alt, shift);
+            state.local_osd_key.set(local_osd);
+            match decision {
+                OsdHotkeyDecision::ToggleOsd => {
+                    state.release(Boundary::LocalControl);
+                    state.overlay.borrow_mut().toggle_osd();
+                    state.sync_overlay(window, true);
+                    return 0;
+                }
+                OsdHotkeyDecision::Swallow => return 0,
+                OsdHotkeyDecision::Forward => {}
+            }
+        }
         let key = match wparam as u16 {
             VK_OEM_3 => Some(LocalKey::Grave),
             VK_F11 => Some(LocalKey::Fullscreen),
@@ -1853,6 +2096,20 @@ unsafe fn window_proc_inner(window: HWND, message: u32, wparam: WPARAM, lparam: 
                 }
                 _ => MouseButton::Right,
             };
+            if down && state.overlay.borrow().expanded {
+                // Clicking outside the dropdown menu dismisses it without leaking the click.
+                state.overlay.borrow_mut().set_expanded(false);
+                state.overlay_hovered.set(None);
+                state.overlay_pressed.set(None);
+                state.sync_immersive();
+                state.sync_overlay(window, true);
+                state.sync_escape_bar_cursor(window);
+                return if matches!(message, WM_XBUTTONDOWN | WM_XBUTTONUP) {
+                    1
+                } else {
+                    0
+                };
+            }
             if down {
                 if state.pointer(window, point)
                     && let Some(event) = state.input.borrow_mut().button(button, true)
@@ -1913,6 +2170,12 @@ unsafe fn window_proc_inner(window: HWND, message: u32, wparam: WPARAM, lparam: 
             if !overlay.is_null() {
                 unsafe {
                     DestroyWindow(overlay);
+                }
+            }
+            let osd = state.osd_hwnd.replace(null_mut());
+            if !osd.is_null() {
+                unsafe {
+                    DestroyWindow(osd);
                 }
             }
             {
@@ -2033,12 +2296,58 @@ unsafe fn overlay_proc_inner(
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => return 1,
         WM_SETCURSOR if (lparam & 0xffff) as u32 == HTCLIENT => {
+            let cursor = if state.orb_drag.get().is_some_and(|drag| drag.dragging)
+                && !state.sizeall_cursor.get().is_null()
+            {
+                state.sizeall_cursor.get()
+            } else {
+                state.arrow.get()
+            };
             unsafe {
-                SetCursor(state.arrow.get());
+                SetCursor(cursor);
             }
             return 1;
         }
         WM_MOUSEMOVE => {
+            if let Some(mut drag) = state.orb_drag.get() {
+                let mut screen_pt = POINT::default();
+                if unsafe { GetCursorPos(&mut screen_pt) } != 0 {
+                    let dx = screen_pt.x - drag.start_screen_x;
+                    let dy = screen_pt.y - drag.start_screen_y;
+                    let started_now = !drag.dragging && OverlayState::is_drag_distance(dx, dy);
+                    if started_now {
+                        drag.dragging = true;
+                        state.overlay_pressed.set(None);
+                        state.overlay_hovered.set(Some(OverlayHit::ToggleBar));
+                        state.orb_drag.set(Some(drag));
+                    }
+                    if drag.dragging {
+                        let video = state.video_hwnd.get();
+                        if !video.is_null() {
+                            let mut client = RECT::default();
+                            if unsafe { GetClientRect(video, &mut client) } != 0 {
+                                let client_w = client.right - client.left;
+                                let client_h = client.bottom - client.top;
+                                let dpi = unsafe { GetDpiForWindow(video) };
+                                let dpi = if dpi == 0 { 96 } else { dpi };
+                                state.overlay.borrow_mut().drag_orb_to(
+                                    drag.initial_orb_x + dx,
+                                    drag.initial_orb_y + dy,
+                                    client_w,
+                                    client_h,
+                                    dpi,
+                                );
+                                state.sync_overlay(video, started_now);
+                                if started_now {
+                                    state.sync_immersive();
+                                    state.sync_escape_bar_cursor(video);
+                                }
+                            }
+                        }
+                    }
+                }
+                return 0;
+            }
             if !state.overlay_tracking_mouse.get() {
                 let mut tracking = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -2064,13 +2373,16 @@ unsafe fn overlay_proc_inner(
             }
             let video = state.video_hwnd.get();
             if !video.is_null() {
-                // Pointer over the control bar: local cursor, immediately.
+                // Pointer over the floating orb or dropdown menu: local cursor, immediately.
                 state.refresh_cursor(video);
             }
             return 0;
         }
         WM_MOUSELEAVE => {
             state.overlay_tracking_mouse.set(false);
+            if state.orb_drag.get().is_some() {
+                return 0;
+            }
             let changed =
                 state.overlay_hovered.take().is_some() || state.overlay_pressed.take().is_some();
             let video = state.video_hwnd.get();
@@ -2084,19 +2396,65 @@ unsafe fn overlay_proc_inner(
         }
         WM_LBUTTONDOWN => {
             let point = client_point(lparam);
-            let hit = state
-                .overlay_layout
-                .borrow()
-                .as_ref()
-                .and_then(|layout| layout.hit_test(point.x, point.y));
+            let (hit, initial_orb) = {
+                let layout = state.overlay_layout.borrow();
+                let hit = layout.as_ref().and_then(|l| l.hit_test(point.x, point.y));
+                let orb = layout
+                    .as_ref()
+                    .map(|l| (l.offset_x + l.orb_rect.left, l.offset_y + l.orb_rect.top));
+                (hit, orb)
+            };
+            if hit == Some(OverlayHit::ToggleBar)
+                && let Some((initial_orb_x, initial_orb_y)) = initial_orb
+            {
+                let mut screen_pt = POINT::default();
+                if unsafe { GetCursorPos(&mut screen_pt) } != 0 {
+                    state.orb_drag.set(Some(OrbDragState {
+                        start_screen_x: screen_pt.x,
+                        start_screen_y: screen_pt.y,
+                        initial_orb_x,
+                        initial_orb_y,
+                        dragging: false,
+                    }));
+                    unsafe {
+                        SetCapture(window);
+                    }
+                }
+            }
             state.overlay_pressed.set(hit);
             let video = state.video_hwnd.get();
-            if !video.is_null() {
+            if hit.is_some() && !video.is_null() {
                 state.sync_overlay(video, true);
             }
             return 0;
         }
         WM_LBUTTONUP => {
+            if let Some(drag) = state.orb_drag.take() {
+                unsafe {
+                    ReleaseCapture();
+                }
+                state.overlay_pressed.take();
+                let video = state.video_hwnd.get();
+                if drag.dragging {
+                    if !video.is_null() {
+                        let mut client = RECT::default();
+                        if unsafe { GetClientRect(video, &mut client) } != 0 {
+                            let client_w = client.right - client.left;
+                            let client_h = client.bottom - client.top;
+                            let dpi = unsafe { GetDpiForWindow(video) };
+                            let dpi = if dpi == 0 { 96 } else { dpi };
+                            state
+                                .overlay
+                                .borrow_mut()
+                                .finish_orb_drag(client_w, client_h, dpi);
+                            state.sync_overlay(video, true);
+                        }
+                    }
+                } else {
+                    state.handle_overlay_hit(OverlayHit::ToggleBar);
+                }
+                return 0;
+            }
             let point = client_point(lparam);
             let hit = state
                 .overlay_layout
@@ -2116,6 +2474,41 @@ unsafe fn overlay_proc_inner(
             }
             return 0;
         }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            let had_pressed = state.overlay_pressed.take().is_some();
+            let mut needs_sync = had_pressed;
+            if let Some(drag) = state.orb_drag.take()
+                && drag.dragging
+            {
+                let video = state.video_hwnd.get();
+                if !video.is_null() {
+                    let mut client = RECT::default();
+                    if unsafe { GetClientRect(video, &mut client) } != 0 {
+                        let client_w = client.right - client.left;
+                        let client_h = client.bottom - client.top;
+                        let dpi = unsafe { GetDpiForWindow(video) };
+                        let dpi = if dpi == 0 { 96 } else { dpi };
+                        state
+                            .overlay
+                            .borrow_mut()
+                            .finish_orb_drag(client_w, client_h, dpi);
+                        needs_sync = true;
+                    } else {
+                        state.overlay.borrow_mut().orb_dragging = false;
+                        needs_sync = true;
+                    }
+                } else {
+                    state.overlay.borrow_mut().orb_dragging = false;
+                }
+            }
+            if needs_sync {
+                let video = state.video_hwnd.get();
+                if !video.is_null() {
+                    state.sync_overlay(video, true);
+                }
+            }
+            return 0;
+        }
         WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL => {
             // Swallow all pointer clicks/scrolls over the overlay so nothing leaks to remote.
             return 0;
@@ -2126,6 +2519,32 @@ unsafe fn overlay_proc_inner(
         _ => {}
     }
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+unsafe extern "system" fn osd_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        osd_proc_inner(window, message, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| unsafe { DefWindowProcW(window, message, wparam, lparam) })
+}
+
+unsafe fn osd_proc_inner(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_ERASEBKGND => 1,
+        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2335,19 +2754,312 @@ fn composite_text_mask(canvas: &mut [u32], mask: &[u32], r: u8, g: u8, b: u8, ma
     }
 }
 
-fn create_ui_font(height_px: i32, medium: bool) -> HFONT {
-    let face = wide("Microsoft YaHei UI");
+#[inline]
+fn sd_rounded_box(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
+    let qx = px.abs() - bx + r;
+    let qy = py.abs() - by + r;
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - r
+}
+
+#[inline]
+fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = bax * bax + bay * bay;
+    let h = if denom > 1e-6 {
+        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = pax - bax * h;
+    let dy = pay - bay * h;
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Renders the exact geometric dual-cube vector mark from `assets/icons/mono/mark-24.svg`:
+/// - Back outlined rounded square: `x=10.2, y=3.0, w=10.6, h=10.6, rx=3.0, stroke-width=2.2`
+/// - Front filled rounded square:  `x=3.2,  y=9.4, w=11.6, h=11.6, rx=3.2`
+fn draw_mio_mark(
+    pixels: &mut [u32],
+    stride: i32,
+    height: i32,
+    cx: f32,
+    cy: f32,
+    icon_size: f32,
+    color: (u8, u8, u8, u8),
+) {
+    let scale = icon_size / 24.0;
+    if scale <= 0.0 {
+        return;
+    }
+    let ox = cx - icon_size * 0.5;
+    let oy = cy - icon_size * 0.5;
+    let x0 = (ox - 1.0).floor().max(0.0) as i32;
+    let y0 = (oy - 1.0).floor().max(0.0) as i32;
+    let x1 = (ox + icon_size + 1.0).ceil().min(stride as f32) as i32;
+    let y1 = (oy + icon_size + 1.0).ceil().min(height as f32) as i32;
+
+    for y in y0..y1 {
+        let vy = (y as f32 + 0.5 - oy) / scale;
+        let row = (y * stride) as usize;
+        for x in x0..x1 {
+            let vx = (x as f32 + 0.5 - ox) / scale;
+            let d_back_rect = sd_rounded_box(vx - 15.5, vy - 8.3, 5.3, 5.3, 3.0);
+            let d_back_px = (d_back_rect.abs() - 1.1) * scale;
+            let cov_back = (0.55 - d_back_px).clamp(0.0, 1.0);
+
+            let d_front_px = sd_rounded_box(vx - 9.0, vy - 15.2, 5.8, 5.8, 3.2) * scale;
+            let cov_front = (0.55 - d_front_px).clamp(0.0, 1.0);
+
+            let cov = cov_front.max(cov_back);
+            if cov <= 0.0 {
+                continue;
+            }
+            let a = ((color.3 as f32) * cov).round() as u8;
+            let idx = row + x as usize;
+            pixels[idx] = blend_over(pixels[idx], color.0, color.1, color.2, a);
+        }
+    }
+}
+
+fn fill_orb_circle(
+    pixels: &mut [u32],
+    stride: i32,
+    height: i32,
+    rect: PixelRect,
+    top_color: (u8, u8, u8, u8),
+    bot_color: (u8, u8, u8, u8),
+    border: (u8, u8, u8, u8),
+) {
+    let cx = (rect.left + rect.right) as f32 * 0.5;
+    let cy = (rect.top + rect.bottom) as f32 * 0.5;
+    let radius = (rect.width().min(rect.height()) as f32) * 0.5 - 0.5;
+    let x0 = rect.left.max(0);
+    let y0 = rect.top.max(0);
+    let x1 = rect.right.min(stride);
+    let y1 = rect.bottom.min(height);
+    if x0 >= x1 || y0 >= y1 || radius <= 0.0 {
+        return;
+    }
+
+    let lerp_u8 = |a: u8, b: u8, t: f32| -> u8 {
+        ((a as f32) + ((b as f32) - (a as f32)) * t).round() as u8
+    };
+
+    for y in y0..y1 {
+        let dy = y as f32 + 0.5 - cy;
+        let row = (y * stride) as usize;
+        for x in x0..x1 {
+            let dx = x as f32 + 0.5 - cx;
+            let dist = (dx * dx + dy * dy).sqrt() - radius;
+            if dist >= 0.75 {
+                continue;
+            }
+            let outer_cov = (0.75 - dist).clamp(0.0, 1.0);
+            // 145-degree diagonal gradient matching `.mio-orb` CSS.
+            let t = (((dx * 0.57 + dy * 0.82) / (radius * 2.0)) + 0.5).clamp(0.0, 1.0);
+            let r = lerp_u8(top_color.0, bot_color.0, t);
+            let g = lerp_u8(top_color.1, bot_color.1, t);
+            let b = lerp_u8(top_color.2, bot_color.2, t);
+            let fill_a = ((lerp_u8(top_color.3, bot_color.3, t) as f32) * outer_cov).round() as u8;
+            let idx = row + x as usize;
+            let mut px_val = blend_over(pixels[idx], r, g, b, fill_a);
+            if border.3 > 0 && dist > -1.25 {
+                let inner_cov = (dist + 1.25).clamp(0.0, 1.0);
+                let border_cov = outer_cov.min(inner_cov);
+                let border_a = ((border.3 as f32) * border_cov).round() as u8;
+                px_val = blend_over(px_val, border.0, border.1, border.2, border_a);
+            }
+            pixels[idx] = px_val;
+        }
+    }
+}
+
+fn draw_toggle_switch(
+    pixels: &mut [u32],
+    stride: i32,
+    height: i32,
+    row_rect: PixelRect,
+    checked: bool,
+    scale: f32,
+) {
+    let sw_w = (32.0 * scale).round() as i32;
+    let sw_h = (18.0 * scale).round() as i32;
+    let right = row_rect.right - (8.0 * scale).round() as i32;
+    let left = right - sw_w;
+    let cy = (row_rect.top + row_rect.bottom) / 2;
+    let top = cy - sw_h / 2;
+    let track = PixelRect::new(left, top, right, top + sw_h);
+    let track_fill = if checked {
+        (10, 132, 255, 255)
+    } else {
+        (255, 255, 255, 54)
+    };
+    fill_rounded_rect(
+        pixels,
+        stride,
+        height,
+        track,
+        sw_h as f32 * 0.5,
+        track_fill,
+        (0, 0, 0, 0),
+    );
+    let knob_r = (6.8 * scale).max(2.0);
+    let inset = (2.0 * scale) + knob_r;
+    let knob_x = if checked {
+        right as f32 - inset
+    } else {
+        left as f32 + inset
+    };
+    let knob_y = (track.top + track.bottom) as f32 * 0.5;
+    fill_circle(
+        pixels,
+        stride,
+        height,
+        knob_x,
+        knob_y,
+        knob_r,
+        (255, 255, 255, 255),
+    );
+}
+
+fn draw_polyline(
+    pixels: &mut [u32],
+    stride: i32,
+    height: i32,
+    pts: &[(f32, f32)],
+    half_width: f32,
+    color: (u8, u8, u8, u8),
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(x, y) in pts {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    let pad = half_width + 1.5;
+    let x0 = (min_x - pad).floor().max(0.0) as i32;
+    let y0 = (min_y - pad).floor().max(0.0) as i32;
+    let x1 = (max_x + pad).ceil().min(stride as f32) as i32;
+    let y1 = (max_y + pad).ceil().min(height as f32) as i32;
+    for y in y0..y1 {
+        let py = y as f32 + 0.5;
+        let row = (y * stride) as usize;
+        for x in x0..x1 {
+            let px = x as f32 + 0.5;
+            let mut d = f32::INFINITY;
+            for seg in pts.windows(2) {
+                d = d.min(sd_segment(px, py, seg[0].0, seg[0].1, seg[1].0, seg[1].1));
+            }
+            let dist = d - half_width;
+            if dist >= 0.75 {
+                continue;
+            }
+            let cov = (0.75 - dist).clamp(0.0, 1.0);
+            let a = ((color.3 as f32) * cov).round() as u8;
+            let idx = row + x as usize;
+            pixels[idx] = blend_over(pixels[idx], color.0, color.1, color.2, a);
+        }
+    }
+}
+
+fn draw_chevron_right(
+    pixels: &mut [u32],
+    stride: i32,
+    height: i32,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    color: (u8, u8, u8, u8),
+) {
+    let dx = 2.4 * scale;
+    let dy = 3.8 * scale;
+    draw_polyline(
+        pixels,
+        stride,
+        height,
+        &[(cx - dx, cy - dy), (cx + dx, cy), (cx - dx, cy + dy)],
+        0.85 * scale,
+        color,
+    );
+}
+
+fn draw_chevron_left(
+    pixels: &mut [u32],
+    stride: i32,
+    height: i32,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    color: (u8, u8, u8, u8),
+) {
+    let dx = 2.4 * scale;
+    let dy = 3.8 * scale;
+    draw_polyline(
+        pixels,
+        stride,
+        height,
+        &[(cx + dx, cy - dy), (cx - dx, cy), (cx + dx, cy + dy)],
+        0.9 * scale,
+        color,
+    );
+}
+
+fn draw_checkmark(
+    pixels: &mut [u32],
+    stride: i32,
+    height: i32,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    color: (u8, u8, u8, u8),
+) {
+    draw_polyline(
+        pixels,
+        stride,
+        height,
+        &[
+            (cx - 4.2 * scale, cy + 0.3 * scale),
+            (cx - 1.2 * scale, cy + 3.4 * scale),
+            (cx + 4.4 * scale, cy - 3.2 * scale),
+        ],
+        0.95 * scale,
+        color,
+    );
+}
+
+fn route_dot_color(route: Option<MemberPathKind>) -> (u8, u8, u8, u8) {
+    match route {
+        Some(MemberPathKind::Direct) => (48, 209, 88, 255),
+        Some(MemberPathKind::Relay) => (255, 159, 10, 255),
+        None => (152, 152, 159, 230),
+    }
+}
+
+fn create_ui_font_weight(height_px: i32, weight: i32, mono: bool) -> HFONT {
+    let face = if mono {
+        wide("Consolas")
+    } else {
+        wide("Microsoft YaHei UI")
+    };
     unsafe {
         CreateFontW(
             -height_px,
             0,
             0,
             0,
-            if medium {
-                FW_MEDIUM as i32
-            } else {
-                FW_NORMAL as i32
-            },
+            weight,
             0,
             0,
             0,
@@ -2383,6 +3095,24 @@ fn draw_text_line(dc: HDC, rect: PixelRect, text: &str, flags: u32) {
     }
 }
 
+fn measure_text_width(dc: HDC, text: &str) -> i32 {
+    let wide_text: Vec<u16> = text.encode_utf16().collect();
+    if wide_text.is_empty() {
+        return 0;
+    }
+    let mut r = RECT::default();
+    unsafe {
+        DrawTextW(
+            dc,
+            wide_text.as_ptr(),
+            wide_text.len() as i32,
+            &mut r,
+            DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+        );
+    }
+    (r.right - r.left).max(0)
+}
+
 fn paint_overlay_layered(
     overlay: HWND,
     dst_x: i32,
@@ -2390,6 +3120,7 @@ fn paint_overlay_layered(
     layout: &OverlayLayout,
     hovered: Option<OverlayHit>,
     pressed: Option<OverlayHit>,
+    orb_dragging: bool,
     dpi: u32,
 ) {
     let Some(mut canvas) = DibSurface::new(layout.width, layout.height) else {
@@ -2401,188 +3132,540 @@ fn paint_overlay_layered(
     let scale = (dpi.max(96) as f32) / 96.0;
     let pixels = canvas.pixels_mut();
 
-    // Panel background
-    match layout.display {
-        OverlayDisplay::FloatingPill => {
-            if let Some(button) = layout.buttons.first() {
-                let is_pressed = pressed == Some(button.hit);
-                let is_hovered = hovered == Some(button.hit);
-                let fill = if is_pressed {
-                    (40, 62, 92, 240)
-                } else if is_hovered {
-                    (28, 44, 68, 232)
-                } else {
-                    (16, 23, 35, 212)
-                };
-                let border = if is_hovered {
-                    (120, 198, 255, 165)
-                } else {
-                    (110, 180, 245, 96)
-                };
-                fill_rounded_rect(
-                    pixels,
-                    layout.width,
-                    layout.height,
-                    button.rect,
-                    (button.rect.height() as f32) * 0.5,
-                    fill,
-                    border,
-                );
-                // Glowing cyan indicator dot on the left of the Parsec pill.
-                let dot_x = button.rect.left as f32 + 12.0 * scale;
-                let dot_y = (button.rect.top + button.rect.bottom) as f32 * 0.5;
-                fill_circle(
-                    pixels,
-                    layout.width,
-                    layout.height,
-                    dot_x,
-                    dot_y,
-                    3.6 * scale,
-                    (74, 222, 186, 245),
-                );
-            }
-        }
-        OverlayDisplay::ExpandedBar => {
-            let panel = PixelRect {
-                left: 0,
-                top: 0,
-                right: layout.width,
-                bottom: layout.height,
-            };
+    // 1. Floating circular Mio orb (present in both FloatingPill and ExpandedBar)
+    let orb_hovered = hovered == Some(OverlayHit::ToggleBar);
+    let orb_pressed = pressed == Some(OverlayHit::ToggleBar);
+    let orb_open = layout.display == OverlayDisplay::ExpandedBar;
+    let (orb_top, orb_bot, orb_border, orb_icon_alpha) = if orb_open {
+        (
+            (33, 148, 255, 248),
+            (0, 112, 224, 248),
+            (140, 204, 255, 195),
+            255u8,
+        )
+    } else if orb_pressed || orb_dragging {
+        (
+            (48, 52, 64, 246),
+            (24, 26, 32, 248),
+            (255, 255, 255, 110),
+            255u8,
+        )
+    } else if orb_hovered {
+        (
+            (40, 43, 52, 236),
+            (20, 22, 28, 242),
+            (255, 255, 255, 92),
+            255u8,
+        )
+    } else {
+        (
+            (32, 34, 42, 162),
+            (16, 17, 22, 174),
+            (255, 255, 255, 58),
+            228u8,
+        )
+    };
+    fill_orb_circle(
+        pixels,
+        layout.width,
+        layout.height,
+        layout.orb_rect,
+        orb_top,
+        orb_bot,
+        orb_border,
+    );
+    draw_mio_mark(
+        pixels,
+        layout.width,
+        layout.height,
+        (layout.orb_rect.left + layout.orb_rect.right) as f32 * 0.5,
+        (layout.orb_rect.top + layout.orb_rect.bottom) as f32 * 0.5,
+        16.0 * scale,
+        (255, 255, 255, orb_icon_alpha),
+    );
+
+    // 2. Dropdown menu panel, separators, segment tracks, buttons & vector icons
+    if let Some(menu_rect) = layout.menu_rect {
+        fill_rounded_rect(
+            pixels,
+            layout.width,
+            layout.height,
+            menu_rect,
+            12.0 * scale,
+            (24, 24, 27, 242),
+            (255, 255, 255, 28),
+        );
+
+        for sep in &layout.separators {
             fill_rounded_rect(
                 pixels,
                 layout.width,
                 layout.height,
-                panel,
-                10.0 * scale,
-                (14, 18, 26, 222),
-                (255, 255, 255, 44),
+                *sep,
+                0.0,
+                (255, 255, 255, 20),
+                (0, 0, 0, 0),
             );
-            for button in &layout.buttons {
-                let is_pressed = pressed == Some(button.hit);
-                let is_hovered = hovered == Some(button.hit);
-                let (fill, border) = match button.tone {
-                    ButtonTone::Selected => (
-                        if is_pressed {
-                            (34, 108, 214, 245)
-                        } else if is_hovered {
-                            (58, 140, 248, 245)
-                        } else {
-                            (42, 122, 232, 232)
-                        },
-                        (148, 202, 255, 165),
-                    ),
-                    ButtonTone::Danger => (
-                        if is_pressed {
-                            (168, 38, 48, 245)
-                        } else if is_hovered {
-                            (218, 60, 72, 242)
-                        } else {
-                            (192, 46, 58, 218)
-                        },
-                        (255, 148, 156, 130),
-                    ),
-                    ButtonTone::Pill | ButtonTone::Normal => (
-                        if is_pressed {
-                            (255, 255, 255, 58)
-                        } else if is_hovered {
-                            (255, 255, 255, 42)
-                        } else {
-                            (255, 255, 255, 20)
-                        },
-                        (255, 255, 255, if is_hovered { 74 } else { 32 }),
-                    ),
-                };
-                fill_rounded_rect(
-                    pixels,
-                    layout.width,
-                    layout.height,
-                    button.rect,
-                    6.0 * scale,
-                    fill,
-                    border,
+        }
+
+        if let Some((dot_x, dot_y, route)) = layout.header_dot {
+            fill_circle(
+                pixels,
+                layout.width,
+                layout.height,
+                dot_x as f32,
+                dot_y as f32,
+                3.0 * scale,
+                route_dot_color(route),
+            );
+        }
+
+        for track in &layout.segment_tracks {
+            fill_rounded_rect(
+                pixels,
+                layout.width,
+                layout.height,
+                *track,
+                7.0 * scale,
+                (255, 255, 255, 15),
+                (0, 0, 0, 0),
+            );
+        }
+
+        for button in &layout.buttons {
+            if matches!(button.kind, ButtonKind::Orb) {
+                continue;
+            }
+            let is_pressed = !button.disabled && pressed == Some(button.hit);
+            let is_hovered = !button.disabled && hovered == Some(button.hit);
+            match button.kind {
+                ButtonKind::Orb => {}
+                ButtonKind::Back => {
+                    if is_hovered || is_pressed {
+                        fill_rounded_rect(
+                            pixels,
+                            layout.width,
+                            layout.height,
+                            button.rect,
+                            6.0 * scale,
+                            (10, 132, 255, if is_pressed { 60 } else { 40 }),
+                            (0, 0, 0, 0),
+                        );
+                    }
+                    let cy = (button.rect.top + button.rect.bottom) as f32 * 0.5;
+                    draw_chevron_left(
+                        pixels,
+                        layout.width,
+                        layout.height,
+                        button.rect.left as f32 + 7.5 * scale,
+                        cy,
+                        scale,
+                        (10, 132, 255, 255),
+                    );
+                }
+                ButtonKind::MenuRow { chevron } => {
+                    if is_pressed || is_hovered {
+                        fill_rounded_rect(
+                            pixels,
+                            layout.width,
+                            layout.height,
+                            button.rect,
+                            7.0 * scale,
+                            (255, 255, 255, if is_pressed { 34 } else { 20 }),
+                            (0, 0, 0, 0),
+                        );
+                    }
+                    if chevron {
+                        let cy = (button.rect.top + button.rect.bottom) as f32 * 0.5;
+                        draw_chevron_right(
+                            pixels,
+                            layout.width,
+                            layout.height,
+                            button.rect.right as f32 - 10.5 * scale,
+                            cy,
+                            scale,
+                            (152, 152, 159, 235),
+                        );
+                    }
+                }
+                ButtonKind::DisplayRow => {
+                    if is_pressed || is_hovered {
+                        fill_rounded_rect(
+                            pixels,
+                            layout.width,
+                            layout.height,
+                            button.rect,
+                            7.0 * scale,
+                            (255, 255, 255, if is_pressed { 34 } else { 20 }),
+                            (0, 0, 0, 0),
+                        );
+                    }
+                    if button.checked {
+                        let cy = (button.rect.top + button.rect.bottom) as f32 * 0.5;
+                        draw_checkmark(
+                            pixels,
+                            layout.width,
+                            layout.height,
+                            button.rect.right as f32 - 14.0 * scale,
+                            cy,
+                            scale,
+                            (10, 132, 255, 255),
+                        );
+                    }
+                }
+                ButtonKind::SwitchRow { checked } => {
+                    if is_pressed || is_hovered {
+                        fill_rounded_rect(
+                            pixels,
+                            layout.width,
+                            layout.height,
+                            button.rect,
+                            7.0 * scale,
+                            (255, 255, 255, if is_pressed { 34 } else { 20 }),
+                            (0, 0, 0, 0),
+                        );
+                    }
+                    draw_toggle_switch(pixels, layout.width, layout.height, button.rect, checked, scale);
+                }
+                ButtonKind::Segment => {
+                    let (fill, border) = match button.tone {
+                        ButtonTone::Disabled => ((255, 255, 255, 6), (0, 0, 0, 0)),
+                        ButtonTone::Selected => (
+                            if is_pressed {
+                                (8, 114, 224, 255)
+                            } else {
+                                (10, 132, 255, 255)
+                            },
+                            (0, 0, 0, 0),
+                        ),
+                        _ => (
+                            if is_pressed {
+                                (255, 255, 255, 34)
+                            } else if is_hovered {
+                                (255, 255, 255, 20)
+                            } else {
+                                (0, 0, 0, 0)
+                            },
+                            (0, 0, 0, 0),
+                        ),
+                    };
+                    if fill.3 > 0 {
+                        fill_rounded_rect(
+                            pixels,
+                            layout.width,
+                            layout.height,
+                            button.rect,
+                            5.0 * scale,
+                            fill,
+                            border,
+                        );
+                    }
+                }
+                ButtonKind::Chip => {
+                    let (fill, border) = match button.tone {
+                        ButtonTone::Selected => (
+                            if is_pressed {
+                                (8, 114, 224, 255)
+                            } else {
+                                (10, 132, 255, 255)
+                            },
+                            (130, 196, 255, 140),
+                        ),
+                        _ => (
+                            if is_pressed {
+                                (255, 255, 255, 36)
+                            } else if is_hovered {
+                                (255, 255, 255, 24)
+                            } else {
+                                (255, 255, 255, 13)
+                            },
+                            (255, 255, 255, 24),
+                        ),
+                    };
+                    fill_rounded_rect(
+                        pixels,
+                        layout.width,
+                        layout.height,
+                        button.rect,
+                        5.0 * scale,
+                        fill,
+                        border,
+                    );
+                }
+                ButtonKind::DangerRow => {
+                    if is_pressed || is_hovered {
+                        fill_rounded_rect(
+                            pixels,
+                            layout.width,
+                            layout.height,
+                            button.rect,
+                            7.0 * scale,
+                            (255, 69, 58, if is_pressed { 54 } else { 34 }),
+                            (0, 0, 0, 0),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Multi-pass antialiased GDI text compositing
+        let font_title = create_ui_font_weight((13.0 * scale).round() as i32, FW_SEMIBOLD as i32, false);
+        let font_row = create_ui_font_weight((12.5 * scale).round() as i32, FW_NORMAL as i32, false);
+        let font_seg = create_ui_font_weight((11.5 * scale).round() as i32, FW_MEDIUM as i32, false);
+        let font_sub = create_ui_font_weight((11.0 * scale).round() as i32, FW_NORMAL as i32, false);
+        let font_sec = create_ui_font_weight((10.5 * scale).round() as i32, FW_SEMIBOLD as i32, false);
+        unsafe {
+            SetBkMode(mask.dc, TRANSPARENT as i32);
+            SetTextColor(mask.dc, 0x00FF_FFFF);
+        }
+        let mut orig_font: HFONT = null_mut();
+        let mut select_font = |dc: HDC, font: HFONT| {
+            if !font.is_null() {
+                let prev = unsafe { SelectObject(dc, font) };
+                if orig_font.is_null() && !prev.is_null() {
+                    orig_font = prev;
+                }
+            }
+        };
+
+        let row_pad_l = (8.0 * scale).round() as i32;
+        let row_pad_r = (8.0 * scale).round() as i32;
+
+        // Pass A: Primary bright text (#F4F4F6)
+        mask.pixels_mut().fill(0);
+        select_font(mask.dc, font_title);
+        for label in &layout.labels {
+            if label.style == LabelStyle::HeaderTitle {
+                draw_text_line(
+                    mask.dc,
+                    label.rect,
+                    &label.text,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
             }
         }
-        OverlayDisplay::Hidden => return,
-    }
-
-    // Text pass 1: crisp white button labels
-    let btn_font = create_ui_font((12.5 * scale).round() as i32, true);
-    let label_font = create_ui_font((11.5 * scale).round() as i32, false);
-    unsafe {
-        SetBkMode(mask.dc, TRANSPARENT as i32);
-        SetTextColor(mask.dc, 0x00FF_FFFF);
-    }
-    let mut old_font = if !btn_font.is_null() {
-        unsafe { SelectObject(mask.dc, btn_font) }
-    } else {
-        null_mut()
-    };
-    for button in &layout.buttons {
-        let mut text_rect = button.rect;
-        if layout.display == OverlayDisplay::FloatingPill {
-            text_rect.left += (14.0 * scale).round() as i32;
-        }
-        draw_text_line(
-            mask.dc,
-            text_rect,
-            &button.label,
-            DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
-        );
-    }
-    unsafe {
-        GdiFlush();
-    }
-    composite_text_mask(pixels, mask.pixels(), 246, 249, 255, 255);
-
-    // Text pass 2: muted group captions and telemetry line
-    if layout.display == OverlayDisplay::ExpandedBar {
-        mask.pixels_mut().fill(0);
-        if !label_font.is_null() {
-            let prev = unsafe { SelectObject(mask.dc, label_font) };
-            if old_font.is_null() {
-                old_font = prev;
+        select_font(mask.dc, font_row);
+        for button in &layout.buttons {
+            match button.kind {
+                ButtonKind::MenuRow { .. } | ButtonKind::SwitchRow { .. } => {
+                    let r = PixelRect::new(
+                        button.rect.left + row_pad_l,
+                        button.rect.top,
+                        button.rect.right - row_pad_r,
+                        button.rect.bottom,
+                    );
+                    draw_text_line(
+                        mask.dc,
+                        r,
+                        &button.label,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                }
+                ButtonKind::DisplayRow => {
+                    let mid = button.rect.top + (button.rect.height() * 54) / 100;
+                    let r = PixelRect::new(
+                        button.rect.left + row_pad_l,
+                        button.rect.top + (3.0 * scale).round() as i32,
+                        button.rect.right - (26.0 * scale).round() as i32,
+                        mid,
+                    );
+                    draw_text_line(
+                        mask.dc,
+                        r,
+                        &button.label,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                }
+                _ => {}
             }
         }
-        for label in &layout.labels {
-            draw_text_line(
-                mask.dc,
-                label.rect,
-                &label.text,
-                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
-            );
-        }
-        if let Some(telemetry_rect) = layout.telemetry_rect
-            && !layout.telemetry_text.is_empty()
-            && telemetry_rect.width() > 0
-        {
-            draw_text_line(
-                mask.dc,
-                telemetry_rect,
-                &layout.telemetry_text,
-                DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
+        select_font(mask.dc, font_seg);
+        for button in &layout.buttons {
+            if matches!(button.kind, ButtonKind::Segment | ButtonKind::Chip)
+                && button.tone == ButtonTone::Selected
+            {
+                draw_text_line(
+                    mask.dc,
+                    button.rect,
+                    &button.label,
+                    DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+                );
+            }
         }
         unsafe {
             GdiFlush();
         }
-        composite_text_mask(pixels, mask.pixels(), 184, 198, 218, 236);
-    }
+        composite_text_mask(pixels, mask.pixels(), 244, 244, 246, 255);
 
-    if !old_font.is_null() {
-        unsafe {
-            SelectObject(mask.dc, old_font);
+        // Pass B: Secondary text (#98989F) — meta, right values, display subtitles, unselected segments/chips
+        mask.pixels_mut().fill(0);
+        select_font(mask.dc, font_sub);
+        for label in &layout.labels {
+            if label.style == LabelStyle::HeaderMeta {
+                draw_text_line(
+                    mask.dc,
+                    label.rect,
+                    &label.text,
+                    DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
         }
-    }
-    if !btn_font.is_null() {
-        unsafe {
-            DeleteObject(btn_font);
+        for button in &layout.buttons {
+            match button.kind {
+                ButtonKind::MenuRow { chevron } => {
+                    if let Some(sec) = &button.secondary {
+                        let right_inset = if chevron {
+                            (18.0 * scale).round() as i32
+                        } else {
+                            row_pad_r
+                        };
+                        let r = PixelRect::new(
+                            button.rect.left + row_pad_l,
+                            button.rect.top,
+                            button.rect.right - right_inset,
+                            button.rect.bottom,
+                        );
+                        draw_text_line(
+                            mask.dc,
+                            r,
+                            sec,
+                            DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
+                    }
+                }
+                ButtonKind::DisplayRow => {
+                    if let Some(sec) = &button.secondary {
+                        let mid = button.rect.top + (button.rect.height() * 52) / 100;
+                        let r = PixelRect::new(
+                            button.rect.left + row_pad_l,
+                            mid,
+                            button.rect.right - (26.0 * scale).round() as i32,
+                            button.rect.bottom - (3.0 * scale).round() as i32,
+                        );
+                        draw_text_line(
+                            mask.dc,
+                            r,
+                            sec,
+                            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
+                    }
+                }
+                ButtonKind::Segment | ButtonKind::Chip if button.tone == ButtonTone::Normal => {
+                    draw_text_line(
+                        mask.dc,
+                        button.rect,
+                        &button.label,
+                        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+                    );
+                }
+                _ => {}
+            }
         }
-    }
-    if !label_font.is_null() {
         unsafe {
-            DeleteObject(label_font);
+            GdiFlush();
+        }
+        composite_text_mask(pixels, mask.pixels(), 152, 152, 159, 255);
+
+        // Pass C: Muted section captions (#63636A)
+        mask.pixels_mut().fill(0);
+        select_font(mask.dc, font_sec);
+        for label in &layout.labels {
+            if label.style == LabelStyle::SectionTitle {
+                draw_text_line(
+                    mask.dc,
+                    label.rect,
+                    &label.text,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                );
+            }
+        }
+        unsafe {
+            GdiFlush();
+        }
+        composite_text_mask(pixels, mask.pixels(), 110, 110, 118, 255);
+
+        // Pass D: Disabled (greyed-out unsupported codecs)
+        let has_disabled = layout.buttons.iter().any(|b| b.disabled);
+        if has_disabled {
+            mask.pixels_mut().fill(0);
+            select_font(mask.dc, font_sub);
+            for button in &layout.buttons {
+                if button.disabled {
+                    draw_text_line(
+                        mask.dc,
+                        button.rect,
+                        &button.label,
+                        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+                    );
+                }
+            }
+            unsafe {
+                GdiFlush();
+            }
+            composite_text_mask(pixels, mask.pixels(), 118, 118, 126, 118);
+        }
+
+        // Pass E: Accent blue Back button (#0A84FF)
+        if layout.buttons.iter().any(|b| matches!(b.kind, ButtonKind::Back)) {
+            mask.pixels_mut().fill(0);
+            select_font(mask.dc, font_seg);
+            for button in &layout.buttons {
+                if matches!(button.kind, ButtonKind::Back) {
+                    let r = PixelRect::new(
+                        button.rect.left + (14.0 * scale).round() as i32,
+                        button.rect.top,
+                        button.rect.right,
+                        button.rect.bottom,
+                    );
+                    draw_text_line(
+                        mask.dc,
+                        r,
+                        &button.label,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                    );
+                }
+            }
+            unsafe {
+                GdiFlush();
+            }
+            composite_text_mask(pixels, mask.pixels(), 10, 132, 255, 255);
+        }
+
+        // Pass F: Danger red Disconnect row (#FF453A)
+        if layout
+            .buttons
+            .iter()
+            .any(|b| matches!(b.kind, ButtonKind::DangerRow))
+        {
+            mask.pixels_mut().fill(0);
+            select_font(mask.dc, font_seg);
+            for button in &layout.buttons {
+                if matches!(button.kind, ButtonKind::DangerRow) {
+                    draw_text_line(
+                        mask.dc,
+                        button.rect,
+                        &button.label,
+                        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
+                    );
+                }
+            }
+            unsafe {
+                GdiFlush();
+            }
+            composite_text_mask(pixels, mask.pixels(), 255, 69, 58, 255);
+        }
+
+        if !orig_font.is_null() {
+            unsafe {
+                SelectObject(mask.dc, orig_font);
+            }
+        }
+        for font in [font_title, font_row, font_seg, font_sub, font_sec] {
+            if !font.is_null() {
+                unsafe {
+                    DeleteObject(font);
+                }
+            }
         }
     }
 
@@ -2607,6 +3690,212 @@ fn paint_overlay_layered(
             overlay, screen_dc, &pt_dst, &size, canvas.dc, &pt_src, 0, &blend, ULW_ALPHA,
         );
         ReleaseDC(null_mut(), screen_dc);
+    }
+}
+
+fn measure_osd_box(
+    client_w: i32,
+    client_h: i32,
+    osd: &OsdLayout,
+    dpi: u32,
+) -> (i32, i32, i32, i32) {
+    let scale = (dpi.max(96) as f32) / 96.0;
+    let margin = ((OSD_MARGIN_LOGICAL as f32) * scale).round() as i32;
+    let body = osd.text.strip_prefix("● ").unwrap_or(&osd.text);
+    let height = osd.rect.height().max((22.0 * scale).round() as i32).min(client_h.max(1));
+    let mut text_w = osd.rect.width();
+    let scratch = unsafe { CreateCompatibleDC(null_mut()) };
+    if !scratch.is_null() {
+        let font = create_ui_font_weight((11.0 * scale).round() as i32, FW_MEDIUM as i32, false);
+        let old = if !font.is_null() {
+            unsafe { SelectObject(scratch, font) }
+        } else {
+            null_mut()
+        };
+        text_w = measure_text_width(scratch, body);
+        if !old.is_null() {
+            unsafe {
+                SelectObject(scratch, old);
+            }
+        }
+        if !font.is_null() {
+            unsafe {
+                DeleteObject(font);
+            }
+        }
+        unsafe {
+            DeleteDC(scratch);
+        }
+    }
+    let pad_left = (20.0 * scale).round() as i32;
+    let pad_right = (10.0 * scale).round() as i32;
+    let max_w = (client_w - margin * 2).max(1);
+    let width = (text_w + pad_left + pad_right)
+        .max((80.0 * scale).round() as i32)
+        .min(max_w);
+    let local_x = match osd.corner {
+        OsdCorner::TopRight => (client_w - margin - width).max(0),
+        OsdCorner::TopLeft => margin.min((client_w - width).max(0)),
+    };
+    let local_y = margin.min((client_h - height).max(0));
+    (local_x, local_y, width, height)
+}
+
+fn paint_osd_origin(
+    origin: POINT,
+    client_w: i32,
+    client_h: i32,
+    osd: &OsdLayout,
+    dpi: u32,
+) -> (i32, i32) {
+    let (local_x, local_y, _, _) = measure_osd_box(client_w, client_h, osd, dpi);
+    (origin.x + local_x, origin.y + local_y)
+}
+
+fn paint_osd_layered(
+    osd_hwnd: HWND,
+    origin: POINT,
+    client_w: i32,
+    client_h: i32,
+    osd: &OsdLayout,
+    dpi: u32,
+) -> (i32, i32) {
+    let (local_x, local_y, width, height) = measure_osd_box(client_w, client_h, osd, dpi);
+    let dst_x = origin.x + local_x;
+    let dst_y = origin.y + local_y;
+    let Some(mut canvas) = DibSurface::new(width, height) else {
+        return (dst_x, dst_y);
+    };
+    let Some(mut mask) = DibSurface::new(width, height) else {
+        return (dst_x, dst_y);
+    };
+    let scale = (dpi.max(96) as f32) / 96.0;
+    let pixels = canvas.pixels_mut();
+
+    fill_rounded_rect(
+        pixels,
+        width,
+        height,
+        PixelRect::new(0, 0, width, height),
+        6.0 * scale,
+        (12, 13, 16, 174),
+        (255, 255, 255, 24),
+    );
+    fill_circle(
+        pixels,
+        width,
+        height,
+        10.5 * scale,
+        height as f32 * 0.5,
+        2.9 * scale,
+        route_dot_color(osd.route),
+    );
+
+    let body = osd.text.strip_prefix("● ").unwrap_or(&osd.text);
+    let font = create_ui_font_weight((11.0 * scale).round() as i32, FW_MEDIUM as i32, false);
+    unsafe {
+        SetBkMode(mask.dc, TRANSPARENT as i32);
+        SetTextColor(mask.dc, 0x00FF_FFFF);
+    }
+    let old_font = if !font.is_null() {
+        unsafe { SelectObject(mask.dc, font) }
+    } else {
+        null_mut()
+    };
+
+    let text_left = (19.0 * scale).round() as i32;
+    let text_right = (width - (8.0 * scale).round() as i32).max(text_left + 1);
+    if let Some(rest) = body.strip_prefix(&osd.codec_label) {
+        let codec_w = measure_text_width(mask.dc, &osd.codec_label);
+        let codec_rect = PixelRect::new(text_left, 0, (text_left + codec_w + 2).min(text_right), height);
+        draw_text_line(
+            mask.dc,
+            codec_rect,
+            &osd.codec_label,
+            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+        );
+        unsafe {
+            GdiFlush();
+        }
+        composite_text_mask(pixels, mask.pixels(), 124, 192, 255, 255);
+
+        mask.pixels_mut().fill(0);
+        let rest_rect = PixelRect::new((text_left + codec_w).min(text_right), 0, text_right, height);
+        draw_text_line(
+            mask.dc,
+            rest_rect,
+            rest,
+            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        unsafe {
+            GdiFlush();
+        }
+        composite_text_mask(pixels, mask.pixels(), 244, 244, 246, 238);
+    } else {
+        let text_rect = PixelRect::new(text_left, 0, text_right, height);
+        draw_text_line(
+            mask.dc,
+            text_rect,
+            body,
+            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        unsafe {
+            GdiFlush();
+        }
+        composite_text_mask(pixels, mask.pixels(), 244, 244, 246, 238);
+    }
+
+    if !old_font.is_null() {
+        unsafe {
+            SelectObject(mask.dc, old_font);
+        }
+    }
+    if !font.is_null() {
+        unsafe {
+            DeleteObject(font);
+        }
+    }
+
+    let screen_dc = unsafe { GetDC(null_mut()) };
+    if !screen_dc.is_null() {
+        let pt_dst = POINT { x: dst_x, y: dst_y };
+        let pt_src = POINT { x: 0, y: 0 };
+        let size = SIZE {
+            cx: width,
+            cy: height,
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            UpdateLayeredWindow(
+                osd_hwnd, screen_dc, &pt_dst, &size, canvas.dc, &pt_src, 0, &blend, ULW_ALPHA,
+            );
+            ReleaseDC(null_mut(), screen_dc);
+        }
+    }
+    (dst_x, dst_y)
+}
+
+fn extract_host_name(title: &str) -> String {
+    let trimmed = title.trim();
+    let stripped = trimmed
+        .strip_prefix("MioCube · ")
+        .or_else(|| trimmed.strip_prefix("MioCube — "))
+        .or_else(|| trimmed.strip_prefix("MioCube - "))
+        .unwrap_or(trimmed);
+    let head = stripped
+        .split(" — ")
+        .next()
+        .unwrap_or(stripped)
+        .trim();
+    if head.is_empty() {
+        "MioCube".to_owned()
+    } else {
+        head.to_owned()
     }
 }
 
@@ -2715,8 +4004,10 @@ mod tests {
             }),
             events,
             show_overlay: false,
+            host_name: "LAPTOP".into(),
             video_hwnd: Cell::new(null_mut()),
             overlay_hwnd: Cell::new(null_mut()),
+            osd_hwnd: Cell::new(null_mut()),
             title: Vec::new(),
             waiting_title: Vec::new(),
             generation: Cell::new(3),
@@ -2730,11 +4021,16 @@ mod tests {
             overlay_pressed: Cell::new(None),
             overlay_visible: Cell::new(false),
             overlay_last_telemetry: RefCell::new(String::new()),
+            osd_visible: Cell::new(false),
+            osd_last_key: RefCell::new(String::new()),
+            orb_drag: Cell::new(None),
+            local_osd_key: Cell::new(false),
             pending_display: Cell::new(None),
             monitor_size: Cell::new(None),
             windowed: Cell::new(None),
             error: RefCell::new(None),
             arrow: Cell::new(null_mut()),
+            sizeall_cursor: Cell::new(null_mut()),
             cursor: RefCell::new(ViewerCursorState::new()),
             cursor_handle: RefCell::new(None),
             immersive: RefCell::new(ImmersiveKeyState::new()),
@@ -2767,8 +4063,10 @@ mod tests {
             }),
             events,
             show_overlay: false,
+            host_name: "LAPTOP".into(),
             video_hwnd: Cell::new(null_mut()),
             overlay_hwnd: Cell::new(null_mut()),
+            osd_hwnd: Cell::new(null_mut()),
             title: Vec::new(),
             waiting_title: Vec::new(),
             generation: Cell::new(1),
@@ -2782,11 +4080,16 @@ mod tests {
             overlay_pressed: Cell::new(None),
             overlay_visible: Cell::new(false),
             overlay_last_telemetry: RefCell::new(String::new()),
+            osd_visible: Cell::new(false),
+            osd_last_key: RefCell::new(String::new()),
+            orb_drag: Cell::new(None),
+            local_osd_key: Cell::new(false),
             pending_display: Cell::new(None),
             monitor_size: Cell::new(None),
             windowed: Cell::new(None),
             error: RefCell::new(None),
             arrow: Cell::new(null_mut()),
+            sizeall_cursor: Cell::new(null_mut()),
             cursor: RefCell::new(ViewerCursorState::new()),
             cursor_handle: RefCell::new(None),
             immersive: RefCell::new(ImmersiveKeyState::new()),
@@ -2914,8 +4217,10 @@ mod tests {
             }),
             events,
             show_overlay: true,
+            host_name: "LAPTOP".into(),
             video_hwnd: Cell::new(null_mut()),
             overlay_hwnd: Cell::new(null_mut()),
+            osd_hwnd: Cell::new(null_mut()),
             title: Vec::new(),
             waiting_title: Vec::new(),
             generation: Cell::new(1),
@@ -2929,11 +4234,16 @@ mod tests {
             overlay_pressed: Cell::new(None),
             overlay_visible: Cell::new(true),
             overlay_last_telemetry: RefCell::new(String::new()),
+            osd_visible: Cell::new(false),
+            osd_last_key: RefCell::new(String::new()),
+            orb_drag: Cell::new(None),
+            local_osd_key: Cell::new(false),
             pending_display: Cell::new(None),
             monitor_size: Cell::new(None),
             windowed: Cell::new(None),
             error: RefCell::new(None),
             arrow: Cell::new(null_mut()),
+            sizeall_cursor: Cell::new(null_mut()),
             cursor: RefCell::new(ViewerCursorState::new()),
             cursor_handle: RefCell::new(None),
             immersive: RefCell::new(ImmersiveKeyState::new()),

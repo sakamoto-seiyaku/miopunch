@@ -920,6 +920,7 @@ pub struct VerifiedCapture {
     video_capture: VideoCaptureKind,
     rotation: Rotation,
     encoder_name: Option<String>,
+    supported_codecs: Vec<Codec>,
 }
 
 impl VerifiedCapture {
@@ -939,7 +940,20 @@ impl VerifiedCapture {
             video_capture: VideoCaptureKind::Dxgi,
             rotation: Rotation::R0,
             encoder_name,
+            supported_codecs: Vec::new(),
         })
+    }
+
+    pub(crate) fn with_supported_codecs(mut self, mut supported_codecs: Vec<Codec>) -> Self {
+        if !supported_codecs.is_empty() && !supported_codecs.contains(&self.codec) {
+            supported_codecs.push(self.codec);
+        }
+        self.supported_codecs = supported_codecs;
+        self
+    }
+
+    pub(crate) fn supported_codecs(&self) -> &[Codec] {
+        &self.supported_codecs
     }
 
     /// Called by the Android adapter only after successful hardware configuration.
@@ -1396,6 +1410,11 @@ impl HostSession {
             audio_state: ready_audio_state,
             audio_epoch: ready_audio_epoch,
             host_muted: ready_host_muted,
+            supported_codecs: if capture.supported_codecs.is_empty() {
+                vec![capture.codec]
+            } else {
+                capture.supported_codecs.clone()
+            },
         };
         self.offer.validate_ready(&ready)?;
         let handshake = HostHandshake::Ready(ready);
@@ -3050,14 +3069,14 @@ impl ViewerCapabilities {
     pub fn desktop(preferred: Codec) -> Self {
         let mut codecs = vec![preferred];
         codecs.extend(
-            [Codec::H264, Codec::Hevc, Codec::Av1]
+            [Codec::Av1, Codec::Hevc, Codec::H264]
                 .into_iter()
                 .filter(|c| *c != preferred),
         );
         Self {
             codecs,
             profiles: Vec::new(),
-            strict_codec: true,
+            strict_codec: false,
             inputs: InputCapabilities::WINDOWS,
             opus_48k_stereo: true,
             datagrams: true,
@@ -3641,10 +3660,22 @@ fn persisted_allowed_members(access: &ServiceAccess) -> BTreeSet<VerifyingKey> {
         .ledger
         .rule(access.local, Service::DesktopStream)
         .rule;
-    rule.allowed
-        .into_iter()
-        .filter(|peer| *peer != access.local && access.member(*peer) && !rule.denied.contains(peer))
-        .collect()
+    if rule.members {
+        access
+            .auth
+            .nodes()
+            .into_iter()
+            .map(|(peer, _)| peer)
+            .filter(|peer| *peer != access.local && rule.allows_member(*peer))
+            .collect()
+    } else {
+        rule.allowed
+            .into_iter()
+            .filter(|peer| {
+                *peer != access.local && access.member(*peer) && !rule.denied.contains(peer)
+            })
+            .collect()
+    }
 }
 
 fn permitted(access: &ServiceAccess, peer: VerifyingKey) -> bool {
@@ -3655,7 +3686,7 @@ fn permitted(access: &ServiceAccess, peer: VerifyingKey) -> bool {
         .ledger
         .rule(access.local, Service::DesktopStream)
         .rule;
-    if !rule.allowed.contains(&peer) || rule.denied.contains(&peer) {
+    if !rule.allows_member(peer) {
         return false;
     }
     access
@@ -4005,7 +4036,8 @@ impl Provider {
                     return Err(STOP_DENIED);
                 }
                 if let Some(active) = &state.active {
-                    if active.peer != peer {
+                    let stale = active.cancel.is_cancelled() || active.transport.is_disconnected();
+                    if active.peer != peer && !stale {
                         return Err(STOP_BUSY);
                     }
                     if !active.cancel.is_cancelled() {
@@ -4249,14 +4281,41 @@ impl NativeClient {
             Ok((action, installed))
         })
         .await
-        .map(|_| ())
+        .map(|_| ())?;
+        if enabled {
+            let _ = self
+                .update_desktop_stream_policy(move |access| {
+                    if !access.member(access.local) {
+                        return Ok((None, None));
+                    }
+                    let service = Service::DesktopStream;
+                    let current = access.ledger.rule(access.local, service);
+                    if current.rule.members || !current.rule.allowed.is_empty() {
+                        return Ok((None, None));
+                    }
+                    let mut rule = current.rule;
+                    rule.members = true;
+                    rule.guests = false;
+                    Ok((
+                        Some(ServiceAction::SetRule {
+                            provider: access.local,
+                            service,
+                            previous: current.revision,
+                            rule,
+                        }),
+                        None,
+                    ))
+                })
+                .await;
+        }
+        Ok(())
     }
 
-    /// Persistently add or remove a member in the `Service::DesktopStream`
-    /// allowlist (`ServiceRule { members: false, guests: false, allowed, denied }`).
+    /// Persistently allow or subtract-deny a member for `Service::DesktopStream`.
     ///
-    /// Revoking an actively viewing member immediately disconnects that viewer
-    /// and releases held inputs.
+    /// Preserves `current.rule.members` so single-device toggles act as subtraction
+    /// when all-member access is enabled. Revoking an actively viewing member
+    /// immediately disconnects that viewer and releases held inputs.
     pub async fn set_desktop_stream_member_allowed(
         &self,
         peer: VerifyingKey,
@@ -4270,18 +4329,9 @@ impl NativeClient {
             }
             let service = Service::DesktopStream;
             let current = access.ledger.rule(access.local, service);
-            let mut rule = ServiceRule {
-                members: false,
-                guests: false,
-                allowed: current.rule.allowed.clone(),
-                denied: current.rule.denied.clone(),
-            };
-            if allowed {
-                rule.denied.remove(&peer);
-                rule.allowed.insert(peer);
-            } else {
-                rule.allowed.remove(&peer);
-            }
+            let mut rule = current.rule.clone();
+            rule.guests = false;
+            rule.set_peer_allowed(peer, allowed);
             let action = (current.rule != rule).then_some(ServiceAction::SetRule {
                 provider: access.local,
                 service,
@@ -4457,9 +4507,22 @@ impl NativeClient {
             version: PROTOCOL_VERSION,
             session_id,
             settings,
-            codecs: capabilities.codecs,
-            profiles: if capabilities.profiles.is_empty() && capabilities.strict_codec {
-                vec![settings.into()]
+            codecs: capabilities.codecs.clone(),
+            profiles: if capabilities.profiles.is_empty() {
+                if capabilities.strict_codec {
+                    vec![settings.into()]
+                } else {
+                    capabilities
+                        .codecs
+                        .iter()
+                        .copied()
+                        .map(|codec| VideoProfile {
+                            codec,
+                            resolution_cap: settings.resolution_cap,
+                            target_fps: settings.target_fps,
+                        })
+                        .collect()
+                }
             } else {
                 capabilities.profiles
             },

@@ -711,7 +711,10 @@ pub struct AclServiceSummary {
     /// did not report this observation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<bool>,
-    /// Explicit entries only. Missing peers are denied by default.
+    /// When `true`, all formal network members are allowed unless listed as `false` in `peer_rules`.
+    #[serde(default)]
+    pub members_default_allow: bool,
+    /// Explicit entries only. Missing peers follow `members_default_allow`.
     pub peer_rules: BTreeMap<NodeId, bool>,
 }
 
@@ -746,6 +749,9 @@ pub struct RemoteAclServiceSummary {
     pub allowed: bool,
     /// A locally observed saved revision. No remote apply receipt is available.
     pub saved_revision: Option<DigestId>,
+    /// When `true`, all formal members are allowed on `provider` unless explicitly denied.
+    #[serde(default)]
+    pub members_default_allow: bool,
     /// Explicit per-member entries on `provider` for this service.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peer_rules: BTreeMap<NodeId, bool>,
@@ -1208,6 +1214,7 @@ mod tests {
             enabled: None,
             allowed: false,
             saved_revision: None,
+            members_default_allow: false,
             peer_rules: BTreeMap::new(),
         };
         for observed in [None, Some(DigestId::from_bytes([7; 32]))] {

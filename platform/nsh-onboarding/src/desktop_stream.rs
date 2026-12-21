@@ -1749,6 +1749,7 @@ mod tests {
             with_local_member(initial),
         );
         ui.developer_debug.set(true);
+        ui.navigate(Route::Stream);
         let tick = std::cell::Cell::new(0);
         element::set_interval(Duration::from_secs(1), move || {
             tick.set(tick.get() + 1);
@@ -1811,13 +1812,8 @@ mod tests {
         core.set_content_culling(false);
         core.mount_root(&Root::of::<StreamDuringRefresh>());
         let initial = core.commit().unwrap();
-        let [home_btn, manage, copy] = ["MioCube", "本机共享 ›", "复制诊断摘要"]
+        let [back_btn, diag_btn] = ["← 返回全部设备", "打开自诊断"]
             .map(|label| find_press_node(&initial.items, label));
-        assert!(core.component_event(manage, EventKind::Press, &EventPayload::None));
-        let local = core.commit().unwrap();
-        let tab = find_press_node(&local.items, "观看与串流设置");
-        assert!(core.component_event(tab, EventKind::Press, &EventPayload::None));
-        let panel = core.commit().unwrap();
         let [
             master,
             allow,
@@ -1845,7 +1841,7 @@ mod tests {
             "沉浸热键 · 已关闭",
             "恒定帧率 · 已关闭",
         ]
-        .map(|label| find_press_node(&panel.items, label));
+        .map(|label| find_press_node(&initial.items, label));
         for node in [
             master,
             allow,
@@ -1897,7 +1893,7 @@ mod tests {
             );
         }
         assert!(!refreshed.items.iter().any(|item| matches!(item,
-            MountItem::Delete { id } | MountItem::Remove { id } if [master, peer, hevc, allow, open].contains(id))));
+            MountItem::Delete { id } | MountItem::Remove { id } if [master, peer, hevc, allow, open, diag_btn].contains(id))));
         assert!(core.component_event(open, EventKind::Press, &EventPayload::None));
         assert!(core.component_event(h264, EventKind::Press, &EventPayload::None));
         let switching = core.commit().unwrap();
@@ -1980,14 +1976,17 @@ mod tests {
             assert!(core.component_event(node, EventKind::Press, &EventPayload::None));
         }
         let _ = core.commit();
-        assert!(core.component_event(home_btn, EventKind::Press, &EventPayload::None));
+        assert!(core.component_event(back_btn, EventKind::Press, &EventPayload::None));
         let home_again = core.commit().expect("returned to daily lens");
-        let cross_btn = find_press_node(&home_again.items, "编辑屏幕摆放");
-        assert!(core.component_event(cross_btn, EventKind::Press, &EventPayload::None));
-        let cross = core.commit().expect("cross-screen tabs mounted");
-        let clipboard = find_press_node(&cross.items, "剪贴板");
+        let clipboard = find_press_node(&home_again.items, "通用剪贴板");
         assert!(core.component_event(clipboard, EventKind::Press, &EventPayload::None));
         core.commit();
+        assert!(core.component_event(diag_btn, EventKind::Press, &EventPayload::None));
+        let diag = core.commit().expect("self-diagnostics opened");
+        let expand = find_press_node(&diag.items, "查看详细测速与诊断数据");
+        assert!(core.component_event(expand, EventKind::Press, &EventPayload::None));
+        let details = core.commit().expect("diagnostics details expanded");
+        let copy = find_press_node(&details.items, "复制脱敏摘要");
         assert!(core.component_event(copy, EventKind::Press, &EventPayload::None));
         let copied = core.commit().unwrap();
         assert!(

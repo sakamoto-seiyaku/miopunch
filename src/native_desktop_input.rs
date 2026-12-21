@@ -5136,7 +5136,12 @@ impl NativeClient {
         runtime
             .policy
             .commit_desktop_input(&runtime.desktop_input, Some(enabled))
-            .await
+            .await?;
+        if enabled {
+            self.ensure_members_default_allow(crate::service_policy::Service::DesktopInput)
+                .await;
+        }
+        Ok(())
     }
 
     pub async fn arrange_desktop_input(

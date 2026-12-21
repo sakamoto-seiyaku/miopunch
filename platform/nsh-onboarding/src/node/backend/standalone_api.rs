@@ -464,7 +464,7 @@ impl Controller {
             Request::Up => self.standalone_up().await,
             Request::Down => self.standalone_down().await,
             Request::Init { alias } => {
-                self.require_idle()?;
+                self.require_idle().await?;
                 Box::pin(self.create_standalone(parse_alias(alias.as_deref())?.as_ref()))
                     .await
                     .map_err(failed("could not initialize the node"))?;
@@ -475,7 +475,7 @@ impl Controller {
                 alias,
                 precode,
             } => {
-                self.require_idle()?;
+                self.require_idle().await?;
                 let alias = parse_alias(alias.as_deref())?;
                 self.standalone_join(credential.as_str().trim(), alias, *precode)
                     .await
@@ -490,7 +490,7 @@ impl Controller {
                             error(Code::Internal, "could not refresh pairing information")
                         })?
                 } else {
-                    self.require_idle()?;
+                    self.require_idle().await?;
                     Box::pin(self.pair_standalone(alias))
                         .await
                         .map_err(failed("could not start pairing"))?
@@ -630,8 +630,8 @@ impl Controller {
         Ok(Response::Ok)
     }
 
-    fn require_idle(&self) -> Result<(), Response> {
-        if self.pairing.is_some() || self.require_new().is_err() {
+    async fn require_idle(&mut self) -> Result<(), Response> {
+        if self.pairing.is_some() || self.require_new().await.is_err() {
             return Err(error(
                 Code::Conflict,
                 "the node already exists or is pairing",

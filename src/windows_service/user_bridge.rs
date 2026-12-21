@@ -476,6 +476,7 @@ impl ProxiedViewerSession {
             audio_state: viewer.audio_state(),
             host_muted: viewer.host_muted(),
             codec: viewer.codec(),
+            supported_codecs: viewer.ready().supported_codecs.clone(),
             encoder_name: viewer.encoder_name().map(str::to_owned),
             frame_size: viewer.frame_size(),
             displays: viewer.displays().clone(),
@@ -1656,6 +1657,131 @@ impl ServiceNodeHost {
         tokio::spawn(run(host, caller)).await
     }
 
+    async fn release_removed_node_if_present(&self) -> Result<(), InitializationFailure> {
+        struct BusyResetGuard<'a>(&'a ServiceNodeHost);
+        impl Drop for BusyResetGuard<'_> {
+            fn drop(&mut self) {
+                let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.onboarding_busy = false;
+                self.0.onboarding_done.notify_waiters();
+            }
+        }
+
+        let existing_client = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutting_down || state.onboarding_busy || state.opening_existing {
+                return Ok(());
+            }
+            state.onboarding_busy = true;
+            state.client.clone()
+        };
+        let _busy_guard = BusyResetGuard(self);
+
+        let is_removed = if let Some(client) = &existing_client {
+            client
+                .membership_view(ViewScope::Host)
+                .await
+                .is_ok_and(|snapshot| {
+                    snapshot.view.stage == miocube_core::membership_view::MembershipStage::Removed
+                })
+        } else {
+            // Check offline disk state (e.g. service restarted after `leave`).
+            match resolve_node_directory(&self.data_dir) {
+                Ok(NodeDirectory::Existing { node_dir }) => {
+                    NativeClient::inspect_saved_stage(&node_dir)
+                        .await
+                        .is_ok_and(|stage| {
+                            stage == miocube_core::membership_view::MembershipStage::Removed
+                        })
+                }
+                _ => false,
+            }
+        };
+        if !is_removed {
+            return Ok(());
+        }
+        let (suspension_task, mut throughput_tasks, taken_client, taken_lease, node_work) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.shutting_down || state.opening_existing {
+                return Ok(());
+            }
+            let node_work = state.node_work.take();
+            if let Some(work) = &node_work {
+                work.cancel.cancel();
+            }
+            *self.active_client.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            state.invitation = None;
+            state.suspended = false;
+            (
+                state.suspension_task.take(),
+                std::mem::take(&mut state.throughput_tasks),
+                state.client.take(),
+                state.lease.take(),
+                node_work,
+            )
+        };
+        if let Some(task) = suspension_task {
+            task.abort();
+        }
+        throughput_tasks.abort_all();
+        if let Some(work) = node_work {
+            work.cancel.cancel();
+        }
+        if let Some(retired) = taken_client {
+            if let Err(error) = local_api::retire(&retired).await {
+                warn!(%error, "could not fully retire removed node before re-onboarding");
+            }
+            drop(retired);
+        }
+        let old_dir = taken_lease.as_ref().map(|lease| lease.directory().to_owned());
+        drop(taken_lease);
+        let dir_to_archive = match old_dir {
+            Some(dir) => Some(dir),
+            None => match resolve_node_directory(&self.data_dir) {
+                Ok(NodeDirectory::Existing { node_dir }) => Some(node_dir),
+                _ => None,
+            },
+        };
+        if let Some(old_node_dir) = dir_to_archive {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let nonce: u32 = rand::random();
+            let archive_dir = self
+                .data_dir
+                .join(format!("node-removed-{stamp}-{nonce:08x}"));
+            if old_node_dir != self.data_dir {
+                if old_node_dir.exists()
+                    && let Err(error) = std::fs::rename(&old_node_dir, &archive_dir)
+                {
+                    return Err(InitializationFailure::Inspect(error));
+                }
+            } else {
+                // Flat legacy node directory: move ONLY node-identity marker files into
+                // archive_dir so host config (`service-config.json` / operator_sid),
+                // `file-staging`, `received/` and NTFS ACLs remain untouched.
+                std::fs::create_dir_all(&archive_dir).map_err(InitializationFailure::Inspect)?;
+                for entry in
+                    std::fs::read_dir(&old_node_dir).map_err(InitializationFailure::Inspect)?
+                {
+                    let entry = entry.map_err(InitializationFailure::Inspect)?;
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    if !local_api::is_node_marker_name(&name_str) {
+                        continue;
+                    }
+                    if let Err(error) = std::fs::rename(entry.path(), archive_dir.join(&name))
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        return Err(InitializationFailure::Inspect(error));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn initialize_client(
         &self,
         caller: &CancellationToken,
@@ -1666,6 +1792,7 @@ impl ServiceNodeHost {
             if caller.is_cancelled() || host.shutdown.is_cancelled() {
                 return Err(InitializationFailure::Cancelled);
             }
+            host.release_removed_node_if_present().await?;
             let kind = if replace_pairing {
                 OnboardingKind::ReplacePairing
             } else {
@@ -1774,6 +1901,31 @@ impl ServiceNodeHost {
             return Err(failure);
         };
         self.ensure_desktop_hosts(&client).await;
+        if uncommitted_dir.is_some() {
+            let auto_client = Arc::clone(&client);
+            let receive_dir = self.data_dir.join("received");
+            tokio::spawn(async move {
+                // Poll briefly if the newly joined node is still awaiting approval.
+                for _ in 0..30 {
+                    let Ok(snapshot) = auto_client.local_service_snapshot(true, false).await else {
+                        return;
+                    };
+                    if snapshot.access.member(snapshot.access.local) {
+                        if snapshot
+                            .state(crate::service_policy::Service::Files)
+                            .is_some_and(|s| s.configured)
+                        {
+                            return;
+                        }
+                        if tokio::fs::create_dir_all(&receive_dir).await.is_ok() {
+                            let _ = auto_client.enable_files(&receive_dir).await;
+                        }
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+            });
+        }
         Ok(initial_result)
     }
 
@@ -1881,6 +2033,7 @@ impl ServiceNodeHost {
                     .map_err(|err| InitializationFailure::Open(err.into()));
             }
         }
+        self.release_removed_node_if_present().await?;
         let (mut guard, op_cancel, dir, _) =
             self.begin_onboarding_op(conn_cancel, OnboardingKind::StartPairing)?;
         let started = tokio::select! {
@@ -8932,6 +9085,7 @@ mod viewer_lifetime_and_audio_tests {
                 audio_state: AudioHostState::Unavailable,
                 host_muted: false,
                 codec: Codec::H264,
+                supported_codecs: Vec::new(),
                 encoder_name: None,
                 frame_size: (1, 1),
                 displays: DisplayTopology {

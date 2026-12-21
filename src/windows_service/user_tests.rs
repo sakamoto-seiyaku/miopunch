@@ -394,6 +394,7 @@ impl MockViewerOpener {
             audio_state: AudioHostState::ProcessLoopback,
             host_muted: false,
             codec: Codec::H264,
+            supported_codecs: Vec::new(),
             encoder_name: Some("mediacodec-h264".into()),
             frame_size: (1920, 1080),
             displays: DisplayTopology {
@@ -2424,6 +2425,7 @@ async fn viewer_egress_handles_epoch_reset_route_clear_and_backpressure_keyframe
             audio_state: AudioHostState::ProcessLoopback,
             host_muted: false,
             codec: Codec::H264,
+            supported_codecs: Vec::new(),
             encoder_name: Some("mediacodec-h264".into()),
             frame_size: (1920, 1080),
             displays: DisplayTopology::default(),
@@ -2702,6 +2704,7 @@ async fn viewer_track_controls_survive_inbox_pressure_and_close_waits_for_receip
                 audio_state: AudioHostState::ProcessLoopback,
                 host_muted: false,
                 codec: Codec::H264,
+                supported_codecs: Vec::new(),
                 encoder_name: Some("mediacodec-h264".into()),
                 frame_size: (1920, 1080),
                 displays: DisplayTopology::default(),
@@ -5481,4 +5484,22 @@ async fn attach_notification_companion(
     .await
     .unwrap();
     (client, user_session, rx)
+}
+
+#[test]
+fn removed_node_marker_whitelist_protects_service_config_and_user_files() {
+    assert!(crate::local_api::is_node_marker_name("node.key"));
+    assert!(crate::local_api::is_node_marker_name("management.sqlite"));
+    assert!(crate::local_api::is_node_marker_name(
+        "management.sqlite-wal"
+    ));
+    assert!(crate::local_api::is_node_marker_name("services.records"));
+    assert!(crate::local_api::is_node_marker_name("migration.tmp"));
+    assert!(!crate::local_api::is_node_marker_name(
+        "service-config.json"
+    ));
+    assert!(!crate::local_api::is_node_marker_name("file-staging"));
+    assert!(!crate::local_api::is_node_marker_name("received"));
+    assert!(!crate::local_api::is_node_marker_name("logs"));
+    assert!(!crate::local_api::is_node_marker_name("wintun-owner"));
 }

@@ -125,6 +125,13 @@ impl ActiveViewer {
         }
     }
 
+    fn supported_codecs(&self) -> &[Codec] {
+        match self {
+            Self::Direct(v) => &v.ready().supported_codecs,
+            Self::Proxy(p) => &p.info().supported_codecs,
+        }
+    }
+
     fn media_epoch(&self) -> u64 {
         match self {
             Self::Direct(v) => v.media_epoch(),
@@ -820,6 +827,7 @@ async fn play<P: WindowsVideoPresenter>(
             status.ready(codec, viewer.encoder_name().map(str::to_owned));
         }
         status.displays(viewer.displays().clone());
+        status.set_supported_codecs(viewer.supported_codecs().to_vec());
         let evidence = evidence_directory
             .map(|directory| attempt_directory(directory, generation))
             .transpose()?

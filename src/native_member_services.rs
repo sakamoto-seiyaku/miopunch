@@ -650,6 +650,13 @@ impl ServiceTransport {
         }
     }
 
+    pub(crate) fn is_disconnected(&self) -> bool {
+        match self {
+            Self::Legacy(connection) => connection.close_reason().is_some(),
+            Self::Member(stream) => stream.connection.close_reason().is_some(),
+        }
+    }
+
     pub(crate) async fn closed(&self) {
         self.flow_end().await;
     }

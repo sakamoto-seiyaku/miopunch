@@ -125,6 +125,7 @@ mod tests {
                     audio_state: AudioHostState::ProcessLoopback,
                     audio_epoch: 1,
                     host_muted: true,
+                    supported_codecs: Vec::new(),
                 };
                 let json = serde_json::to_value(&ready).unwrap();
                 assert!(json.get("backend").is_none());
@@ -237,6 +238,7 @@ mod tests {
             audio_state: AudioHostState::Unavailable,
             audio_epoch: 0,
             host_muted: false,
+            supported_codecs: Vec::new(),
         };
         assert_eq!(PROTOCOL_VERSION, 3);
         assert!(validate_host_ready(7, Codec::Hevc, &ready).is_err());

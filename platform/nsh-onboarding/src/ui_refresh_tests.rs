@@ -157,32 +157,6 @@ pub(super) fn find_press_node(items: &[MountItem], label: &str) -> u32 {
         .unwrap_or_else(|| panic!("original press node for {label}"))
 }
 
-fn device_detail_button(items: &[MountItem], name: &str) -> u32 {
-    // Text updates need not arrive in device order when the grid remounts.
-    let details = find_all_press_nodes(items, "详情 ›");
-    assert!(!details.is_empty(), "remote devices have details");
-    let label = items
-        .iter()
-        .find_map(|item| match item {
-            MountItem::Text { id, text, .. } if text.text == name => Some(*id),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("device name {name}"));
-    let parents = mount_parents(items);
-    let ancestors = |id| std::iter::successors(Some(id), |node| parents.get(node).copied());
-    for container in ancestors(label) {
-        let mut buttons = details
-            .iter()
-            .copied()
-            .filter(|&id| ancestors(id).any(|parent| parent == container));
-        if let Some(button) = buttons.next() {
-            assert!(buttons.next().is_none(), "ambiguous details for {name}");
-            return button;
-        }
-    }
-    panic!("no detail button for {name}");
-}
-
 fn find_accessible_view(items: &[MountItem], label: &str) -> u32 {
     items
         .iter()
@@ -1020,14 +994,20 @@ fn offline_recovery_verification_masks_the_pasted_card_and_dispatches_it_as_text
     core.set_content_culling(false);
     core.mount_root(&element::Root::of::<OfflineRecovery>());
     let welcome = core.commit().expect("welcome gallery");
-    let open = find_press_node(&welcome.items, "验证离线恢复卡");
-    assert!(core.component_event(open, EventKind::Press, &EventPayload::None));
-    let modal = core.commit().expect("recovery verification form");
-    let (card, config) = find_input_config(&modal.items, "恢复卡内容");
+    let settings = press(&mut core, find_accessible_view(&welcome.items, "设置"));
+    let backup = press(
+        &mut core,
+        find_accessible_view(&settings, "安全、备份与退出网络"),
+    );
+    let open = find_press_node(&backup, "开始校验");
+    let form = press(&mut core, open);
+    let (card, config) = find_input_config(&form, "恢复卡文本内容");
     assert!(
         config.secure,
         "pasted cards must not be readable via UI Automation"
     );
+    let paper = find_press_node(&form, "纸质恢复卡");
+    press(&mut core, paper);
     // Path-like pasted text is still a payload, never a request to read a file.
     let payload = "C:\\fixture\\not-a-file.txt";
     assert!(core.component_event(
@@ -1039,7 +1019,7 @@ fn offline_recovery_verification_masks_the_pasted_card_and_dispatches_it_as_text
         }
     ));
     let filled = core.commit().expect("recovery verification enabled");
-    let verify = find_press_node(&filled.items, "验证恢复卡");
+    let verify = find_press_node(&filled.items, "开始校验");
     assert!(core.component_event(verify, EventKind::Press, &EventPayload::None));
     assert!(matches!(
         ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap().action,
@@ -1095,9 +1075,9 @@ fn recovery_export_requires_a_masked_passphrase() {
         2
     );
     assert!(mounted.items.iter().any(|item| matches!(
-        item, MountItem::Text { text, .. } if text.text == "导出加密恢复卡"
+        item, MountItem::Text { text, .. } if text.text == "保存加密恢复卡"
     )));
-    assert!(find_all_press_nodes(&mounted.items, "导出加密恢复卡").is_empty());
+    assert!(find_all_press_nodes(&mounted.items, "保存加密恢复卡").is_empty());
     core.run_component_tasks();
     assert!(
         !core
@@ -1120,10 +1100,18 @@ fn recovery_export_requires_a_masked_passphrase() {
 }
 
 fn assert_primary_navigation(items: &[MountItem]) {
-    for label in ["MioCube", "+ 添加设备", "网络", "设置"] {
-        assert_eq!(find_all_press_nodes(items, label).len(), 1, "{label}");
+    assert!(
+        items.iter().any(|item| matches!(
+            item,
+            MountItem::Text { text, .. }
+                if matches!(text.text.as_str(), "我的设备" | "远程开发" | "虚拟私网")
+        )),
+        "Continuity titlebar must render the active lens title"
+    );
+    for label in ["状态与快捷控制", "添加设备", "设置"] {
+        find_accessible_view(items, label);
     }
-    for old in ["桌面串流", "链路信息", "文件", "链路"] {
+    for old in ["桌面串流", "链路信息", "文件", "链路", "网络"] {
         assert!(find_all_press_nodes(items, old).is_empty(), "{old}");
     }
 }
@@ -1200,6 +1188,7 @@ fn product_ui() -> Ui {
                         enabled: false,
                         supported: true,
                         active: None,
+                        members_default_allow: false,
                         peer_rules: BTreeMap::new(),
                     })
                     .into(),
@@ -1213,6 +1202,7 @@ fn product_ui() -> Ui {
                         enabled: Some(true),
                         supported: Some(true),
                         allowed: true,
+                        members_default_allow: false,
                         peer_rules: Default::default(),
                         saved_revision: None,
                     })
@@ -1390,79 +1380,55 @@ fn product_navigation_reaches_service_and_peer_tools_without_debug() {
     let home = core.commit().unwrap().items;
     assert_primary_navigation(&home);
     assert_no_developer_ui(&home);
-    let [network, settings] = ["网络", "设置"].map(|label| find_press_node(&home, label));
 
-    let services = press(&mut core, find_press_node(&home, "本机共享 ›"));
+    for switch_label in [
+        "开关共享键鼠",
+        "开关远程桌面",
+        "开关通用剪贴板",
+        "开关跨设备通知",
+    ] {
+        find_accessible_view(&home, switch_label);
+    }
+
+    let desk = press(&mut core, find_press_node(&home, "编排 ›"));
+    assert_no_developer_ui(&desk);
+    assert!(desk.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text == "布局已同步"
+    )));
+    press(&mut core, find_accessible_view(&desk, "关闭"));
+
+    let clip = press(&mut core, find_press_node(&home, "通用剪贴板"));
+    assert_no_developer_ui(&clip);
+    find_accessible_view(&clip, "启用通用剪贴板");
+    press(&mut core, find_accessible_view(&clip, "关闭"));
+
+    let settings = press(&mut core, find_accessible_view(&home, "设置"));
+    assert_no_developer_ui(&settings);
+    let services = press(&mut core, find_accessible_view(&settings, "本机共享与权限"));
     assert_no_developer_ui(&services);
     for label in [
-        "文件接收开关",
-        "被看桌面（桌面串流）开关",
+        "桌面串流开关",
+        "跨屏键鼠开关",
         "剪贴板同步开关",
-        "跨屏键鼠接力开关",
+        "文件接收开关",
     ] {
         find_accessible_view(&services, label);
     }
-    let grants = find_all_press_nodes(&services, "授权设备");
-    assert_eq!(grants.len(), 4);
-    let expanded = press(&mut core, grants[0]);
-    find_accessible_view(
-        &expanded,
-        "允许 Remote 使用被看桌面（桌面串流） · 3d4017…f4660c",
-    );
-    find_press_node(&services, "观看与串流设置");
-    let tasks = press(&mut core, find_press_node(&services, "全部传输任务"));
-    assert_no_developer_ui(&tasks);
-    find_press_node(&tasks, "开启文件接收");
-    find_press_node(&tasks, "选择文件…");
-    let home = press(&mut core, find_press_node(&tasks, "← 返回全部设备"));
-    let local = press(&mut core, find_press_node(&home, "本机共享 ›"));
-    assert_no_developer_ui(&local);
-    find_press_node(&local, "开放服务");
-    let home = press(&mut core, find_press_node(&local, "← 返回全部设备"));
-    let peer = press(&mut core, device_detail_button(&home, "Remote"));
+    let settings_root = press(&mut core, find_accessible_view(&services, "返回 设置"));
+    let relay = press(&mut core, find_accessible_view(&settings_root, "P2P 中继服务器"));
+    assert_no_developer_ui(&relay);
+    find_accessible_view(&relay, "允许本机临时协助转发");
+    press(&mut core, find_accessible_view(&relay, "关闭"));
+
+    let expanded = press(&mut core, find_press_node(&home, "当前离线 (1 台) · Remote"));
+    let peer = press(&mut core, find_accessible_view(&expanded, "单机选项"));
     assert_no_developer_ui(&peer);
     assert!(peer.iter().any(|item| matches!(
-        item, MountItem::Text { text, .. } if text.text == "Remote"
+        item, MountItem::Text { text, .. } if text.text == "Remote · 单机选项"
     )));
-    let watch = find_press_node(&peer, "看桌面");
-    let files = press(&mut core, find_press_node(&peer, "文件"));
-    assert_no_developer_ui(&files);
-    assert!(files.iter().any(|item| matches!(
-        item, MountItem::Text { text, .. } if text.text == "文件 · Remote"
-    )));
-    let links = press(&mut core, find_press_node(&files, "连接与权限"));
-    assert_no_developer_ui(&links);
-    find_press_node(&links, "刷新权限");
-    #[cfg(feature = "host-runtime")]
-    for label in ["Ping", "通道 1流", "通道 4流", "裸TCP 1流", "裸TCP 4流"] {
-        find_press_node(&links, label);
-    }
-    let stream = press(&mut core, watch);
-    assert_no_developer_ui(&stream);
-    find_press_node(&stream, "打开观看窗口");
-    let home_again = press(&mut core, find_press_node(&stream, "← 返回全部设备"));
-    let input = press(&mut core, find_press_node(&home_again, "编辑屏幕摆放"));
-    assert_no_developer_ui(&input);
-    assert!(input.iter().any(|item| matches!(
-        item, MountItem::Text { text, .. } if text.text == "布局已同步"
-    )));
-    let clipboard = press(&mut core, find_press_node(&input, "剪贴板"));
-    assert_no_developer_ui(&clipboard);
-    find_press_node(&clipboard, "关闭剪贴板接力");
-    let members = press(&mut core, network);
-    assert_no_developer_ui(&members);
-    find_press_node(&members, "成员与审批");
-    let page = press(&mut core, settings);
-    assert_no_developer_ui(&page);
-    let all_links = press(&mut core, find_press_node(&page, "链路与测速"));
-    assert_no_developer_ui(&all_links);
-    #[cfg(feature = "host-runtime")]
-    find_press_node(&all_links, "成员数据中继已开启 · 关闭");
-    let page = press(&mut core, find_press_node(&all_links, "← 返回设置"));
-    let diagnostics = press(&mut core, find_press_node(&page, "诊断与身份"));
-    assert_no_developer_ui(&diagnostics);
-    find_press_node(&diagnostics, "复制脱敏诊断摘要");
-    find_press_node(&diagnostics, "← 返回设置");
+    find_press_node(&peer, "看桌面");
+    find_press_node(&peer, "↑ 发文件");
+    find_press_node(&peer, "高级权限与成员治理");
 }
 
 #[test]
@@ -1488,33 +1454,28 @@ fn settings_switch_mounts_and_removes_debug_and_survives_reload() {
     };
     let (mut core, home) = mount();
     assert_no_developer_ui(&home);
-    let settings = press(&mut core, find_press_node(&home, "设置"));
-    let toggle = find_accessible_view(&settings, "开发者诊断（Debug）开关");
+    let settings = press(&mut core, find_accessible_view(&home, "设置"));
+    let advanced = press(&mut core, find_accessible_view(&settings, "进阶能力与调试"));
+    let toggle = find_accessible_view(&advanced, "开发者实时诊断条");
     let enabled = press(&mut core, toggle);
-    find_press_node(&enabled, "实时诊断");
-    find_press_node(&enabled, "复制诊断摘要");
-    assert!(profile.store().load().developer_debug);
-    let devices = press(&mut core, find_press_node(&home, "MioCube"));
-    let services = press(&mut core, find_press_node(&devices, "本机共享 ›"));
-    let tasks = press(&mut core, find_press_node(&services, "全部传输任务"));
-    assert!(tasks.iter().any(|item| matches!(
-        item, MountItem::Text { text, .. } if text.text.starts_with("文件传输诊断 · 接收：")
+    find_press_node(&enabled, "打开自诊断");
+    assert!(enabled.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text.contains("SVC:UP") && text.text.contains("链路：会话")
     )));
+    assert!(profile.store().load().developer_debug);
     drop(core);
 
     let (mut core, home) = mount();
-    let copy = find_press_node(&home, "复制诊断摘要");
-    find_press_node(&home, "实时诊断");
-    let local = press(&mut core, find_press_node(&home, "本机共享 ›"));
-    let overview = press(&mut core, find_press_node(&local, "概览"));
-    assert!(overview.iter().any(|item| matches!(
-        item, MountItem::Text { text, .. } if text.text.contains("公1/收0/装0/供0/呈0/败0")
+    let diag = find_press_node(&home, "打开自诊断");
+    assert!(home.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text.contains("SVC:UP") && text.text.contains("链路：会话")
     )));
-    let settings = press(&mut core, find_press_node(&home, "设置"));
-    let toggle = find_accessible_view(&settings, "开发者诊断（Debug）开关");
+    let settings = press(&mut core, find_accessible_view(&home, "设置"));
+    let advanced = press(&mut core, find_accessible_view(&settings, "进阶能力与调试"));
+    let toggle = find_accessible_view(&advanced, "开发者实时诊断条");
     let disabled = press(&mut core, toggle);
     assert!(disabled.iter().any(|item| matches!(
-        item, MountItem::Delete { id } | MountItem::Remove { id } if *id == copy
+        item, MountItem::Delete { id } | MountItem::Remove { id } if *id == diag
     )));
     assert!(!profile.store().load().developer_debug);
 }
@@ -1537,7 +1498,10 @@ fn temporary_debug_does_not_leak_into_saved_preferences() {
     core.mount_root(&element::Root::of::<TemporaryDebug>());
     let home = core.commit().unwrap().items;
     assert_primary_navigation(&home);
-    find_press_node(&home, "实时诊断");
+    find_press_node(&home, "打开自诊断");
+    assert!(home.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text.contains("SVC:UP") && text.text.contains("链路：会话")
+    )));
 }
 
 #[test]
@@ -1592,12 +1556,16 @@ fn ready_screen_keeps_unchanged_controls_during_refresh() {
     core.mount_root(&element::Root::of::<ReadyDuringRefresh>());
     let initial = core.commit().expect("ready screen mounted");
     assert_primary_navigation(&initial.items);
-    let controls = ["编辑屏幕摆放", "本机共享 ›", "批准加入", "复制诊断摘要"]
+    let settings_btn = find_accessible_view(&initial.items, "设置");
+    let [desk_btn, approve_btn, diag_btn] = ["编排 ›", "批准加入", "打开自诊断"]
         .map(|label| find_press_node(&initial.items, label));
-    let detail_controls = find_all_press_nodes(&initial.items, "详情 ›");
-    assert_eq!(detail_controls.len(), 1, "remote peer has detail entry");
-    let peer_name = initial
-        .items
+    let controls = [desk_btn, approve_btn, diag_btn, settings_btn];
+    let expanded_offline = press(
+        &mut core,
+        find_press_node(&initial.items, "当前离线 (1 台) · Original peer"),
+    );
+    let detail_control = find_accessible_view(&expanded_offline, "单机选项");
+    let peer_name = expanded_offline
         .iter()
         .find_map(|item| match item {
             MountItem::Text { id, text, .. } if text.text == "Original peer" => Some(*id),
@@ -1614,7 +1582,7 @@ fn ready_screen_keeps_unchanged_controls_during_refresh() {
     }));
     assert!(
         !refreshed.items.iter().any(|item| matches!(
-            item, MountItem::Delete { id } if controls.contains(id) || detail_controls.contains(id)
+            item, MountItem::Delete { id } if controls.contains(id) || *id == detail_control
         )),
         "status refresh deleted unchanged controls"
     );
@@ -1637,54 +1605,31 @@ fn ready_screen_keeps_unchanged_controls_during_refresh() {
     );
     assert!(
         !refreshed.items.iter().any(|item| matches!(
-            item, MountItem::Delete { id } if controls.contains(id) || detail_controls.contains(id)
+            item, MountItem::Delete { id } if controls.contains(id) || *id == detail_control
         )),
         "device refresh deleted unchanged controls"
     );
-    let [_cross, manage_services, _, copy] = controls;
-    assert!(core.component_event(manage_services, EventKind::Press, &EventPayload::None));
-    let local = core.commit().expect("local device detail mounted");
-    assert!(local.items.iter().any(|item| {
-        matches!(item, MountItem::Text { text, .. } if text.text.starts_with("默认拒绝未列入白名单"))
+    let settings = press(&mut core, settings_btn);
+    let local = press(&mut core, find_accessible_view(&settings, "本机共享与权限"));
+    assert!(local.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text.contains("默认放行同网正式成员"))
     }));
-    let rename = find_press_node(&local.items, "修改名称");
-    assert!(core.component_event(rename, EventKind::Press, &EventPayload::None));
-    let editor = core.commit().expect("local device alias editor mounted");
-    assert!(!find_all_press_nodes(&editor.items, "保存").is_empty());
-    let back = find_press_node(&local.items, "← 返回全部设备");
-    assert!(core.component_event(back, EventKind::Press, &EventPayload::None));
-    let home_again = core.commit().expect("returned to daily lens");
-    let cross_btn = find_press_node(&home_again.items, "编辑屏幕摆放");
-    assert!(core.component_event(cross_btn, EventKind::Press, &EventPayload::None));
-    let navigated = core.commit().expect("cross-screen tabs mounted");
-    let clipboard = find_press_node(&navigated.items, "剪贴板");
-    assert!(core.component_event(clipboard, EventKind::Press, &EventPayload::None));
-    let clipboard = core.commit().expect("clipboard panel mounted");
-    assert!(clipboard.items.iter().any(|item| {
-        matches!(item, MountItem::Text { text, .. } if text.text == "剪贴板状态暂不可用。")
+    press(&mut core, find_accessible_view(&local, "关闭"));
+    let desk = press(&mut core, desk_btn);
+    assert!(desk.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "共享键鼠 · 多屏刚体桌垫")
     }));
-    assert!(!clipboard.items.iter().any(|item| {
-        matches!(item, MountItem::Delete { id } | MountItem::Remove { id } if *id == copy)
+    assert!(!desk.iter().any(|item| {
+        matches!(item, MountItem::Delete { id } | MountItem::Remove { id } if *id == diag_btn)
     }));
 }
 
 #[test]
 fn devices_detail_round_trip_restores_search_and_scroll() {
     let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(480.0)));
+    core.set_content_culling(false);
     core.mount_root(&element::Root::of::<ReadyDuringRefresh>());
     let home = core.commit().expect("Devices home");
-    let search = home
-        .items
-        .iter()
-        .find_map(|item| match item {
-            MountItem::Input { id, config, .. }
-                if config.placeholder == "搜索设备名称或节点 ID" =>
-            {
-                Some(*id)
-            }
-            _ => None,
-        })
-        .expect("device search box");
     let devices_scroll = home
         .items
         .iter()
@@ -1693,37 +1638,31 @@ fn devices_detail_round_trip_restores_search_and_scroll() {
             _ => None,
         })
         .expect("Devices home scroll");
-    let manage = find_press_node(&home.items, "本机共享 ›");
-    let copy = find_press_node(&home.items, "复制诊断摘要");
+    let settings_btn = find_accessible_view(&home.items, "设置");
+    let diag_btn = find_press_node(&home.items, "打开自诊断");
 
-    assert!(core.component_event(
-        search,
-        EventKind::ChangeText,
-        &EventPayload::Text {
-            text: "Original".into(),
-            count: 1,
-        }
-    ));
     assert!(core.component_event(
         devices_scroll,
         EventKind::Scroll,
         &EventPayload::Scroll(point(px(0.0), px(82.0)))
     ));
     core.commit();
-    assert!(core.component_event(manage, EventKind::Press, &EventPayload::None));
-    let detail = core.commit().expect("local device detail");
-    let back = find_press_node(&detail.items, "← 返回全部设备");
-    assert!(core.component_event(back, EventKind::Press, &EventPayload::None));
-    let returned = core.commit().expect("Devices home remounted");
-    assert!(returned.items.iter().any(|item| matches!(
-        item, MountItem::Text { text, .. } if text.text == "Original peer"
+    let settings = press(&mut core, settings_btn);
+    let advanced = press(&mut core, find_accessible_view(&settings, "进阶能力与调试"));
+    let close_btn = find_accessible_view(&advanced, "关闭");
+    let with_dev = press(&mut core, find_accessible_view(&advanced, "远程开发"));
+    press(&mut core, close_btn);
+    let dev_page = press(&mut core, find_press_node(&with_dev, "开发"));
+    assert!(dev_page.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text == "服务器与开发机"
     )));
-    assert!(returned.items.iter().any(|item| matches!(
+    let returned = press(&mut core, find_press_node(&with_dev, "日常"));
+    assert!(returned.iter().any(|item| matches!(
         item, MountItem::Command {
             command: nsh_core::Command::ScrollTo { x, y, animated: false }, ..
         } if *x == Points(0.0) && *y == Points(82.0)
     )));
-    assert!(core.component_event(copy, EventKind::Press, &EventPayload::None));
+    assert!(core.component_event(diag_btn, EventKind::Press, &EventPayload::None));
 }
 
 #[test]
@@ -1769,7 +1708,7 @@ fn launch_deep_link_prefills_join_and_ready_waits_for_explicit_entry() {
     clock.advance_to(clock.now() + Duration::from_secs(1));
     core.run_component_tasks();
     let welcome = core.commit().expect("join form after startup");
-    let join = find_press_node(&welcome.items, "申请加入");
+    let join = find_press_node(&welcome.items, "加入");
     assert!(core.component_event(join, EventKind::Press, &EventPayload::None));
     assert!(
         matches!(ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap().action,
@@ -1783,10 +1722,20 @@ fn launch_deep_link_prefills_join_and_ready_waits_for_explicit_entry() {
     }
     let ready = core.commit().expect("join completion");
     assert!(find_all_press_nodes(&ready.items, "跨屏").is_empty());
-    let enter = find_press_node(&ready.items, "进入 MioCube 工作台");
+    let enter = find_press_node(&ready.items, "开始使用");
     assert!(core.component_event(enter, EventKind::Press, &EventPayload::None));
     let workbench = core.commit().expect("explicitly entered workbench");
-    assert_primary_navigation(&workbench.items);
+    // The unified topbar already mounted the title before pressing "开始使用";
+    // verify the newly mounted workbench controls and topbar add-device action.
+    find_accessible_view(&workbench.items, "添加设备");
+    for switch_label in [
+        "开关共享键鼠",
+        "开关远程桌面",
+        "开关通用剪贴板",
+        "开关跨设备通知",
+    ] {
+        find_accessible_view(&workbench.items, switch_label);
+    }
     assert_no_developer_ui(&workbench.items);
 }
 
@@ -1838,55 +1787,61 @@ fn pasting_an_invitation_link_preserves_precode_mode_and_requires_a_token() {
     core.set_content_culling(false);
     core.mount_root(&element::Root::of::<PrecodeGallery>());
     let welcome = core.commit().expect("welcome gallery");
-    let join = find_press_node(&welcome.items, "加入网络");
+    let join = find_press_node(&welcome.items, "加入已有网络");
     assert!(core.component_event(join, EventKind::Press, &EventPayload::None));
-    let modes = core.commit().expect("join modes");
-    let precode = find_press_node(&modes.items, "入网码");
-    assert!(core.component_event(precode, EventKind::Press, &EventPayload::None));
-    let form = core.commit().expect("precode form");
-    let input = find_accessible_view(&form.items, "免审批入网码");
-    // A mode change can relabel an existing input without remounting its config.
-    assert!(form.items.iter().chain(&modes.items).any(|item| matches!(
+    assert!(matches!(
+        ACTIONS
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .unwrap()
+            .action,
+        Action::Pair(alias) if alias.is_empty()
+    ));
+    let form = core.commit().expect("join form");
+    let input = find_accessible_view(&form.items, "邀请链接或入网码");
+    assert!(form.items.iter().any(|item| matches!(
         item, MountItem::Input { id, .. } if *id == input
     )));
-    let redeem = find_accessible_view(&form.items, "兑换入网码");
 
+    let plain_link = make_link(None);
     let precode_link = make_link(Some(token));
-    for (count, link) in [(1, make_link(None)), (2, precode_link.clone())] {
+    for (count, link, expected_precode) in [
+        (1, plain_link, false),
+        (2, precode_link, true),
+    ] {
         assert!(core.component_event(
             input,
             EventKind::ChangeText,
-            &EventPayload::Text { text: link, count }
+            &EventPayload::Text {
+                text: link.clone(),
+                count,
+            }
         ));
-        assert!(
-            !core
-                .commit()
-                .is_some_and(|edited| edited.items.iter().any(|item| matches!(
-                    item, MountItem::Delete { id } if *id == input || *id == redeem
-                )))
-        );
-        assert!(core.component_event(redeem, EventKind::Press, &EventPayload::None));
-        if count == 1 {
-            let validation = core.commit().expect("missing-token feedback");
-            assert!(validation.items.iter().any(|item| matches!(
-                item, MountItem::Text { text, .. } if text.text.contains("不含有效的免审批入网码")
-            )));
-            assert!(
-                ACTIONS
-                    .lock()
-                    .unwrap()
-                    .as_mut()
-                    .unwrap()
-                    .try_recv()
-                    .is_err()
-            );
-        }
+        let ready = core.commit().expect("join submit enabled");
+        assert!(!ready.items.iter().any(|item| matches!(
+            item, MountItem::Delete { id } if *id == input
+        )));
+        let submit = find_press_node(&ready.items, "加入");
+        assert!(core.component_event(submit, EventKind::Press, &EventPayload::None));
+        assert!(matches!(
+            ACTIONS
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .try_recv()
+                .unwrap()
+                .action,
+            Action::Join { invitation, alias, precode }
+                if invitation.as_str() == link.as_str()
+                    && alias.is_empty()
+                    && precode == expected_precode
+        ));
+        let _ = core.commit();
     }
-    assert!(matches!(
-        ACTIONS.lock().unwrap().as_mut().unwrap().try_recv().unwrap().action,
-        Action::Join { invitation, alias, precode: true }
-            if invitation.as_str() == precode_link.as_str() && alias.is_empty()
-    ));
 }
 
 #[test]
@@ -1913,13 +1868,13 @@ fn pairing_reattach_displays_only_the_current_admin_projection() {
     core.set_content_culling(false);
     core.mount_root(&element::Root::of::<PairingReattach>());
     let ready = core.commit().unwrap().items;
-    let copy = find_press_node(&ready, "复制配对码");
+    let copy = find_press_node(&ready, "复制配对链接");
     let restricted = press(&mut core, find_press_node(&ready, "降为只读"));
     assert!(restricted.iter().any(|item| matches!(
         item, MountItem::Delete { id } if *id == copy
     )));
     assert!(restricted.iter().any(|item| matches!(
-        item, MountItem::Text { text, .. } if text.text == "配对信息仅本机管理员可查看。"
+        item, MountItem::Text { text, .. } if text.text == "配对二维码仅本机管理员可查看。"
     )));
 }
 
@@ -2003,11 +1958,28 @@ fn paused_gallery_runs_netcheck_and_displays_the_result_without_resuming() {
     core.set_content_culling(false);
     core.mount_root(&element::Root::of::<PausedGallery>());
     let paused = core.commit().expect("paused gallery");
-    let resume = find_press_node(&paused.items, "恢复联网");
-    assert!(paused.items.iter().any(|item| matches!(
+    let resume = find_press_node(&paused.items, "恢复同步");
+    let popover = press(
+        &mut core,
+        find_accessible_view(&paused.items, "状态与快捷控制"),
+    );
+    let diag = press(&mut core, find_accessible_view(&popover, "连接体检"));
+    assert!(matches!(
+        ACTIONS
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .unwrap()
+            .action,
+        Action::RunNetcheck
+    ));
+    let details = press(&mut core, find_press_node(&diag, "查看详细测速与诊断数据"));
+    assert!(details.iter().any(|item| matches!(
         item, MountItem::Text { text, .. } if text.text.contains("不进行出站探测")
     )));
-    let run = find_press_node(&paused.items, "运行网络体检");
+    let run = find_press_node(&details, "运行网络体检");
     assert!(core.component_event(run, EventKind::Press, &EventPayload::None));
     assert!(matches!(
         ACTIONS
@@ -2051,6 +2023,16 @@ fn paused_gallery_runs_netcheck_and_displays_the_result_without_resuming() {
         MountItem::Command { command: nsh_core::Command::SetClipboard(value), .. }
             if value.contains("采集时间（Unix 毫秒）：1000")
     )));
+    assert!(
+        ACTIONS
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .is_err(),
+        "paused netcheck must not resume networking"
+    );
 }
 
 #[cfg(windows)]
@@ -2566,19 +2548,19 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     core.mount_root(&element::Root::of::<LinksPingDuringRefresh>());
     let initial = core.commit().expect("links screen mounted");
 
-    let copy_btn = find_press_node(&initial.items, "复制诊断摘要");
+    let diag_btn = find_press_node(&initial.items, "打开自诊断");
     let relay_btn = find_press_node(&initial.items, "成员数据中继已开启 · 关闭");
     let ping_btn = find_press_node(&initial.items, "Ping");
-    let devices_tab = find_press_node(&initial.items, "MioCube");
-    let network_tab = find_press_node(&initial.items, "网络");
+    let back_settings_btn = find_press_node(&initial.items, "← 返回设置");
+    let settings_btn = find_accessible_view(&initial.items, "设置");
     let [ch1, ch4, tcp1, tcp4] = ["通道 1流", "通道 4流", "裸TCP 1流", "裸TCP 4流"]
         .map(|label| find_press_node(&initial.items, label));
     let preserved = [
-        copy_btn,
+        diag_btn,
         relay_btn,
         ping_btn,
-        devices_tab,
-        network_tab,
+        back_settings_btn,
+        settings_btn,
         ch1,
         ch4,
         tcp1,
@@ -2708,13 +2690,13 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
         .items
         .iter()
         .find_map(|item| match item {
-            MountItem::Text { text, .. } if text.text.starts_with("最近错误：") => {
+            MountItem::Text { text, .. } if text.text.starts_with("Ping #3 失败") => {
                 Some(text.text.as_str())
             }
             _ => None,
         })
-        .expect("diagnostic error line updated");
-    assert!(error_line.contains("Ping #3 等待响应"));
+        .expect("links ping error line updated");
+    assert!(error_line.contains("等待响应"));
     assert!(error_line.contains("token=[已隐藏]"));
     assert!(error_line.contains("Authorization: [已隐藏]"));
     assert!(error_line.contains("[已隐藏链接]"));
@@ -2779,42 +2761,53 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
         );
     }
 
-    // The diagnostic strip stays mounted through Devices → Cross → Clipboard.
-    assert!(core.component_event(devices_tab, EventKind::Press, &EventPayload::None));
-    let on_devices = core.commit().expect("switched to devices");
+    // The diagnostic strip stays mounted through Links → Settings → Settings overlay.
+    assert!(core.component_event(back_settings_btn, EventKind::Press, &EventPayload::None));
+    let on_settings = core.commit().expect("switched to settings");
     assert!(
-        !on_devices
+        !on_settings
             .items
             .iter()
-            .any(|item| matches!(item, MountItem::Delete { id } if *id == copy_btn)),
-        "tab switch to Devices must keep cross-tab diagnostic strip mounted"
+            .any(|item| matches!(item, MountItem::Delete { id } if *id == diag_btn)),
+        "route switch must keep cross-tab diagnostic strip mounted"
     );
 
-    let cross_btn = find_press_node(&on_devices.items, "编辑屏幕摆放");
-    assert!(core.component_event(cross_btn, EventKind::Press, &EventPayload::None));
-    let on_cross = core.commit().expect("switched to cross-screen workbench");
-    assert!(!on_cross.items.iter().any(|item| matches!(
-        item, MountItem::Delete { id } | MountItem::Remove { id } if *id == copy_btn
-    )));
-    let clipboard_tab = find_press_node(&on_cross.items, "剪贴板");
-    assert!(core.component_event(clipboard_tab, EventKind::Press, &EventPayload::None));
-    let on_clipboard = core.commit().expect("switched to clipboard");
-    assert!(on_clipboard.items.iter().any(|item| matches!(
-        item, MountItem::Text { text, .. } if text.text == "通用剪贴板"
+    assert!(core.component_event(settings_btn, EventKind::Press, &EventPayload::None));
+    let on_sheet = core.commit().expect("opened settings sheet");
+    assert!(on_sheet.items.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text == "本机共享与权限"
     )));
     assert!(
-        !on_clipboard
+        !on_sheet
             .items
             .iter()
-            .any(|item| matches!(item, MountItem::Delete { id } if *id == copy_btn)),
-        "tab switch to Clipboard must keep cross-tab diagnostic strip mounted"
+            .any(|item| matches!(item, MountItem::Delete { id } | MountItem::Remove { id } if *id == diag_btn)),
+        "overlay open must keep cross-tab diagnostic strip mounted"
     );
 
-    // Clicking "复制诊断摘要" emits clipboard command with secret-free summary and confirmation notice.
+    // Opening self-diagnostics surfaces the redacted Ping error and copies a secret-free summary.
+    let diag = press(&mut core, diag_btn);
+    let diag_error = diag
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Text { text, .. } if text.text.contains("Ping #3 等待响应") => {
+                Some(text.text.as_str())
+            }
+            _ => None,
+        })
+        .expect("self-diagnostics error issue updated");
+    assert!(diag_error.contains("token=[已隐藏]"));
+    assert!(diag_error.contains("Authorization: [已隐藏]"));
+    assert!(diag_error.contains("[已隐藏链接]"));
+    for forbidden in ["SECRET_XYZ", "SPACED_SECRET", "LEAK"] {
+        assert!(!diag_error.contains(forbidden), "{diag_error}");
+    }
+    let details = press(&mut core, find_press_node(&diag, "查看详细测速与诊断数据"));
+    let copy_btn = find_press_node(&details, "复制脱敏摘要");
     assert!(core.component_event(copy_btn, EventKind::Press, &EventPayload::None));
     let copied = core.commit().expect("copied diagnostic summary");
     assert!(copied.items.iter().any(|item| {
-        matches!(item, MountItem::Text { text, .. } if text.text == "已复制诊断摘要（不含敏感信息）。")
+        matches!(item, MountItem::Text { text, .. } if text.text == "已复制脱敏诊断摘要")
     }));
     let clipboard_cmd = copied
         .items
@@ -3369,9 +3362,6 @@ fn files_workbench_keeps_controls_across_ticks_and_surfaces_live_diagnostics() {
     assert!(initial.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text == "传输路径：u22sz 中继 48.0 ms")
     }));
-    assert!(initial.items.iter().any(|item| {
-        matches!(item, MountItem::Text { text, .. } if text.text.contains("文件 开(活动 1/总 5 · 1.50 MB/s)"))
-    }));
 
     // Include offscreen history rows when checking their controls across ticks.
     core.set_content_culling(false);
@@ -3399,7 +3389,24 @@ fn files_workbench_keeps_controls_across_ticks_and_surfaces_live_diagnostics() {
     let continue_btn = find_press_node(&initial.items, "继续");
     let abandon_btn = find_press_node(&initial.items, "放弃");
     let clear_partial_btn = find_press_node(&initial.items, "清理半文件");
-    let copy_diag_btn = find_press_node(&initial.items, "复制诊断摘要");
+    let diag_btn = find_press_node(&initial.items, "打开自诊断");
+    let diag = press(&mut core, diag_btn);
+    assert!(matches!(
+        FILES_ACTIONS
+            .lock()
+            .expect("files action receiver")
+            .as_mut()
+            .expect("receiver present")
+            .try_recv()
+            .expect("RunNetcheck action")
+            .action,
+        Action::RunNetcheck
+    ));
+    let diag_details = press(&mut core, find_press_node(&diag, "查看详细测速与诊断数据"));
+    assert!(diag_details.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text.contains("文件 开(活动 1/总 5 · 1.50 MB/s)"))
+    }));
+    let copy_diag_btn = find_press_node(&diag_details, "复制脱敏摘要");
 
     let preserved_tick1 = [
         select_files_btn,
@@ -3412,6 +3419,7 @@ fn files_workbench_keeps_controls_across_ticks_and_surfaces_live_diagnostics() {
         open_dir_btn,
         open_parent_btns[0],
         open_parent_btns[1],
+        diag_btn,
         copy_diag_btn,
     ];
 
@@ -3471,9 +3479,18 @@ fn files_workbench_keeps_controls_across_ticks_and_surfaces_live_diagnostics() {
     assert!(tick2.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text == "最近文件错误：接收端已清理半文件。请从头发送。")
     }));
-    assert!(tick2.items.iter().any(|item| {
-        matches!(item, MountItem::Text { text, .. } if text.text == "最近错误：接收端已清理半文件。请从头发送。")
-    }));
+    assert!(
+        tick2
+            .items
+            .iter()
+            .filter(|item| matches!(
+                item,
+                MountItem::Text { text, .. } if text.text == "接收端已清理半文件。请从头发送。"
+            ))
+            .count()
+            >= 2,
+        "both file task row and self-diagnostics issue must surface RestartRequired"
+    );
     // Continue button is removed once RestartRequired is reported, while unrelated controls stay alive.
     assert!(
         tick2
@@ -3492,6 +3509,7 @@ fn files_workbench_keeps_controls_across_ticks_and_surfaces_live_diagnostics() {
         open_dir_btn,
         open_parent_btns[0],
         open_parent_btns[1],
+        diag_btn,
         copy_diag_btn,
     ];
     assert!(
@@ -3673,15 +3691,36 @@ fn newer_share_failures_are_not_shadowed_by_older_paused_task_errors_in_ui() {
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
     let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(720.0)));
+    core.set_content_culling(false);
     core.mount_root(&element::Root::of::<FilesErrorRecencyDuringRefresh>());
     let initial = core.commit().expect("initial error recency mounted");
+
+    let has_diag_issue_detail = |items: &[MountItem], expected: &str| {
+        let parents = mount_parents(items);
+        let title_parents: Vec<u32> = items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text == "节点或服务报告最近错误" => {
+                    parents.get(id).copied()
+                }
+                _ => None,
+            })
+            .collect();
+        items.iter().any(|item| {
+            matches!(
+                item,
+                MountItem::Text { id, text, .. }
+                    if text.text == expected
+                        && parents.get(id).is_some_and(|parent| title_parents.contains(parent))
+            )
+        })
+    };
 
     assert!(initial.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text == "最近文件错误：暂时联系不到接收设备。")
     }));
-    assert!(initial.items.iter().any(|item| {
-        matches!(item, MountItem::Text { text, .. } if text.text == "最近错误：暂时联系不到接收设备。")
-    }));
+    let diag = press(&mut core, find_press_node(&initial.items, "打开自诊断"));
+    assert!(has_diag_issue_detail(&diag, "暂时联系不到接收设备。"));
 
     // Tick 1: new grouped share InvalidSource overrides older paused task error in both surfaces.
     core.run_component_tasks();
@@ -3691,9 +3730,12 @@ fn newer_share_failures_are_not_shadowed_by_older_paused_task_errors_in_ui() {
     assert!(tick1.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text == "最近文件错误：源文件不可读 · unreadable source")
     }));
-    assert!(tick1.items.iter().any(|item| {
-        matches!(item, MountItem::Text { text, .. } if text.text == "最近错误：源文件不可读 · unreadable source")
-    }));
+    assert!(
+        tick1.items.iter().any(|item| {
+            matches!(item, MountItem::Text { text, .. } if text.text == "源文件不可读 · unreadable source")
+        }),
+        "self-diagnostics issue detail must update to InvalidSource"
+    );
 
     // Tick 2: newer grouped share RestartRequired overrides both older task and earlier share errors.
     clock.advance_to(clock.now() + Duration::from_secs(1));
@@ -3702,9 +3744,12 @@ fn newer_share_failures_are_not_shadowed_by_older_paused_task_errors_in_ui() {
     assert!(tick2.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text == "最近文件错误：接收端已清理半文件。请从头发送。")
     }));
-    assert!(tick2.items.iter().any(|item| {
-        matches!(item, MountItem::Text { text, .. } if text.text == "最近错误：接收端已清理半文件。请从头发送。")
-    }));
+    assert!(
+        tick2.items.iter().any(|item| {
+            matches!(item, MountItem::Text { text, .. } if text.text == "接收端已清理半文件。请从头发送。")
+        }),
+        "self-diagnostics issue detail must update to RestartRequired"
+    );
 
     // Tick 3: older task changes to a newer error (AccessRevoked) and now takes precedence.
     clock.advance_to(clock.now() + Duration::from_secs(1));
@@ -3713,9 +3758,12 @@ fn newer_share_failures_are_not_shadowed_by_older_paused_task_errors_in_ui() {
     assert!(tick3.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text == "最近文件错误：文件访问权限已撤销")
     }));
-    assert!(tick3.items.iter().any(|item| {
-        matches!(item, MountItem::Text { text, .. } if text.text == "最近错误：文件访问权限已撤销")
-    }));
+    assert!(
+        tick3.items.iter().any(|item| {
+            matches!(item, MountItem::Text { text, .. } if text.text == "文件访问权限已撤销")
+        }),
+        "self-diagnostics issue detail must update to AccessRevoked"
+    );
 }
 
 static CLIPBOARD_WORKER: OnceLock<Worker> = OnceLock::new();
@@ -3901,14 +3949,15 @@ fn clipboard_panel_refreshes_counters_formats_and_errors_without_destroying_cont
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
     let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(720.0)));
+    core.set_content_culling(false);
     core.mount_root(&element::Root::of::<ClipboardDuringRefresh>());
     let initial = core.commit().expect("clipboard screen mounted");
 
     let toggle_btn = find_press_node(&initial.items, "关闭剪贴板接力");
     let peer_btn = find_press_node(&initial.items, "禁止 u22sz");
-    let copy_btn = find_press_node(&initial.items, "复制诊断摘要");
+    let diag_btn = find_press_node(&initial.items, "打开自诊断");
     let clipboard_tab = find_press_node(&initial.items, "剪贴板");
-    let preserved = [toggle_btn, peer_btn, copy_btn, clipboard_tab];
+    let preserved = [toggle_btn, peer_btn, diag_btn, clipboard_tab];
 
     assert!(initial.items.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text == "当前格式：纯文本")
@@ -3957,30 +4006,48 @@ fn clipboard_panel_refreshes_counters_formats_and_errors_without_destroying_cont
             _ => None,
         })
         .expect("cumulative clipboard counters");
-    assert!(tick1.items.iter().any(|item| {
-        matches!(item, MountItem::Text { text, .. } if text.text.contains("剪贴板 开(公2/收2/装2/供1/呈1/败1) · 格式：HTML 片段 · 纯文本 · 文件选区"))
-    }));
-    let error_texts: Vec<&str> = tick1
+    let panel_error = tick1
         .items
         .iter()
-        .filter_map(|item| match item {
+        .find_map(|item| match item {
             MountItem::Text { text, .. } if text.text.starts_with("最近错误：") => {
                 Some(text.text.as_str())
             }
             _ => None,
         })
-        .collect();
-    assert!(
-        error_texts.len() >= 2,
-        "expected both diagnostic strip and clipboard panel error texts, got {error_texts:?}"
-    );
-    for text in error_texts {
+        .expect("clipboard panel error text");
+    for text in [panel_error] {
         assert!(text.contains("clipboard fetch failed"));
         assert!(!text.contains("TOPSECRET"));
         assert!(!text.contains("LEAK"));
         assert!(text.contains("token=[已隐藏]"));
         assert!(text.contains("[已隐藏链接]"));
     }
+
+    let diag = press(&mut core, diag_btn);
+    {
+        let mut rx_guard = CLIPBOARD_ACTIONS.lock().expect("clipboard action receiver");
+        let rx = rx_guard.as_mut().expect("receiver present");
+        let action = rx.try_recv().expect("RunNetcheck action emitted").action;
+        assert!(matches!(action, Action::RunNetcheck));
+    }
+    let diag_error = diag
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Text { text, .. } if text.text.contains("clipboard fetch failed") => {
+                Some(text.text.as_str())
+            }
+            _ => None,
+        })
+        .expect("self-diagnostics clipboard error text");
+    assert!(!diag_error.contains("TOPSECRET"));
+    assert!(!diag_error.contains("LEAK"));
+    assert!(diag_error.contains("token=[已隐藏]"));
+    assert!(diag_error.contains("[已隐藏链接]"));
+    let diag_details = press(&mut core, find_press_node(&diag, "查看详细测速与诊断数据"));
+    assert!(diag_details.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text.contains("剪贴板 开(公2/收2/装2/供1/呈1/败1) · 格式：HTML 片段 · 纯文本 · 文件选区"))
+    }));
 
     // Tick 2: disabling relay hides stale formats, not the cumulative counters.
     // The peer permission and its existing control can still be updated.
@@ -4206,17 +4273,18 @@ fn desktop_input_refresh_keeps_selection_offset_and_force_reclaim_live_across_ta
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
     let mut core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(760.0)));
+    core.set_content_culling(false);
     core.mount_root(&element::Root::new::<DesktopInputDuringRefresh>(|| {
         DesktopInputFixture { layout_drag: false }
     }));
     let initial = core.commit().expect("DesktopInput mounted");
-    let [peer, right, force, edit, clipboard, copy, desktop_input] = [
+    let [peer, right, force, edit, clipboard, diag_btn, desktop_input] = [
         "右方设备",
         "右侧",
         "一键强制释放／归还键鼠",
         "编辑屏幕摆放",
         "剪贴板",
-        "复制诊断摘要",
+        "打开自诊断",
         "键鼠共享",
     ]
     .map(|label| find_press_node(&initial.items, label));
@@ -4255,13 +4323,10 @@ fn desktop_input_refresh_keeps_selection_offset_and_force_reclaim_live_across_ta
             assert!(refresh.items.iter().any(|item| matches!(
                 item, MountItem::Text { text, .. } if text.text == "左方设备 · 已因桌面串流暂停"
             )));
-            assert!(refresh.items.iter().any(|item| matches!(
-                item, MountItem::Text { text, .. } if text.text.contains("1 台对端 · 已因桌面串流暂停")
-            )));
         }
         assert!(!refresh.items.iter().any(|item| {
             matches!(item, MountItem::Delete { id } | MountItem::Remove { id }
-                if [peer, right, force, edit, offset, copy].contains(id))
+                if [peer, right, force, edit, offset, diag_btn].contains(id))
         }));
     }
     assert!(core.component_event(right, EventKind::Press, &EventPayload::None));
@@ -4291,6 +4356,12 @@ fn desktop_input_refresh_keeps_selection_offset_and_force_reclaim_live_across_ta
 
     assert!(core.component_event(clipboard, EventKind::Press, &EventPayload::None));
     core.commit();
+    let diag = press(&mut core, diag_btn);
+    let details = press(&mut core, find_press_node(&diag, "查看详细测速与诊断数据"));
+    assert!(details.iter().any(|item| matches!(
+        item, MountItem::Text { text, .. } if text.text.contains("1 台对端 · 已因桌面串流暂停")
+    )));
+    let copy = find_press_node(&details, "复制脱敏摘要");
     assert!(core.component_event(copy, EventKind::Press, &EventPayload::None));
     let copied = core
         .commit()
@@ -4324,6 +4395,7 @@ fn desktop_input_refresh_keeps_selection_offset_and_force_reclaim_live_across_ta
     ] {
         assert!(!summary.contains(forbidden), "{summary}");
     }
+    press(&mut core, find_accessible_view(&diag, "关闭"));
 
     assert!(core.component_event(desktop_input, EventKind::Press, &EventPayload::None));
     let active = core
@@ -4923,7 +4995,7 @@ fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node
     contacting.mount_root(&element::Root::of::<ContactingScreen>());
     let mounted = contacting.commit().expect("contacting mounted");
     let texts = collect_texts(&mounted.items);
-    assert!(texts.iter().any(|t| t == "正在联系邀请设备"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "正在联系邀请设备…"), "{texts:?}");
 
     let mut awaiting = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(480.0)));
     awaiting.mount_root(&element::Root::of::<AwaitingApprovalScreen>());
@@ -4937,10 +5009,10 @@ fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node
     let texts = collect_texts(&mounted.items);
     assert!(texts.iter().any(|t| t == "访客访问已结束"), "{texts:?}");
     assert!(
-        !texts.iter().any(|t| t == "本机已退出或被移出私有网"),
+        !texts.iter().any(|t| t == "本机已离开或被移出网络"),
         "{texts:?}"
     );
-    assert!(find_all_press_nodes(&mounted.items, "重新申请加入原私有网").is_empty());
+    assert!(find_all_press_nodes(&mounted.items, "重新申请加入原网络").is_empty());
 
     let mut ready = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(480.0)));
     ready.set_content_culling(false);
@@ -4957,17 +5029,53 @@ fn onboarding_stages_distinguish_contacting_awaiting_approval_and_show_full_node
     assert!(texts.iter().any(|t| t == "批准加入"), "{texts:?}");
     assert!(texts.iter().any(|t| t == "拒绝"), "{texts:?}");
 
-    let network = find_press_node(&mounted.items, "网络");
-    assert!(ready.component_event(network, EventKind::Press, &EventPayload::None));
-    let members = ready
+    #[component]
+    fn NetworkFullIdsScreen() -> impl IntoElement {
+        let snapshot = Snapshot {
+            stage: Stage::Ready,
+            devices: vec![
+                node::Device {
+                    id: FULL_LOCAL.into(),
+                    display_name: Some("Local".into()),
+                    own: true,
+                    administrator: true,
+                },
+                node::Device {
+                    id: FULL_MEMBER.into(),
+                    display_name: Some("Member".into()),
+                    own: false,
+                    administrator: false,
+                },
+            ],
+            requests: vec![node::PendingRequest {
+                applicant: FULL_PENDING.into(),
+                id: "req-1".into(),
+                display_name: Some("Applicant".into()),
+            }],
+            administrator: true,
+            ..Default::default()
+        };
+        network_v3::network_view(
+            signal(snapshot),
+            signal(NetworkTab::Members),
+            |_| {},
+            QR,
+            UiPalette::light(),
+        )
+    }
+
+    let mut members_core = Core::new(ApproxTextEngine, Size::new(Points(640.0), Points(480.0)));
+    members_core.set_content_culling(false);
+    members_core.mount_root(&element::Root::of::<NetworkFullIdsScreen>());
+    let members = members_core
         .commit()
         .expect("network members and approvals mounted");
     let disclosures = find_all_press_nodes(&members.items, "展开完整节点 ID");
     assert_eq!(disclosures.len(), 3, "local, remote, and pending devices");
     let mut expanded_ids = Vec::new();
     for disclosure in disclosures {
-        assert!(ready.component_event(disclosure, EventKind::Press, &EventPayload::None));
-        let expanded = ready.commit().expect("full node ID revealed");
+        assert!(members_core.component_event(disclosure, EventKind::Press, &EventPayload::None));
+        let expanded = members_core.commit().expect("full node ID revealed");
         expanded_ids.extend(collect_texts(&expanded.items));
     }
     for id in [FULL_LOCAL, FULL_MEMBER, FULL_PENDING] {
@@ -7326,6 +7434,8 @@ fn BackWorkbench(props: BackFixture) -> impl IntoElement {
             let peer = ui.state.with_untracked(|s| s.devices[1].id.clone());
             ui.open_files(Some(peer));
         }))
+        .child(control("打开网络页", move || ui.navigate(Route::Network)))
+        .child(control("打开设置页", move || ui.navigate(Route::Settings)))
         .child(ui.screen_region())
 }
 
@@ -7358,7 +7468,7 @@ fn commit_back(core: &mut Core<ApproxTextEngine>) -> Vec<MountItem> {
 fn android_back_keeps_detail_registered_until_the_second_commit() {
     let (mut core, home) = mount_back_workbench(1, false);
     assert_back_registration(&core, 1, false);
-    let detail = press(&mut core, find_press_node(&home, "详情 ›"));
+    let detail = press(&mut core, find_press_node(&home, "打开设备文件"));
     let detail_back = find_press_node(&detail, "← 返回全部设备");
     assert_back_registration(&core, 1, true);
     let overlay = press(&mut core, find_press_node(&home, "打开邀请链接"));
@@ -7374,14 +7484,14 @@ fn android_back_keeps_detail_registered_until_the_second_commit() {
     )));
     BACK_UPDATES.with(|updates| assert!(updates.borrow().is_empty()));
     let devices = commit_back(&mut core);
-    find_press_node(&devices, "详情 ›");
+    find_press_node(&devices, "编排 ›");
     assert_back_registration(&core, 1, false);
 }
 
 #[test]
 fn android_back_resyncs_each_recreated_view_and_returns_to_members() {
     let (mut core, home) = mount_back_workbench(1, false);
-    let network = press(&mut core, find_press_node(&home, "网络"));
+    let network = press(&mut core, find_press_node(&home, "打开网络页"));
     assert_back_registration(&core, 1, false);
     let recovery = press(&mut core, find_press_node(&network, "安全与恢复"));
     assert!(recovery.iter().any(|item| matches!(
@@ -7407,7 +7517,7 @@ fn android_back_resyncs_each_recreated_view_and_returns_to_members() {
 #[test]
 fn android_back_unregisters_at_each_subpage_parent() {
     let (mut core, home) = mount_back_workbench(1, false);
-    let mut settings = press(&mut core, find_press_node(&home, "设置"));
+    let mut settings = press(&mut core, find_press_node(&home, "打开设置页"));
     assert_back_registration(&core, 1, false);
     for label in ["诊断与身份", "链路与测速"] {
         press(&mut core, find_press_node(&settings, label));
@@ -7418,16 +7528,13 @@ fn android_back_unregisters_at_each_subpage_parent() {
     }
     press(&mut core, find_press_node(&home, "打开设备文件"));
     assert_back_registration(&core, 1, true);
-    let mut devices = commit_back(&mut core);
+    let devices = commit_back(&mut core);
+    find_press_node(&devices, "编排 ›");
     assert_back_registration(&core, 1, false);
-    for label in ["全部传输任务", "观看与串流设置"] {
-        let services = press(&mut core, find_press_node(&devices, "本机共享 ›"));
-        press(&mut core, find_press_node(&services, label));
-        assert_back_registration(&core, 1, true);
-        devices = commit_back(&mut core);
-        find_press_node(&devices, "详情 ›");
-        assert_back_registration(&core, 1, false);
-    }
+    press(&mut core, find_accessible_view(&home, "设置"));
+    assert_back_registration(&core, 1, true);
+    let _closed = commit_back(&mut core);
+    assert_back_registration(&core, 1, false);
 }
 
 #[test]
@@ -7876,6 +7983,7 @@ mod notification_ui {
                         enabled: Some(true),
                         supported: Some(true),
                         allowed: true,
+                        members_default_allow: false,
                         peer_rules: Default::default(),
                         saved_revision: None,
                     }],
@@ -8115,7 +8223,12 @@ mod notification_ui {
         core.mount_root(&element::Root::of::<Inbox>());
         let home = core.commit().unwrap().items;
         assert_primary_navigation(&home);
-        let opened = press(&mut core, find_press_node(&home, "通知"));
+        let notif_sheet = press(&mut core, find_press_node(&home, "跨设备通知"));
+        let recent = press(
+            &mut core,
+            find_press_node(&notif_sheet, "最近收到的通知（远端回复 / 清除）"),
+        );
+        let opened = press(&mut core, find_press_node(&recent, "处理通知 ›"));
         for label in ["仅在这里隐藏", "按名称隐藏", "在来源设备清除"] {
             find_press_node(&opened, label);
         }
@@ -8200,9 +8313,11 @@ fn continuity_lens_switcher_stays_hidden_by_default_and_grows_on_demand() {
         "Mesh lens should stay hidden when disabled"
     );
 
-    let settings = press(&mut core, find_press_node(&home, "设置"));
-    let dev_toggle = find_accessible_view(&settings, "开发工作台开关");
-    let mesh_toggle = find_accessible_view(&settings, "虚拟私网开关");
+    let settings = press(&mut core, find_accessible_view(&home, "设置"));
+    let advanced = press(&mut core, find_accessible_view(&settings, "进阶能力与调试"));
+    let close_btn = find_accessible_view(&advanced, "关闭");
+    let dev_toggle = find_accessible_view(&advanced, "远程开发");
+    let mesh_toggle = find_accessible_view(&advanced, "虚拟私网");
     let after_dev = press(&mut core, dev_toggle);
     find_press_node(&after_dev, "开发");
     assert!(
@@ -8212,11 +8327,12 @@ fn continuity_lens_switcher_stays_hidden_by_default_and_grows_on_demand() {
     let after_mesh = press(&mut core, mesh_toggle);
     let dev_btn = find_press_node(&after_mesh, "开发");
     let mesh_btn = find_press_node(&after_mesh, "私网");
+    press(&mut core, close_btn);
 
     let dev_page = press(&mut core, dev_btn);
     assert!(dev_page.iter().any(|item| matches!(
         item,
-        MountItem::Text { text, .. } if text.text == "远端终端"
+        MountItem::Text { text, .. } if text.text == "服务器与开发机"
     )));
     let mesh_page = press(&mut core, mesh_btn);
     assert!(mesh_page.iter().any(|item| matches!(
@@ -8239,4 +8355,92 @@ fn terminal_launch_formats_real_miocube_ssh_command() {
         crate::terminal_launch::ssh_command_string("my host", Some("api v2")),
         "miocube ssh \"my host\" --workspace \"api v2\""
     );
+}
+
+#[test]
+fn subtractive_acl_peer_allowed_respects_members_default_allow() {
+    let peer_a: miocube_types::NodeId =
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"
+            .parse()
+            .unwrap();
+    let peer_b: miocube_types::NodeId =
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+            .parse()
+            .unwrap();
+
+    let mut rules = BTreeMap::new();
+    rules.insert(peer_a, false);
+    assert!(!settings_sheet_v4::acl_peer_allowed(true, &rules, &peer_a));
+    assert!(settings_sheet_v4::acl_peer_allowed(true, &rules, &peer_b));
+    assert!(!settings_sheet_v4::acl_peer_allowed(false, &rules, &peer_a));
+    assert!(!settings_sheet_v4::acl_peer_allowed(false, &rules, &peer_b));
+
+    rules.insert(peer_b, true);
+    assert!(settings_sheet_v4::acl_peer_allowed(true, &rules, &peer_b));
+    assert!(settings_sheet_v4::acl_peer_allowed(false, &rules, &peer_b));
+}
+
+#[test]
+fn desktop_stream_playback_issue_emits_chinese_toast_once_per_timestamp() {
+    use miocube_types::desktop_stream::{StreamIssue, ViewerStatus};
+    use std::time::Instant;
+
+    for (issue, expected) in [
+        (StreamIssue::Busy, "已有其他观看者"),
+        (StreamIssue::Hardware, "硬件路径不可用"),
+        (StreamIssue::Denied, "未获授权"),
+        (StreamIssue::NoDisplay, "没有可用的活动显示器"),
+        (StreamIssue::HostFailed, "采集或远控失败"),
+        (StreamIssue::InvalidMedia, "关键帧无效"),
+        (StreamIssue::Interrupted, "中断或超时"),
+        (StreamIssue::Connection, "无法连接"),
+        (StreamIssue::Window, "观看窗口"),
+    ] {
+        let msg = stream_issue_toast_message(issue);
+        assert!(msg.contains(expected), "{issue:?} => {msg}");
+    }
+
+    #[component]
+    fn StreamToastHarness() -> impl IntoElement {
+        let ui = product_ui();
+        let t1 = Instant::now();
+        let t2 = t1 + Duration::from_millis(5);
+
+        let mut snap1 = ui.state.get_untracked();
+        snap1.desktop_stream.set_test_playback(ViewerStatus {
+            last_issue: Some(StreamIssue::Busy),
+            last_issue_at: Some(t1),
+            ..Default::default()
+        });
+        ui.apply_snapshot(snap1.clone());
+        let first = ui.toast_message.get_untracked().expect("first stream toast");
+        assert!(first.contains("已有其他观看者"), "{first}");
+
+        // Dismissing toast and receiving another snapshot with the same timestamp must not re-toast.
+        ui.toast_message.set(None);
+        snap1.message = "poll".into();
+        ui.apply_snapshot(snap1);
+        assert!(ui.toast_message.get_untracked().is_none());
+
+        // A newer failure timestamp triggers a fresh toast immediately.
+        let mut snap2 = ui.state.get_untracked();
+        snap2.desktop_stream.set_test_playback(ViewerStatus {
+            last_issue: Some(StreamIssue::NoDisplay),
+            last_issue_at: Some(t2),
+            ..Default::default()
+        });
+        ui.apply_snapshot(snap2);
+        let second = ui.toast_message.get_untracked().expect("second stream toast");
+        assert!(second.contains("没有可用的活动显示器"), "{second}");
+
+        ui.screen_region()
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(960.), Points(720.)));
+    core.mount_root(&element::Root::of::<StreamToastHarness>());
+    let mounted = core.commit().unwrap();
+    assert!(mounted.items.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text.contains("没有可用的活动显示器")
+    )));
 }

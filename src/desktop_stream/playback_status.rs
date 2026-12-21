@@ -26,6 +26,10 @@ struct Playback {
 pub struct PlaybackStatus(Arc<Mutex<Playback>>);
 
 impl PlaybackStatus {
+    pub fn set_supported_codecs(&self, supported_codecs: Vec<Codec>) {
+        self.0.lock().unwrap().status.supported_codecs = supported_codecs;
+    }
+
     pub fn audio_capture_kind(&self) -> super::AudioCaptureKind {
         self.0.lock().unwrap().status.audio_state.capture_kind()
     }
@@ -126,6 +130,11 @@ impl PlaybackStatus {
                 None
             } else {
                 state.status.ctrl_alt_del_feedback.clone()
+            },
+            supported_codecs: if reset_session {
+                Vec::new()
+            } else {
+                state.status.supported_codecs.clone()
             },
             audio_enabled: state.status.audio_enabled,
             audio_volume_percent: state.status.audio_volume_percent,

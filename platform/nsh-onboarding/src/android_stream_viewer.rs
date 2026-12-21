@@ -174,8 +174,9 @@ mod transport {
     #[cfg(target_os = "android")]
     use crate::android_bridge;
     use miocube_native::desktop_stream::{
-        EncodeResolutionCap, InputCapabilities, InputStamp, KeyframeReason, MouseButton,
-        PresentationRetry, TargetFps, TextCommit, VideoProfile, ViewerEvent, ViewerInputIntent,
+        DisplayTopology, EncodeResolutionCap, HostDisplayMode, InputCapabilities, InputStamp,
+        KeyframeReason, MaxBitrate, MouseButton, PresentationRetry, StreamSettings, TargetFps,
+        TextCommit, VideoProfile, ViewerEvent, ViewerInputIntent,
     };
     #[cfg(target_os = "android")]
     use miocube_native::desktop_stream::{
@@ -185,21 +186,23 @@ mod transport {
     #[cfg(target_os = "android")]
     use miocube_native::{
         desktop_stream::{
-            AudioStreamReceiver, StreamSettings, Viewer, ViewerAudioEvent, ViewerInput,
-            ViewerMediaEvent, ViewerVideo,
+            AudioStreamReceiver, Viewer, ViewerAudioEvent, ViewerInput, ViewerMediaEvent,
+            ViewerVideo,
         },
         native_client::{EndpointId, NativeClient},
     };
+    #[cfg(target_os = "android")]
+    use miocube_types::links::MemberPathKind;
     use std::{
         collections::BTreeMap,
         sync::{
             Arc, Condvar, Mutex, Weak,
             atomic::{AtomicI64, Ordering},
         },
-        time::Duration,
+        time::{Duration, Instant},
     };
     #[cfg(target_os = "android")]
-    use std::{future::pending, io, sync::LazyLock, time::Instant};
+    use std::{future::pending, io, sync::LazyLock};
     use tokio::{sync::Notify, task::JoinHandle};
 
     const TIMEOUT: i32 = 0;
@@ -404,14 +407,18 @@ mod transport {
         capabilities: i32,
         #[cfg(target_os = "android")]
         audio_active: bool,
-        #[cfg(target_os = "android")]
         settings: Option<StreamSettings>,
-        #[cfg(target_os = "android")]
         update: Option<StreamSettings>,
         #[cfg(target_os = "android")]
         audio_toggle: Option<bool>,
         #[cfg(target_os = "android")]
         touch: Option<TouchFrame>,
+        supported_codecs: Vec<Codec>,
+        displays: DisplayTopology,
+        rtt_ms: Option<u64>,
+        path_kind: i64,
+        vsync: bool,
+        bitrate_samples: VecDeque<(Instant, usize)>,
         terminal: Option<i32>,
         last_error: Option<String>,
         inputs: VecDeque<Input>,
@@ -426,6 +433,106 @@ mod transport {
         suspended: bool,
         keyframe: Option<(u64, KeyframeReason)>,
         last_keyframe: Option<u64>,
+    }
+
+    fn supported_codecs_mask(codecs: &[Codec]) -> i32 {
+        if codecs.is_empty() {
+            return 7;
+        }
+        let mut mask = 0;
+        for codec in codecs {
+            mask |= match codec {
+                Codec::H264 => 1,
+                Codec::Hevc => 2,
+                Codec::Av1 => 4,
+            };
+        }
+        if mask == 0 { 7 } else { mask }
+    }
+
+    fn res_cap_to_i64(cap: EncodeResolutionCap) -> i64 {
+        match cap {
+            EncodeResolutionCap::Original => 2160,
+            EncodeResolutionCap::P1440 => 1440,
+            EncodeResolutionCap::P1080 => 1080,
+            EncodeResolutionCap::P720 => 720,
+        }
+    }
+
+    fn res_cap_from_i32(value: i32) -> Option<EncodeResolutionCap> {
+        match value {
+            0 | 2160 => Some(EncodeResolutionCap::Original),
+            1440 => Some(EncodeResolutionCap::P1440),
+            1080 => Some(EncodeResolutionCap::P1080),
+            720 => Some(EncodeResolutionCap::P720),
+            _ => None,
+        }
+    }
+
+    fn max_bitrate_to_i64(bitrate: MaxBitrate) -> i64 {
+        match bitrate {
+            MaxBitrate::Auto => 0,
+            MaxBitrate::Mbps3 => 1,
+            MaxBitrate::Mbps5 => 2,
+            MaxBitrate::Mbps10 => 3,
+            MaxBitrate::Mbps20 => 4,
+            MaxBitrate::Mbps30 => 5,
+            MaxBitrate::Mbps50 => 6,
+        }
+    }
+
+    fn max_bitrate_from_i32(value: i32) -> Option<MaxBitrate> {
+        match value {
+            0 => Some(MaxBitrate::Auto),
+            1 => Some(MaxBitrate::Mbps3),
+            2 => Some(MaxBitrate::Mbps5),
+            3 => Some(MaxBitrate::Mbps10),
+            4 => Some(MaxBitrate::Mbps20),
+            5 => Some(MaxBitrate::Mbps30),
+            6 => Some(MaxBitrate::Mbps50),
+            _ => None,
+        }
+    }
+
+    fn host_display_mode_to_i64(mode: HostDisplayMode) -> i64 {
+        match mode {
+            HostDisplayMode::KeepHost => 0,
+            HostDisplayMode::UseClient => 1,
+        }
+    }
+
+    fn host_display_mode_from_i32(value: i32) -> Option<HostDisplayMode> {
+        match value {
+            0 => Some(HostDisplayMode::KeepHost),
+            1 => Some(HostDisplayMode::UseClient),
+            _ => None,
+        }
+    }
+
+    fn prune_video_bytes(samples: &mut VecDeque<(Instant, usize)>, now: Instant) {
+        while let Some((ts, _)) = samples.front() {
+            if now.saturating_duration_since(*ts) > Duration::from_secs(1) {
+                samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record_video_bytes(samples: &mut VecDeque<(Instant, usize)>, now: Instant, bytes: usize) {
+        samples.push_back((now, bytes));
+        prune_video_bytes(samples, now);
+    }
+
+    fn current_kbps(samples: &mut VecDeque<(Instant, usize)>, now: Instant) -> i64 {
+        prune_video_bytes(samples, now);
+        let total: usize = samples.iter().map(|(_, n)| *n).sum();
+        ((total as u64).saturating_mul(8) / 1000) as i64
+    }
+
+    #[cfg(target_os = "android")]
+    fn default_telemetry() -> [i64; 12] {
+        [0, -1, 0, 0, 0, 0, 60, 1080, 3, 0, 0, 0]
     }
 
     pub(crate) struct AndroidStreamSession {
@@ -476,11 +583,11 @@ mod transport {
 
         fn reset_media(&self, state: &mut State, format: VideoFormat) {
             state.mailbox.reset_video(format);
+            if let Some(settings) = &mut state.settings {
+                settings.codec = format.codec;
+            }
             #[cfg(target_os = "android")]
             {
-                if let Some(settings) = &mut state.settings {
-                    settings.codec = format.codec;
-                }
                 state.touch = None;
             }
             state.presented = None;
@@ -491,6 +598,196 @@ mod transport {
             state.grant = None;
             state.keyframe = None;
             self.decoder_ready.notify_one();
+        }
+
+        pub(crate) fn supported_codecs_mask(&self) -> i32 {
+            let state = self.state.lock().unwrap();
+            supported_codecs_mask(&state.supported_codecs)
+        }
+
+        pub(crate) fn telemetry_snapshot(&self) -> [i64; 12] {
+            let mut state = self.state.lock().unwrap();
+            let kbps = current_kbps(&mut state.bitrate_samples, Instant::now());
+            let rtt_ms = state.rtt_ms.map(|ms| ms as i64).unwrap_or(-1);
+            let path_kind = state.path_kind;
+            let active_display_id = state
+                .displays
+                .active_display_id
+                .or_else(|| state.settings.and_then(|s| s.display_id))
+                .or_else(|| {
+                    state
+                        .displays
+                        .displays
+                        .iter()
+                        .find(|d| d.primary)
+                        .or_else(|| state.displays.displays.first())
+                        .map(|d| d.id)
+                })
+                .unwrap_or(0) as i64;
+            let display_count = state.displays.displays.len() as i64;
+            let (codec_id, fps_target, res_cap, max_bitrate_id, host_display_mode, cfr_bit) =
+                if let Some(settings) = state.settings {
+                    (
+                        settings.codec as i64,
+                        settings.target_fps.as_u16() as i64,
+                        res_cap_to_i64(settings.resolution_cap),
+                        max_bitrate_to_i64(settings.max_bitrate),
+                        host_display_mode_to_i64(settings.host_display_mode),
+                        i64::from(settings.constant_fps),
+                    )
+                } else {
+                    (0, 60, 1080, 3, 0, 0)
+                };
+            [
+                kbps,
+                rtt_ms,
+                path_kind,
+                active_display_id,
+                display_count,
+                codec_id,
+                fps_target,
+                res_cap,
+                max_bitrate_id,
+                host_display_mode,
+                i64::from(state.vsync),
+                cfr_bit,
+            ]
+        }
+
+        pub(crate) fn displays_json(&self) -> String {
+            let state = self.state.lock().unwrap();
+            let active_id = state
+                .displays
+                .active_display_id
+                .or_else(|| state.settings.and_then(|s| s.display_id))
+                .or_else(|| {
+                    state
+                        .displays
+                        .displays
+                        .iter()
+                        .find(|d| d.primary)
+                        .or_else(|| state.displays.displays.first())
+                        .map(|d| d.id)
+                });
+            let entries: Vec<serde_json::Value> = state
+                .displays
+                .displays
+                .iter()
+                .map(|d| {
+                    serde_json::json!({
+                        "id": d.id,
+                        "name": d.name,
+                        "w": d.width,
+                        "h": d.height,
+                        "hz": d.refresh_hz,
+                        "primary": d.primary,
+                        "active": Some(d.id) == active_id,
+                    })
+                })
+                .collect();
+            serde_json::Value::Array(entries).to_string()
+        }
+
+        pub(crate) fn select_display(&self, display_id: i32) {
+            let Ok(id) = u32::try_from(display_id) else {
+                return;
+            };
+            let mut state = self.state.lock().unwrap();
+            if state.terminal.is_some() {
+                return;
+            }
+            let Some(mut settings) = state.settings else {
+                return;
+            };
+            settings.display_id = Some(id);
+            state.displays.active_display_id = Some(id);
+            state.settings = Some(settings);
+            state.update = Some(settings);
+            #[cfg(target_os = "android")]
+            {
+                state.audio_toggle = None;
+            }
+            self.input_ready.notify_one();
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn patch_prefs(
+            &self,
+            codec: i32,
+            res_cap: i32,
+            fps: i32,
+            max_bitrate: i32,
+            host_display_mode: i32,
+            vsync: i32,
+            cfr: i32,
+        ) {
+            let mut state = self.state.lock().unwrap();
+            if state.terminal.is_some() {
+                return;
+            }
+            if vsync != -1 {
+                state.vsync = vsync != 0;
+            }
+            let Some(mut settings) = state.settings else {
+                return;
+            };
+            let mut wire_changed = false;
+            if codec != -1
+                && let Ok(wire) = u8::try_from(codec)
+                && let Some(next_codec) = Codec::from_wire(wire)
+            {
+                let allowed = state.supported_codecs.is_empty()
+                    || state.supported_codecs.contains(&next_codec);
+                if allowed && settings.codec != next_codec {
+                    settings.codec = next_codec;
+                    wire_changed = true;
+                }
+            }
+            if res_cap != -1
+                && let Some(next_cap) = res_cap_from_i32(res_cap)
+                && settings.resolution_cap != next_cap
+            {
+                settings.resolution_cap = next_cap;
+                wire_changed = true;
+            }
+            if fps != -1
+                && let Ok(fps_u16) = u16::try_from(fps)
+                && let Some(next_fps) = TargetFps::from_u16(fps_u16)
+                && settings.target_fps != next_fps
+            {
+                settings.target_fps = next_fps;
+                wire_changed = true;
+            }
+            if max_bitrate != -1
+                && let Some(next_bitrate) = max_bitrate_from_i32(max_bitrate)
+                && settings.max_bitrate != next_bitrate
+            {
+                settings.max_bitrate = next_bitrate;
+                wire_changed = true;
+            }
+            if host_display_mode != -1
+                && let Some(next_mode) = host_display_mode_from_i32(host_display_mode)
+                && settings.host_display_mode != next_mode
+            {
+                settings.host_display_mode = next_mode;
+                wire_changed = true;
+            }
+            if cfr != -1 {
+                let next_cfr = cfr != 0;
+                if settings.constant_fps != next_cfr {
+                    settings.constant_fps = next_cfr;
+                    wire_changed = true;
+                }
+            }
+            if wire_changed {
+                state.settings = Some(settings);
+                state.update = Some(settings);
+                #[cfg(target_os = "android")]
+                {
+                    state.audio_toggle = None;
+                }
+                self.input_ready.notify_one();
+            }
         }
 
         fn poll_event(&self, dst: &mut [u8], meta: &mut [i64; 8], timeout: Duration) -> i32 {
@@ -763,18 +1060,33 @@ mod transport {
         }
 
         #[cfg(target_os = "android")]
-        async fn run(self: Arc<Self>, viewer: Viewer) {
+        async fn run(self: Arc<Self>, viewer: Viewer, client: Arc<NativeClient>, peer: EndpointId) {
             let ready = viewer.ready();
+            let initial_displays = viewer.displays().clone();
+            let initial_route = viewer.route();
             {
                 let mut state = self.state.lock().unwrap();
                 if state.terminal.is_some() {
                     return;
                 }
                 let caps = self.intent.offered(ready.inputs);
+                state.supported_codecs = ready.supported_codecs.clone();
+                state.displays = initial_displays;
+                if let Some((kind, rtt_ms)) = initial_route {
+                    state.path_kind = match kind {
+                        MemberPathKind::Direct => 1,
+                        MemberPathKind::Relay => 2,
+                    };
+                    state.rtt_ms = rtt_ms;
+                }
+                let active_display_id = state.displays.active_display_id;
                 let settings = state.settings.as_mut().unwrap();
                 settings.codec = ready.codec;
                 settings.resolution_cap = ready.resolution_cap;
                 settings.target_fps = ready.target_fps;
+                if active_display_id.is_some() {
+                    settings.display_id = active_display_id;
+                }
                 let audio = settings.audio_enabled;
                 state.capabilities = input_bits(caps)
                     | (i32::from(ready.resolution_cap == EncodeResolutionCap::P720) << 16)
@@ -812,6 +1124,7 @@ mod transport {
                     result = control.as_mut() => End::Control(result),
                     result = self.read_video(&mut video) => End::Media(result),
                     _ = self.read_audio(&mut audio) => unreachable!(),
+                    _ = self.poll_route(client, peer) => unreachable!(),
                 };
                 match end {
                     End::Control(result) => {
@@ -852,6 +1165,11 @@ mod transport {
                             if state.terminal.is_some() {
                                 return Ok(());
                             }
+                            record_video_bytes(
+                                &mut state.bitrate_samples,
+                                Instant::now(),
+                                frame.data.len(),
+                            );
                             if !state.surfaced {
                                 if media_epoch == state.mailbox.gop.generation()
                                     && frame.random_access
@@ -936,9 +1254,52 @@ mod transport {
                         }
                         self.request_keyframe(media_epoch, KeyframeReason::SequenceGap);
                     }
+                    ViewerMediaEvent::DisplaysUpdated {
+                        displays,
+                        active_display_id,
+                        mode_notice,
+                    } => {
+                        let mut state = self.state.lock().unwrap();
+                        state.displays = DisplayTopology {
+                            displays,
+                            active_display_id,
+                            mode_notice,
+                        };
+                        if let (Some(settings), Some(id)) = (&mut state.settings, active_display_id)
+                        {
+                            settings.display_id = Some(id);
+                        }
+                    }
                     _ => {}
                 }
                 tokio::task::yield_now().await;
+            }
+        }
+
+        #[cfg(target_os = "android")]
+        async fn poll_route(&self, client: Arc<NativeClient>, peer: EndpointId) {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let links = client.member_links().await;
+                if let Some(link) = links.peers.iter().find(|p| p.peer == peer)
+                    && let Some(sess) = &link.session
+                    && let Some(path) = sess
+                        .paths
+                        .iter()
+                        .find(|p| p.selected)
+                        .or_else(|| sess.paths.first())
+                {
+                    let kind = match path.kind {
+                        MemberPathKind::Direct => 1,
+                        MemberPathKind::Relay => 2,
+                    };
+                    let rtt_ms = path.quality.rtt_us.map(|us| (us + 500) / 1000);
+                    let mut state = self.state.lock().unwrap();
+                    state.path_kind = kind;
+                    state.rtt_ms = rtt_ms;
+                }
             }
         }
 
@@ -1316,7 +1677,7 @@ mod transport {
                     match result {
                         Ok(viewer) => {
                             let _ = ready_tx.send(Ok(()));
-                            session.run(viewer).await;
+                            session.run(viewer, client, peer).await;
                         }
                         Err(error) => {
                             session.finish(Some(error.clone()));
@@ -1803,6 +2164,94 @@ mod transport {
                 }
                 Ok(session.submit_edit(parts, &keys) as u8)
             })
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativeSupportedCodecs(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+        ) -> i32 {
+            jni_boundary(&mut env, 7, |_| {
+                Ok(SESSIONS
+                    .get(handle)
+                    .map_or(7, |session| session.supported_codecs_mask()))
+            })
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativeTelemetry(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+        ) -> nsh::jni::sys::jlongArray {
+            jni_boundary(&mut env, std::ptr::null_mut(), |env| {
+                let values = SESSIONS
+                    .get(handle)
+                    .map_or_else(default_telemetry, |session| session.telemetry_snapshot());
+                let out = env.new_long_array(values.len() as i32)?;
+                env.set_long_array_region(&out, 0, &values)?;
+                Ok(out.into_raw())
+            })
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativeDisplaysJson(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+        ) -> nsh::jni::sys::jstring {
+            jni_boundary(&mut env, std::ptr::null_mut(), |env| {
+                let json = SESSIONS
+                    .get(handle)
+                    .map_or_else(|| "[]".to_owned(), |session| session.displays_json());
+                jni_string(env, json)
+            })
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativeSelectDisplay(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+            display_id: i32,
+        ) {
+            jni_boundary(&mut env, (), |_| {
+                if let Some(session) = SESSIONS.get(handle) {
+                    session.select_display(display_id);
+                }
+                Ok(())
+            });
+        }
+
+        #[unsafe(no_mangle)]
+        #[allow(clippy::too_many_arguments)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativePatchPrefs(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+            codec: i32,
+            res_cap: i32,
+            fps: i32,
+            max_bitrate: i32,
+            host_display_mode: i32,
+            vsync: i32,
+            cfr: i32,
+        ) {
+            jni_boundary(&mut env, (), |_| {
+                if let Some(session) = SESSIONS.get(handle) {
+                    session.patch_prefs(
+                        codec,
+                        res_cap,
+                        fps,
+                        max_bitrate,
+                        host_display_mode,
+                        vsync,
+                        cfr,
+                    );
+                }
+                Ok(())
+            });
         }
 
         #[unsafe(no_mangle)]
@@ -2312,6 +2761,114 @@ mod transport {
                     assert_eq!(poll(&manager, handle), (CLOSED, [0; 8]));
                 }
             });
+        }
+
+        #[test]
+        fn supported_codecs_mask_defaults_to_all_when_unannounced() {
+            assert_eq!(supported_codecs_mask(&[]), 7);
+            assert_eq!(supported_codecs_mask(&[Codec::H264]), 1);
+            assert_eq!(supported_codecs_mask(&[Codec::H264, Codec::Hevc]), 3);
+            assert_eq!(
+                supported_codecs_mask(&[Codec::H264, Codec::Hevc, Codec::Av1]),
+                7
+            );
+        }
+
+        #[test]
+        fn telemetry_displays_select_and_patch_prefs_round_trip() {
+            use miocube_native::desktop_stream::DisplayDescriptor;
+
+            let session = AndroidStreamSession::new(
+                1,
+                Weak::new(),
+                Some(FORMAT),
+                ViewerInputIntent::Interactive,
+            );
+            assert_eq!(session.supported_codecs_mask(), 7);
+            {
+                let mut state = session.state.lock().unwrap();
+                state.settings = Some(StreamSettings::with_codec(Codec::Hevc));
+                state.supported_codecs = vec![Codec::H264, Codec::Hevc];
+                state.rtt_ms = Some(14);
+                state.path_kind = 1;
+                state.displays = DisplayTopology {
+                    displays: vec![
+                        DisplayDescriptor {
+                            id: 1,
+                            name: "显示器 1".into(),
+                            width: 2560,
+                            height: 1440,
+                            refresh_hz: 144,
+                            origin_x: 0,
+                            origin_y: 0,
+                            primary: true,
+                            device_name: "DISPLAY1".into(),
+                        },
+                        DisplayDescriptor {
+                            id: 2,
+                            name: "显示器 2".into(),
+                            width: 1920,
+                            height: 1080,
+                            refresh_hz: 60,
+                            origin_x: 2560,
+                            origin_y: 0,
+                            primary: false,
+                            device_name: "DISPLAY2".into(),
+                        },
+                    ],
+                    active_display_id: Some(1),
+                    mode_notice: None,
+                };
+                record_video_bytes(&mut state.bitrate_samples, Instant::now(), 1_250_000);
+            }
+
+            assert_eq!(session.supported_codecs_mask(), 3);
+            let tel = session.telemetry_snapshot();
+            assert_eq!(tel[0], 10_000);
+            assert_eq!(tel[1], 14);
+            assert_eq!(tel[2], 1);
+            assert_eq!(tel[3], 1);
+            assert_eq!(tel[4], 2);
+            assert_eq!(tel[5], Codec::Hevc as i64);
+            assert_eq!(tel[6], 60);
+            assert_eq!(tel[7], 2160);
+            assert_eq!(tel[8], 3);
+            assert_eq!(tel[9], 0);
+            assert_eq!(tel[10], 0);
+            assert_eq!(tel[11], 0);
+
+            let parsed: serde_json::Value =
+                serde_json::from_str(&session.displays_json()).unwrap();
+            assert_eq!(parsed.as_array().unwrap().len(), 2);
+            assert_eq!(parsed[0]["id"], 1);
+            assert_eq!(parsed[0]["w"], 2560);
+            assert_eq!(parsed[0]["h"], 1440);
+            assert_eq!(parsed[0]["primary"], true);
+            assert_eq!(parsed[0]["active"], true);
+            assert_eq!(parsed[1]["active"], false);
+
+            // Switching display updates active display id and queues UpdateSettings.
+            session.select_display(2);
+            assert_eq!(session.telemetry_snapshot()[3], 2);
+            assert_eq!(
+                session.state.lock().unwrap().update.unwrap().display_id,
+                Some(2)
+            );
+
+            // Unsupported AV1 codec is ignored; valid patches apply cleanly.
+            session.patch_prefs(Codec::Av1 as i32, 1080, 120, 5, 1, 1, 1);
+            let tel2 = session.telemetry_snapshot();
+            assert_eq!(tel2[5], Codec::Hevc as i64);
+            assert_eq!(tel2[6], 120);
+            assert_eq!(tel2[7], 1080);
+            assert_eq!(tel2[8], 5);
+            assert_eq!(tel2[9], 1);
+            assert_eq!(tel2[10], 1);
+            assert_eq!(tel2[11], 1);
+
+            // Supported H264 codec patch applies cleanly.
+            session.patch_prefs(Codec::H264 as i32, -1, -1, -1, -1, -1, -1);
+            assert_eq!(session.telemetry_snapshot()[5], Codec::H264 as i64);
         }
     }
 }

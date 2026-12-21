@@ -284,6 +284,8 @@ pub enum ControlMessage {
         width: u32,
         height: u32,
         topology: DisplayTopology,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        supported_codecs: Vec<Codec>,
     },
     /// Agent -> Service: stream open or capture pipeline failed fatally.
     StreamFailed {

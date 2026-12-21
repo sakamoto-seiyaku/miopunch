@@ -2163,3 +2163,53 @@ fn viewer_chain_recovers_only_from_a_current_decodable_keyframe() {
     assert_eq!(chain.admit(2, codec, &invalid, false), Recover);
     assert_eq!(chain.admit(2, codec, &key, false), Replace);
 }
+
+#[tokio::test]
+async fn disconnected_viewer_releases_slot_for_immediate_reconnect() {
+    let root = tempfile::tempdir().unwrap();
+    let config = local_test_config();
+    let host_dir = root.path().join("host");
+    let host = NativeClient::create_with_resources(&host_dir, Ipv4Addr::LOCALHOST, config.clone())
+        .await
+        .unwrap();
+    host.export_recovery_card(Some("test-passphrase"))
+        .await
+        .unwrap();
+    host.acknowledge_recovery_saved().await.unwrap();
+    let viewer = admit(&host, &root.path().join("viewer"), config.clone()).await;
+    let viewer_key = VerifyingKey::from_bytes(viewer.address().id.as_bytes()).unwrap();
+    let (observed, mut events) = mpsc::unbounded_channel();
+    let source = Arc::new(TestHost {
+        events: observed,
+        next_sequence: AtomicU64::new(0),
+        interrupt: Arc::new(tokio::sync::Notify::new()),
+    });
+    host.set_desktop_stream_host_enabled(true, Some(source.clone()))
+        .await
+        .unwrap();
+    // With `members: true` auto-enabled, formal member `viewer` is already permitted without per-peer allowlist.
+    let first = viewer
+        .open_desktop_stream(host.address().id, Codec::Av1)
+        .await
+        .unwrap();
+    assert_eq!(
+        observation(&mut events).await,
+        Observed::Started(Codec::Av1)
+    );
+    // Drop first viewer cleanly and immediately reopen; host must hand off or release without STOP_BUSY.
+    drop(first);
+    let second = viewer
+        .open_desktop_stream(host.address().id, Codec::Hevc)
+        .await
+        .unwrap();
+    assert_eq!(second.codec(), Codec::Hevc);
+    drop(second);
+    // Subtractively denying `viewer` immediately revokes access despite `members: true`.
+    host.set_desktop_stream_member_allowed(viewer_key, false)
+        .await
+        .unwrap();
+    let denied = viewer
+        .open_desktop_stream(host.address().id, Codec::H264)
+        .await;
+    assert!(denied.is_err());
+}

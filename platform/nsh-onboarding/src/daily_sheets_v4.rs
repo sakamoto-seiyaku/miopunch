@@ -1153,7 +1153,11 @@ pub(crate) fn render_clip_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                                                     .find(|r| r.service == AclService::Clipboard)
                                             })
                                             .is_some_and(|row| {
-                                                row.peer_rules.get(&node_id) == Some(&true)
+                                                crate::settings_sheet_v4::acl_peer_allowed(
+                                                    row.members_default_allow,
+                                                    &row.peer_rules,
+                                                    &node_id,
+                                                )
                                             })
                                     })
                                 });
@@ -1890,10 +1894,17 @@ fn render_device_root_subpage(
                         .find(|r| r.service == AclService::DesktopStream)
                 });
             let supported = row.map(|r| r.supported).unwrap_or(true);
-            let master_on = row.map(|r| r.enabled).unwrap_or(false);
-            let allowed = peer_node_id
-                .is_some_and(|nid| row.is_some_and(|r| r.peer_rules.get(&nid) == Some(&true)));
-            (supported, master_on, allowed)
+            let local_enabled = row.map(|r| r.enabled).unwrap_or(false);
+            let allowed = peer_node_id.is_some_and(|nid| {
+                row.is_some_and(|r| {
+                    crate::settings_sheet_v4::acl_peer_allowed(
+                        r.members_default_allow,
+                        &r.peer_rules,
+                        &nid,
+                    )
+                })
+            });
+            (supported, local_enabled, allowed)
         })
     });
 
@@ -1913,11 +1924,11 @@ fn render_device_root_subpage(
                     )
                     .child(
                         text(move || {
-                            let (supported, master_on, _) = stream_inbound.get();
+                            let (supported, local_enabled, _) = stream_inbound.get();
                             if !supported {
                                 "当前宿主不支持桌面串流"
-                            } else if !master_on {
-                                "允许此设备观看本机画面与音频（本机桌面串流总开关当前关闭，开启后生效）"
+                            } else if !local_enabled {
+                                "本机总开关已关"
                             } else {
                                 "允许此设备观看本机画面与音频"
                             }
@@ -1927,11 +1938,11 @@ fn render_device_root_subpage(
                     ),
             )
             .child(dynamic(move || {
-                let (supported, _, allowed) = stream_inbound.get();
+                let (supported, local_enabled, allowed) = stream_inbound.get();
                 ios_switch(
                     Some(SharedString::from("允许此设备观看本机屏幕")),
                     move || allowed,
-                    peer_node_id.is_none() || !supported,
+                    peer_node_id.is_none() || !supported || !local_enabled,
                     false,
                     move |next| {
                         if let Some(nid) = peer_node_id {
@@ -1951,35 +1962,86 @@ fn render_device_root_subpage(
     if !is_headless_now {
         let kvm_check_id = id_kvm.clone();
         let kvm_toggle_id = id_kvm.clone();
-        let kvm_allowed = computed(move || {
-            let Ok(vk) = kvm_check_id.parse() else {
-                return false;
-            };
-            ui.state
-                .with(|s| s.desktop_input.status().permitted_members.contains(&vk))
+        let kvm_inbound = computed(move || {
+            let nid = kvm_check_id.parse::<NodeId>().ok();
+            let vk = kvm_check_id.parse().ok();
+            ui.state.with(|s| {
+                let acl_row = s
+                    .host_features
+                    .as_ref()
+                    .and_then(|f| f.local_acl.as_ref())
+                    .and_then(|acl| {
+                        acl.services
+                            .iter()
+                            .find(|r| r.service == AclService::DesktopInput)
+                    });
+                let supported = acl_row
+                    .map(|r| r.supported)
+                    .unwrap_or_else(|| s.desktop_input.status().capable);
+                let local_enabled = acl_row
+                    .map(|r| r.enabled)
+                    .unwrap_or_else(|| s.desktop_input.status().enabled);
+                let allowed = match (acl_row, nid) {
+                    (Some(row), Some(node_id)) => crate::settings_sheet_v4::acl_peer_allowed(
+                        row.members_default_allow,
+                        &row.peer_rules,
+                        &node_id,
+                    ),
+                    _ => vk.is_some_and(|key| {
+                        s.desktop_input.status().permitted_members.contains(&key)
+                    }),
+                };
+                (supported, local_enabled, allowed)
+            })
         });
         inbound_card = inbound_card.child(
             apple_list_row(p, true)
-                .child(row_title_desc(
-                    "共享键鼠",
-                    "允许这台电脑与本机跨屏共享鼠标与键盘",
-                    p,
-                ))
-                .child(ios_switch(
-                    Some(SharedString::from("单机共享键鼠")),
-                    move || kvm_allowed.get(),
-                    false,
-                    false,
-                    move |next| {
-                        ui.send(Action::DesktopInput(
-                            crate::desktop_input::Action::Permit {
-                                peer: kvm_toggle_id.clone(),
-                                allowed: next,
-                            },
-                        ));
-                    },
-                    p,
-                )),
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            text("共享键鼠")
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_1),
+                        )
+                        .child(
+                            text(move || {
+                                let (supported, local_enabled, _) = kvm_inbound.get();
+                                if !supported {
+                                    "当前宿主不支持共享键鼠"
+                                } else if !local_enabled {
+                                    "本机总开关已关"
+                                } else {
+                                    "允许这台电脑与本机跨屏共享鼠标与键盘"
+                                }
+                            })
+                            .text_size(px(11.5))
+                            .text_color(p.text_3),
+                        ),
+                )
+                .child(dynamic(move || {
+                    let (supported, local_enabled, allowed) = kvm_inbound.get();
+                    let peer_for_toggle = kvm_toggle_id.clone();
+                    ios_switch(
+                        Some(SharedString::from("单机共享键鼠")),
+                        move || allowed,
+                        !supported || !local_enabled,
+                        false,
+                        move |next| {
+                            ui.send(Action::DesktopInput(
+                                crate::desktop_input::Action::Permit {
+                                    peer: peer_for_toggle.clone(),
+                                    allowed: next,
+                                },
+                            ));
+                        },
+                        p,
+                    )
+                })),
         );
     }
     #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
@@ -1989,39 +2051,78 @@ fn render_device_root_subpage(
     {
         let clip_check_id = id_clip.clone();
         let clip_toggle_id = id_clip.clone();
-        let clip_allowed = computed(move || {
-            let Ok(nid) = clip_check_id.parse::<NodeId>() else {
-                return false;
-            };
+        let clip_inbound = computed(move || {
+            let nid = clip_check_id.parse::<NodeId>().ok();
             ui.state.with(|s| {
-                s.host_features
+                let acl_row = s
+                    .host_features
                     .as_ref()
                     .and_then(|f| f.local_acl.as_ref())
                     .and_then(|acl| {
                         acl.services
                             .iter()
                             .find(|r| r.service == AclService::Clipboard)
-                    })
-                    .is_some_and(|row| row.peer_rules.get(&nid) == Some(&true))
+                    });
+                let supported = acl_row
+                    .map(|r| r.supported)
+                    .unwrap_or_else(|| s.clipboard.is_some());
+                let local_enabled = acl_row
+                    .map(|r| r.enabled)
+                    .unwrap_or_else(|| s.clipboard.as_ref().is_some_and(|c| c.enabled()));
+                let allowed = match (acl_row, nid) {
+                    (Some(row), Some(node_id)) => crate::settings_sheet_v4::acl_peer_allowed(
+                        row.members_default_allow,
+                        &row.peer_rules,
+                        &node_id,
+                    ),
+                    _ => false,
+                };
+                (supported, local_enabled, allowed)
             })
         });
         inbound_card = inbound_card.child(
             apple_list_row(p, true)
-                .child(row_title_desc(
-                    "通用剪贴板",
-                    "与这台设备双向互通复制内容",
-                    p,
-                ))
-                .child(ios_switch(
-                    Some(SharedString::from("单机通用剪贴板")),
-                    move || clip_allowed.get(),
-                    false,
-                    true,
-                    move |next| {
-                        ui.send(Action::ClipboardAccess(clip_toggle_id.clone(), next));
-                    },
-                    p,
-                )),
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            text("通用剪贴板")
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_1),
+                        )
+                        .child(
+                            text(move || {
+                                let (supported, local_enabled, _) = clip_inbound.get();
+                                if !supported {
+                                    "当前宿主不支持通用剪贴板"
+                                } else if !local_enabled {
+                                    "本机总开关已关"
+                                } else {
+                                    "与这台设备双向互通复制内容"
+                                }
+                            })
+                            .text_size(px(11.5))
+                            .text_color(p.text_3),
+                        ),
+                )
+                .child(dynamic(move || {
+                    let (supported, local_enabled, allowed) = clip_inbound.get();
+                    let peer_for_toggle = clip_toggle_id.clone();
+                    ios_switch(
+                        Some(SharedString::from("单机通用剪贴板")),
+                        move || allowed,
+                        !supported || !local_enabled,
+                        true,
+                        move |next| {
+                            ui.send(Action::ClipboardAccess(peer_for_toggle.clone(), next));
+                        },
+                        p,
+                    )
+                })),
         );
     }
 
@@ -2034,30 +2135,75 @@ fn render_device_root_subpage(
     {
         let files_check_id = id_files_acl.clone();
         let files_toggle_id = id_files_acl.clone();
-        let files_allowed = computed(move || {
-            ui.state
-                .with(|s| s.files.allowed_peers.contains(&files_check_id))
+        let files_inbound = computed(move || {
+            let nid = files_check_id.parse::<NodeId>().ok();
+            ui.state.with(|s| {
+                let acl_row = s
+                    .host_features
+                    .as_ref()
+                    .and_then(|f| f.local_acl.as_ref())
+                    .and_then(|acl| acl.services.iter().find(|r| r.service == AclService::Files));
+                let supported = acl_row.map(|r| r.supported).unwrap_or(true);
+                let local_enabled = acl_row
+                    .map(|r| r.enabled)
+                    .unwrap_or_else(|| s.files.receiving_enabled());
+                let allowed = match (acl_row, nid) {
+                    (Some(row), Some(node_id)) => crate::settings_sheet_v4::acl_peer_allowed(
+                        row.members_default_allow,
+                        &row.peer_rules,
+                        &node_id,
+                    ),
+                    _ => s.files.allowed_peers.contains(&files_check_id),
+                };
+                (supported, local_enabled, allowed)
+            })
         });
         inbound_card = inbound_card.child(
             apple_list_row(p, true)
-                .child(row_title_desc(
-                    "允许接收此设备的文件",
-                    "关闭后将拒绝来自这台设备的文件发送请求",
-                    p,
-                ))
-                .child(ios_switch(
-                    Some(SharedString::from("允许接收此设备的文件")),
-                    move || files_allowed.get(),
-                    false,
-                    false,
-                    move |next| {
-                        ui.send(Action::Files(crate::shares::Action::Access(
-                            files_toggle_id.clone(),
-                            next,
-                        )));
-                    },
-                    p,
-                )),
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            text("允许接收此设备的文件")
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_1),
+                        )
+                        .child(
+                            text(move || {
+                                let (supported, local_enabled, _) = files_inbound.get();
+                                if !supported {
+                                    "当前宿主不支持文件接收"
+                                } else if !local_enabled {
+                                    "本机总开关已关"
+                                } else {
+                                    "关闭后将拒绝来自这台设备的文件发送请求"
+                                }
+                            })
+                            .text_size(px(11.5))
+                            .text_color(p.text_3),
+                        ),
+                )
+                .child(dynamic(move || {
+                    let (supported, local_enabled, allowed) = files_inbound.get();
+                    let peer_for_toggle = files_toggle_id.clone();
+                    ios_switch(
+                        Some(SharedString::from("允许接收此设备的文件")),
+                        move || allowed,
+                        !supported || !local_enabled,
+                        false,
+                        move |next| {
+                            ui.send(Action::Files(crate::shares::Action::Access(
+                                peer_for_toggle.clone(),
+                                next,
+                            )));
+                        },
+                        p,
+                    )
+                })),
         );
     }
     #[cfg(not(any(
@@ -2066,6 +2212,83 @@ fn render_device_root_subpage(
         all(not(target_os = "android"), not(feature = "host-runtime"))
     )))]
     let _ = &id_files_acl;
+
+    // Cross-device Notifications per-peer subtractive switch
+    {
+        let notif_inbound = computed(move || {
+            ui.state.with(|s| {
+                let row = s
+                    .host_features
+                    .as_ref()
+                    .and_then(|f| f.local_acl.as_ref())
+                    .and_then(|acl| {
+                        acl.services
+                            .iter()
+                            .find(|r| r.service == AclService::Notifications)
+                    });
+                let local_enabled = row
+                    .map(|r| r.enabled)
+                    .unwrap_or(s.notifications.enabled);
+                let allowed = peer_node_id.is_some_and(|nid| {
+                    row.is_some_and(|r| {
+                        crate::settings_sheet_v4::acl_peer_allowed(
+                            r.members_default_allow,
+                            &r.peer_rules,
+                            &nid,
+                        )
+                    })
+                });
+                (local_enabled, allowed)
+            })
+        });
+        inbound_card = inbound_card.child(
+            apple_list_row(p, true)
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            text("通知同步")
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_1),
+                        )
+                        .child(
+                            text(move || {
+                                let (local_enabled, _) = notif_inbound.get();
+                                if !local_enabled {
+                                    "本机总开关已关"
+                                } else {
+                                    "允许与这台设备同步跨设备通知"
+                                }
+                            })
+                            .text_size(px(11.5))
+                            .text_color(p.text_3),
+                        ),
+                )
+                .child(dynamic(move || {
+                    let (local_enabled, allowed) = notif_inbound.get();
+                    ios_switch(
+                        Some(SharedString::from("单机通知同步")),
+                        move || allowed,
+                        peer_node_id.is_none() || !local_enabled,
+                        false,
+                        move |next| {
+                            if let Some(nid) = peer_node_id {
+                                ui.send(Action::SetLocalServicePeerRule {
+                                    service: AclService::Notifications,
+                                    peer: nid,
+                                    allowed: next,
+                                });
+                            }
+                        },
+                        p,
+                    )
+                })),
+        );
+    }
 
     // Aggregated navigation row -> LocalDevAndMesh subpage
     let dev_mesh_summary = computed(move || {
@@ -2088,7 +2311,13 @@ fn render_device_root_subpage(
                                     acl.services
                                         .iter()
                                         .find(|r| r.service == **svc)
-                                        .is_some_and(|r| r.peer_rules.get(&nid) == Some(&true))
+                                        .is_some_and(|r| {
+                                            crate::settings_sheet_v4::acl_peer_allowed(
+                                                r.members_default_allow,
+                                                &r.peer_rules,
+                                                &nid,
+                                            )
+                                        })
                                 })
                                 .count()
                         })
@@ -2411,7 +2640,13 @@ fn render_device_local_dev_mesh_subpage(
                 let supported = row.map(|r| r.supported).unwrap_or(true);
                 let master_on = row.map(|r| r.enabled).unwrap_or(false);
                 let allowed = peer_node_id.is_some_and(|nid| {
-                    row.is_some_and(|r| r.peer_rules.get(&nid) == Some(&true))
+                    row.is_some_and(|r| {
+                        crate::settings_sheet_v4::acl_peer_allowed(
+                            r.members_default_allow,
+                            &r.peer_rules,
+                            &nid,
+                        )
+                    })
                 });
                 (supported, master_on, allowed)
             })
@@ -2987,10 +3222,12 @@ fn render_device_governance_subpage(
                                                         .filter(|(m, is_own, _)| {
                                                             if *is_own {
                                                                 r.allowed
-                                                                    || r.peer_rules.get(m)
-                                                                        == Some(&true)
                                                             } else {
-                                                                r.peer_rules.get(m) == Some(&true)
+                                                                crate::settings_sheet_v4::acl_peer_allowed(
+                                                                    r.members_default_allow,
+                                                                    &r.peer_rules,
+                                                                    m,
+                                                                )
                                                             }
                                                         })
                                                         .count();
@@ -3012,8 +3249,16 @@ fn render_device_governance_subpage(
                                                         .find(|(m, _, _)| *m == y)
                                                         .map(|(_, _, n)| n.as_str())
                                                         .unwrap_or("该设备");
-                                                    if r.peer_rules.get(&y) == Some(&true) {
+                                                    if crate::settings_sheet_v4::acl_peer_allowed(
+                                                        r.members_default_allow,
+                                                        &r.peer_rules,
+                                                        &y,
+                                                    ) {
                                                         format!("已授权 {y_name}")
+                                                    } else if r.members_default_allow
+                                                        && r.peer_rules.get(&y) == Some(&false)
+                                                    {
+                                                        format!("已单独禁止 {y_name}")
                                                     } else {
                                                         format!("未授权 {y_name}")
                                                     }
@@ -3054,17 +3299,25 @@ fn render_device_governance_subpage(
                         Some(RemotePolicyTarget::LocalHost) => {
                             row.as_ref().is_some_and(|r| r.allowed)
                         }
-                        Some(RemotePolicyTarget::Peer(y)) => {
-                            row.as_ref().is_some_and(|r| r.peer_rules.get(&y) == Some(&true))
-                        }
+                        Some(RemotePolicyTarget::Peer(y)) => row.as_ref().is_some_and(|r| {
+                            crate::settings_sheet_v4::acl_peer_allowed(
+                                r.members_default_allow,
+                                &r.peer_rules,
+                                &y,
+                            )
+                        }),
                         Some(RemotePolicyTarget::AllMembers) => {
                             !members.is_empty()
                                 && row.as_ref().is_some_and(|r| {
                                     members.iter().all(|(m, is_own, _)| {
                                         if *is_own {
-                                            r.allowed || r.peer_rules.get(m) == Some(&true)
+                                            r.allowed
                                         } else {
-                                            r.peer_rules.get(m) == Some(&true)
+                                            crate::settings_sheet_v4::acl_peer_allowed(
+                                                r.members_default_allow,
+                                                &r.peer_rules,
+                                                m,
+                                            )
                                         }
                                     })
                                 })

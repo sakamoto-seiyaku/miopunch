@@ -715,6 +715,19 @@ fn has_node_markers(dir: &Path) -> io::Result<bool> {
 
     // Inspect names, not file contents: even a damaged marker is evidence
     // of an identity. Service logs, config and the sibling HostLease are not.
+    for entry in fs::read_dir(dir).map_err(inspect_error)? {
+        let name = entry.map_err(inspect_error)?.file_name();
+        let name = name.to_string_lossy();
+        if is_node_marker_name(&name) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Returns true for persisted node-identity / ledger files that belong to a
+/// node instance rather than host service configuration or received user files.
+pub(crate) fn is_node_marker_name(name: &str) -> bool {
     const MARKERS: &[&str] = &[
         "node.key",
         "identity.key",
@@ -742,18 +755,11 @@ fn has_node_markers(dir: &Path) -> io::Result<bool> {
         "device-names.json",
         "migration-target",
     ];
-    for entry in fs::read_dir(dir).map_err(inspect_error)? {
-        let name = entry.map_err(inspect_error)?.file_name();
-        let name = name.to_string_lossy().to_ascii_lowercase();
-        if MARKERS.contains(&name.as_str())
-            || name.starts_with("migration.")
-            || name.starts_with("replacement.")
-            || name.starts_with("rotation.material.")
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let lower = name.to_ascii_lowercase();
+    MARKERS.contains(&lower.as_str())
+        || lower.starts_with("migration.")
+        || lower.starts_with("replacement.")
+        || lower.starts_with("rotation.material.")
 }
 
 /// A host may pin a leased node path or supply protected staging storage.

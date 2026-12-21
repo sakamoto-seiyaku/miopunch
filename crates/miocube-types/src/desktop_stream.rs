@@ -970,6 +970,8 @@ pub struct ViewerStatus {
     pub audio_volume_percent: u8,
     /// Latest non-fatal host response to a viewer `SendCtrlAltDel` request.
     pub ctrl_alt_del_feedback: Option<CtrlAltDelFeedback>,
+    /// Hardware codecs advertised as supported by the connected host (empty when unknown).
+    pub supported_codecs: Vec<Codec>,
 }
 
 impl Default for ViewerStatus {
@@ -1002,6 +1004,7 @@ impl Default for ViewerStatus {
             audio_enabled: true,
             audio_volume_percent: 100,
             ctrl_alt_del_feedback: None,
+            supported_codecs: Vec::new(),
         }
     }
 }

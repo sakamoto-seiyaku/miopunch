@@ -347,8 +347,9 @@ mod policy_tests {
                     Err(ServiceDeniedReason::PeerNotAuthorized)
                 );
             }
-            // Legacy all-member policies must not silently grant an unlisted
-            // device; the scope bit for invitations is not a guest grant either.
+            // All-member policy (`members: true`) grants every formal network member
+            // unless explicitly subtracted in `denied`; the `guests` scope bit alone
+            // still never grants an unbound guest access.
             let revision = n.append(
                 &mut access.ledger,
                 &n.provider,
@@ -366,19 +367,174 @@ mod policy_tests {
             );
             let policy = access.ledger.rule(provider, service);
             assert_eq!(policy.revision, Some(revision));
-            assert!(!policy.rule.members);
+            assert!(policy.rule.members);
             assert_eq!(access.check_service_access(service, caller, true), Ok(()));
+            assert_eq!(
+                access.check_service_access(service, n.admin.verifying_key(), true),
+                Ok(())
+            );
             assert_eq!(
                 access.check_service_access(service, caller, false),
                 Err(ServiceDeniedReason::Disabled)
             );
-            for peer in [guest, n.admin.verifying_key()] {
-                assert_eq!(
-                    access.check_service_access(service, peer, true),
-                    Err(ServiceDeniedReason::PeerNotAuthorized)
-                );
-            }
+            // Guest remains strictly denied without a signed guest binding.
+            assert_eq!(
+                access.check_service_access(service, guest, true),
+                Err(ServiceDeniedReason::PeerNotAuthorized)
+            );
+            // Explicit subtraction (`denied`) overrides `members: true`.
+            let denied_rev = n.append(
+                &mut access.ledger,
+                &n.provider,
+                ServiceAction::SetRule {
+                    provider,
+                    service,
+                    previous: Some(revision),
+                    rule: ServiceRule {
+                        members: true,
+                        guests: true,
+                        allowed: BTreeSet::from([caller]),
+                        denied: BTreeSet::from([n.admin.verifying_key()]),
+                    },
+                },
+            );
+            assert_eq!(access.ledger.rule(provider, service).revision, Some(denied_rev));
+            assert_eq!(access.check_service_access(service, caller, true), Ok(()));
+            assert_eq!(
+                access.check_service_access(service, n.admin.verifying_key(), true),
+                Err(ServiceDeniedReason::PeerNotAuthorized)
+            );
         }
+    }
+
+    #[test]
+    fn concurrent_member_rules_intersect_members_and_union_denied() {
+        let mut n = Network::new();
+        let provider = n.provider.verifying_key();
+        let caller = n.caller.verifying_key();
+        let admin = n.admin.verifying_key();
+        let mut ledger = ServiceLedger::default();
+        let _base = n.append(
+            &mut ledger,
+            &n.provider,
+            ServiceAction::SetRule {
+                provider,
+                service: Service::Files,
+                previous: None,
+                rule: ServiceRule::all_members(),
+            },
+        );
+        let base_rev = ledger.rule(provider, Service::Files).revision;
+        // Concurrent head 1: keeps `members: true` and subtracts `caller`.
+        let head_deny_caller = ledger
+            .author(
+                n.anchor,
+                &n.auth,
+                &n.provider,
+                ServiceAction::SetRule {
+                    provider,
+                    service: Service::Files,
+                    previous: base_rev,
+                    rule: ServiceRule {
+                        members: true,
+                        denied: BTreeSet::from([caller]),
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+        // Concurrent head 2: flips `members: false` with only `admin` allowed.
+        let head_restrict = ledger
+            .author(
+                n.anchor,
+                &n.auth,
+                &n.admin,
+                ServiceAction::SetRule {
+                    provider,
+                    service: Service::Files,
+                    previous: base_rev,
+                    rule: ServiceRule {
+                        members: false,
+                        allowed: BTreeSet::from([admin]),
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+        let (merged, error) = ledger.reconcile(n.anchor, &n.auth, &[head_deny_caller, head_restrict]);
+        assert!(error.is_none());
+        let effective = merged.rule(provider, Service::Files).rule;
+        assert!(!effective.members);
+        assert!(effective.denied.contains(&caller));
+        assert!(!effective.allows_member(caller));
+        assert!(!effective.allows_member(admin));
+    }
+
+    #[test]
+    fn closing_cost_and_closes_rule_access_guard_members_flag() {
+        let n = Network::new();
+        let provider = n.provider.verifying_key();
+        let caller = n.caller.verifying_key();
+        let mut ledger = ServiceLedger::default();
+        let _r1 = n.append(
+            &mut ledger,
+            &n.provider,
+            ServiceAction::SetRule {
+                provider,
+                service: Service::Files,
+                previous: None,
+                rule: ServiceRule {
+                    members: false,
+                    guests: true,
+                    allowed: BTreeSet::from([caller]),
+                    denied: BTreeSet::new(),
+                },
+            },
+        );
+        // Opening `members: true` while closing `guests` must never be treated as a tightening closure.
+        let prev = ledger.rule(provider, Service::Files).revision;
+        let widen_members = ledger
+            .author(
+                n.anchor,
+                &n.auth,
+                &n.provider,
+                ServiceAction::SetRule {
+                    provider,
+                    service: Service::Files,
+                    previous: prev,
+                    rule: ServiceRule {
+                        members: true,
+                        guests: false,
+                        allowed: BTreeSet::new(),
+                        denied: BTreeSet::new(),
+                    },
+                },
+            )
+            .unwrap();
+        let merged = ledger
+            .merge(n.anchor, &n.auth, &[widen_members])
+            .unwrap();
+        assert!(merged.rule(provider, Service::Files).rule.members);
+        // Revoking `members: true -> false` strictly shrinks access.
+        let prev2 = merged.rule(provider, Service::Files).revision;
+        let close_members = merged
+            .author(
+                n.anchor,
+                &n.auth,
+                &n.provider,
+                ServiceAction::SetRule {
+                    provider,
+                    service: Service::Files,
+                    previous: prev2,
+                    rule: ServiceRule::default(),
+                },
+            )
+            .unwrap();
+        let closed = merged
+            .merge(n.anchor, &n.auth, &[close_members])
+            .unwrap();
+        assert!(!closed.rule(provider, Service::Files).rule.members);
+        assert!(!closed.rule(provider, Service::Files).rule.allows_member(caller));
     }
 
     #[test]

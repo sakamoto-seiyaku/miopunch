@@ -634,6 +634,29 @@ fn local_verifying_key(s: &Snapshot) -> Option<VerifyingKeyId> {
         .map(|nid| VerifyingKeyId::from_bytes(*nid.as_bytes()))
 }
 
+pub(crate) fn acl_peer_allowed(
+    members_default_allow: bool,
+    peer_rules: &std::collections::BTreeMap<NodeId, bool>,
+    peer: &NodeId,
+) -> bool {
+    if members_default_allow {
+        peer_rules.get(peer) != Some(&false)
+    } else {
+        peer_rules.get(peer) == Some(&true)
+    }
+}
+
+fn is_daily_service(service: AclService) -> bool {
+    matches!(
+        service,
+        AclService::DesktopStream
+            | AclService::DesktopInput
+            | AclService::Clipboard
+            | AclService::Files
+            | AclService::Notifications
+    )
+}
+
 fn local_services_page(ui: Ui, p: UiPalette) -> AnyElement {
     use AclService::*;
     let state = ui.state;
@@ -687,6 +710,8 @@ fn local_services_page(ui: Ui, p: UiPalette) -> AnyElement {
         }
     });
 
+    let expanded_limit_service: Signal<Option<AclService>> = signal(None);
+
     let daily_order: &'static [AclService] =
         &[DesktopStream, DesktopInput, Clipboard, Files, Notifications];
     let dev_order: &'static [AclService] = &[TcpForward, UdpForward, Terminal, Web];
@@ -695,7 +720,7 @@ fn local_services_page(ui: Ui, p: UiPalette) -> AnyElement {
         .flex_col()
         .gap(px(14.0))
         .child(
-            text("默认拒绝未放行的设备。开启服务后，点击下方设备胶囊即可一键放行或收回；关闭服务会保留放行名单。")
+            text("日常协作服务总开关开启即默认放行同网正式成员，下方可对单台设备做减法禁止或恢复；开发服务按白名单放行；关闭总开关会保留单机规则。")
                 .text_size(px(12.5))
                 .text_color(p.text_2),
         )
@@ -716,6 +741,7 @@ fn local_services_page(ui: Ui, p: UiPalette) -> AnyElement {
             services,
             peers,
             live,
+            expanded_limit_service,
             p,
         ))
         .child(service_group_section(
@@ -725,6 +751,7 @@ fn local_services_page(ui: Ui, p: UiPalette) -> AnyElement {
             services,
             peers,
             live,
+            expanded_limit_service,
             p,
         ))
         .child(virtual_network_inbound_section(ui, peers, live, p))
@@ -738,6 +765,7 @@ fn service_group_section(
     services: Memo<Vec<AclServiceSummary>>,
     peers: Memo<Vec<PeerChoice>>,
     live: Memo<bool>,
+    expanded_limit_service: Signal<Option<AclService>>,
     p: UiPalette,
 ) -> AnyElement {
     let rows = computed(move || {
@@ -758,7 +786,9 @@ fn service_group_section(
                 .child(apple_group_card(p).child(each(
                     rows,
                     |row| row.service.as_str(),
-                    move |row, index| service_item_row(ui, row, index, peers, live, p),
+                    move |row, index| {
+                        service_item_row(ui, row, index, peers, live, expanded_limit_service, p)
+                    },
                 )))
         },
     )
@@ -771,6 +801,7 @@ fn service_item_row(
     index: ReadSignal<usize>,
     peers: Memo<Vec<PeerChoice>>,
     live: Memo<bool>,
+    expanded_limit_service: Signal<Option<AclService>>,
     p: UiPalette,
 ) -> AnyElement {
     let service = row.with_untracked(|r| r.service);
@@ -781,6 +812,29 @@ fn service_item_row(
     let web_needs_setup =
         computed(move || service == AclService::Web && !row.with(|r| r.enabled));
     let enabled_sig = computed(move || row.with(|r| r.enabled));
+    let is_subtractive =
+        computed(move || is_daily_service(service) && row.with(|r| r.members_default_allow));
+    let denied_peers = computed(move || {
+        peers.with(|all| {
+            row.with(|r| {
+                all.iter()
+                    .filter(|peer| r.peer_rules.get(&peer.id) == Some(&false))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+        })
+    });
+    let allowed_peers = computed(move || {
+        peers.with(|all| {
+            row.with(|r| {
+                all.iter()
+                    .filter(|peer| r.peer_rules.get(&peer.id) != Some(&false))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+        })
+    });
+    let is_limit_expanded = computed(move || expanded_limit_service.get() == Some(service));
     let serve_port_count = computed(move || {
         if !matches!(service, AclService::TcpForward | AclService::UdpForward) {
             return 0usize;
@@ -884,7 +938,10 @@ fn service_item_row(
                     )
                 })),
         )
-        // Inline peer allowlist pills directly visible whenever the service is enabled
+        // Per-device ACL rules whenever the service is enabled:
+        // - Daily 5 with `members_default_allow`: subtractive summary + denied recovery pills +
+        //   on-demand expandable drawer for limiting specific peers.
+        // - Legacy whitelist mode (`!members_default_allow`) or Dev 4: inline peer pills.
         .child(when(
             move || enabled_sig.get(),
             move || {
@@ -894,79 +951,329 @@ fn service_item_row(
                     .px(px(14.0))
                     .pb(px(12.0))
                     .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(when(
-                                move || peers.with(Vec::is_empty),
-                                move || {
-                                    text("暂无其他成员设备可放行")
-                                        .text_size(px(11.5))
-                                        .text_color(p.text_3)
-                                },
-                            ))
-                            .child(each(
-                                peers,
-                                |peer| peer.id,
-                                move |peer, _| {
-                                    let peer_id = peer.with_untracked(|x| x.id);
-                                    let peer_name = peer.with_untracked(|x| x.name.clone());
-                                    let allowed = computed(move || {
-                                        row.with(|r| r.peer_rules.get(&peer_id) == Some(&true))
-                                    });
-                                    dynamic(move || {
-                                        let is_allowed = allowed.get();
-                                        let editable = can_edit.get();
-                                        let label = if is_allowed {
-                                            format!("✓ {peer_name}")
-                                        } else {
-                                            peer_name.clone()
-                                        };
-                                        button()
-                                            .accessibility_label(Some(SharedString::from(
-                                                format!("放行 {peer_name} 使用{name}"),
-                                            )))
-                                            .px(px(10.0))
-                                            .py(px(4.0))
-                                            .rounded_full()
-                                            .border_1()
-                                            .border_color(if is_allowed {
-                                                p.accent_border
-                                            } else {
-                                                p.border
-                                            })
-                                            .bg(if is_allowed {
-                                                p.accent_soft
-                                            } else {
-                                                p.bg_subtle
-                                            })
-                                            .disabled(!editable)
-                                            .on_press(move || {
-                                                ui.send(Action::SetLocalServicePeerRule {
-                                                    service,
-                                                    peer: peer_id,
-                                                    allowed: !is_allowed,
-                                                });
-                                            })
+                        when(
+                            move || is_subtractive.get(),
+                            move || {
+                                view()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
                                             .child(
-                                                text(label)
-                                                    .text_size(px(12.0))
-                                                    .font_weight(if is_allowed {
-                                                        FontWeight::MEDIUM
-                                                    } else {
-                                                        FontWeight::NORMAL
-                                                    })
-                                                    .text_color(if is_allowed {
-                                                        p.accent
-                                                    } else {
-                                                        p.text_2
-                                                    }),
+                                                text("已对同网正式成员自动开启")
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.text_2),
                                             )
+                                            .child(dynamic(move || {
+                                                let expanded = is_limit_expanded.get();
+                                                action_button_xs(
+                                                    if expanded {
+                                                        "收起"
+                                                    } else {
+                                                        "限制特定设备 ›"
+                                                    },
+                                                    ButtonVariant::Ghost,
+                                                    p,
+                                                    move || {
+                                                        if expanded {
+                                                            expanded_limit_service.set(None);
+                                                        } else {
+                                                            expanded_limit_service
+                                                                .set(Some(service));
+                                                        }
+                                                    },
+                                                )
+                                            })),
+                                    )
+                                    .child(
+                                        when(
+                                            move || denied_peers.with(Vec::is_empty),
+                                            move || {
+                                                text("当前无单独限制的设备")
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.text_3)
+                                                    .into_element()
+                                            },
+                                        )
+                                        .otherwise(move || {
+                                            view()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(each(
+                                                    denied_peers,
+                                                    |peer| peer.id,
+                                                    move |peer, _| {
+                                                        let peer_id =
+                                                            peer.with_untracked(|x| x.id);
+                                                        let peer_name =
+                                                            peer.with_untracked(|x| x.name.clone());
+                                                        dynamic(move || {
+                                                            let editable = can_edit.get();
+                                                            button()
+                                                                .accessibility_label(Some(
+                                                                    SharedString::from(format!(
+                                                                        "恢复允许 {peer_name} 使用{name}"
+                                                                    )),
+                                                                ))
+                                                                .px(px(10.0))
+                                                                .py(px(4.0))
+                                                                .rounded_full()
+                                                                .border_1()
+                                                                .border_color(p.red_border)
+                                                                .bg(p.red_soft)
+                                                                .disabled(!editable)
+                                                                .on_press(move || {
+                                                                    ui.send(
+                                                                        Action::SetLocalServicePeerRule {
+                                                                            service,
+                                                                            peer: peer_id,
+                                                                            allowed: true,
+                                                                        },
+                                                                    );
+                                                                })
+                                                                .child(
+                                                                    text(format!(
+                                                                        "✕ {peer_name} · 点击恢复"
+                                                                    ))
+                                                                    .text_size(px(12.0))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(p.red_ink),
+                                                                )
+                                                        })
+                                                    },
+                                                ))
+                                                .into_element()
+                                        }),
+                                    )
+                                    .child(when(
+                                        move || is_limit_expanded.get(),
+                                        move || {
+                                            view()
+                                                .flex_col()
+                                                .gap(px(6.0))
+                                                .pt(px(8.0))
+                                                .border_t_1()
+                                                .border_t_color(p.border)
+                                                .child(
+                                                    text("点击下方同网成员可单独禁止其使用此服务：")
+                                                        .text_size(px(11.5))
+                                                        .text_color(p.text_3),
+                                                )
+                                                .child(when(
+                                                    move || peers.with(Vec::is_empty),
+                                                    move || {
+                                                        text("暂无其他成员设备")
+                                                            .text_size(px(11.5))
+                                                            .text_color(p.text_3)
+                                                    },
+                                                ))
+                                                .child(when(
+                                                    move || {
+                                                        !peers.with(Vec::is_empty)
+                                                            && allowed_peers.with(Vec::is_empty)
+                                                    },
+                                                    move || {
+                                                        text("其余同网成员均已在上方单独限制")
+                                                            .text_size(px(11.5))
+                                                            .text_color(p.text_3)
+                                                    },
+                                                ))
+                                                .child(when(
+                                                    move || !allowed_peers.with(Vec::is_empty),
+                                                    move || {
+                                                        view()
+                                                            .flex_row()
+                                                            .flex_wrap()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .child(each(
+                                                                allowed_peers,
+                                                                |peer| peer.id,
+                                                                move |peer, _| {
+                                                                    let peer_id = peer
+                                                                        .with_untracked(|x| x.id);
+                                                                    let peer_name = peer
+                                                                        .with_untracked(|x| {
+                                                                            x.name.clone()
+                                                                        });
+                                                                    dynamic(move || {
+                                                                        let editable =
+                                                                            can_edit.get();
+                                                                        button()
+                                                                            .accessibility_label(
+                                                                                Some(
+                                                                                    SharedString::from(
+                                                                                        format!(
+                                                                                            "禁止 {peer_name} 使用{name}"
+                                                                                        ),
+                                                                                    ),
+                                                                                ),
+                                                                            )
+                                                                            .px(px(10.0))
+                                                                            .py(px(4.0))
+                                                                            .rounded_full()
+                                                                            .border_1()
+                                                                            .border_color(p.border)
+                                                                            .bg(p.bg_subtle)
+                                                                            .disabled(!editable)
+                                                                            .on_press(move || {
+                                                                                ui.send(
+                                                                                    Action::SetLocalServicePeerRule {
+                                                                                        service,
+                                                                                        peer: peer_id,
+                                                                                        allowed: false,
+                                                                                    },
+                                                                                );
+                                                                            })
+                                                                            .child(
+                                                                                text(format!(
+                                                                                    "禁止 {peer_name}"
+                                                                                ))
+                                                                                .text_size(px(12.0))
+                                                                                .text_color(
+                                                                                    p.text_2,
+                                                                                ),
+                                                                            )
+                                                                    })
+                                                                },
+                                                            ))
+                                                    },
+                                                ))
+                                        },
+                                    ))
+                                    .into_element()
+                            },
+                        )
+                        .otherwise(move || {
+                            view()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    text(move || {
+                                        if is_daily_service(service) {
+                                            "当前为白名单模式，点击下方设备可放行或收回权限："
+                                        } else {
+                                            "点击下方设备放行或收回权限："
+                                        }
                                     })
-                                },
-                            )),
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_3),
+                                )
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(when(
+                                            move || peers.with(Vec::is_empty),
+                                            move || {
+                                                text("暂无其他成员设备")
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.text_3)
+                                            },
+                                        ))
+                                        .child(each(
+                                            peers,
+                                            |peer| peer.id,
+                                            move |peer, _| {
+                                                let peer_id = peer.with_untracked(|x| x.id);
+                                                let peer_name =
+                                                    peer.with_untracked(|x| x.name.clone());
+                                                let peer_state = computed(move || {
+                                                    row.with(|r| {
+                                                        let allowed = acl_peer_allowed(
+                                                            r.members_default_allow,
+                                                            &r.peer_rules,
+                                                            &peer_id,
+                                                        );
+                                                        let subtractive_denied =
+                                                            r.members_default_allow
+                                                                && r.peer_rules.get(&peer_id)
+                                                                    == Some(&false);
+                                                        (allowed, subtractive_denied)
+                                                    })
+                                                });
+                                                dynamic(move || {
+                                                    let (is_allowed, is_denied) = peer_state.get();
+                                                    let editable = can_edit.get();
+                                                    let label = if is_allowed {
+                                                        format!("✓ {peer_name}")
+                                                    } else if is_denied {
+                                                        format!("✕ {peer_name} · 已禁止")
+                                                    } else {
+                                                        peer_name.clone()
+                                                    };
+                                                    button()
+                                                        .accessibility_label(Some(
+                                                            SharedString::from(if is_allowed {
+                                                                format!(
+                                                                    "禁止 {peer_name} 使用{name}"
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "放行 {peer_name} 使用{name}"
+                                                                )
+                                                            }),
+                                                        ))
+                                                        .px(px(10.0))
+                                                        .py(px(4.0))
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(if is_allowed {
+                                                            p.accent_border
+                                                        } else if is_denied {
+                                                            p.red_border
+                                                        } else {
+                                                            p.border
+                                                        })
+                                                        .bg(if is_allowed {
+                                                            p.accent_soft
+                                                        } else if is_denied {
+                                                            p.red_soft
+                                                        } else {
+                                                            p.bg_subtle
+                                                        })
+                                                        .disabled(!editable)
+                                                        .on_press(move || {
+                                                            ui.send(
+                                                                Action::SetLocalServicePeerRule {
+                                                                    service,
+                                                                    peer: peer_id,
+                                                                    allowed: !is_allowed,
+                                                                },
+                                                            );
+                                                        })
+                                                        .child(
+                                                            text(label)
+                                                                .text_size(px(12.0))
+                                                                .font_weight(
+                                                                    if is_allowed || is_denied {
+                                                                        FontWeight::MEDIUM
+                                                                    } else {
+                                                                        FontWeight::NORMAL
+                                                                    },
+                                                                )
+                                                                .text_color(if is_allowed {
+                                                                    p.accent
+                                                                } else if is_denied {
+                                                                    p.red_ink
+                                                                } else {
+                                                                    p.text_2
+                                                                }),
+                                                        )
+                                                })
+                                            },
+                                        )),
+                                )
+                                .into_element()
+                        }),
                     )
                     .child(serve_ports_manage_subrow(ui, service, serve_port_count, p))
                     .child(desktop_stream_host_mute_subrow(ui, service, p))
@@ -1379,11 +1686,31 @@ fn desktop_stream_host_mute_subrow(ui: Ui, service: AclService, p: UiPalette) ->
 
 fn local_service_meta(service: AclService) -> (UiIcon, &'static str, &'static str) {
     match service {
-        AclService::DesktopStream => (UiIcon::Monitor, "桌面串流", "允许授权设备观看本机画面与音频"),
-        AclService::DesktopInput => (UiIcon::CrossScreen, "跨屏键鼠", "允许授权设备无缝移入键鼠控制"),
-        AclService::Clipboard => (UiIcon::Clipboard, "剪贴板同步", "与授权设备同步文本与图片剪贴板"),
-        AclService::Files => (UiIcon::File, "文件接收", "接收来自授权设备发送的文件"),
-        AclService::Notifications => (UiIcon::Mobile, "通知同步", "将本机新通知同步给授权设备"),
+        AclService::DesktopStream => (
+            UiIcon::Monitor,
+            "桌面串流",
+            "开启即默认放行同网正式成员观看本机画面与音频，可对单设备单独禁止",
+        ),
+        AclService::DesktopInput => (
+            UiIcon::CrossScreen,
+            "跨屏键鼠",
+            "开启即默认放行同网正式成员无缝移入键鼠控制，可对单设备单独禁止",
+        ),
+        AclService::Clipboard => (
+            UiIcon::Clipboard,
+            "剪贴板同步",
+            "开启即默认与同网正式成员同步文本与图片剪贴板，可对单设备单独禁止",
+        ),
+        AclService::Files => (
+            UiIcon::File,
+            "文件接收",
+            "开启即默认接收同网正式成员发送的文件，可对单设备单独禁止",
+        ),
+        AclService::Notifications => (
+            UiIcon::Mobile,
+            "通知同步",
+            "开启即默认与同网正式成员同步本机通知，可对单设备单独禁止",
+        ),
         AclService::TcpForward => (UiIcon::Link, "TCP 端口转发", "向授权设备开放白名单中的 TCP 端口"),
         AclService::UdpForward => (UiIcon::Link, "UDP 端口转发", "向授权设备开放白名单中的 UDP 端口"),
         AclService::Terminal => (UiIcon::Terminal, "远程终端", "允许授权设备打开本机命令行"),

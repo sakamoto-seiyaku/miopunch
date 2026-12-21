@@ -1322,6 +1322,10 @@ async fn set_peer_rule(
     Ok(Response::Ok)
 }
 
+async fn ensure_members_default_allow(client: &NativeClient, service: Service) {
+    client.ensure_members_default_allow(service).await;
+}
+
 async fn set_service(
     client: &NativeClient,
     service: Service,
@@ -1338,6 +1342,9 @@ async fn set_service(
             .set_forwarding_master(protocol, enabled)
             .await
             .map_err(policy_failure("could not change the forwarding service"))?;
+        if enabled {
+            ensure_members_default_allow(client, service).await;
+        }
         return Ok(Response::Ok);
     }
 
@@ -1354,6 +1361,9 @@ async fn set_service(
             .state(service)
             .is_some_and(|state| state.configured == enabled)
         {
+            if enabled {
+                ensure_members_default_allow(client, service).await;
+            }
             return Ok(Response::Ok);
         }
     }
@@ -1370,6 +1380,7 @@ async fn set_service(
                 .enable_files(&directory)
                 .await
                 .map_err(failed("could not enable file receiving"))?;
+            ensure_members_default_allow(client, service).await;
         }
         (Service::Files, false) => client
             .disable_files()
@@ -1380,15 +1391,19 @@ async fn set_service(
                 .enable_clipboard()
                 .await
                 .map_err(failed("could not enable clipboard access"))?;
+            ensure_members_default_allow(client, service).await;
         }
         (Service::Clipboard, false) => client
             .disable_clipboard()
             .await
             .map_err(failed("could not disable clipboard access"))?,
-        (Service::Notifications, true) => client
-            .enable_notifications()
-            .await
-            .map_err(failed("could not enable notification sync"))?,
+        (Service::Notifications, true) => {
+            client
+                .enable_notifications()
+                .await
+                .map_err(failed("could not enable notification sync"))?;
+            ensure_members_default_allow(client, service).await;
+        }
         (Service::Notifications, false) => client
             .disable_notifications()
             .await
@@ -1405,10 +1420,15 @@ async fn set_service(
                 .await
                 .map_err(failed("could not disable web service"))?;
         }
-        (Service::DesktopInput, enabled) => client
-            .set_desktop_input_enabled(enabled)
-            .await
-            .map_err(failed("could not change desktop input access"))?,
+        (Service::DesktopInput, enabled) => {
+            client
+                .set_desktop_input_enabled(enabled)
+                .await
+                .map_err(failed("could not change desktop input access"))?;
+            if enabled {
+                ensure_members_default_allow(client, service).await;
+            }
+        }
         (Service::DesktopStream, false) => client
             .set_desktop_stream_host_enabled(false, None)
             .await
@@ -1500,12 +1520,15 @@ async fn local_acl(
         .map(|(service, native)| {
             // A guest has only its invited row; keep the full ACL matrix.
             let state = snapshot.state(native).unwrap_or_default();
+            let rule = access.ledger.rule(access.local, native).rule;
+            let members_default_allow = rule.members;
             AclServiceSummary {
                 service,
                 supported: state.supported,
                 enabled: state.configured,
                 active: Some(state.active),
-                peer_rules: local_peer_rules(access.ledger.rule(access.local, native).rule),
+                members_default_allow,
+                peer_rules: local_peer_rules(rule),
             }
         })
         .collect();
@@ -1524,6 +1547,7 @@ fn remote_acl(access: &service_policy::ServiceAccess) -> RemoteAclSnapshot {
         .map(|policy| {
             let declaration = access.current_declaration(policy.provider, policy.service);
             let allowed = policy.rule.allows_member(access.local);
+            let members_default_allow = policy.rule.members;
             let peer_rules = local_peer_rules(policy.rule);
             RemoteAclServiceSummary {
                 provider: NodeId::from_bytes(*policy.provider.as_bytes()),
@@ -1534,6 +1558,7 @@ fn remote_acl(access: &service_policy::ServiceAccess) -> RemoteAclSnapshot {
                 saved_revision: policy
                     .revision
                     .map(|id| DigestId::from_bytes(*id.as_bytes())),
+                members_default_allow,
                 peer_rules,
             }
         })
@@ -1623,9 +1648,15 @@ pub(super) async fn set_host_remote_policy(
             if !service.guest_supported() {
                 rule.guests = false;
             }
-            for (member, _) in access.auth.nodes() {
-                if member != provider {
-                    rule.set_peer_allowed(member, allowed);
+            rule.members = allowed;
+            if allowed {
+                rule.denied.clear();
+            } else {
+                rule.allowed.clear();
+                for (member, _) in access.auth.nodes() {
+                    if member != provider {
+                        rule.denied.insert(member);
+                    }
                 }
             }
             (expected, rule)

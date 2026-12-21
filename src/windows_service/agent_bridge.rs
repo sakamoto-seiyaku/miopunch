@@ -1295,6 +1295,7 @@ impl AgentBridgeHub {
                     width,
                     height,
                     topology,
+                    supported_codecs,
                 } => {
                     let mut slot = self.active_stream.lock().unwrap();
                     if let Some(stream) = slot.as_mut()
@@ -1307,7 +1308,8 @@ impl AgentBridgeHub {
                             width,
                             height,
                             encoder_implementation,
-                        );
+                        )
+                        .map(|c| c.with_supported_codecs(supported_codecs));
                         let _ = tx.send(capture.map(|capture| StreamReadyInfo {
                             inputs: stream.inputs,
                             capture,

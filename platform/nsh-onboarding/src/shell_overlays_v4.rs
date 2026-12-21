@@ -1145,7 +1145,7 @@ fn add_device_root(ui: Ui, qr: QrCallbacks, p: UiPalette) -> AnyElement {
                         });
                         if is_readonly_admin {
                             inline_note(
-                                "本机是管理员，但当前 Windows 会话处于只读模式。请在管理员命令行运行 `miocube set --operator <当前用户名>` 后再签发邀请。",
+                                "本机是管理员，但当前 Windows 会话处于只读模式。请先运行 `whoami /user` 查看当前账户 SID，再在管理员命令行执行 `miocube set --operator <当前账户 SID>` 后签发邀请。",
                                 Tone::Amber,
                                 p,
                             )

@@ -191,6 +191,7 @@ impl AgentDesktopEvents {
         capture: VerifiedCapture,
         topology: DisplayTopology,
     ) -> bool {
+        let supported_codecs = capture.supported_codecs().to_vec();
         let (codec, width, height, encoder_implementation) = capture.into_agent_parts();
         if !self
             .egress
@@ -208,6 +209,7 @@ impl AgentDesktopEvents {
             width,
             height,
             topology,
+            supported_codecs,
         })
     }
 
