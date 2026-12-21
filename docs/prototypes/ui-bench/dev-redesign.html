@@ -1,0 +1,1201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MioCube · 开发 Tab 重构原型（终端 + SSH Remote + 极简端口直通）</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "Cascadia Code", Consolas, monospace;
+    --bg-canvas: #F5F5F7;
+    --bg-card: #FFFFFF;
+    --bg-soft: #F0F1F4;
+    --bg-hover: #ECEEF2;
+    --border: rgba(0, 0, 0, 0.08);
+    --border-strong: rgba(0, 0, 0, 0.13);
+    --text-1: #1D1D1F;
+    --text-2: #6E6E73;
+    --text-3: #8E8E93;
+    --accent: #007AFF;
+    --accent-soft: rgba(0, 122, 255, 0.10);
+    --green: #28CD41;
+    --green-text: #157F2D;
+    --green-soft: rgba(40, 205, 65, 0.12);
+    --amber: #FF9F0A;
+    --amber-text: #9A5B00;
+    --amber-soft: rgba(255, 159, 10, 0.14);
+    --red: #FF3B30;
+    --red-soft: rgba(255, 59, 48, 0.10);
+    --shadow-card: 0 1px 2px rgba(0,0,0,0.04), 0 6px 18px rgba(0,0,0,0.035);
+    --shadow-sheet: 0 22px 60px rgba(0,0,0,0.22);
+  }
+  body {
+    font-family: var(--font-sans);
+    background: #14161B;
+    color: var(--text-1);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  /* ==================== DEMO TOP BAR ==================== */
+  .demo-bar {
+    width: 100%;
+    height: 44px;
+    background: #181A20;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    gap: 10px;
+    color: #E5E5EA;
+    user-select: none;
+    overflow-x: auto;
+    flex-shrink: 0;
+  }
+  .demo-brand {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 12.5px; font-weight: 600; white-space: nowrap;
+  }
+  .demo-seg {
+    display: inline-flex; background: rgba(255,255,255,0.07);
+    border: 1px solid rgba(255,255,255,0.1); border-radius: 7px; padding: 2px; gap: 2px;
+  }
+  .demo-seg button {
+    border: none; background: transparent; color: #98989F;
+    font-size: 11.5px; padding: 4px 10px; border-radius: 5px;
+    cursor: pointer; font-family: inherit; white-space: nowrap;
+  }
+  .demo-seg button.active { background: var(--accent); color: #fff; font-weight: 500; }
+  .demo-actions { display: flex; align-items: center; gap: 6px; }
+  .demo-btn {
+    border: 1px solid rgba(255,255,255,0.14); background: rgba(255,255,255,0.06);
+    color: #D1D1D6; font-size: 11.5px; padding: 4px 10px; border-radius: 6px;
+    cursor: pointer; font-family: inherit; text-decoration: none; white-space: nowrap;
+  }
+  .demo-btn:hover { background: rgba(255,255,255,0.13); color: #fff; }
+
+  /* ==================== APP WINDOW SHELL ==================== */
+  .stage {
+    width: 100%;
+    flex: 1;
+    display: flex;
+    justify-content: center;
+    padding: 18px 20px 28px;
+  }
+  .app-shell {
+    width: 1200px;
+    max-width: 100%;
+    height: 820px;
+    background: var(--bg-canvas);
+    border-radius: 14px;
+    border: 1px solid rgba(255,255,255,0.14);
+    box-shadow: 0 28px 72px rgba(0,0,0,0.52);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    position: relative;
+    transition: width 0.2s;
+  }
+  .app-shell.vp-960 { width: 960px; }
+  .app-shell.vp-640 { width: 640px; }
+
+  /* Unified Titlebar (matches scheme-3-full.html) */
+  .app-topbar {
+    height: 52px;
+    background: var(--bg-canvas);
+    border-bottom: 1px solid var(--border);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
+    padding: 0 18px;
+    gap: 10px;
+    flex-shrink: 0;
+    user-select: none;
+  }
+  .tb-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .tb-title { font-size: 15px; font-weight: 700; color: var(--text-1); white-space: nowrap; }
+  .status-pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    height: 26px; padding: 0 10px; border-radius: 99px;
+    background: #FFFFFF; border: 1px solid var(--border);
+    font-size: 12px; font-weight: 500; color: var(--text-2); white-space: nowrap;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+  .dot.green { background: var(--green); }
+  .dot.amber { background: var(--amber); }
+  .dot.gray { background: #AEAEB2; }
+
+  .lens-pill {
+    display: inline-flex; background: rgba(0,0,0,0.06);
+    border-radius: 99px; padding: 3px; gap: 2px;
+  }
+  .lens-pill button {
+    border: none; background: transparent; color: var(--text-2);
+    font-size: 12.5px; font-weight: 500; padding: 5px 14px; border-radius: 99px;
+    cursor: pointer; font-family: inherit;
+  }
+  .lens-pill button.active {
+    background: #FFFFFF; color: var(--text-1); font-weight: 600;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.09);
+  }
+  .tb-right { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+  .btn-pill {
+    height: 30px; padding: 0 12px; border-radius: 99px;
+    border: 1px solid var(--border); background: #FFFFFF;
+    color: var(--text-1); font-size: 12px; font-weight: 500;
+    display: inline-flex; align-items: center; gap: 5px;
+    cursor: pointer; font-family: inherit; white-space: nowrap;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .btn-pill:hover { background: var(--bg-hover); }
+  .btn-pill.soft-blue { background: var(--accent-soft); border-color: rgba(0,122,255,0.2); color: var(--accent); font-weight: 600; }
+  .btn-pill.soft-blue:hover { background: rgba(0,122,255,0.16); }
+  .btn-pill.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .btn-pill.primary:hover { background: #006CE0; }
+  .btn-pill.xs { height: 26px; padding: 0 9px; font-size: 11.5px; }
+  .btn-pill.danger-soft { background: var(--red-soft); border-color: rgba(255,59,48,0.22); color: var(--red); }
+  .btn-icon {
+    width: 30px; height: 30px; border-radius: 50%;
+    border: 1px solid var(--border); background: #FFFFFF;
+    color: var(--text-2); display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer;
+  }
+  .btn-icon:hover { background: var(--bg-hover); color: var(--text-1); }
+
+  /* ==================== MAIN SCROLL CANVAS ==================== */
+  .main-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 20px 28px 34px;
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+  }
+  .app-shell.vp-640 .main-scroll { padding: 14px 16px 28px; }
+
+  /* ==================== iOS SWITCH ==================== */
+  .ios-sw {
+    width: 38px; height: 22px; border-radius: 99px;
+    border: none; background: rgba(120,120,128,0.28);
+    position: relative; cursor: pointer; flex-shrink: 0;
+    transition: background 0.18s;
+  }
+  .ios-sw::after {
+    content: ""; position: absolute; top: 2px; left: 2px;
+    width: 18px; height: 18px; border-radius: 50%;
+    background: #FFFFFF; box-shadow: 0 1px 3px rgba(0,0,0,0.22);
+    transition: transform 0.18s;
+  }
+  .ios-sw.on { background: var(--accent); }
+  .ios-sw.on::after { transform: translateX(16px); }
+  .ios-sw.green.on { background: var(--green); }
+  .ios-sw.sm { width: 32px; height: 18px; }
+  .ios-sw.sm::after { width: 14px; height: 14px; }
+  .ios-sw.sm.on::after { transform: translateX(14px); }
+
+  /* ==================== SECTION 0: LOCAL DEV MASTER BAR ==================== */
+  /* Style 1: 3-Up Slim Tiles (mirrors Daily 4-up slim bar) */
+  .dev-master-tiles {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .app-shell.vp-640 .dev-master-tiles { grid-template-columns: 1fr; }
+  .master-tile {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    padding: 12px 14px;
+    box-shadow: var(--shadow-card);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .master-tile.is-on { border-color: rgba(0,122,255,0.22); }
+  .mt-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .mt-title-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .mt-ico {
+    width: 28px; height: 28px; border-radius: 8px;
+    background: var(--bg-soft); color: var(--text-2);
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .master-tile.is-on .mt-ico { background: var(--accent-soft); color: var(--accent); }
+  .mt-title { font-size: 13.5px; font-weight: 600; color: var(--text-1); }
+  .mt-sub {
+    font-size: 11.5px; color: var(--text-2);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    min-height: 20px;
+  }
+  .mt-link {
+    border: none; background: transparent; color: var(--accent);
+    font-size: 11.5px; font-weight: 500; cursor: pointer; font-family: inherit;
+    white-space: nowrap; padding: 0;
+  }
+  .mt-link:hover { text-decoration: underline; }
+
+  /* Style 2: Unified Single Slim White Strip */
+  .dev-master-strip {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 13px;
+    box-shadow: var(--shadow-card);
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    overflow: hidden;
+  }
+  .app-shell.vp-640 .dev-master-strip { grid-template-columns: 1fr; }
+  .strip-cell {
+    padding: 11px 15px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    border-right: 1px solid var(--border);
+  }
+  .strip-cell:last-child { border-right: none; }
+  .app-shell.vp-640 .strip-cell { border-right: none; border-bottom: 1px solid var(--border); }
+  .app-shell.vp-640 .strip-cell:last-child { border-bottom: none; }
+  .strip-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .strip-meta { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .strip-name { font-size: 13px; font-weight: 600; color: var(--text-1); }
+  .strip-desc { font-size: 11px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .perm-hint-pill {
+    font-size: 11px; color: var(--text-3); display: inline-flex; align-items: center; gap: 5px;
+  }
+
+  /* ==================== SECTION HEADERS ==================== */
+  .sec-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  }
+  .sec-title-wrap { display: flex; align-items: center; gap: 8px; }
+  .sec-title { font-size: 14.5px; font-weight: 700; color: var(--text-1); }
+  .sec-sub { font-size: 12px; color: var(--text-2); }
+  .sec-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  /* ==================== SECTION 1: OBSIDIAN WORKSTATION CARDS (VARIANT A*) ==================== */
+  .host-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .app-shell.vp-960 .host-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .app-shell.vp-640 .host-grid { grid-template-columns: 1fr; }
+
+  .host-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 14px;
+    box-shadow: var(--shadow-card);
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .hc-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .hc-name-wrap { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .hc-name { font-size: 14px; font-weight: 700; color: var(--text-1); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hc-route { font-size: 11px; color: var(--text-2); font-family: var(--font-mono); white-space: nowrap; }
+  .ssh-badge {
+    height: 22px; padding: 0 8px; border-radius: 99px;
+    border: 1px solid rgba(0,122,255,0.22); background: var(--accent-soft);
+    color: var(--accent); font-size: 11px; font-weight: 600;
+    display: inline-flex; align-items: center; gap: 4px;
+    cursor: pointer; font-family: inherit; white-space: nowrap; flex-shrink: 0;
+  }
+  .ssh-badge:hover { background: rgba(0,122,255,0.18); }
+
+  /* Anodized Obsidian Rack Stage */
+  .rack-stage {
+    height: 116px;
+    border-radius: 12px;
+    background: linear-gradient(160deg, #171B24 0%, #10131A 100%);
+    border: 1px solid rgba(255,255,255,0.08);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.06);
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    position: relative;
+    cursor: pointer;
+    transition: border-color 0.14s;
+  }
+  .rack-stage:hover { border-color: rgba(10, 132, 255, 0.55); }
+  .rack-top {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-family: var(--font-mono); font-size: 10.5px; color: rgba(255,255,255,0.52);
+  }
+  .rack-led-row { display: inline-flex; align-items: center; gap: 6px; }
+  .rack-led {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: radial-gradient(circle at 35% 35%, #7CFF96, #28CD41 65%, #166524);
+    box-shadow: 0 0 8px rgba(40,205,65,0.55);
+  }
+  .rack-led.amber {
+    background: radial-gradient(circle at 35% 35%, #FFE08A, #FF9F0A 65%, #8A4B00);
+    box-shadow: 0 0 8px rgba(255,159,10,0.5);
+  }
+  .rack-sessions {
+    display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  }
+  .ws-key {
+    height: 24px; padding: 0 9px; border-radius: 6px;
+    border: 1px solid rgba(255,255,255,0.14);
+    background: rgba(255,255,255,0.07);
+    color: #F2F2F7; font-family: var(--font-mono); font-size: 11px;
+    display: inline-flex; align-items: center; gap: 5px;
+    cursor: pointer;
+  }
+  .ws-key:hover { background: rgba(10,132,255,0.34); border-color: rgba(10,132,255,0.65); }
+  .ws-key.is-primary { background: rgba(10,132,255,0.22); border-color: rgba(10,132,255,0.45); color: #9ED0FF; }
+  .rack-empty-hint {
+    font-family: var(--font-mono); font-size: 11px; color: rgba(255,255,255,0.42);
+  }
+
+  .hc-foot {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .hc-foot-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .hc-btn {
+    height: 28px; padding: 0 10px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--bg-soft);
+    color: var(--text-1); font-size: 12px; font-weight: 500;
+    display: inline-flex; align-items: center; gap: 5px;
+    cursor: pointer; font-family: inherit;
+  }
+  .hc-btn:hover { background: var(--bg-hover); }
+  .hc-btn.ssh-open { background: var(--accent-soft); border-color: rgba(0,122,255,0.2); color: var(--accent); font-weight: 600; }
+  .hc-btn.ssh-open:hover { background: rgba(0,122,255,0.18); }
+  .hc-more {
+    width: 28px; height: 28px; border-radius: 8px;
+    border: 1px solid var(--border); background: #FFFFFF;
+    color: var(--text-2); cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .hc-more:hover { background: var(--bg-hover); color: var(--text-1); }
+
+  /* ==================== SECTION 2: DUAL-COLUMN PORT FORWARD & LOCAL SERVE ==================== */
+  .dual-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+    gap: 16px;
+    align-items: start;
+  }
+  .app-shell.vp-640 .dual-grid { grid-template-columns: 1fr; }
+
+  .card-box {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: var(--shadow-card);
+    overflow: hidden;
+  }
+  .card-box.is-dimmed { opacity: 0.62; }
+  .sub-band {
+    padding: 8px 14px 5px;
+    font-size: 11px; font-weight: 600; color: var(--text-3);
+    background: #FAFAFC;
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .list-row {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .list-row:last-child { border-bottom: none; }
+  .row-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .row-title {
+    font-size: 13px; font-weight: 600; color: var(--text-1);
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  }
+  .row-mono {
+    font-family: var(--font-mono); font-size: 11.5px; color: var(--text-2);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .proto-tag {
+    font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+    padding: 1px 6px; border-radius: 5px;
+    background: var(--bg-soft); color: var(--text-2);
+  }
+  .proto-tag.blue { background: var(--accent-soft); color: var(--accent); }
+  .proto-tag.green { background: var(--green-soft); color: var(--green-text); }
+  .row-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
+  .zero-hint {
+    padding: 18px 14px; text-align: center; font-size: 12px; color: var(--text-3);
+  }
+
+  /* Collapsed restricted bar */
+  .collapsed-bar {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .collapsed-head {
+    width: 100%; padding: 10px 14px; border: none; background: transparent;
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 12.5px; color: var(--text-2); cursor: pointer; font-family: inherit;
+  }
+  .collapsed-head:hover { background: var(--bg-soft); }
+
+  /* ==================== APPLE SHEETS ==================== */
+  .scrim {
+    position: absolute; inset: 0; background: rgba(0,0,0,0.32);
+    z-index: 40; display: flex; align-items: center; justify-content: center; padding: 20px;
+  }
+  .sheet {
+    width: 480px; max-width: 100%; max-height: calc(100% - 20px);
+    background: var(--bg-canvas); border: 1px solid var(--border-strong);
+    border-radius: 16px; box-shadow: var(--shadow-sheet);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .sheet-head {
+    height: 48px; padding: 0 16px; background: #FFFFFF;
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;
+  }
+  .sheet-title { font-size: 14.5px; font-weight: 700; color: var(--text-1); }
+  .sheet-close {
+    width: 28px; height: 28px; border-radius: 50%; border: none;
+    background: var(--bg-soft); color: var(--text-2); font-size: 16px;
+    cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+  }
+  .sheet-close:hover { background: var(--bg-hover); color: var(--text-1); }
+  .sheet-body {
+    flex: 1; min-height: 0; overflow-y: auto;
+    padding: 16px; display: flex; flex-direction: column; gap: 14px;
+  }
+  .field-label { font-size: 12px; font-weight: 600; color: var(--text-2); margin-bottom: 5px; display: block; }
+  .txt-input {
+    width: 100%; height: 36px; padding: 0 11px; border-radius: 9px;
+    border: 1px solid var(--border-strong); background: #FFFFFF;
+    font-size: 13px; color: var(--text-1); font-family: inherit; outline: none;
+  }
+  .txt-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(0,122,255,0.14); }
+  .seg-ctrl {
+    display: grid; grid-auto-flow: column; grid-auto-columns: 1fr;
+    background: rgba(0,0,0,0.06); border-radius: 9px; padding: 3px; gap: 3px;
+  }
+  .seg-ctrl button {
+    border: none; background: transparent; color: var(--text-2);
+    height: 30px; border-radius: 7px; font-size: 12.5px; font-weight: 500;
+    cursor: pointer; font-family: inherit;
+  }
+  .seg-ctrl button.active {
+    background: #FFFFFF; color: var(--text-1); font-weight: 600;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+  }
+  .code-block {
+    background: #14171F; color: #D6E4FF; border-radius: 10px;
+    padding: 12px 13px; font-family: var(--font-mono); font-size: 11.5px;
+    line-height: 1.55; overflow-x: auto; white-space: pre;
+    border: 1px solid rgba(255,255,255,0.08);
+  }
+  .note-box {
+    background: var(--accent-soft); border: 1px solid rgba(0,122,255,0.16);
+    border-radius: 10px; padding: 10px 12px; font-size: 12px; color: #0B4A8B; line-height: 1.5;
+  }
+
+  .toast {
+    position: absolute; left: 50%; bottom: 20px; transform: translateX(-50%);
+    background: #1C1C1E; color: #FFFFFF; font-size: 12.5px; font-weight: 500;
+    padding: 8px 16px; border-radius: 99px; box-shadow: 0 10px 28px rgba(0,0,0,0.28);
+    z-index: 60; pointer-events: none; white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+  <header class="demo-bar">
+    <div class="demo-brand">
+      <svg width="15" height="15" viewBox="0 0 24 24" style="color:#0A84FF;">
+        <rect x="10.2" y="3" width="10.6" height="10.6" rx="3" fill="none" stroke="currentColor" stroke-width="2.2"/>
+        <rect x="3.2" y="9.4" width="11.6" height="11.6" rx="3.2" fill="currentColor"/>
+      </svg>
+      <span>开发 Tab 重构参考（远程终端 · SSH Remote · 极简端口直通）</span>
+    </div>
+    <div class="demo-seg" id="barStyleSeg" title="切换顶部本机开发开关条样式">
+      <button data-style="tiles" class="active">顶部：3 联薄磁贴</button>
+      <button data-style="strip">顶部：一体薄白条</button>
+    </div>
+    <div class="demo-seg" id="vpSeg">
+      <button data-vp="1200" class="active">1200px</button>
+      <button data-vp="960">960px</button>
+      <button data-vp="640">640px</button>
+    </div>
+    <div class="demo-actions">
+      <button class="demo-btn" id="btnToggleSshd">本机 sshd：就绪</button>
+      <a class="demo-btn" href="scheme-3-full.html">↗ 全功能总原型</a>
+      <a class="demo-btn" href="stream-redesign.html">↗ 串流菜单</a>
+    </div>
+  </header>
+
+  <main class="stage">
+    <div class="app-shell" id="appShell"></div>
+  </main>
+
+<script>
+(() => {
+  const $ = (s) => document.querySelector(s);
+  const esc = (s) => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+
+  const ICO = {
+    term: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+    ssh: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 10l3 2-3 2"/><path d="M13 14h3"/></svg>',
+    port: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 7h12"/><path d="m16 3 4 4-4 4"/><path d="M16 17H4"/><path d="m8 13-4 4 4 4"/></svg>',
+    plus: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
+    gear: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
+    more: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>',
+    copy: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+    vscode: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 3 5 2.5v13L16 21l-12-9 12-9Z"/><path d="M4 12 16 17V7L4 12Z"/></svg>',
+    chevD: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m4 6 4 4 4-4"/></svg>'
+  };
+
+  const state = {
+    barStyle: 'tiles', // 'tiles' | 'strip'
+    vp: '1200',
+    preferredTerm: 'Windows Terminal',
+    localSshdReady: true,
+    sshConfigSynced: true,
+    localDev: {
+      terminalOn: true,
+      sshRemoteOn: true,
+      serveOn: true
+    },
+    hosts: [
+      {
+        id: 'u22sz', name: 'u22sz', os: 'Linux · Ubuntu 22.04', route: '直连 14ms', relay: false,
+        termReady: true, sshRemoteReady: true, sshUser: 'js', sshPort: 22,
+        sessions: ['miopunch', 'gpu-train'],
+        // Subtraction-only denies for THIS peer accessing LOCAL host
+        denyLocal: { terminal: false, sshRemote: false, serve: false }
+      },
+      {
+        id: 'laptop', name: 'LAPTOP', os: 'Windows 11 · WSL', route: '直连 12ms', relay: false,
+        termReady: true, sshRemoteReady: true, sshUser: 'stati', sshPort: 22,
+        sessions: ['dev'],
+        denyLocal: { terminal: false, sshRemote: false, serve: false }
+      },
+      {
+        id: 'nas-rack', name: 'nas-rack', os: 'Linux · Debian', route: '中继 38ms', relay: true,
+        termReady: true, sshRemoteReady: false, sshUser: 'admin', sshPort: 22,
+        sessions: ['docker'],
+        denyLocal: { terminal: false, sshRemote: false, serve: true }
+      }
+    ],
+    restrictedHosts: [
+      { id: 'y700', name: 'y700', reason: 'Android 设备不支持作为终端/SSH 主机' }
+    ],
+    restrictedOpen: false,
+    // Active consumer port forwards (Me -> Peer)
+    forwards: [
+      { id: 'fw1', peerId: 'u22sz', peerName: 'u22sz', localPort: 15432, remotePort: 5432, proto: 'TCP', label: 'PostgreSQL', active: true }
+    ],
+    // Discovered / published ports shared by peers (zero blind guessing!)
+    peerCatalog: [
+      { id: 'pc1', peerId: 'u22sz', peerName: 'u22sz', remotePort: 5432, proto: 'TCP', label: 'PostgreSQL' },
+      { id: 'pc2', peerId: 'u22sz', peerName: 'u22sz', remotePort: 6379, proto: 'TCP', label: 'Redis 缓存' },
+      { id: 'pc3', peerId: 'laptop', peerName: 'LAPTOP', remotePort: 5173, proto: 'TCP', label: 'Vite 开发服' },
+      { id: 'pc4', peerId: 'nas-rack', peerName: 'nas-rack', remotePort: 3000, proto: 'TCP', label: 'Gitea 内网' }
+    ],
+    // Local Serve rules (NO per-peer allowed_peers whitelist! Pure port catalog!)
+    serveRules: [
+      { id: 'sv1', target: '127.0.0.1:8080', proto: 'TCP', label: '本地 API 调试', enabled: true },
+      { id: 'sv2', target: '127.0.0.1:8765', proto: 'TCP', label: '原型预览服', enabled: true },
+      { id: 'sv3', target: '127.0.0.1:51820', proto: 'UDP', label: '调试 UDP', enabled: false }
+    ],
+    overlay: null, // { type: 'sshConfig' | 'hostSheet' | 'addServe' | 'addForward' | 'newTerm' | 'termPref', ... }
+    draftServe: { port: '3000', proto: 'TCP', label: '' },
+    draftFw: { peerId: 'u22sz', localPort: '18000', remotePort: '8000', proto: 'TCP' },
+    draftTermName: '',
+    toast: ''
+  };
+
+  let toastTimer = null;
+  function showToast(msg) {
+    state.toast = msg;
+    render();
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { state.toast = ''; render(); }, 2100);
+  }
+
+  function renderLocalMasterBar() {
+    const d = state.localDev;
+    const enabledServeCount = state.serveRules.filter(r => r.enabled).length;
+    const sshSub = !state.localSshdReady
+      ? '本机未检测到 sshd :22'
+      : d.sshRemoteOn ? '本机 :22 已开放 · 成员免 VPN 直连' : '已关闭 · 不允许 SSH Remote 透传';
+
+    if (state.barStyle === 'strip') {
+      return `
+        <section class="dev-master-strip" aria-label="本机开发服务总控">
+          <div class="strip-cell">
+            <div class="strip-left">
+              <span class="mt-ico" style="${d.terminalOn ? 'background:var(--accent-soft);color:var(--accent);' : ''}">${ICO.term}</span>
+              <div class="strip-meta">
+                <span class="strip-name">远程终端</span>
+                <span class="strip-desc">${d.terminalOn ? '已开启 · 成员可用' : '已关闭'}</span>
+              </div>
+            </div>
+            <button class="ios-sw ${d.terminalOn ? 'on' : ''}" data-act="toggle-local" data-k="terminalOn" aria-label="开关远程终端"></button>
+          </div>
+          <div class="strip-cell">
+            <div class="strip-left">
+              <span class="mt-ico" style="${d.sshRemoteOn && state.localSshdReady ? 'background:var(--accent-soft);color:var(--accent);' : ''}">${ICO.ssh}</span>
+              <div class="strip-meta">
+                <span class="strip-name">SSH Remote</span>
+                <span class="strip-desc">${esc(sshSub)}</span>
+              </div>
+            </div>
+            <button class="ios-sw ${d.sshRemoteOn && state.localSshdReady ? 'on' : ''}" data-act="toggle-local" data-k="sshRemoteOn" aria-label="开关 SSH Remote"></button>
+          </div>
+          <div class="strip-cell">
+            <div class="strip-left">
+              <span class="mt-ico" style="${d.serveOn ? 'background:var(--accent-soft);color:var(--accent);' : ''}">${ICO.port}</span>
+              <div class="strip-meta">
+                <span class="strip-name">本机开放端口</span>
+                <span class="strip-desc">${d.serveOn ? `已开放 ${enabledServeCount} 个端口 · 成员可用` : '已关闭 · 零暴露'}</span>
+              </div>
+            </div>
+            <button class="ios-sw ${d.serveOn ? 'on' : ''}" data-act="toggle-local" data-k="serveOn" aria-label="开关本机开放端口"></button>
+          </div>
+        </section>
+      `;
+    }
+
+    return `
+      <section class="dev-master-tiles" aria-label="本机开发服务总控">
+        <div class="master-tile ${d.terminalOn ? 'is-on' : ''}">
+          <div class="mt-top">
+            <div class="mt-title-wrap"><span class="mt-ico">${ICO.term}</span><span class="mt-title">本机远程终端</span></div>
+            <button class="ios-sw ${d.terminalOn ? 'on' : ''}" data-act="toggle-local" data-k="terminalOn"></button>
+          </div>
+          <div class="mt-sub">
+            <span>${d.terminalOn ? '已开启 · 同网正式成员可用' : '默认关闭 · 开启即放行正式成员'}</span>
+          </div>
+        </div>
+
+        <div class="master-tile ${d.sshRemoteOn && state.localSshdReady ? 'is-on' : ''}">
+          <div class="mt-top">
+            <div class="mt-title-wrap"><span class="mt-ico">${ICO.ssh}</span><span class="mt-title">本机 SSH Remote</span></div>
+            <button class="ios-sw ${d.sshRemoteOn && state.localSshdReady ? 'on' : ''}" data-act="toggle-local" data-k="sshRemoteOn"></button>
+          </div>
+          <div class="mt-sub">
+            <span>${esc(sshSub)}</span>
+            <button class="mt-link" data-act="open-ssh-config">~/.ssh/config ›</button>
+          </div>
+        </div>
+
+        <div class="master-tile ${d.serveOn ? 'is-on' : ''}">
+          <div class="mt-top">
+            <div class="mt-title-wrap"><span class="mt-ico">${ICO.port}</span><span class="mt-title">本机开放端口</span></div>
+            <button class="ios-sw ${d.serveOn ? 'on' : ''}" data-act="toggle-local" data-k="serveOn"></button>
+          </div>
+          <div class="mt-sub">
+            <span>${d.serveOn ? `已开放 ${enabledServeCount} 个端口 · 正式成员直连` : '已关闭 · 当前零端口暴露'}</span>
+            <button class="mt-link" data-act="open-add-serve">+ 开放端口</button>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  function renderHostCards() {
+    return `
+      <section style="display:flex;flex-direction:column;gap:12px;">
+        <div class="sec-head">
+          <div class="sec-title-wrap">
+            ${ICO.term}
+            <span class="sec-title">服务器与开发机</span>
+            <span class="sec-sub">点会话进终端 · 开了 SSH Remote 可直接 VS Code / Cursor 连接</span>
+          </div>
+          <div class="sec-actions">
+            <button class="btn-pill" data-act="open-ssh-config">${ICO.ssh}<span>SSH Config${state.sshConfigSynced ? ' · 已托管' : ''}</span></button>
+            <button class="btn-pill" data-act="open-term-pref">首选终端：${esc(state.preferredTerm)} ▾</button>
+          </div>
+        </div>
+
+        <div class="host-grid">
+          ${state.hosts.map(h => {
+            const denyCount = Object.values(h.denyLocal).filter(Boolean).length;
+            return `
+              <article class="host-card">
+                <div class="hc-head">
+                  <div class="hc-name-wrap">
+                    <span class="dot ${h.relay ? 'amber' : 'green'}"></span>
+                    <span class="hc-name">${esc(h.name)}</span>
+                    <span class="hc-route">${esc(h.route)}</span>
+                  </div>
+                  ${h.sshRemoteReady
+                    ? `<button class="ssh-badge" data-act="open-vscode" data-host="${h.id}" title="通过免 VPN SSH Remote 用 VS Code 打开">${ICO.vscode}<span>SSH Remote</span></button>`
+                    : `<span class="proto-tag" title="对端未开启 SSH Remote 或未运行 sshd">仅终端</span>`}
+                </div>
+
+                <div class="rack-stage" data-act="launch-term" data-host="${h.id}" data-ws="${esc(h.sessions[0] || '')}" title="点击直接打开终端">
+                  <div class="rack-top">
+                    <span class="rack-led-row"><span class="rack-led ${h.relay ? 'amber' : ''}"></span><span>${esc(h.os)}</span></span>
+                    <span>${h.sessions.length ? `${h.sessions.length} 个会话` : '就绪'}</span>
+                  </div>
+                  <div class="rack-sessions">
+                    ${h.sessions.length ? h.sessions.map((ws, idx) => `
+                      <button class="ws-key ${idx === 0 ? 'is-primary' : ''}" data-act="launch-term" data-host="${h.id}" data-ws="${esc(ws)}">$ ${esc(ws)}</button>
+                    `).join('') : '<span class="rack-empty-hint">$ 点击启动交互终端</span>'}
+                  </div>
+                </div>
+
+                <div class="hc-foot">
+                  <div class="hc-foot-left">
+                    <button class="hc-btn" data-act="open-new-term" data-host="${h.id}">${ICO.plus}<span>新终端</span></button>
+                    ${h.sshRemoteReady ? `<button class="hc-btn ssh-open" data-act="copy-ssh" data-host="${h.id}">${ICO.copy}<span>ssh ${esc(h.id)}</span></button>` : ''}
+                    ${denyCount ? `<span class="proto-tag" style="background:var(--red-soft);color:var(--red);">已禁用 ${denyCount} 项</span>` : ''}
+                  </div>
+                  <button class="hc-more" data-act="open-host-sheet" data-host="${h.id}" title="会话、SSH 与权限减法">${ICO.more}</button>
+                </div>
+              </article>
+            `;
+          }).join('')}
+        </div>
+      </section>
+    `;
+  }
+
+  function renderPortsDual() {
+    const activeKeys = new Set(state.forwards.map(f => `${f.peerId}:${f.remotePort}:${f.proto}`));
+    const availableCatalog = state.peerCatalog.filter(c => !activeKeys.has(`${c.peerId}:${c.remotePort}:${c.proto}`));
+    const serveOn = state.localDev.serveOn;
+
+    return `
+      <section class="dual-grid">
+        <!-- Left: Consumer Port Forwards + Discovered Peer Catalog -->
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          <div class="sec-head">
+            <div class="sec-title-wrap">
+              <span class="sec-title">端口转发</span>
+              <span class="sec-sub">免 VPN 映射远端端口到本机</span>
+            </div>
+            <button class="btn-pill xs" data-act="open-add-fw">+ 自定义转发</button>
+          </div>
+          <div class="card-box">
+            <div class="sub-band"><span>本机已映射 (${state.forwards.length})</span><span>本地地址 → 远端回环</span></div>
+            ${state.forwards.length ? state.forwards.map(f => `
+              <div class="list-row">
+                <div class="row-main">
+                  <div class="row-title">
+                    <span class="dot ${f.active ? 'green' : 'gray'}"></span>
+                    <span>${esc(f.label || `${f.peerName} :${f.remotePort}`)}</span>
+                    <span class="proto-tag blue">${esc(f.proto)}</span>
+                  </div>
+                  <div class="row-mono">127.0.0.1:${f.localPort} → ${esc(f.peerName)} :${f.remotePort}</div>
+                </div>
+                <div class="row-right">
+                  <button class="btn-pill xs" data-act="copy-val" data-val="127.0.0.1:${f.localPort}">${ICO.copy}<span>复制</span></button>
+                  <button class="btn-pill xs danger-soft" data-act="del-fw" data-id="${f.id}">停止</button>
+                </div>
+              </div>
+            `).join('') : '<div class="zero-hint">暂无正在运行的端口映射</div>'}
+
+            <div class="sub-band"><span>同网已开放端口（点一下直接映射，告别盲填）</span><span>${availableCatalog.length} 项可用</span></div>
+            ${availableCatalog.length ? availableCatalog.map(c => `
+              <div class="list-row">
+                <div class="row-main">
+                  <div class="row-title">
+                    <span>${esc(c.label)}</span>
+                    <span class="proto-tag">${esc(c.proto)}</span>
+                  </div>
+                  <div class="row-mono">${esc(c.peerName)} · 127.0.0.1:${c.remotePort}</div>
+                </div>
+                <div class="row-right">
+                  <button class="btn-pill xs soft-blue" data-act="quick-fw" data-cid="${c.id}">一键映射</button>
+                </div>
+              </div>
+            `).join('') : '<div class="zero-hint">对端开放的端口已全部映射</div>'}
+          </div>
+        </div>
+
+        <!-- Right: Local Serve Rules (Pure Catalog, Zero Per-Peer Whitelist!) -->
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          <div class="sec-head">
+            <div class="sec-title-wrap">
+              <span class="sec-title">本机开放端口</span>
+              <span class="sec-sub">${serveOn ? '成员默认直连 · 无需逐台勾选' : '总开关已关 · 零暴露'}</span>
+            </div>
+            <button class="btn-pill xs soft-blue" data-act="open-add-serve">+ 开放端口</button>
+          </div>
+          <div class="card-box ${serveOn ? '' : 'is-dimmed'}">
+            ${state.serveRules.length ? state.serveRules.map(r => `
+              <div class="list-row">
+                <div class="row-main">
+                  <div class="row-title">
+                    <span>${esc(r.label || r.target)}</span>
+                    <span class="proto-tag ${r.enabled && serveOn ? 'green' : ''}">${esc(r.proto)}</span>
+                  </div>
+                  <div class="row-mono">${esc(r.target)} · ${serveOn && r.enabled ? '同网正式成员可连' : '已暂停'}</div>
+                </div>
+                <div class="row-right">
+                  <button class="ios-sw sm ${r.enabled ? 'on' : ''}" data-act="toggle-serve-rule" data-id="${r.id}"></button>
+                  <button class="btn-pill xs" data-act="del-serve" data-id="${r.id}">移除</button>
+                </div>
+              </div>
+            `).join('') : '<div class="zero-hint">尚未登记本机回环端口</div>'}
+          </div>
+          <div class="perm-hint-pill">
+            <span>权限统一：总开关开启即放行正式成员，如需屏蔽某台设备请在该设备「•••」中单独禁止（来宾硬隔离）。</span>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  function renderRestrictedBar() {
+    return `
+      <div class="collapsed-bar">
+        <button class="collapsed-head" data-act="toggle-restricted">
+          <span>不支持或未启用开发的设备 (${state.restrictedHosts.length})</span>
+          <span>${ICO.chevD}</span>
+        </button>
+        ${state.restrictedOpen ? state.restrictedHosts.map(r => `
+          <div class="list-row" style="border-top:1px solid var(--border);">
+            <div class="row-main">
+              <div class="row-title">${esc(r.name)}</div>
+              <div class="row-mono">${esc(r.reason)}</div>
+            </div>
+          </div>
+        `).join('') : ''}
+      </div>
+    `;
+  }
+
+  function renderOverlay() {
+    const ov = state.overlay;
+    if (!ov) return '';
+    let title = '';
+    let body = '';
+
+    if (ov.type === 'sshConfig') {
+      const readyHosts = state.hosts.filter(h => h.sshRemoteReady);
+      const snippet = [
+        '# BEGIN MIOCUBE MANAGED',
+        ...readyHosts.map(h => `Host ${h.id}\n  HostName ${h.id}\n  User ${h.sshUser}\n  ProxyCommand miocube internal ssh-proxy %h`),
+        '# END MIOCUBE MANAGED'
+      ].join('\n');
+      title = 'SSH Remote · 托管 ~/.ssh/config';
+      body = `
+        <div class="note-box">
+          <strong>免 VPN、免写自研 sshd</strong>：直接利用目标机已有的系统 <code>sshd (:22)</code>，通过 MioCube 加密通道透传。写入托管块后，<strong>VS Code Remote-SSH / Cursor / JetBrains / scp / rsync</strong> 列表会直接出现以下显式主机。
+        </div>
+        <div>
+          <span class="field-label">将写入 ~/.ssh/config 的托管块（仅显式 Host，确保 IDE 自动识别）</span>
+          <div class="code-block">${esc(snippet)}</div>
+        </div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button class="btn-pill" data-act="copy-val" data-val="${esc(snippet)}">复制片段</button>
+          <button class="btn-pill primary" data-act="sync-ssh-config">${state.sshConfigSynced ? '重新同步到 ~/.ssh/config' : '一键写入 ~/.ssh/config'}</button>
+        </div>
+      `;
+    } else if (ov.type === 'hostSheet') {
+      const h = state.hosts.find(x => x.id === ov.hostId);
+      if (!h) return '';
+      title = `${h.name} · 开发操作与权限`;
+      body = `
+        <div>
+          <span class="field-label">快捷连接</span>
+          <div class="card-box">
+            <div class="list-row">
+              <div class="row-main"><div class="row-title">打开远程终端 (tmux)</div><div class="row-mono">miocube ssh ${esc(h.id)}</div></div>
+              <button class="btn-pill xs primary" data-act="launch-term" data-host="${h.id}" data-ws="${esc(h.sessions[0] || '')}">打开</button>
+            </div>
+            ${h.sshRemoteReady ? `
+              <div class="list-row">
+                <div class="row-main"><div class="row-title">用 VS Code Remote-SSH 打开</div><div class="row-mono">ssh ${esc(h.id)} · 免 VPN 直通对端 :22</div></div>
+                <button class="btn-pill xs soft-blue" data-act="open-vscode" data-host="${h.id}">打开</button>
+              </div>
+            ` : `
+              <div class="list-row">
+                <div class="row-main"><div class="row-title">SSH Remote</div><div class="row-mono">对端未开启 SSH Remote 或未运行 sshd</div></div>
+                <span class="proto-tag">未就绪</span>
+              </div>
+            `}
+          </div>
+        </div>
+
+        <div>
+          <span class="field-label">允许 ${esc(h.name)} 访问本机的开发能力（仅做减法禁止）</span>
+          <div class="card-box">
+            <div class="list-row">
+              <div class="row-main">
+                <div class="row-title">远程终端</div>
+                <div class="row-mono">${!state.localDev.terminalOn ? '本机总开关已关' : h.denyLocal.terminal ? '已单独禁止此设备' : '随总开关自动放行'}</div>
+              </div>
+              <button class="ios-sw ${state.localDev.terminalOn && !h.denyLocal.terminal ? 'on' : ''}" data-act="toggle-peer-deny" data-host="${h.id}" data-k="terminal"></button>
+            </div>
+            <div class="list-row">
+              <div class="row-main">
+                <div class="row-title">SSH Remote (:22 透传)</div>
+                <div class="row-mono">${!state.localDev.sshRemoteOn ? '本机总开关已关' : h.denyLocal.sshRemote ? '已单独禁止此设备' : '随总开关自动放行'}</div>
+              </div>
+              <button class="ios-sw ${state.localDev.sshRemoteOn && !h.denyLocal.sshRemote ? 'on' : ''}" data-act="toggle-peer-deny" data-host="${h.id}" data-k="sshRemote"></button>
+            </div>
+            <div class="list-row">
+              <div class="row-main">
+                <div class="row-title">访问本机开放端口</div>
+                <div class="row-mono">${!state.localDev.serveOn ? '本机总开关已关' : h.denyLocal.serve ? '已单独禁止此设备' : '随总开关自动放行'}</div>
+              </div>
+              <button class="ios-sw ${state.localDev.serveOn && !h.denyLocal.serve ? 'on' : ''}" data-act="toggle-peer-deny" data-host="${h.id}" data-k="serve"></button>
+            </div>
+          </div>
+        </div>
+      `;
+    } else if (ov.type === 'addServe') {
+      const ds = state.draftServe;
+      title = '开放本机回环端口';
+      body = `
+        <div class="note-box">
+          只需填端口和备注，<strong>不再要求逐台勾选允许设备</strong>——总开关开启后自动放行同网正式成员，单设备仅在「•••」中做减法禁止。
+        </div>
+        <div>
+          <span class="field-label">协议</span>
+          <div class="seg-ctrl">
+            <button class="${ds.proto === 'TCP' ? 'active' : ''}" data-act="draft-serve-proto" data-val="TCP">TCP</button>
+            <button class="${ds.proto === 'UDP' ? 'active' : ''}" data-act="draft-serve-proto" data-val="UDP">UDP</button>
+          </div>
+        </div>
+        <div>
+          <span class="field-label">本机回环端口（仅限 127.0.0.1）</span>
+          <input class="txt-input" id="inpServePort" value="${esc(ds.port)}" placeholder="例如 3000 或 5432">
+        </div>
+        <div>
+          <span class="field-label">备注名称（对方将直接看到这个名字一键映射）</span>
+          <input class="txt-input" id="inpServeLabel" value="${esc(ds.label)}" placeholder="例如 本地 Next.js / Postgres">
+        </div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button class="btn-pill" data-act="close-ov">取消</button>
+          <button class="btn-pill primary" data-act="save-serve">确认开放</button>
+        </div>
+      `;
+    } else if (ov.type === 'addForward') {
+      const df = state.draftFw;
+      title = '自定义端口转发';
+      body = `
+        <div>
+          <span class="field-label">目标设备</span>
+          <div class="seg-ctrl">
+            ${state.hosts.map(h => `<button class="${df.peerId === h.id ? 'active' : ''}" data-act="draft-fw-peer" data-val="${h.id}">${esc(h.name)}</button>`).join('')}
+          </div>
+        </div>
+        <div>
+          <span class="field-label">协议</span>
+          <div class="seg-ctrl">
+            <button class="${df.proto === 'TCP' ? 'active' : ''}" data-act="draft-fw-proto" data-val="TCP">TCP</button>
+            <button class="${df.proto === 'UDP' ? 'active' : ''}" data-act="draft-fw-proto" data-val="UDP">UDP</button>
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <div>
+            <span class="field-label">本机端口 (127.0.0.1)</span>
+            <input class="txt-input" id="inpFwLocal" value="${esc(df.localPort)}">
+          </div>
+          <div>
+            <span class="field-label">远端端口 (127.0.0.1)</span>
+            <input class="txt-input" id="inpFwRemote" value="${esc(df.remotePort)}">
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button class="btn-pill" data-act="close-ov">取消</button>
+          <button class="btn-pill primary" data-act="save-fw">启动映射</button>
+        </div>
+      `;
+    } else if (ov.type === 'newTerm') {
+      const h = state.hosts.find(x => x.id === ov.hostId);
+      title = `在 ${h ? h.name : ''} 新建终端会话`;
+      body = `
+        <div>
+          <span class="field-label">会话名称（留空则直接打开默认 shell）</span>
+          <input class="txt-input" id="inpNewTerm" value="${esc(state.draftTermName)}" placeholder="例如 build / backend">
+        </div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button class="btn-pill" data-act="close-ov">取消</button>
+          <button class="btn-pill primary" data-act="create-term" data-host="${esc(ov.hostId)}">创建并打开</button>
+        </div>
+      `;
+    } else if (ov.type === 'termPref') {
+      const list = ['系统默认终端', 'Windows Terminal', 'Ghostty', 'WezTerm', '仅复制命令'];
+      title = '选择首选终端应用';
+      body = `
+        <div class="card-box">
+          ${list.map(t => `
+            <div class="list-row" style="cursor:pointer;" data-act="pick-term-pref" data-val="${esc(t)}">
+              <span class="row-title">${esc(t)}</span>
+              <span style="color:var(--accent);font-weight:700;">${state.preferredTerm === t ? '✓' : ''}</span>
+            </div>
+          `).join('')}
+        </div>
+      `;
+    }
+
+    return `
+      <div class="scrim" data-act="scrim-close">
+        <div class="sheet" role="dialog">
+          <div class="sheet-head">
+            <span class="sheet-title">${esc(title)}</span>
+            <button class="sheet-close" data-act="close-ov">×</button>
+          </div>
+          <div class="sheet-body">${body}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  function render() {
+    const shell = $('#appShell');
+    shell.className = `app-shell ${state.vp === '960' ? 'vp-960' : state.vp === '640' ? 'vp-640' : ''}`;
+    shell.innerHTML = `
+      <header class="app-topbar">
+        <div class="tb-left">
+          <span class="tb-title">远程开发</span>
+          <span class="status-pill"><span class="dot green"></span><span>3 台在线</span></span>
+        </div>
+        <div class="lens-pill" role="tablist">
+          <button data-act="lens-hint" data-val="日常">日常</button>
+          <button class="active">开发</button>
+          <button data-act="lens-hint" data-val="私网">私网</button>
+        </div>
+        <div class="tb-right">
+          <button class="btn-pill soft-blue" data-act="noop-toast" data-val="打开添加设备">${ICO.plus}<span>添加设备</span></button>
+          <button class="btn-icon" data-act="noop-toast" data-val="打开设置弹窗" title="设置">${ICO.gear}</button>
+        </div>
+      </header>
+      <div class="main-scroll">
+        ${renderLocalMasterBar()}
+        ${renderHostCards()}
+        ${renderPortsDual()}
+        ${renderRestrictedBar()}
+      </div>
+      ${renderOverlay()}
+      ${state.toast ? `<div class="toast">${esc(state.toast)}</div>` : ''}
+    `;
+
+    document.querySelectorAll('#barStyleSeg button').forEach(b => b.classList.toggle('active', b.dataset.style === state.barStyle));
+    document.querySelectorAll('#vpSeg button').forEach(b => b.classList.toggle('active', b.dataset.vp === state.vp));
+    $('#btnToggleSshd').textContent = state.localSshdReady ? '本机 sshd：就绪' : '本机 sshd：未运行';
+  }
+
+  $('#appShell').addEventListener('click', (e) => {
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    if (el.dataset.act === 'scrim-close' && e.target !== el) return;
+    const act = el.dataset.act;
+
+    if (act === 'toggle-local') {
+      const k = el.dataset.k;
+      if (k === 'sshRemoteOn' && !state.localSshdReady) {
+        showToast('本机未检测到 sshd (:22)，请先启动系统 SSH 服务');
+        return;
+      }
+      state.localDev[k] = !state.localDev[k];
+      const names = { terminalOn: '本机远程终端', sshRemoteOn: '本机 SSH Remote', serveOn: '本机开放端口' };
+      showToast(`${names[k]}${state.localDev[k] ? '已开启（同网正式成员自动可用）' : '已关闭'}`);
+    }
+    else if (act === 'open-ssh-config') { state.overlay = { type: 'sshConfig' }; render(); }
+    else if (act === 'sync-ssh-config') { state.sshConfigSynced = true; state.overlay = null; showToast('已同步显式 Host 托管块至 ~/.ssh/config'); }
+    else if (act === 'open-term-pref') { state.overlay = { type: 'termPref' }; render(); }
+    else if (act === 'pick-term-pref') { state.preferredTerm = el.dataset.val; state.overlay = null; showToast(`首选终端已切换为 ${state.preferredTerm}`); }
+    else if (act === 'launch-term') {
+      const h = el.dataset.host; const ws = el.dataset.ws;
+      state.overlay = null;
+      showToast(`已用 ${state.preferredTerm} 打开：miocube ssh ${h}${ws ? ` --workspace ${ws}` : ''}`);
+    }
+    else if (act === 'open-vscode') {
+      const h = el.dataset.host;
+      state.overlay = null;
+      showToast(`已唤起 VS Code Remote-SSH：vscode://vscode-remote/ssh-remote+${h}`);
+    }
+    else if (act === 'copy-ssh') { showToast(`已复制：ssh ${el.dataset.host}`); }
+    else if (act === 'copy-val') { showToast(`已复制：${el.dataset.val.slice(0, 36)}`); }
+    else if (act === 'open-new-term') { state.draftTermName = ''; state.overlay = { type: 'newTerm', hostId: el.dataset.host }; render(); }
+    else if (act === 'create-term') {
+      const h = state.hosts.find(x => x.id === el.dataset.host);
+      const name = (state.draftTermName || '').trim();
+      if (h && name && !h.sessions.includes(name)) h.sessions.unshift(name);
+      state.overlay = null;
+      showToast(`已打开 ${h ? h.name : ''}${name ? ` 新会话 ${name}` : ' 默认终端'}`);
+    }
+    else if (act === 'open-host-sheet') { state.overlay = { type: 'hostSheet', hostId: el.dataset.host }; render(); }
+    else if (act === 'toggle-peer-deny') {
+      const h = state.hosts.find(x => x.id === el.dataset.host);
+      const k = el.dataset.k;
+      const masterKey = k === 'terminal' ? 'terminalOn' : k === 'sshRemote' ? 'sshRemoteOn' : 'serveOn';
+      if (!state.localDev[masterKey]) { showToast('请先在页面顶部开启对应本机总开关'); return; }
+      if (h) {
+        h.denyLocal[k] = !h.denyLocal[k];
+        showToast(`${h.denyLocal[k] ? '已禁止' : '已恢复'} ${h.name} 访问此项`);
+      }
+    }
+    else if (act === 'quick-fw') {
+      const c = state.peerCatalog.find(x => x.id === el.dataset.cid);
+      if (!c) return;
+      const localPort = 10000 + c.remotePort;
+      state.forwards.push({ id: `fw_${Date.now()}`, peerId: c.peerId, peerName: c.peerName, localPort, remotePort: c.remotePort, proto: c.proto, label: c.label, active: true });
+      showToast(`已映射 127.0.0.1:${localPort} → ${c.peerName}:${c.remotePort}`);
+    }
+    else if (act === 'del-fw') {
+      state.forwards = state.forwards.filter(f => f.id !== el.dataset.id);
+      showToast('已停止该端口转发');
+    }
+    else if (act === 'open-add-fw') { state.overlay = { type: 'addForward' }; render(); }
+    else if (act === 'draft-fw-peer') { state.draftFw.peerId = el.dataset.val; render(); }
+    else if (act === 'draft-fw-proto') { state.draftFw.proto = el.dataset.val; render(); }
+    else if (act === 'save-fw') {
+      const lp = Number(state.draftFw.localPort); const rp = Number(state.draftFw.remotePort);
+      if (!lp || !rp || lp > 65535 || rp > 65535) { showToast('请输入有效端口号 (1–65535)'); return; }
+      const h = state.hosts.find(x => x.id === state.draftFw.peerId);
+      state.forwards.push({ id: `fw_${Date.now()}`, peerId: state.draftFw.peerId, peerName: h ? h.name : state.draftFw.peerId, localPort: lp, remotePort: rp, proto: state.draftFw.proto, label: `${h ? h.name : ''} :${rp}`, active: true });
+      state.overlay = null;
+      showToast(`已启动映射 127.0.0.1:${lp} → :${rp}`);
+    }
+    else if (act === 'open-add-serve') { state.draftServe = { port: '3000', proto: 'TCP', label: '' }; state.overlay = { type: 'addServe' }; render(); }
+    else if (act === 'draft-serve-proto') { state.draftServe.proto = el.dataset.val; render(); }
+    else if (act === 'save-serve') {
+      const p = Number(state.draftServe.port);
+      if (!p || p > 65535) { showToast('请输入有效端口号 (1–65535)'); return; }
+      state.serveRules.unshift({ id: `sv_${Date.now()}`, target: `127.0.0.1:${p}`, proto: state.draftServe.proto, label: state.draftServe.label.trim() || `端口 ${p}`, enabled: true });
+      state.localDev.serveOn = true;
+      state.overlay = null;
+      showToast(`已开放 127.0.0.1:${p}（同网正式成员自动可连）`);
+    }
+    else if (act === 'toggle-serve-rule') {
+      const r = state.serveRules.find(x => x.id === el.dataset.id);
+      if (r) { r.enabled = !r.enabled; render(); }
+    }
+    else if (act === 'del-serve') {
+      state.serveRules = state.serveRules.filter(x => x.id !== el.dataset.id);
+      showToast('已移除本机开放端口');
+    }
+    else if (act === 'toggle-restricted') { state.restrictedOpen = !state.restrictedOpen; render(); }
+    else if (act === 'close-ov' || act === 'scrim-close') { state.overlay = null; render(); }
+    else if (act === 'lens-hint') { showToast(`当前聚焦「开发」Tab 重构参考（${el.dataset.val} 请看总原型）`); }
+    else if (act === 'noop-toast') { showToast(el.dataset.val); }
+  });
+
+  $('#appShell').addEventListener('input', (e) => {
+    if (e.target.id === 'inpServePort') state.draftServe.port = e.target.value;
+    if (e.target.id === 'inpServeLabel') state.draftServe.label = e.target.value;
+    if (e.target.id === 'inpFwLocal') state.draftFw.localPort = e.target.value;
+    if (e.target.id === 'inpFwRemote') state.draftFw.remotePort = e.target.value;
+    if (e.target.id === 'inpNewTerm') state.draftTermName = e.target.value;
+  });
+
+  $('#barStyleSeg').addEventListener('click', (e) => { const b = e.target.closest('button[data-style]'); if (!b) return; state.barStyle = b.dataset.style; render(); });
+  $('#vpSeg').addEventListener('click', (e) => { const b = e.target.closest('button[data-vp]'); if (!b) return; state.vp = b.dataset.vp; render(); });
+  $('#btnToggleSshd').addEventListener('click', () => { state.localSshdReady = !state.localSshdReady; render(); });
+
+  render();
+})();
+</script>
+</body>
+</html>

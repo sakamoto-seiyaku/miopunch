@@ -1,0 +1,1239 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MioCube · 串流界面 1:1 现状还原（Windows vs Android 真实代码）</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "Cascadia Code", Consolas, monospace;
+  }
+  body {
+    font-family: var(--font-sans);
+    background: #0d1117;
+    color: #e6edf3;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow-x: hidden;
+  }
+
+  /* ==================== TOP DEMO SWITCH BAR ==================== */
+  .top-bar {
+    height: 44px;
+    background: #161b22;
+    border-bottom: 1px solid rgba(255,255,255,0.1);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    gap: 12px;
+    flex-shrink: 0;
+    user-select: none;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    color: #f0f6fc;
+    white-space: nowrap;
+  }
+  .brand-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: #4adeba;
+    box-shadow: 0 0 8px rgba(74, 222, 186, 0.7);
+  }
+  .seg {
+    display: inline-flex;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg button {
+    border: none;
+    background: transparent;
+    color: #8b949e;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 4px 12px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-family: inherit;
+    transition: background 0.14s, color 0.14s;
+  }
+  .seg button.active {
+    background: #2f81f7;
+    color: #fff;
+  }
+  .bar-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: nowrap;
+  }
+  .bar-btn {
+    border: 1px solid rgba(255,255,255,0.14);
+    background: rgba(255,255,255,0.06);
+    color: #c9d1d9;
+    font-size: 11.5px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .bar-btn:hover { background: rgba(255,255,255,0.12); color: #fff; }
+
+  /* ==================== STAGE ==================== */
+  .stage {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-start;
+    padding: 18px 20px 26px;
+    gap: 16px;
+  }
+  .stage-grid {
+    width: 100%;
+    max-width: 1660px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 18px;
+  }
+  .stage-grid.is-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+    align-items: start;
+    gap: 18px;
+  }
+  @media (max-width: 1280px) {
+    .stage-grid.is-split { grid-template-columns: 1fr; }
+  }
+
+  .panel-wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+  .panel-meta {
+    width: 100%;
+    max-width: 1120px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12px;
+    color: #8b949e;
+  }
+  .panel-meta strong { color: #e6edf3; font-size: 13px; }
+  .src-tag {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: #79c0ff;
+    background: rgba(56,139,253,0.12);
+    border: 1px solid rgba(56,139,253,0.28);
+    padding: 2px 8px;
+    border-radius: 99px;
+  }
+
+  /* ==================== SHARED SIMULATED REMOTE DESKTOP WALLPAPER ==================== */
+  .remote-desktop {
+    width: 100%;
+    height: 100%;
+    position: relative;
+    background: linear-gradient(135deg, #1b2845 0%, #274060 45%, #162238 100%);
+    overflow: hidden;
+    user-select: none;
+  }
+  .remote-desktop.disp-2 {
+    background: linear-gradient(135deg, #1d2d3a 0%, #2a4858 50%, #14222c 100%);
+  }
+  .rd-win {
+    position: absolute;
+    background: rgba(24, 28, 36, 0.92);
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 8px;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.45);
+    overflow: hidden;
+  }
+  .rd-win-head {
+    height: 24px;
+    background: rgba(255,255,255,0.05);
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 10px;
+    font-size: 10.5px;
+    color: #adbac7;
+  }
+  .rd-code {
+    padding: 10px 12px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.55;
+    color: #9ecbff;
+  }
+  .rd-taskbar {
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 36px;
+    background: rgba(15, 19, 27, 0.88);
+    border-top: 1px solid rgba(255,255,255,0.1);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    font-size: 11px;
+    color: #c9d1d9;
+  }
+  .rd-tb-icon {
+    width: 22px; height: 22px; border-radius: 5px;
+    background: rgba(255,255,255,0.12);
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 11px;
+  }
+  .rd-tb-clock {
+    position: absolute; right: 12px; font-size: 11px; color: #c9d1d9;
+    font-family: var(--font-mono);
+  }
+  .rd-disp-watermark {
+    position: absolute; right: 16px; top: 14px;
+    font-size: 11px; color: rgba(255,255,255,0.45);
+    font-family: var(--font-mono);
+  }
+
+  /* ==================== 1. WINDOWS REALITY VIEWER ==================== */
+  .win-frame {
+    width: 100%;
+    max-width: 1120px;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid rgba(255,255,255,0.16);
+    box-shadow: 0 22px 60px rgba(0,0,0,0.6);
+    background: #000;
+    transition: max-width 0.2s;
+  }
+  .win-frame.is-f11 {
+    border-radius: 0;
+    border-color: rgba(74, 222, 186, 0.35);
+  }
+  .win-titlebar {
+    height: 32px;
+    background: #202020;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-left: 12px;
+    font-size: 12px;
+    color: #e6edf3;
+    user-select: none;
+  }
+  .win-frame.is-f11 .win-titlebar { display: none; }
+  .win-sys-btns { display: flex; height: 100%; }
+  .win-sys-btn {
+    width: 44px; height: 100%;
+    border: none; background: transparent; color: #d0d7de;
+    font-size: 12px; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .win-sys-btn:hover { background: rgba(255,255,255,0.1); }
+  .win-sys-btn.cls:hover { background: #c42b1c; color: #fff; }
+
+  .win-canvas {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #000;
+    overflow: hidden;
+  }
+
+  /* Exact Windows FloatingPill (src/desktop_stream/viewer_overlay.rs:444 + windows_view.rs:2406) */
+  .win-pill {
+    position: absolute;
+    left: 12px;
+    top: 12px;
+    width: 112px;
+    height: 34px;
+    border-radius: 17px;
+    background: rgba(16, 23, 35, 0.831); /* (16,23,35,212) */
+    border: 1px solid rgba(110, 180, 245, 0.376); /* (110,180,245,96) */
+    color: #eef5ff;
+    font-size: 12.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    padding-left: 12px;
+    gap: 8px;
+    cursor: pointer;
+    z-index: 30;
+    font-family: inherit;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .win-pill:hover {
+    background: rgba(28, 44, 68, 0.91);
+    border-color: rgba(120, 198, 255, 0.65);
+  }
+  .win-pill:active { background: rgba(40, 62, 92, 0.94); }
+  .win-pill-dot {
+    width: 7.2px; height: 7.2px; border-radius: 50%;
+    background: rgba(74, 222, 186, 0.96);
+    flex-shrink: 0;
+  }
+
+  /* Exact Windows ExpandedBar (src/desktop_stream/viewer_overlay.rs:464-840 + windows_view.rs:2445) */
+  .win-bar {
+    position: absolute;
+    left: 12px;
+    top: 12px;
+    width: min(820px, calc(100% - 24px));
+    background: rgba(14, 18, 26, 0.87); /* (14,18,26,222) */
+    border: 1px solid rgba(255, 255, 255, 0.173); /* (255,255,255,44) */
+    border-radius: 10px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 30;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.5);
+  }
+  .win-bar-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    min-height: 28px;
+  }
+  .win-bar-row.row0 {
+    flex-wrap: nowrap;
+    gap: 10px;
+  }
+  .win-telemetry {
+    flex: 1;
+    min-width: 0;
+    font-size: 11.5px;
+    color: rgba(226, 236, 248, 0.88);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-family: var(--font-mono);
+  }
+  .win-grp {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-right: 8px;
+  }
+  .win-lbl {
+    font-size: 11.5px;
+    color: rgba(190, 204, 220, 0.78);
+    white-space: nowrap;
+    margin-right: 2px;
+  }
+  .win-btn {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 6px;
+    font-size: 12px;
+    font-family: inherit;
+    cursor: pointer;
+    white-space: nowrap;
+    color: #e9f1fb;
+    background: rgba(34, 42, 56, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    transition: background 0.1s, border-color 0.1s;
+  }
+  .win-btn:hover {
+    background: rgba(52, 66, 88, 0.94);
+    border-color: rgba(255, 255, 255, 0.28);
+  }
+  .win-btn.selected {
+    background: rgba(42, 122, 232, 0.91); /* (42,122,232,232) */
+    border-color: rgba(148, 202, 255, 0.65); /* (148,202,255,165) */
+    color: #fff;
+  }
+  .win-btn.selected:hover { background: rgba(58, 140, 248, 0.96); }
+  .win-btn.danger {
+    background: rgba(192, 46, 58, 0.855); /* (192,46,58,218) */
+    border-color: rgba(255, 148, 156, 0.51); /* (255,148,156,130) */
+    color: #fff;
+  }
+  .win-btn.danger:hover { background: rgba(218, 60, 72, 0.95); }
+  .win-btn.pill-close {
+    min-width: 82px;
+    background: rgba(26, 38, 56, 0.92);
+    border-color: rgba(110, 180, 245, 0.42);
+  }
+
+  .win-hidden-hint {
+    position: absolute;
+    left: 50%; top: 14px; transform: translateX(-50%);
+    background: rgba(14, 18, 26, 0.78);
+    border: 1px solid rgba(255,255,255,0.14);
+    color: #9ecbff;
+    font-size: 11.5px;
+    padding: 5px 12px;
+    border-radius: 99px;
+    pointer-events: none;
+    z-index: 25;
+  }
+
+  /* ==================== 2. ANDROID REALITY VIEWER ==================== */
+  .and-shell {
+    position: relative;
+    background: #000;
+    border: 8px solid #1f2329;
+    border-radius: 26px;
+    overflow: hidden;
+    box-shadow: 0 24px 64px rgba(0,0,0,0.65);
+    transition: width 0.22s, height 0.22s;
+  }
+  .and-shell.landscape {
+    width: min(860px, 100%);
+    aspect-ratio: 16 / 10; /* Y700 tablet 16:10 */
+  }
+  .and-shell.portrait {
+    width: 390px;
+    height: 760px;
+  }
+  .and-video-wrap {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #000;
+    overflow: hidden;
+  }
+  .and-video-surface {
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    max-height: 100%;
+    position: relative;
+    transition: transform 0.16s;
+  }
+
+  /* Exact Android StreamHudOverlay ball (StreamHudOverlay.kt:114-132) */
+  .and-ball {
+    position: absolute;
+    right: 12px;
+    top: 20%;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    z-index: 30;
+  }
+  .and-ball-btn {
+    width: 48px;
+    height: 48px;
+    border: none;
+    border-radius: 18px;
+    color: #fff;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+    font-family: inherit;
+  }
+  .and-ball-btn.ime {
+    background: rgba(34, 52, 71, 0.651); /* 0xa6223447 */
+    font-size: 21px;
+  }
+  .and-ball-btn.grip {
+    background: rgba(34, 52, 71, 0.71); /* 0xb5223447 */
+    font-size: 20px;
+  }
+  .and-ball-btn:active { opacity: 0.8; transform: scale(0.96); }
+
+  /* Exact Android Shade + Right Scrollable Menu (StreamHudOverlay.kt:109-162) */
+  .and-shade {
+    position: absolute;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.267); /* 0x44000000 */
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    padding: 10px;
+    z-index: 40;
+  }
+  .and-menu {
+    width: min(312px, 88%);
+    max-height: calc(100% - 16px);
+    background: rgba(24, 34, 46, 0.929); /* 0xed18222e */
+    border-radius: 18px;
+    overflow-y: auto;
+    padding: 4px 4px 6px;
+    box-shadow: 0 12px 36px rgba(0,0,0,0.55);
+  }
+  .and-menu::-webkit-scrollbar { width: 4px; }
+  .and-menu::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.2); border-radius: 4px; }
+  .and-status {
+    color: #9fddd8; /* 0xff9fddd8 */
+    font-size: 13.5px;
+    line-height: 1.45;
+    padding: 12px;
+    white-space: pre-line;
+  }
+  .and-opt {
+    width: 100%;
+    min-height: 46px;
+    border: none;
+    background: transparent;
+    color: #ffffff;
+    font-size: 14px;
+    text-align: left;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+    font-family: inherit;
+    border-radius: 10px;
+  }
+  .and-opt:hover { background: rgba(255,255,255,0.08); }
+  .and-opt.selected { color: #83e5cd; /* 0xff83e5cd */ }
+  .and-opt.disabled { color: #96a2ae; cursor: default; }
+  .and-opt.disabled:hover { background: transparent; }
+
+  .and-slider-wrap {
+    padding: 8px 12px 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .and-slider-lbl {
+    font-size: 13.5px;
+    color: #fff;
+  }
+  .and-slider {
+    width: 100%;
+    height: 34px;
+    accent-color: #83e5cd;
+    cursor: pointer;
+  }
+
+  /* Exact Android StreamOnScreenTouchpad (StreamOnScreenTouchpad.kt:20-74) */
+  .and-pad {
+    position: absolute;
+    right: 20px;
+    bottom: 20px;
+    width: 264px;
+    height: 212px;
+    background: rgba(45, 65, 84, 0.6); /* 0x992d4154 */
+    border-radius: 18px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    z-index: 25;
+    user-select: none;
+  }
+  .and-pad-grip {
+    height: 32px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    font-size: 13px;
+    cursor: grab;
+  }
+  .and-pad-mid {
+    flex: 1;
+    display: flex;
+  }
+  .and-pad-area {
+    flex: 1;
+    background: rgba(255, 255, 255, 0.133); /* 0x22ffffff */
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: rgba(255,255,255,0.55);
+    font-size: 12px;
+  }
+  .and-pad-scroll {
+    width: 48px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    font-size: 16px;
+  }
+  .and-pad-keys {
+    height: 44px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .and-pad-keys button {
+    border: none;
+    background: transparent;
+    color: #fff;
+    font-size: 14px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .and-pad-keys button:active { background: rgba(255,255,255,0.16); }
+
+  /* Exact Android StreamImeInput.toolbar (StreamImeInput.kt:184-219) */
+  .and-toolbar {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+    background: rgba(24, 34, 46, 0.929); /* 0xed18222e */
+    border-radius: 18px;
+    overflow-x: auto;
+    display: flex;
+    align-items: center;
+    z-index: 32;
+  }
+  .and-toolbar::-webkit-scrollbar { height: 3px; }
+  .and-toolbar::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.2); }
+  .and-tb-btn {
+    min-width: 48px;
+    height: 48px;
+    padding: 0 10px;
+    border: none;
+    background: transparent;
+    color: #fff;
+    font-size: 13.5px;
+    white-space: nowrap;
+    cursor: pointer;
+    font-family: inherit;
+    flex-shrink: 0;
+  }
+  .and-tb-btn.mod-on { color: #ffce80; /* 0xffffce80 */ font-weight: 600; }
+  .and-tb-btn:active { background: rgba(255,255,255,0.12); border-radius: 12px; }
+
+  .and-adj-banner {
+    position: absolute;
+    left: 50%; top: 14px; transform: translateX(-50%);
+    background: rgba(24, 34, 46, 0.92);
+    border: 1px solid rgba(131, 229, 205, 0.45);
+    color: #83e5cd;
+    font-size: 12px;
+    padding: 6px 14px;
+    border-radius: 99px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    z-index: 28;
+  }
+  .and-adj-banner button {
+    border: 1px solid rgba(255,255,255,0.25);
+    background: rgba(255,255,255,0.1);
+    color: #fff;
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+
+  .and-toast {
+    position: absolute;
+    left: 50%;
+    bottom: 64px;
+    transform: translateX(-50%);
+    background: rgba(36, 41, 47, 0.94);
+    color: #fff;
+    font-size: 12.5px;
+    padding: 8px 16px;
+    border-radius: 99px;
+    z-index: 50;
+    pointer-events: none;
+    white-space: nowrap;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.45);
+  }
+
+  /* ==================== FACT DIFF FOOTNOTE ==================== */
+  .diff-card {
+    width: 100%;
+    max-width: 1120px;
+    background: #161b22;
+    border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 12px;
+    padding: 14px 16px;
+    font-size: 12px;
+    line-height: 1.65;
+    color: #8b949e;
+  }
+  .diff-card h3 {
+    font-size: 13px;
+    color: #f0f6fc;
+    margin-bottom: 8px;
+  }
+  .diff-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 820px) { .diff-grid { grid-template-columns: 1fr; } }
+  .diff-box {
+    background: rgba(255,255,255,0.03);
+    border: 1px solid rgba(255,255,255,0.07);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .diff-box strong { color: #e6edf3; display: block; margin-bottom: 4px; }
+  .diff-box ul { padding-left: 16px; }
+  .diff-box li { margin: 2px 0; }
+</style>
+</head>
+<body>
+  <header class="top-bar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <span>MioCube 串流菜单 · 1:1 真实代码现状对照</span>
+    </div>
+    <div class="seg" id="viewSeg">
+      <button data-view="split" class="active">左右并排对比</button>
+      <button data-view="win">仅看 Windows 现状</button>
+      <button data-view="android">仅看 Android 现状</button>
+    </div>
+    <div class="bar-actions">
+      <button class="bar-btn" id="btnToggleBoth">一键展开/收起两边菜单</button>
+      <button class="bar-btn" id="btnResetAll">重置默认状态</button>
+    </div>
+  </header>
+
+  <main class="stage">
+    <div class="stage-grid is-split" id="stageGrid"></div>
+
+    <section class="diff-card">
+      <h3>当前真实代码的直观落差（全部按源码 1:1 还原，未做任何美化）</h3>
+      <div class="diff-grid">
+        <div class="diff-box">
+          <strong>Windows 桌面端现状（viewer_overlay.rs + windows_view.rs）</strong>
+          <ul>
+            <li>收起态：左上角固定 <code>112×34</code> 胶囊 <code>Mio · 控制</code>（不可拖动贴边）。</li>
+            <li>展开态：<code>820px</code> 宽大面积按钮墙，把 <b>30+ 个按钮一次性全部平铺</b>（无主次分级）。</li>
+            <li>音频：没有连续滑块，只有 4 个固定按钮（<code>25% / 50% / 75% / 100%</code>）。</li>
+            <li>参数齐全：编码、分辨率上限、帧率、码率、主机分辨率、多显示器、VSync、恒定帧率、沉浸热键、Ctrl+Alt+Del、F11 全屏都在。</li>
+            <li>痛点：没有独立精简 OSD；视觉像开发调试面板；隐藏悬浮球后仅靠 <code>Ctrl+Alt+~</code> 唤出。</li>
+          </ul>
+        </div>
+        <div class="diff-box">
+          <strong>Android 端现状（StreamViewerActivity.kt + StreamHudOverlay.kt）</strong>
+          <ul>
+            <li>收起态：可拖动双按钮 <code>⌨</code>（输入法 / 长按快捷键）+ <code>☰</code>（展开菜单），青蓝底 <code>#223447</code>。</li>
+            <li>展开态：右侧 <code>312dp</code> 竖向单列长清单（<code>#18222e</code> + <code>#83e5cd</code>），<b>19 行全平铺</b>，且<b>每次点完任意一行菜单立刻关闭</b>！</li>
+            <li>缺失项：<b>没有编码选择</b>（AV1/HEVC/H.264）、<b>没有码率上限</b>、<b>没有多显示器切换</b>、<b>没有主机分辨率/VSync/恒定帧率</b>。</li>
+            <li>调节低效：<code>清晰度上限</code> 和 <code>目标帧率</code> 是单行循环点击，切 3 档要重开 3 次菜单。</li>
+            <li>优势真实能力：已有 4 种输入模式（含 <code>屏上板</code> 浮窗）、<code>指针/滚动速度滑块</code>、<code>捕获鼠标</code>、<code>三指切窗/四指桌面</code>、<code>底部完整快捷键条</code>、<code>连续音量滑块</code>、<code>本机画面缩放</code>。</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+<script>
+(() => {
+  const $ = (s) => document.querySelector(s);
+
+  function createInitialState() {
+    return {
+      viewMode: 'split', // 'split' | 'win' | 'android'
+      win: {
+        expanded: true,
+        fullscreen: false,
+        hideFloatingButton: false,
+        codec: 'AV1',
+        resCap: '原画',
+        fps: 60,
+        bitrate: '10M',
+        hostDisplayMode: '保持主机',
+        displayId: 1,
+        displays: [
+          { id: 1, label: '显示器 1 · 2560×1440' },
+          { id: 2, label: '显示器 2 · 1920×1080' }
+        ],
+        audioEnabled: true,
+        volume: 100,
+        vsync: false,
+        immersiveKeys: false,
+        constantFps: false,
+        disconnected: false,
+        toast: ''
+      },
+      and: {
+        expanded: true,
+        landscape: true,
+        mode: '触控直点', // '触控直点' | '触控板' | '屏上板' | '原生多点'
+        captureMouse: false,
+        pointerPercent: 100,
+        scrollPercent: 100,
+        threeFinger: true,
+        fourFinger: true,
+        adjusting: false,
+        zoom: 1.0,
+        toolbarOpen: false,
+        imeOpen: false,
+        stickyMods: { Ctrl: false, Alt: false, Shift: false, Win: false },
+        muted: false,
+        volume: 100,
+        resolution: 2160, // 720 | 1080 | 1440 | 2160(原始)
+        fps: 60, // 30 | 60 | 120
+        disconnected: false,
+        toast: ''
+      }
+    };
+  }
+
+  let state = createInitialState();
+  let winToastTimer = null;
+  let andToastTimer = null;
+
+  function showWinToast(msg) {
+    state.win.toast = msg;
+    render();
+    if (winToastTimer) clearTimeout(winToastTimer);
+    winToastTimer = setTimeout(() => { state.win.toast = ''; render(); }, 2200);
+  }
+  function showAndToast(msg) {
+    state.and.toast = msg;
+    render();
+    if (andToastTimer) clearTimeout(andToastTimer);
+    andToastTimer = setTimeout(() => { state.and.toast = ''; render(); }, 2200);
+  }
+
+  function esc(s) {
+    return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  }
+
+  function desktopWallpaperHtml(dispId) {
+    return `
+      <div class="remote-desktop ${dispId === 2 ? 'disp-2' : ''}">
+        <div class="rd-disp-watermark">LAPTOP · 显示器 ${dispId} (${dispId === 1 ? '2560×1440' : '1920×1080'})</div>
+        <div class="rd-win" style="left:7%;top:15%;width:52%;height:56%;">
+          <div class="rd-win-head"><span>MioCube — Visual Studio Code</span><span>—  □  ×</span></div>
+          <div class="rd-code">
+            <div>fn build_overlay(prefs: ViewerPrefs) {</div>
+            <div>&nbsp;&nbsp;// 当前演示模拟远端 Windows 画面</div>
+            <div>&nbsp;&nbsp;// 点击左上角或右侧菜单测试真实交互</div>
+            <div>}</div>
+          </div>
+        </div>
+        <div class="rd-win" style="right:6%;top:22%;width:32%;height:46%;">
+          <div class="rd-win-head"><span>PowerShell</span><span>×</span></div>
+          <div class="rd-code" style="color:#a5d6ff;">
+            <div>PS C:\MioCube&gt; miocube peers</div>
+            <div style="color:#7ee787;">MAIN   online   direct 12ms</div>
+            <div style="color:#7ee787;">u22sz  online   direct 18ms</div>
+          </div>
+        </div>
+        <div class="rd-taskbar">
+          <span class="rd-tb-icon">⊞</span>
+          <span class="rd-tb-icon">📁</span>
+          <span class="rd-tb-icon">🌐</span>
+          <span class="rd-tb-icon">&gt;_</span>
+          <span class="rd-tb-clock">22:25</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderWindowsPanel() {
+    const w = state.win;
+    const audioTelemetry = w.audioEnabled ? '音频：系统采音（已静音本机）' : '声音关(主机已静音)';
+    const resStr = w.displayId === 1 ? '2560×1440' : '1920×1080';
+    const telemetry = `${w.codec} · ${resStr} · ${w.fps} FPS · 解码 1.8ms · RTT 12ms · 直连 · ${audioTelemetry}`;
+
+    let overlayHtml = '';
+    if (w.disconnected) {
+      overlayHtml = `
+        <div style="position:absolute;inset:0;background:rgba(0,0,0,0.85);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;z-index:35;">
+          <div style="font-size:14px;color:#c9d1d9;">已断开与 LAPTOP 的桌面串流</div>
+          <button class="win-btn selected" data-wact="reconnect">重新进入演示画面</button>
+        </div>
+      `;
+    } else if (w.expanded) {
+      const btn = (act, val, label, selected, extraCls = '') =>
+        `<button class="win-btn ${selected ? 'selected' : ''} ${extraCls}" data-wact="${act}" data-val="${esc(val)}">${esc(label)}</button>`;
+
+      overlayHtml = `
+        <div class="win-bar" role="region" aria-label="Windows 真实展开控制栏">
+          <div class="win-bar-row row0">
+            <button class="win-btn pill-close" data-wact="toggle-bar">Mio · 收起</button>
+            <div class="win-telemetry" title="${esc(telemetry)}">${esc(telemetry)}</div>
+          </div>
+
+          <div class="win-bar-row">
+            <div class="win-grp">
+              <span class="win-lbl">编码</span>
+              ${['AV1','HEVC','H.264'].map(c => btn('codec', c, c, w.codec === c)).join('')}
+            </div>
+            <div class="win-grp">
+              <span class="win-lbl">分辨率上限</span>
+              ${['原画','1440p','1080p','720p'].map(r => btn('res', r, r, w.resCap === r)).join('')}
+            </div>
+            <div class="win-grp">
+              <span class="win-lbl">帧率</span>
+              ${[30,60,120].map(f => btn('fps', f, String(f), w.fps === f)).join('')}
+            </div>
+          </div>
+
+          <div class="win-bar-row">
+            <div class="win-grp">
+              <span class="win-lbl">码率</span>
+              ${['自动','3M','5M','10M','20M','30M','50M'].map(b => btn('bitrate', b, b, w.bitrate === b)).join('')}
+            </div>
+          </div>
+
+          <div class="win-bar-row">
+            <div class="win-grp">
+              <span class="win-lbl">主机分辨率</span>
+              ${['保持主机','跟随本机'].map(m => btn('hostmode', m, m, w.hostDisplayMode === m)).join('')}
+            </div>
+          </div>
+
+          <div class="win-bar-row">
+            <div class="win-grp">
+              <span class="win-lbl">显示器 (Ctrl+Shift+D)</span>
+              ${w.displays.map(d => btn('display', d.id, d.label, w.displayId === d.id)).join('')}
+            </div>
+          </div>
+
+          <div class="win-bar-row">
+            <div class="win-grp">
+              <span class="win-lbl">音频</span>
+              ${btn('audio', '', w.audioEnabled ? '声音 开' : '声音 关', w.audioEnabled)}
+              ${[25,50,75,100].map(v => btn('vol', v, v + '%', w.volume === v)).join('')}
+            </div>
+            <div class="win-grp">
+              <span class="win-lbl">控制</span>
+              ${btn('vsync', '', w.vsync ? 'VSync 开' : 'VSync 关', w.vsync)}
+              ${btn('hide-pill', '', w.hideFloatingButton ? '隐藏悬浮 开' : '隐藏悬浮 关', w.hideFloatingButton)}
+              ${btn('immersive', '', w.immersiveKeys ? '沉浸热键 · 已开启' : '沉浸热键 · 已关闭', w.immersiveKeys)}
+              ${btn('cfr', '', w.constantFps ? '恒定帧率 · 已开启' : '恒定帧率 · 已关闭', w.constantFps)}
+              ${btn('cad', '', 'Ctrl+Alt+Del', false)}
+              ${btn('f11', '', w.fullscreen ? '退出全屏 (F11)' : '全屏 (F11)', w.fullscreen)}
+              ${btn('disconnect', '', '断开连接', false, 'danger')}
+            </div>
+          </div>
+        </div>
+      `;
+    } else if (!w.hideFloatingButton) {
+      overlayHtml = `
+        <button class="win-pill" data-wact="toggle-bar" title="点击展开控制栏（快捷键 Ctrl+Alt+~）">
+          <span class="win-pill-dot"></span>
+          <span>Mio · 控制</span>
+        </button>
+      `;
+    } else {
+      overlayHtml = `<div class="win-hidden-hint">悬浮按钮已隐藏 · 按 Ctrl+Alt+~ 或点下方恢复</div>`;
+    }
+
+    return `
+      <div class="panel-wrap">
+        <div class="panel-meta">
+          <div><strong>① Windows 桌面端串流现状</strong>（独立 Win32 窗 + D3D11 + Layered GDI 浮层）</div>
+          <span class="src-tag">src/desktop_stream/viewer_overlay.rs</span>
+        </div>
+        <div class="win-frame ${w.fullscreen ? 'is-f11' : ''}">
+          <div class="win-titlebar">
+            <span>MioCube 桌面串流 · LAPTOP</span>
+            <div class="win-sys-btns">
+              <button class="win-sys-btn" data-wact="noop" title="最小化">─</button>
+              <button class="win-sys-btn" data-wact="f11" title="全屏 (F11)">□</button>
+              <button class="win-sys-btn cls" data-wact="disconnect" title="断开关闭">×</button>
+            </div>
+          </div>
+          <div class="win-canvas">
+            ${desktopWallpaperHtml(w.displayId)}
+            ${overlayHtml}
+            ${w.hideFloatingButton && !w.expanded ? `<button class="win-btn" data-wact="toggle-bar" style="position:absolute;left:12px;bottom:46px;z-index:30;">模拟按 Ctrl+Alt+~ 唤出控制栏</button>` : ''}
+            ${w.toast ? `<div class="and-toast">${esc(w.toast)}</div>` : ''}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderAndroidPanel() {
+    const a = state.and;
+    const resLabel = a.resolution === 2160 ? '原始' : `${a.resolution}p`;
+    const soundLabel = a.muted ? '已静音' : 'Opus';
+    const statusText = `LAPTOP · ${a.mode}\nHEVC 硬解 · 2560×1440 · ${a.fps} FPS · ${soundLabel}`;
+
+    const modes = [
+      { id: '触控直点', label: '触控直点' },
+      { id: '触控板', label: '触控板' },
+      { id: '屏上板', label: '屏上板' },
+      { id: '原生多点', label: '原生多点 · 10 指' }
+    ];
+
+    const opt = (act, val, label, selected = false, disabled = false) =>
+      `<button class="and-opt ${selected ? 'selected' : ''} ${disabled ? 'disabled' : ''}" data-aact="${act}" data-val="${esc(val)}">${selected ? '✓  ' : ''}${esc(label)}</button>`;
+
+    const menuHtml = a.expanded ? `
+      <div class="and-shade" data-aact="close-menu">
+        <div class="and-menu" data-stop="1" role="dialog" aria-label="Android 真实 HUD 菜单">
+          <div class="and-status">${esc(statusText)}</div>
+          ${modes.map(m => opt('mode', m.id, m.label, a.mode === m.id)).join('')}
+          ${opt('ime', '', '打开输入法')}
+          ${opt('shortcuts', '', '快捷键')}
+          ${opt('capture', '', '捕获鼠标', a.captureMouse)}
+          <div class="and-slider-wrap">
+            <div class="and-slider-lbl" id="andPtrLbl">指针速度 · ${a.pointerPercent}%</div>
+            <input class="and-slider" type="range" min="25" max="200" step="25" value="${a.pointerPercent}" data-aslider="pointer">
+          </div>
+          <div class="and-slider-wrap">
+            <div class="and-slider-lbl" id="andScrLbl">滚动速度 · ${a.scrollPercent}%</div>
+            <input class="and-slider" type="range" min="25" max="400" step="25" value="${a.scrollPercent}" data-aslider="scroll">
+          </div>
+          ${opt('three', '', '三指切窗 · 原始触点', a.threeFinger)}
+          ${opt('four', '', '四指桌面 · 原始触点', a.fourFinger)}
+          ${opt('orient', '', '切换横竖屏')}
+          ${opt('auto-orient', '', '自动旋转')}
+          ${opt('adjust', '', a.adjusting ? '结束调整' : '本机调整画面')}
+          ${opt('mute', '', a.muted ? '打开声音' : '静音')}
+          <div class="and-slider-wrap">
+            <div class="and-slider-lbl" id="andVolLbl">播放音量 · ${a.volume}%</div>
+            <input class="and-slider" type="range" min="0" max="100" step="1" value="${a.volume}" data-aslider="volume">
+          </div>
+          ${opt('cycle-res', '', `清晰度上限 · ${resLabel}`)}
+          ${opt('cycle-fps', '', `目标帧率 · ${a.fps} FPS`)}
+          ${opt('disconnect', '', '断开连接')}
+          ${opt('close-menu', '', '收起')}
+        </div>
+      </div>
+    ` : `
+      <div class="and-ball">
+        <button class="and-ball-btn ime" data-aact="ball-ime" title="点击打开输入法，长按或右键展开快捷键">⌨</button>
+        <button class="and-ball-btn grip" data-aact="open-menu" title="串流控制（拖动停靠）">☰</button>
+      </div>
+    `;
+
+    const padHtml = (!a.disconnected && a.mode === '屏上板') ? `
+      <div class="and-pad">
+        <div class="and-pad-grip">━━━━</div>
+        <div class="and-pad-mid">
+          <div class="and-pad-area">指针触控区</div>
+          <div class="and-pad-scroll">↕</div>
+        </div>
+        <div class="and-pad-keys">
+          <button data-aact="pad-btn" data-val="左键">左键</button>
+          <button data-aact="pad-btn" data-val="右键">右键</button>
+        </div>
+      </div>
+    ` : '';
+
+    const tbKeys = [
+      'Esc','Tab','Ctrl','Alt','Shift','Win','←','↑','↓','→','Del','Ctrl+Alt+Del','右键',
+      'F1','F2','F3','F4','F5','F6','F7','F8','F9','F10','F11','F12','Home','End','PgUp','PgDn'
+    ];
+    const toolbarHtml = (!a.disconnected && a.toolbarOpen) ? `
+      <div class="and-toolbar">
+        ${tbKeys.map(k => {
+          const isMod = ['Ctrl','Alt','Shift','Win'].includes(k);
+          const on = isMod && a.stickyMods[k];
+          return `<button class="and-tb-btn ${on ? 'mod-on' : ''}" data-aact="tb-key" data-val="${esc(k)}">${esc(k)}</button>`;
+        }).join('')}
+      </div>
+    ` : '';
+
+    const adjustBannerHtml = (!a.disconnected && a.adjusting) ? `
+      <div class="and-adj-banner">
+        <span>本机画面缩放：${a.zoom.toFixed(1)}×</span>
+        <button data-aact="zoom-in">放大</button>
+        <button data-aact="zoom-reset">重置 1× </button>
+        <button data-aact="adjust">结束调整</button>
+      </div>
+    ` : '';
+
+    const discHtml = a.disconnected ? `
+      <div style="position:absolute;inset:0;background:rgba(0,0,0,0.88);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;z-index:45;">
+        <div style="font-size:14px;color:#c9d1d9;">Android StreamViewerActivity 已 finish()</div>
+        <button class="win-btn selected" data-aact="reconnect">重新进入 Android 串流演示</button>
+      </div>
+    ` : '';
+
+    return `
+      <div class="panel-wrap">
+        <div class="panel-meta">
+          <div><strong>② Android 端串流现状</strong>（原生 Activity + StreamHudOverlay + 屏上板 + 快捷键条）</div>
+          <span class="src-tag">StreamViewerActivity.kt + StreamHudOverlay.kt</span>
+        </div>
+        <div class="and-shell ${a.landscape ? 'landscape' : 'portrait'}">
+          <div class="and-video-wrap">
+            <div class="and-video-surface" style="transform:scale(${a.zoom});">
+              ${desktopWallpaperHtml(1)}
+            </div>
+          </div>
+          ${padHtml}
+          ${toolbarHtml}
+          ${adjustBannerHtml}
+          ${!a.disconnected ? menuHtml : ''}
+          ${discHtml}
+          ${a.toast ? `<div class="and-toast">${esc(a.toast)}</div>` : ''}
+        </div>
+      </div>
+    `;
+  }
+
+  function render() {
+    const grid = $('#stageGrid');
+    grid.classList.toggle('is-split', state.viewMode === 'split');
+    let html = '';
+    if (state.viewMode === 'split' || state.viewMode === 'win') html += renderWindowsPanel();
+    if (state.viewMode === 'split' || state.viewMode === 'android') html += renderAndroidPanel();
+    grid.innerHTML = html;
+
+    document.querySelectorAll('#viewSeg button').forEach(b => {
+      b.classList.toggle('active', b.dataset.view === state.viewMode);
+    });
+  }
+
+  // Click delegation
+  $('#stageGrid').addEventListener('click', (e) => {
+    const wEl = e.target.closest('[data-wact]');
+    if (wEl) {
+      const act = wEl.dataset.wact;
+      const val = wEl.dataset.val;
+      const w = state.win;
+      if (act === 'toggle-bar') { w.expanded = !w.expanded; render(); }
+      else if (act === 'codec') { w.codec = val; render(); showWinToast(`Windows 编码已切换为 ${val}`); }
+      else if (act === 'res') { w.resCap = val; render(); showWinToast(`分辨率上限：${val}`); }
+      else if (act === 'fps') { w.fps = Number(val); render(); showWinToast(`目标帧率：${val} FPS`); }
+      else if (act === 'bitrate') { w.bitrate = val; render(); showWinToast(`码率上限：${val}`); }
+      else if (act === 'hostmode') { w.hostDisplayMode = val; render(); showWinToast(`主机分辨率：${val}`); }
+      else if (act === 'display') { w.displayId = Number(val); render(); showWinToast(`已切换至显示器 ${val}`); }
+      else if (act === 'audio') { w.audioEnabled = !w.audioEnabled; render(); }
+      else if (act === 'vol') { w.volume = Number(val); w.audioEnabled = true; render(); }
+      else if (act === 'vsync') { w.vsync = !w.vsync; render(); }
+      else if (act === 'hide-pill') { w.hideFloatingButton = !w.hideFloatingButton; render(); showWinToast(w.hideFloatingButton ? '收起后将隐藏悬浮按钮（Ctrl+Alt+~ 唤出）' : '已恢复悬浮按钮'); }
+      else if (act === 'immersive') { w.immersiveKeys = !w.immersiveKeys; render(); }
+      else if (act === 'cfr') { w.constantFps = !w.constantFps; render(); }
+      else if (act === 'cad') { showWinToast('已发送 Ctrl+Alt+Del'); }
+      else if (act === 'f11') { w.fullscreen = !w.fullscreen; if (w.fullscreen) w.expanded = false; render(); }
+      else if (act === 'disconnect') { w.disconnected = true; w.expanded = false; render(); }
+      else if (act === 'reconnect') { w.disconnected = false; w.expanded = true; render(); }
+      return;
+    }
+
+    const aEl = e.target.closest('[data-aact]');
+    if (aEl) {
+      if (aEl.dataset.aact === 'close-menu' && e.target.closest('[data-stop="1"]') && !aEl.classList.contains('and-opt')) return;
+      const act = aEl.dataset.aact;
+      const val = aEl.dataset.val;
+      const a = state.and;
+      const closeAfter = () => { a.expanded = false; };
+
+      if (act === 'open-menu') { a.expanded = true; a.toolbarOpen = false; render(); }
+      else if (act === 'close-menu') { a.expanded = false; render(); }
+      else if (act === 'ball-ime') { a.imeOpen = !a.imeOpen; showAndToast(a.imeOpen ? '已弹出 Android 系统输入法（长按 ⌨ 可开快捷键）' : '已收起输入法'); }
+      else if (act === 'mode') { a.mode = val; a.adjusting = false; closeAfter(); render(); showAndToast(`输入模式：${val}`); }
+      else if (act === 'ime') { a.imeOpen = !a.imeOpen; closeAfter(); render(); showAndToast('切换系统输入法'); }
+      else if (act === 'shortcuts') { a.toolbarOpen = !a.toolbarOpen; closeAfter(); render(); }
+      else if (act === 'capture') { a.captureMouse = !a.captureMouse; closeAfter(); render(); showAndToast(a.captureMouse ? '已开启外接鼠标捕获' : '已关闭鼠标捕获'); }
+      else if (act === 'three') { a.threeFinger = !a.threeFinger; closeAfter(); render(); }
+      else if (act === 'four') { a.fourFinger = !a.fourFinger; closeAfter(); render(); }
+      else if (act === 'orient') { a.landscape = !a.landscape; closeAfter(); render(); }
+      else if (act === 'auto-orient') { closeAfter(); render(); showAndToast('已切换为自动旋转'); }
+      else if (act === 'adjust') { a.adjusting = !a.adjusting; closeAfter(); render(); }
+      else if (act === 'zoom-in') { a.zoom = Math.min(2.5, +(a.zoom + 0.3).toFixed(1)); render(); }
+      else if (act === 'zoom-reset') { a.zoom = 1.0; render(); }
+      else if (act === 'mute') { a.muted = !a.muted; closeAfter(); render(); }
+      else if (act === 'cycle-res') {
+        const order = [720, 1080, 1440, 2160];
+        a.resolution = order[(order.indexOf(a.resolution) + 1) % order.length];
+        closeAfter();
+        render();
+        showAndToast(a.resolution === 2160 ? '原始分辨率（真机行为：菜单已自动关闭）' : `清晰度上限 ${a.resolution}p（菜单已自动关闭）`);
+      }
+      else if (act === 'cycle-fps') {
+        const order = [30, 60, 120];
+        a.fps = order[(order.indexOf(a.fps) + 1) % order.length];
+        closeAfter();
+        render();
+        showAndToast(`目标帧率 ${a.fps} FPS（菜单已自动关闭）`);
+      }
+      else if (act === 'pad-btn') { showAndToast(`屏上板点击：${val}`); }
+      else if (act === 'tb-key') {
+        if (['Ctrl','Alt','Shift','Win'].includes(val)) {
+          a.stickyMods[val] = !a.stickyMods[val];
+          render();
+        } else {
+          showAndToast(`发送快捷键：${val}`);
+        }
+      }
+      else if (act === 'disconnect') { a.disconnected = true; a.expanded = false; render(); }
+      else if (act === 'reconnect') { a.disconnected = false; a.expanded = true; render(); }
+    }
+  });
+
+  // Android SeekBar live input (does not close menu, matching real StreamHudOverlay.kt)
+  $('#stageGrid').addEventListener('input', (e) => {
+    const sl = e.target.closest('[data-aslider]');
+    if (!sl) return;
+    const v = Number(sl.value);
+    const k = sl.dataset.aslider;
+    if (k === 'pointer') { state.and.pointerPercent = v; const el = $('#andPtrLbl'); if (el) el.textContent = `指针速度 · ${v}%`; }
+    if (k === 'scroll') { state.and.scrollPercent = v; const el = $('#andScrLbl'); if (el) el.textContent = `滚动速度 · ${v}%`; }
+    if (k === 'volume') { state.and.volume = v; const el = $('#andVolLbl'); if (el) el.textContent = `播放音量 · ${v}%`; }
+  });
+
+  // Right-click on Android ⌨ ball simulates long-press -> shortcuts toolbar
+  $('#stageGrid').addEventListener('contextmenu', (e) => {
+    if (e.target.closest('[data-aact="ball-ime"]')) {
+      e.preventDefault();
+      state.and.toolbarOpen = !state.and.toolbarOpen;
+      render();
+      showAndToast('长按 ⌨：切换底部快捷键栏');
+    }
+  });
+
+  // Keyboard shortcuts matching Windows viewer_overlay.rs
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'F11') {
+      e.preventDefault();
+      state.win.fullscreen = !state.win.fullscreen;
+      if (state.win.fullscreen) state.win.expanded = false;
+      render();
+    } else if (e.ctrlKey && e.altKey && (e.key === '`' || e.key === '~')) {
+      e.preventDefault();
+      state.win.expanded = !state.win.expanded;
+      render();
+    } else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'd') {
+      e.preventDefault();
+      state.win.displayId = state.win.displayId === 1 ? 2 : 1;
+      render();
+      showWinToast(`Ctrl+Shift+D：已切至显示器 ${state.win.displayId}`);
+    }
+  });
+
+  $('#viewSeg').addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-view]');
+    if (!btn) return;
+    state.viewMode = btn.dataset.view;
+    render();
+  });
+
+  $('#btnToggleBoth').addEventListener('click', () => {
+    const next = !(state.win.expanded && state.and.expanded);
+    state.win.expanded = next;
+    state.and.expanded = next;
+    render();
+  });
+
+  $('#btnResetAll').addEventListener('click', () => {
+    const vm = state.viewMode;
+    state = createInitialState();
+    state.viewMode = vm;
+    render();
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

@@ -525,45 +525,69 @@
   }
   .join-req-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 
-  /* ==================== CONTINUITY BENTO STRIP ==================== */
-  .bento-strip { display: grid; grid-template-columns: 1.32fr 1fr 1fr; gap: 14px; align-items: stretch; }
-  .app-shell[data-vp="960"] .bento-strip { grid-template-columns: 1.25fr 1fr 1fr; gap: 12px; }
-  .app-shell[data-vp="640"] .bento-strip { grid-template-columns: 1fr 1fr; gap: 10px; }
-  .app-shell[data-vp="640"] .bento-tile.tile-kvm { grid-column: 1 / -1; }
-  .app-shell[data-vp="390"] .bento-strip { grid-template-columns: 1fr 1fr; gap: 10px; }
+  /* ==================== CONTINUITY BENTO STRIP (SYMMETRIC 4-UP TILES OR UNIFIED BAR) ==================== */
+  .bento-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
+  .app-shell[data-vp="960"] .bento-strip { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .app-shell[data-vp="640"] .bento-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .app-shell[data-vp="390"] .bento-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 
   .bento-tile {
     background: var(--bg-card); border: 1px solid var(--border-hairline); border-radius: var(--radius-lg);
-    padding: 13px 15px; box-shadow: var(--shadow-card); display: flex; flex-direction: column;
-    justify-content: space-between; min-height: 112px; position: relative;
+    padding: 11px 13px; box-shadow: var(--shadow-card); display: flex; flex-direction: column;
+    justify-content: space-between; min-height: 82px; gap: 10px; position: relative;
     transition: background 0.18s, border-color 0.18s, box-shadow 0.18s, transform 0.14s, opacity 0.18s;
     cursor: pointer; user-select: none;
   }
   .bento-tile:hover { box-shadow: var(--shadow-card-hover); border-color: var(--border-subtle); }
   .bento-tile.is-blue-active { background: var(--bg-blue-soft); border-color: rgba(0, 122, 255, 0.22); }
   .bento-tile.is-dimmed { opacity: 0.62; }
+  .app-shell[data-vp="390"] .bento-tile.is-span-full { grid-column: 1 / -1; min-height: 70px; }
+
+  /* Layout 2: Unified Single-Card 4-Cell Slim Bar */
+  .bento-strip.style-bar {
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0;
+    background: var(--bg-card); border: 1px solid var(--border-hairline);
+    border-radius: var(--radius-lg); box-shadow: var(--shadow-card); overflow: hidden;
+  }
+  .app-shell[data-vp="640"] .bento-strip.style-bar,
+  .app-shell[data-vp="390"] .bento-strip.style-bar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bento-strip.style-bar .bento-tile {
+    border: none; border-radius: 0; box-shadow: none; background: transparent;
+    min-height: 66px; padding: 10px 14px; gap: 6px;
+    border-right: 1px solid var(--border-hairline);
+  }
+  .bento-strip.style-bar .bento-tile:last-child { border-right: none; }
+  .bento-strip.style-bar .bento-tile:hover { background: #F8F9FB; box-shadow: none; }
+  .bento-strip.style-bar .bento-tile.is-blue-active { background: rgba(0, 122, 255, 0.045); }
+  .bento-strip.style-bar .bento-tile.is-blue-active:hover { background: rgba(0, 122, 255, 0.075); }
+  .app-shell[data-vp="640"] .bento-strip.style-bar .bento-tile:nth-child(2n),
+  .app-shell[data-vp="390"] .bento-strip.style-bar .bento-tile:nth-child(2n) { border-right: none; }
+  .app-shell[data-vp="640"] .bento-strip.style-bar .bento-tile:nth-child(n+3),
+  .app-shell[data-vp="390"] .bento-strip.style-bar .bento-tile:nth-child(n+3) { border-top: 1px solid var(--border-hairline); }
+  .app-shell[data-vp="390"] .bento-strip.style-bar .bento-tile.is-span-full { border-right: none; border-top: 1px solid var(--border-hairline); }
+
   .bento-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .bento-title-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .bento-ico {
-    width: 28px; height: 28px; border-radius: 9px; display: inline-flex; align-items: center; justify-content: center;
+    width: 26px; height: 26px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center;
     background: var(--bg-subtle); color: var(--text-secondary); flex-shrink: 0; transition: background 0.18s, color 0.18s;
   }
   .bento-ico.on { background: var(--accent); color: #FFFFFF; }
   .bento-ico.on-soft { background: rgba(0, 122, 255, 0.13); color: var(--accent); }
-  .bento-title { font-size: 14px; font-weight: 600; letter-spacing: -0.2px; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .bento-body { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
-  .bento-sub { font-size: 12px; color: var(--text-secondary); line-height: 1.4; }
-  .bento-micro { font-size: 11px; color: var(--text-tertiary); line-height: 1.35; }
-  .bento-footer { margin-top: 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .bento-title { font-size: 13.5px; font-weight: 600; letter-spacing: -0.2px; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bento-body { margin-top: 4px; display: flex; flex-direction: column; gap: 2px; }
+  .bento-sub { font-size: 12px; color: var(--text-secondary); line-height: 1.35; }
+  .bento-micro { font-size: 11.5px; color: var(--text-tertiary); line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bento-footer { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
   .bento-link {
-    font-size: 12px; font-weight: 600; color: var(--accent); display: inline-flex; align-items: center;
-    gap: 2px; padding: 2px 6px; margin: -2px -6px; border-radius: 6px; transition: background 0.14s;
+    font-size: 11.5px; font-weight: 600; color: var(--accent); display: inline-flex; align-items: center; flex-shrink: 0;
+    gap: 2px; padding: 2px 5px; margin: -2px -5px; border-radius: 6px; transition: background 0.14s;
   }
   .bento-link:hover { background: rgba(0, 122, 255, 0.1); }
   .mini-push-pill {
-    display: inline-flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: var(--radius-pill);
+    display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: var(--radius-pill);
     background: #FFFFFF; border: 1px solid rgba(0, 122, 255, 0.22); color: var(--accent);
-    font-size: 11.5px; font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+    font-size: 11px; font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04); flex-shrink: 0;
   }
   .mini-push-pill:active { transform: scale(0.95); background: var(--bg-blue-soft-2); }
 
@@ -3712,6 +3736,10 @@
         <button data-scene="paused">暂停同步</button>
         <button data-scene="removed">已离开/移除</button>
       </div>
+      <div class="demo-seg" id="bentoStyleSeg" title="对比顶部 4 项本机全局开关的两种排布">
+        <button data-bstyle="tiles" class="active">排布 1 · 4 联薄磁贴</button>
+        <button data-bstyle="bar">排布 2 · 一体超薄白条</button>
+      </div>
     </div>
 
     <div class="demo-group">
@@ -3916,7 +3944,7 @@
       files:         { group: 'daily', label: '接收文件', desc: '允许其他设备向本机发送文件', enabled: true,  peers: { u22sz: true, laptop: true, pixel9: true, 'nas-rack': true } },
       clipboard:     { group: 'daily', label: '通用剪贴板', desc: '与已选设备双向同步复制内容', enabled: true,  peers: { u22sz: true, laptop: true, pixel9: true, 'nas-rack': false } },
       desktop_input: { group: 'daily', label: '共享键鼠', desc: '允许其他电脑的光标滑入本机屏幕', enabled: true,  peers: { u22sz: true, laptop: true, pixel9: false, 'nas-rack': false } },
-      desktop_stream:{ group: 'daily', label: '桌面被观看', desc: '允许其他设备远程查看与操控本机画面', enabled: true,  peers: { u22sz: true, laptop: true, pixel9: true, 'nas-rack': false } },
+      desktop_stream:{ group: 'daily', label: '远程桌面（允许看/控本机）', desc: '开启后同网正式设备可直接连接，单机卡片可单独禁止', enabled: false, peers: { u22sz: true, laptop: true, pixel9: true, 'nas-rack': false } },
       notifications: { group: 'daily', label: '发送通知', desc: '将本机系统通知同步到其他设备', enabled: true,  peers: { u22sz: true, laptop: true, pixel9: true, 'nas-rack': false } },
       terminal:      { group: 'dev',   label: '远程终端', desc: '允许其他设备通过终端连接本机', enabled: true,  peers: { u22sz: true, laptop: true, pixel9: false, 'nas-rack': false } },
       web:           { group: 'dev',   label: '内网网页代理', desc: '允许其他设备访问本机开放的本地网页', enabled: true,  peers: { u22sz: true, laptop: true, pixel9: true, 'nas-rack': false } },
@@ -3974,7 +4002,9 @@
     },
 
     continuity: {
+      bentoStyle: 'tiles', // 'tiles' (4联薄磁贴) | 'bar' (一体超薄白条)
       kvmOn: true,
+      hostStreamOn: false,
       damping: 'soft',
       clipboardOn: true,
       clipSyncText: true,
@@ -5831,24 +5861,62 @@
   }
 
   // ==================== LENS 1 · 日常 (4-STATE ZERO-HEIGHT-INCREASE LINKAGE) ====================
+  function getExcludedDevicesForPref(prefKey) {
+    return getVisibleDevices().filter((d) => {
+      if (prefKey === 'kvm' && d.kind === 'phone') return false;
+      if (prefKey === 'notif' && d.kind !== 'phone') return false;
+      return d.prefs[prefKey] === false;
+    });
+  }
+
   function renderDesktopBentoHtml() {
     const dockedCount = state.desk.groups.filter((g) => g.docked).length;
     const kvmActive = state.continuity.kvmOn && !state.paused;
+    const streamActive = state.continuity.hostStreamOn && !state.paused;
     const clipActive = state.continuity.clipboardOn && !state.paused;
     const notifActive = state.continuity.notifOn && !state.paused;
-    const onlineCount = getVisibleDevices().filter((d) => d.online).length;
+    const isBar = state.continuity.bentoStyle === 'bar';
+
+    const exKvm = getExcludedDevicesForPref('kvm').length;
+    const exStream = getExcludedDevicesForPref('stream').length;
+    const exClip = getExcludedDevicesForPref('clip').length;
+    const exNotif = getExcludedDevicesForPref('notif').length;
+
+    const kvmSub = state.paused
+      ? '已暂停'
+      : !state.continuity.kvmOn
+        ? '已关闭 · 开启即对私网生效'
+        : state.crossScreen.active
+          ? '鼠标正在其他屏幕'
+          : `已排 ${dockedCount} 台${exKvm ? ` · 已排除 ${exKvm} 台` : ''}`;
+
+    const streamSub = state.paused
+      ? '已暂停'
+      : !state.continuity.hostStreamOn
+        ? '已关闭 · 点右侧开启'
+        : state.incomingStreamViewer
+          ? `${state.incomingStreamViewer.name} 正在查看`
+          : `私网可直连${exStream ? ` · 已排除 ${exStream} 台` : state.hostStreamMuteOnViewed ? ' · 自动静音' : ''}`;
+
+    const clipSub = state.paused
+      ? '已暂停'
+      : !state.continuity.clipboardOn
+        ? '已关闭 · 点右侧开启'
+        : exClip
+          ? `私网互通 · 已排除 ${exClip} 台`
+          : getClipSummary();
 
     const notifSub = state.paused
-      ? '同步已暂停 · 恢复后自动续连'
+      ? '已暂停'
       : !state.continuity.notifOn
-        ? '已关闭 · 手机消息仅留在手机端'
+        ? '已关闭 · 仅留在手机端'
         : state.continuity.notifMutedMin > 0
-          ? `静音中 · 剩余 ${state.continuity.notifMutedMin} 分钟`
-          : `接收 ${state.selfMobileName} · ${getPrivacyLabel()}`;
+          ? `静音中 · 剩 ${state.continuity.notifMutedMin} 分钟`
+          : `${getPrivacyLabel()}${exNotif ? ` · 已排除 ${exNotif} 台` : ''}`;
 
     return `
-      <section class="bento-strip" aria-label="连续互通控制磁贴">
-        <div class="bento-tile tile-kvm ${state.paused ? 'is-dimmed' : ''}" id="tileKvm" data-act="open-desk" role="button" tabindex="0">
+      <section class="bento-strip ${isBar ? 'style-bar' : ''}" aria-label="本机全局协作开关">
+        <div class="bento-tile ${state.paused ? 'is-dimmed' : ''}" id="tileKvm" data-act="open-desk" role="button" tabindex="0">
           <div class="bento-head">
             <div class="bento-title-wrap">
               <span class="bento-ico ${kvmActive ? 'on' : ''}">${ICONS.kvm}</span>
@@ -5856,10 +5924,23 @@
             </div>
             <button class="ios-switch ${kvmActive ? 'on' : ''} ${state.paused ? 'disabled' : ''}" data-act="toggle-kvm" aria-label="开关共享键鼠"></button>
           </div>
-          <div class="mini-topo-box" title="点击展开多屏刚体桌垫">${renderMiniTopologySVG()}</div>
           <div class="bento-footer">
-            <span class="bento-micro">${state.paused ? '已暂停' : state.crossScreen.active ? '鼠标正在其他屏幕' : `已排齐 ${dockedCount} 台电脑 · ${getDampingLabel()}`}</span>
-            <span class="bento-link">编排屏幕 ${ICONS.chevRight}</span>
+            <span class="bento-micro" title="${esc(kvmSub)}">${esc(kvmSub)}</span>
+            <span class="bento-link">编排 ${ICONS.chevRight}</span>
+          </div>
+        </div>
+
+        <div class="bento-tile ${streamActive ? 'is-blue-active' : ''} ${state.paused ? 'is-dimmed' : ''}" data-act="open-host-stream" role="button" tabindex="0">
+          <div class="bento-head">
+            <div class="bento-title-wrap">
+              <span class="bento-ico ${streamActive ? 'on' : ''}">${ICONS.monitor}</span>
+              <span class="bento-title">远程桌面</span>
+            </div>
+            <button class="ios-switch blue ${streamActive ? 'on' : ''} ${state.paused ? 'disabled' : ''}" data-act="toggle-host-stream" aria-label="开关允许远程查看本机桌面"></button>
+          </div>
+          <div class="bento-footer">
+            <span class="bento-micro" title="${esc(streamSub)}">${esc(streamSub)}</span>
+            <button class="bento-link" data-act="open-host-stream">选项 ${ICONS.chevRight}</button>
           </div>
         </div>
 
@@ -5871,13 +5952,8 @@
             </div>
             <button class="ios-switch blue ${clipActive ? 'on' : ''} ${state.paused ? 'disabled' : ''}" data-act="toggle-clip" aria-label="开关通用剪贴板"></button>
           </div>
-          <div class="bento-body">
-            <div class="bento-sub" style="color:${clipActive ? '#005EC4' : ''};font-weight:${clipActive ? '600' : '400'};">
-              ${state.paused ? '同步已暂停' : clipActive ? `已开启 · ${onlineCount} 台设备双向互通` : '已关闭 · 轻点右上角开启'}
-            </div>
-          </div>
           <div class="bento-footer">
-            <span class="bento-micro">${esc(clipActive ? getClipSummary() : '可设置是否同步文件及大小上限')}</span>
+            <span class="bento-micro" title="${esc(clipSub)}">${esc(clipSub)}</span>
             <button class="bento-link" data-act="open-clip">选项 ${ICONS.chevRight}</button>
           </div>
         </div>
@@ -5890,11 +5966,8 @@
             </div>
             <button class="ios-switch ${notifActive ? 'on' : ''} ${state.paused ? 'disabled' : ''}" data-act="toggle-notif" aria-label="开关跨设备通知"></button>
           </div>
-          <div class="bento-body">
-            <div class="bento-sub">${esc(notifSub)}</div>
-          </div>
           <div class="bento-footer">
-            <span class="bento-micro">${state.continuity.notifQuickReply && notifActive ? '支持快捷回复与双向清除' : '点击右侧调整通知方式'}</span>
+            <span class="bento-micro" title="${esc(notifSub)}">${esc(notifSub)}</span>
             <button class="bento-link" data-act="open-notif">选项 ${ICONS.chevRight}</button>
           </div>
         </div>
@@ -5905,18 +5978,18 @@
   function renderMobileBentoHtml() {
     const clipActive = state.continuity.clipboardOn && !state.paused;
     const notifActive = state.continuity.notifOn && !state.paused;
-    const pcCount = getVisibleDevices().filter((d) => d.online).length;
+    const streamActive = state.continuity.hostStreamOn && !state.paused;
+    const isBar = state.continuity.bentoStyle === 'bar';
 
     return `
-      <section class="bento-strip" aria-label="iOS 控制中心磁贴">
+      <section class="bento-strip ${isBar ? 'style-bar' : ''}" aria-label="移动端本机全局开关">
         <div class="bento-tile ${clipActive ? 'is-blue-active' : ''} ${state.paused ? 'is-dimmed' : ''}" data-act="open-clip">
           <div class="bento-head">
-            <span class="bento-ico ${clipActive ? 'on' : ''}">${ICONS.clip}</span>
+            <div class="bento-title-wrap">
+              <span class="bento-ico ${clipActive ? 'on' : ''}">${ICONS.clip}</span>
+              <span class="bento-title">剪贴板</span>
+            </div>
             <button class="ios-switch blue ${clipActive ? 'on' : ''} ${state.paused ? 'disabled' : ''}" data-act="toggle-clip" aria-label="开关通用剪贴板"></button>
-          </div>
-          <div class="bento-body">
-            <div class="bento-title">通用剪贴板</div>
-            <div class="bento-micro">${state.paused ? '同步已暂停' : clipActive ? (state.continuity.clipSyncFiles ? `含文件(≤${state.continuity.clipMaxFileMB || '不限'}${state.continuity.clipMaxFileMB ? 'MB' : ''})` : `${pcCount} 台电脑互通`) : '已关闭'}</div>
           </div>
           <div class="bento-footer">
             <button class="mini-push-pill" data-act="push-clip">↑ 推本机</button>
@@ -5926,15 +5999,29 @@
 
         <div class="bento-tile ${state.paused ? 'is-dimmed' : ''}" data-act="open-notif">
           <div class="bento-head">
-            <span class="bento-ico ${notifActive ? 'on-soft' : ''}">${ICONS.bell}</span>
+            <div class="bento-title-wrap">
+              <span class="bento-ico ${notifActive ? 'on-soft' : ''}">${ICONS.bell}</span>
+              <span class="bento-title">推通知</span>
+            </div>
             <button class="ios-switch ${notifActive ? 'on' : ''} ${state.paused ? 'disabled' : ''}" data-act="toggle-notif" aria-label="开关通知推电脑"></button>
           </div>
-          <div class="bento-body">
-            <div class="bento-title">通知推电脑</div>
-            <div class="bento-micro">${state.paused ? '已暂停' : !notifActive ? '已关闭' : state.continuity.notifMutedMin > 0 ? `静音 ${state.continuity.notifMutedMin} 分钟` : getPrivacyLabel()}</div>
+          <div class="bento-footer">
+            <span class="bento-micro">${state.paused ? '已暂停' : !notifActive ? '已关闭' : state.continuity.notifMutedMin > 0 ? `静音 ${state.continuity.notifMutedMin}m` : getPrivacyLabel()}</span>
+            <button class="bento-link" data-act="open-notif">选项 ${ICONS.chevRight}</button>
+          </div>
+        </div>
+
+        <div class="bento-tile is-span-full ${streamActive ? 'is-blue-active' : ''} ${state.paused ? 'is-dimmed' : ''}" data-act="open-host-stream">
+          <div class="bento-head">
+            <div class="bento-title-wrap">
+              <span class="bento-ico ${streamActive ? 'on' : ''}">${ICONS.monitor}</span>
+              <span class="bento-title">允许电脑镜像此设备</span>
+            </div>
+            <button class="ios-switch blue ${streamActive ? 'on' : ''} ${state.paused ? 'disabled' : ''}" data-act="toggle-host-stream" aria-label="开关允许电脑镜像此设备"></button>
           </div>
           <div class="bento-footer">
-            <button class="bento-link" data-act="open-notif">选项 ${ICONS.chevRight}</button>
+            <span class="bento-micro">${state.paused ? '同步已暂停' : streamActive ? '已开启 · 同网电脑可直接镜像' : '已关闭 · 需要被镜像时点开'}</span>
+            <button class="bento-link" data-act="open-host-stream">选项 ${ICONS.chevRight}</button>
           </div>
         </div>
       </section>
@@ -6016,9 +6103,11 @@
       }
 
       const exceptions = [];
-      if (!isPhone && dev.prefs.kvm === false) exceptions.push('键鼠已关闭');
-      if (dev.prefs.clip === false) exceptions.push('剪贴板已关闭');
-      if (isPhone && dev.prefs.notif === false) exceptions.push('通知已关闭');
+      if (!isPhone && dev.prefs.kvm === false) exceptions.push('键鼠已禁止');
+      if (dev.prefs.stream === false) exceptions.push('远程桌面已禁止');
+      if (dev.prefs.clip === false) exceptions.push('剪贴板已禁止');
+      if (isPhone && dev.prefs.notif === false) exceptions.push('通知已禁止');
+      if (dev.prefs.files === false) exceptions.push('收文件已禁止');
 
       const phoneSoftStatus = state.paused
         ? '同步已暂停'
@@ -7106,6 +7195,7 @@
       status: () => renderStatusPopover(root),
       diag: () => renderDiagSheet(root),
       desk: () => renderDeskMatSheet(root),
+      hostStream: () => renderHostStreamSheet(root),
       clip: () => renderClipSheet(root),
       notif: () => renderNotifSheet(root),
       device: () => renderDeviceSheet(root, ov.id),
@@ -7588,6 +7678,57 @@
     }
   }
 
+  // 3.5 Host Remote Desktop Options Sheet
+  function renderHostStreamSheet(root) {
+    const active = state.continuity.hostStreamOn;
+    const excluded = getExcludedDevicesForPref('stream');
+    root.innerHTML = `
+      <div class="scrim" id="scrimBg">
+        <div class="sheet" role="dialog" aria-label="远程桌面选项">
+          <div class="sheet-grabber"></div>
+          <div class="sheet-head"><span class="sheet-title">${isMobile() ? '被镜像选项' : '远程桌面选项'}</span><button class="sheet-close" data-act="close-overlay">×</button></div>
+          <div class="sheet-body">
+            <div style="font-size:12.5px;color:#6E6E73;padding:0 2px;line-height:1.5;">
+              开启后，同网正式设备均可直接查看与控制本机屏幕；若不想让某台特定设备连接，请在首页对应设备卡片的 <strong>•••</strong> 中单独禁止。
+            </div>
+            <div class="group-card">
+              <div class="list-row">
+                <div class="row-main">
+                  <span class="row-label">${isMobile() ? '允许同网电脑镜像此设备' : '允许同网设备查看与控制本机'}</span>
+                  <span class="row-desc">${active ? '已开启 · 对私网内全部正式成员开放（来宾仍拒绝）' : '已关闭 · 任何设备均无法连接本机屏幕'}</span>
+                </div>
+                <button type="button" class="ios-switch blue ${active ? 'on' : ''}" data-act="toggle-host-stream" aria-label="远程桌面总开关"></button>
+              </div>
+              ${!isMobile() ? `
+                <div class="list-row">
+                  <div class="row-main">
+                    <span class="row-label">被观看时自动静音本机扬声器</span>
+                    <span class="row-desc">仅由远端播放声音，避免电脑旁重复外放</span>
+                  </div>
+                  <button type="button" class="ios-switch ${state.hostStreamMuteOnViewed ? 'on' : ''}" data-act="toggle-host-stream-mute" aria-label="被观看时自动静音本机"></button>
+                </div>
+              ` : ''}
+            </div>
+            ${excluded.length ? `
+              <div>
+                <div style="font-size:12px;font-weight:600;color:#6E6E73;margin:0 0 6px 4px;">已单独禁止的设备（${excluded.length}）</div>
+                <div class="group-card">
+                  ${excluded.map((d) => `
+                    <div class="list-row">
+                      <div class="row-main"><span class="row-label">${esc(d.name)}</span><span class="row-desc">已写入单机显式拒绝</span></div>
+                      <button type="button" class="btn-pill xs" data-act="dev-pref" data-dev="${esc(d.id)}" data-pref="stream">恢复允许</button>
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+            ` : ''}
+          </div>
+        </div>
+      </div>
+    `;
+    $('#scrimBg').addEventListener('click', (e) => { if (e.target.id === 'scrimBg') closeOverlay(); });
+  }
+
   // 4. Universal Clipboard Options Sheet
   function renderClipSheet(root) {
     const c = state.continuity;
@@ -7785,15 +7926,16 @@
       `;
     } else {
       bodyHtml = `
-        <div style="font-size:12.5px;color:#6E6E73;padding:0 2px;">默认跟随上方全局开关；仅在需要给这台设备设例外时调整。</div>
+        <div style="font-size:12.5px;color:#6E6E73;padding:0 2px;line-height:1.5;">本机开启的日常能力默认对同网全部正式设备生效；仅在不想让 <strong>${esc(dev.name)}</strong> 使用某项能力时，在此单独关闭。</div>
         <div class="group-card">
-          ${(!isPhone && !isNas) ? `<div class="list-row"><div class="row-main"><span class="row-label">共享键鼠</span><span class="row-desc">允许光标滑入这台电脑</span></div><button class="ios-switch ${dev.prefs.kvm ? 'on' : ''}" data-act="dev-pref" data-dev="${esc(dev.id)}" data-pref="kvm"></button></div>` : ''}
-          ${!isNas ? `<div class="list-row"><div class="row-main"><span class="row-label">通用剪贴板</span><span class="row-desc">与这台设备双向互通复制内容</span></div><button class="ios-switch blue ${dev.prefs.clip ? 'on' : ''}" data-act="dev-pref" data-dev="${esc(dev.id)}" data-pref="clip"></button></div>` : ''}
-          ${isPhone ? `<div class="list-row"><div class="row-main"><span class="row-label">接收此手机通知</span><span class="row-desc">将这台手机的提醒同步到电脑</span></div><button class="ios-switch ${dev.prefs.notif ? 'on' : ''}" data-act="dev-pref" data-dev="${esc(dev.id)}" data-pref="notif"></button></div>` : ''}
-          <div class="list-row"><div class="row-main"><span class="row-label">来自此设备的文件自动接收</span><span class="row-desc">跳过确认直接保存到默认位置</span></div><button class="ios-switch ${dev.prefs.autoAccept ? 'on' : ''}" data-act="dev-pref" data-dev="${esc(dev.id)}" data-pref="autoAccept"></button></div>
+          ${(!isPhone && !isNas) ? `<div class="list-row"><div class="row-main"><span class="row-label">共享键鼠</span><span class="row-desc">${state.continuity.kvmOn ? '允许与这台电脑共享光标和键盘' : '本机总开关未开 · 开启后生效'}</span></div><button class="ios-switch ${dev.prefs.kvm !== false ? 'on' : ''}" data-act="dev-pref" data-dev="${esc(dev.id)}" data-pref="kvm"></button></div>` : ''}
+          ${!isNas ? `<div class="list-row"><div class="row-main"><span class="row-label">查看与控制本机屏幕</span><span class="row-desc">${state.continuity.hostStreamOn ? '允许这台设备远程串流本机画面' : '本机远程桌面未开 · 开启后生效'}</span></div><button class="ios-switch blue ${dev.prefs.stream !== false ? 'on' : ''}" data-act="dev-pref" data-dev="${esc(dev.id)}" data-pref="stream"></button></div>` : ''}
+          ${!isNas ? `<div class="list-row"><div class="row-main"><span class="row-label">通用剪贴板</span><span class="row-desc">${state.continuity.clipboardOn ? '与这台设备双向互通复制内容' : '本机剪贴板未开 · 开启后生效'}</span></div><button class="ios-switch blue ${dev.prefs.clip !== false ? 'on' : ''}" data-act="dev-pref" data-dev="${esc(dev.id)}" data-pref="clip"></button></div>` : ''}
+          ${isPhone ? `<div class="list-row"><div class="row-main"><span class="row-label">接收此手机通知</span><span class="row-desc">${state.continuity.notifOn ? '将这台手机的提醒同步到电脑' : '本机跨设备通知未开 · 开启后生效'}</span></div><button class="ios-switch ${dev.prefs.notif !== false ? 'on' : ''}" data-act="dev-pref" data-dev="${esc(dev.id)}" data-pref="notif"></button></div>` : ''}
+          <div class="list-row"><div class="row-main"><span class="row-label">接收此设备发来的文件</span><span class="row-desc">${state.localServices.files.enabled ? '默认开启 · 关闭后将拒收该设备发送的文件' : '本机文件接收总开关已关闭'}</span></div><button class="ios-switch ${dev.prefs.files !== false ? 'on' : ''}" data-act="dev-pref" data-dev="${esc(dev.id)}" data-pref="files"></button></div>
           ${(!isPhone && !isNas) ? `
             <button type="button" class="list-row clickable" data-act="open-stream-viewonly" data-dev="${esc(dev.id)}">
-              <div class="row-main"><span class="row-label">以「仅观看」方式看桌面</span><span class="row-desc">只看画面不发键鼠输入，适合演示旁观</span></div>
+              <div class="row-main"><span class="row-label">以「仅观看」方式看对方桌面</span><span class="row-desc">只看画面不发键鼠输入，适合演示旁观</span></div>
               <span class="row-right">${ICONS.chevRight}</span>
             </button>
           ` : ''}
@@ -8164,20 +8306,28 @@
         { id: 'pixel9', name: 'Pixel-9-Pro' },
         { id: 'nas-rack', name: 'nas-rack' }
       ];
+      const dailyPrefMap = { files: 'files', clipboard: 'clip', desktop_input: 'kvm', desktop_stream: 'stream', notifications: 'notif' };
       const renderSvcGroup = (groupKey, title) => `
         <div>
           <div style="font-size:12px;font-weight:600;color:#6E6E73;margin:0 0 6px 4px;">${title}</div>
           <div class="group-card">
-            ${svcEntries.filter(([, s]) => s.group === groupKey).map(([k, s]) => `
+            ${svcEntries.filter(([, s]) => s.group === groupKey).map(([k, s]) => {
+              const prefKey = dailyPrefMap[k];
+              const excludedPeers = prefKey ? getExcludedDevicesForPref(prefKey) : [];
+              return `
               <div style="padding:11px 14px;border-bottom:1px solid var(--border-hairline);display:flex;flex-direction:column;gap:8px;">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
                   <div class="row-main">
                     <span class="row-label">${esc(s.label)}</span>
-                    <span class="row-desc">${esc(s.desc)}</span>
+                    <span class="row-desc">${groupKey === 'daily'
+                      ? (s.enabled
+                          ? (excludedPeers.length ? `已对私网开放 · 已排除 ${excludedPeers.map((d) => d.name).join('、')}` : '已开启 · 同网正式设备默认可用')
+                          : '已关闭 · 任何设备不可访问')
+                      : esc(s.desc)}</span>
                   </div>
                   <button type="button" class="ios-switch ${s.enabled ? 'on' : ''}" data-act="local-svc-toggle" data-svc="${k}" aria-label="${esc(s.label)}"></button>
                 </div>
-                ${s.enabled ? `
+                ${groupKey === 'dev' && s.enabled ? `
                   <div class="peer-pill-row">
                     ${peerList.map((p) => `<button type="button" class="peer-toggle-chip ${s.peers[p.id] ? 'on' : ''}" data-act="local-svc-peer" data-svc="${k}" data-peer="${p.id}">${s.peers[p.id] ? '✓ ' : ''}${esc(p.name)}</button>`).join('')}
                   </div>
@@ -8189,16 +8339,16 @@
                   </div>
                 ` : ''}
               </div>
-            `).join('')}
+            `; }).join('')}
           </div>
         </div>
       `;
       bodyHtml = `
         <div style="font-size:12.5px;color:#6E6E73;padding:0 2px;line-height:1.5;">
-          统一管理「别人可以连我做什么」。关闭总开关会同步停用对应能力；开启后可点下方设备胶囊按需放行。
+          日常协作总开关开启后，默认对同网全部正式成员生效（来宾仍拒绝）；单台设备的排除请在首页对应设备卡片 <strong>•••</strong> 中调整。
         </div>
-        ${renderSvcGroup('daily', '日常协作服务（5 项）')}
-        ${renderSvcGroup('dev', '远程开发服务（4 项）')}
+        ${renderSvcGroup('daily', '日常协作服务（5 项 · 开即对私网生效）')}
+        ${renderSvcGroup('dev', '远程开发服务（4 项 · 按设备显式放行）')}
       `;
     } else if (page === 'relay') {
       const m = state.mesh;
@@ -9938,25 +10088,36 @@
     'toggle-kvm': () => {
       if (state.paused) return showToast('请先恢复全部同步');
       state.continuity.kvmOn = !state.continuity.kvmOn;
+      state.localServices.desktop_input.enabled = state.continuity.kvmOn;
       if (!state.continuity.kvmOn) state.crossScreen.active = false;
-      syncDemoBar(); renderAll(); showToast(state.continuity.kvmOn ? '已开启共享键鼠' : '已关闭共享键鼠');
+      syncDemoBar(); renderAll(); showToast(state.continuity.kvmOn ? '已开启共享键鼠（同网正式设备可用）' : '已关闭共享键鼠');
+    },
+    'open-host-stream': () => openOverlay({ type: 'hostStream' }),
+    'toggle-host-stream': () => {
+      if (state.paused) return showToast('请先恢复全部同步');
+      state.continuity.hostStreamOn = !state.continuity.hostStreamOn;
+      state.localServices.desktop_stream.enabled = state.continuity.hostStreamOn;
+      if (!state.continuity.hostStreamOn) state.incomingStreamViewer = null;
+      syncDemoBar(); renderAll(); showToast(state.continuity.hostStreamOn ? '已开启远程桌面（同网正式设备可直接连接）' : '已关闭远程桌面');
     },
     'open-clip': () => openOverlay({ type: 'clip' }),
     'toggle-clip': () => {
       if (state.paused) return showToast('请先恢复全部同步');
       state.continuity.clipboardOn = !state.continuity.clipboardOn;
-      renderAll(); showToast(state.continuity.clipboardOn ? '通用剪贴板已开启' : '通用剪贴板已关闭');
+      state.localServices.clipboard.enabled = state.continuity.clipboardOn;
+      renderAll(); showToast(state.continuity.clipboardOn ? '通用剪贴板已开启（同网正式设备可用）' : '通用剪贴板已关闭');
     },
     'push-clip': () => {
       if (state.paused) return showToast('请先恢复全部同步');
-      state.continuity.clipboardOn = true; renderAll();
+      state.continuity.clipboardOn = true; state.localServices.clipboard.enabled = true; renderAll();
       showToast(`已将本机剪贴板推送至 ${getVisibleDevices().filter((d) => d.online).length} 台电脑`);
     },
     'open-notif': () => openOverlay({ type: 'notif' }),
     'toggle-notif': () => {
       if (state.paused) return showToast('请先恢复全部同步');
       state.continuity.notifOn = !state.continuity.notifOn;
-      renderAll(); showToast(state.continuity.notifOn ? '已开启跨设备通知' : '已关闭跨设备通知');
+      state.localServices.notifications.enabled = state.continuity.notifOn;
+      renderAll(); showToast(state.continuity.notifOn ? '已开启跨设备通知（同网正式设备可用）' : '已关闭跨设备通知');
     },
     'open-mirror': () => openPhoneMirror(),
     'open-stream': (el) => openStream(el.dataset.dev, Number(el.dataset.idx) || 0),
@@ -10314,7 +10475,13 @@
     },
     'dev-pref': (el) => {
       const target = el.dataset.dev === 'nas-rack' ? state.headlessServer : state.devices.find((d) => d.id === el.dataset.dev);
-      if (target) { target.prefs[el.dataset.pref] = !target.prefs[el.dataset.pref]; renderOverlay(); renderMain(); }
+      if (target) {
+        const key = el.dataset.pref;
+        const cur = target.prefs[key] !== false;
+        target.prefs[key] = !cur;
+        renderOverlay();
+        renderMain();
+      }
     },
     'remove-device': (el) => {
       const dev = state.devices.find((d) => d.id === el.dataset.dev);
@@ -10569,6 +10736,7 @@
       svc.enabled = !svc.enabled;
       if (k === 'clipboard') state.continuity.clipboardOn = svc.enabled;
       if (k === 'desktop_input') state.continuity.kvmOn = svc.enabled;
+      if (k === 'desktop_stream') state.continuity.hostStreamOn = svc.enabled;
       if (k === 'notifications') state.continuity.notifOn = svc.enabled;
       if (k === 'tcp_forward' || k === 'udp_forward') {
         state.dev.serveMasterEnabled = state.localServices.tcp_forward.enabled || state.localServices.udp_forward.enabled;
@@ -11034,6 +11202,15 @@
     if (!btn) return;
     const fn = DEMO_CTX_HANDLERS[btn.dataset.demoAct];
     if (fn) fn(btn);
+  });
+
+  $('#bentoStyleSeg')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-bstyle]');
+    if (!btn) return;
+    state.continuity.bentoStyle = btn.dataset.bstyle;
+    $$('#bentoStyleSeg button').forEach((b) => b.classList.toggle('active', b === btn));
+    renderAll();
+    showToast(state.continuity.bentoStyle === 'bar' ? '已切换：排布 2 · 一体 4 格超薄白条' : '已切换：排布 1 · 等宽 4 联薄磁贴');
   });
 
   $('#btnToggleL3').addEventListener('click', () => toggleLayer('l3'));

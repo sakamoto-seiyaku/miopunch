@@ -1,0 +1,1039 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MioCube · 全端统一串流菜单</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "Cascadia Code", Consolas, monospace;
+    --panel-bg: rgba(24, 24, 27, 0.95);
+    --panel-border: rgba(255, 255, 255, 0.11);
+    --panel-sep: rgba(255, 255, 255, 0.08);
+    --text-1: #F4F4F6;
+    --text-2: #98989F;
+    --text-3: #63636A;
+    --accent: #0A84FF;
+    --green: #30D158;
+    --amber: #FF9F0A;
+    --red: #FF453A;
+  }
+  body {
+    font-family: var(--font-sans);
+    background: #0B0D11;
+    color: var(--text-1);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow-x: hidden;
+  }
+
+  /* ==================== DEMO BAR ==================== */
+  .top-bar {
+    height: 44px;
+    background: #14171D;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 16px;
+    gap: 10px;
+    flex-shrink: 0;
+    user-select: none;
+    overflow-x: auto;
+  }
+  .brand {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 13px; font-weight: 600; color: #F4F4F6; white-space: nowrap;
+  }
+  .seg {
+    display: inline-flex;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.09);
+    border-radius: 7px;
+    padding: 2px;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+  .seg button {
+    border: none; background: transparent; color: #8E8E93;
+    font-size: 11.5px; font-weight: 500; padding: 4px 10px;
+    border-radius: 5px; cursor: pointer; font-family: inherit; white-space: nowrap;
+  }
+  .seg button.active { background: var(--accent); color: #fff; }
+  .bar-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .bar-btn {
+    border: 1px solid rgba(255,255,255,0.13);
+    background: rgba(255,255,255,0.05);
+    color: #D1D1D6; font-size: 11.5px; padding: 4px 9px;
+    border-radius: 6px; cursor: pointer; font-family: inherit;
+    text-decoration: none; white-space: nowrap;
+  }
+  .bar-btn:hover { background: rgba(255,255,255,0.12); color: #fff; }
+
+  /* ==================== STAGE ==================== */
+  .stage {
+    flex: 1; display: flex; flex-direction: column; align-items: center;
+    padding: 18px 20px 28px; gap: 16px;
+  }
+  .stage-grid {
+    width: 100%; max-width: 1680px;
+    display: flex; flex-direction: column; align-items: center; gap: 18px;
+  }
+  .stage-grid.is-split {
+    display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
+    align-items: start; gap: 18px;
+  }
+  @media (max-width: 1280px) { .stage-grid.is-split { grid-template-columns: 1fr; } }
+  .panel-wrap { width: 100%; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .panel-meta {
+    width: 100%; max-width: 1120px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    font-size: 12px; color: var(--text-2);
+  }
+  .panel-meta strong { color: var(--text-1); font-size: 13px; }
+  .meta-hint { font-family: var(--font-mono); font-size: 11px; color: var(--text-3); }
+
+  /* ==================== SIMULATED REMOTE DESKTOP ==================== */
+  .remote-desktop {
+    width: 100%; height: 100%; position: relative; overflow: hidden; user-select: none;
+    background: linear-gradient(135deg, #162238 0%, #223A59 50%, #121B2D 100%);
+  }
+  .remote-desktop.disp-2 { background: linear-gradient(135deg, #1C2733 0%, #2C4A52 50%, #131E26 100%); }
+  .remote-desktop.disp-3 { background: linear-gradient(135deg, #252038 0%, #3A2E5A 50%, #191626 100%); }
+  .remote-desktop.disp-4 { background: linear-gradient(135deg, #1A2B24 0%, #27483B 50%, #121E1A 100%); }
+  .rd-win {
+    position: absolute; background: rgba(20, 23, 30, 0.94);
+    border: 1px solid rgba(255,255,255,0.1); border-radius: 8px;
+    box-shadow: 0 14px 36px rgba(0,0,0,0.48); overflow: hidden;
+  }
+  .rd-win-head {
+    height: 24px; background: rgba(255,255,255,0.04);
+    border-bottom: 1px solid rgba(255,255,255,0.07);
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 10px; font-size: 10.5px; color: #98989F;
+  }
+  .rd-code { padding: 10px 12px; font-family: var(--font-mono); font-size: 11px; line-height: 1.55; color: #9ECBFF; }
+  .rd-taskbar {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 34px;
+    background: rgba(14, 17, 23, 0.88); border-top: 1px solid rgba(255,255,255,0.08);
+    display: flex; align-items: center; justify-content: center; gap: 10px;
+  }
+  .rd-tb-icon {
+    width: 21px; height: 21px; border-radius: 5px; background: rgba(255,255,255,0.12);
+    display: inline-flex; align-items: center; justify-content: center; font-size: 10.5px;
+  }
+  .rd-tb-clock { position: absolute; right: 12px; font-size: 10.5px; color: #C9D1D9; font-family: var(--font-mono); }
+  .rd-disp-tag {
+    position: absolute; right: 14px; bottom: 44px;
+    font-size: 10.5px; color: rgba(255,255,255,0.34); font-family: var(--font-mono);
+  }
+
+  /* ==================== UNIFIED CLICK-THROUGH OSD ==================== */
+  .osd-strip {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    z-index: 22;
+    pointer-events: none;
+    background: rgba(12, 13, 16, 0.62);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 6px;
+    padding: 3px 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: rgba(244, 244, 246, 0.92);
+    white-space: nowrap;
+  }
+  .osd-sep { color: rgba(255,255,255,0.2); }
+  .osd-dot { width: 5.5px; height: 5.5px; border-radius: 50%; flex-shrink: 0; }
+  .osd-dot.direct { background: var(--green); }
+  .osd-dot.relay { background: var(--amber); }
+  .osd-codec { color: #7CC0FF; font-weight: 600; }
+  .osd-muted { color: #98989F; }
+
+  /* ==================== UNIFIED FLOATING ORB (IDENTICAL ON WIN & ANDROID) ==================== */
+  .mio-orb {
+    position: absolute;
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: linear-gradient(145deg, rgba(36, 38, 46, 0.88), rgba(18, 19, 24, 0.92));
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    color: rgba(255, 255, 255, 0.95);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: grab;
+    z-index: 36;
+    opacity: 0.48;
+    transition: opacity 0.18s, background 0.16s, border-color 0.16s, transform 0.12s, box-shadow 0.16s;
+    touch-action: none;
+  }
+  .mio-orb:hover, .mio-orb.is-open, .mio-orb.is-dragging {
+    opacity: 1;
+    border-color: rgba(255, 255, 255, 0.34);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  }
+  .mio-orb.is-open {
+    background: linear-gradient(145deg, #2194FF, #0070E0);
+    border-color: rgba(140, 204, 255, 0.72);
+    box-shadow: 0 8px 22px rgba(10, 132, 255, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  }
+  .mio-orb.is-dragging { cursor: grabbing; transform: scale(1.06); }
+
+  /* ==================== UNIFIED MENU (IDENTICAL ON WIN & ANDROID) ==================== */
+  .menu-scrim { position: absolute; inset: 0; z-index: 34; background: transparent; }
+
+  .mio-menu {
+    position: absolute;
+    width: 248px;
+    max-height: calc(100% - 24px);
+    background: var(--panel-bg);
+    border: 1px solid var(--panel-border);
+    border-radius: 12px;
+    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.62);
+    z-index: 35;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    user-select: none;
+  }
+
+  .menu-head {
+    height: 38px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--panel-sep);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    flex-shrink: 0;
+  }
+  .menu-head-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .menu-back {
+    border: none; background: transparent; color: var(--accent);
+    font-size: 12.5px; font-weight: 500; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 2px;
+    padding: 2px 4px; margin-left: -4px; border-radius: 6px; font-family: inherit;
+  }
+  .menu-back:hover { background: rgba(10,132,255,0.16); }
+  .menu-title {
+    font-size: 12.5px; font-weight: 600; color: var(--text-1);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .menu-head-meta {
+    font-family: var(--font-mono); font-size: 10.5px; color: var(--text-2);
+    white-space: nowrap; flex-shrink: 0;
+  }
+
+  .menu-body {
+    padding: 6px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .menu-body::-webkit-scrollbar { width: 4px; }
+  .menu-body::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.16); border-radius: 4px; }
+
+  .m-sep { height: 1px; background: var(--panel-sep); margin: 4px 6px; flex-shrink: 0; }
+  .m-sec {
+    font-size: 10.5px; font-weight: 600; color: var(--text-3);
+    padding: 6px 8px 2px; letter-spacing: 0.2px;
+  }
+
+  .m-row {
+    width: 100%;
+    min-height: 32px;
+    padding: 5px 8px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-1);
+    font-size: 12.5px;
+    font-family: inherit;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    cursor: pointer; text-align: left; flex-shrink: 0;
+    transition: background 0.1s;
+  }
+  .m-row:hover { background: rgba(255,255,255,0.08); }
+  .m-row.static { cursor: default; }
+  .m-row.static:hover { background: transparent; }
+  .m-row.danger { color: var(--red); justify-content: center; font-weight: 500; }
+  .m-row.danger:hover { background: rgba(255,69,58,0.13); }
+
+  .m-val {
+    font-size: 11.5px; color: var(--text-2);
+    display: inline-flex; align-items: center; gap: 4px;
+    white-space: nowrap; flex-shrink: 0;
+  }
+  .m-val.mono { font-family: var(--font-mono); font-size: 11px; }
+  .m-check { width: 14px; color: var(--accent); display: inline-flex; justify-content: center; flex-shrink: 0; }
+  .m-row-label-col { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .m-row-sub { font-size: 10.5px; color: var(--text-2); font-family: var(--font-mono); }
+
+  .m-inline-btns { display: inline-flex; gap: 5px; }
+  .m-mini-btn {
+    border: 1px solid rgba(255,255,255,0.11);
+    background: rgba(255,255,255,0.06);
+    color: var(--text-1);
+    font-size: 11px; padding: 3px 8px; border-radius: 6px;
+    cursor: pointer; font-family: inherit;
+  }
+  .m-mini-btn:hover { background: rgba(255,255,255,0.14); }
+  .m-mini-btn.on { background: rgba(10,132,255,0.25); border-color: rgba(10,132,255,0.55); color: #84C5FF; }
+
+  .m-sw {
+    width: 32px; height: 18px; border-radius: 99px;
+    background: rgba(255,255,255,0.2); position: relative; flex-shrink: 0;
+    transition: background 0.16s;
+  }
+  .m-sw::after {
+    content: ""; position: absolute; top: 2px; left: 2px;
+    width: 14px; height: 14px; border-radius: 50%; background: #fff;
+    transition: transform 0.16s;
+  }
+  .m-sw.on { background: var(--accent); }
+  .m-sw.on::after { transform: translateX(14px); }
+
+  .m-seg {
+    display: grid; grid-auto-flow: column; grid-auto-columns: 1fr;
+    background: rgba(255,255,255,0.06); border-radius: 7px; padding: 2px; gap: 2px;
+    margin: 2px 6px 4px; flex-shrink: 0;
+  }
+  .m-seg button {
+    border: none; background: transparent; color: var(--text-2);
+    font-size: 11.5px; height: 26px; border-radius: 5px; cursor: pointer; font-family: inherit;
+  }
+  .m-seg button.active { background: var(--accent); color: #fff; font-weight: 500; }
+  .m-chips { display: flex; flex-wrap: wrap; gap: 4px; margin: 2px 6px 4px; flex-shrink: 0; }
+  .m-chip {
+    border: 1px solid rgba(255,255,255,0.09); background: rgba(255,255,255,0.05);
+    color: var(--text-2); font-size: 11px; padding: 3px 7px; border-radius: 5px;
+    cursor: pointer; font-family: var(--font-mono);
+  }
+  .m-chip.active { background: var(--accent); border-color: rgba(130,196,255,0.55); color: #fff; }
+  .m-slider-row { padding: 4px 8px; display: flex; flex-direction: column; gap: 3px; flex-shrink: 0; }
+  .m-slider-head { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-1); }
+  .m-slider-head span:last-child { font-family: var(--font-mono); font-size: 11px; color: var(--text-2); }
+  .m-range { width: 100%; height: 20px; accent-color: var(--accent); cursor: pointer; }
+
+  /* ==================== FRAMES ==================== */
+  .win-frame {
+    width: 100%; max-width: 1120px; border-radius: 10px; overflow: hidden;
+    border: 1px solid rgba(255,255,255,0.14); box-shadow: 0 22px 60px rgba(0,0,0,0.62); background: #000;
+  }
+  .win-frame.is-f11 { border-radius: 0; border-color: rgba(10,132,255,0.35); }
+  .win-titlebar {
+    height: 32px; background: #18181B; border-bottom: 1px solid rgba(255,255,255,0.08);
+    display: flex; align-items: center; justify-content: space-between;
+    padding-left: 12px; font-size: 12px; color: var(--text-1); user-select: none;
+  }
+  .win-frame.is-f11 .win-titlebar { display: none; }
+  .win-tb-left { display: flex; align-items: center; gap: 7px; }
+  .win-sys-btns { display: flex; height: 100%; }
+  .win-sys-btn {
+    width: 42px; height: 100%; border: none; background: transparent; color: #C9D1D9;
+    cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+  }
+  .win-sys-btn:hover { background: rgba(255,255,255,0.1); }
+  .win-sys-btn.cls:hover { background: #E81123; color: #fff; }
+  .win-canvas { position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000; overflow: hidden; }
+
+  .and-shell {
+    position: relative; background: #000;
+    border: 8px solid #1C1E24; border-radius: 26px; overflow: hidden;
+    box-shadow: 0 24px 64px rgba(0,0,0,0.65);
+  }
+  .and-shell.landscape { width: min(860px, 100%); aspect-ratio: 16 / 10; }
+  .and-shell.portrait { width: 390px; height: 760px; }
+  .and-video-wrap { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: #000; overflow: hidden; }
+  .and-video-surface { width: 100%; aspect-ratio: 16 / 9; max-height: 100%; position: relative; transition: transform 0.16s; }
+
+  .and-pad {
+    position: absolute; right: 16px; bottom: 16px; width: 240px; height: 186px;
+    background: rgba(24, 24, 27, 0.84); border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 14px; display: flex; flex-direction: column; overflow: hidden; z-index: 24;
+  }
+  .and-pad-grip { height: 24px; display: flex; align-items: center; justify-content: center; }
+  .and-pad-grip::after { content: ""; width: 32px; height: 3.5px; border-radius: 99px; background: rgba(255,255,255,0.28); }
+  .and-pad-mid { flex: 1; display: flex; border-top: 1px solid rgba(255,255,255,0.08); border-bottom: 1px solid rgba(255,255,255,0.08); }
+  .and-pad-area { flex: 1; background: rgba(255,255,255,0.03); display: flex; align-items: center; justify-content: center; font-size: 11px; color: rgba(255,255,255,0.42); }
+  .and-pad-scroll { width: 40px; border-left: 1px solid rgba(255,255,255,0.08); display: flex; align-items: center; justify-content: center; color: var(--text-2); }
+  .and-pad-keys { height: 36px; display: grid; grid-template-columns: 1fr 1fr; }
+  .and-pad-keys button { border: none; background: transparent; color: var(--text-1); font-size: 12px; cursor: pointer; font-family: inherit; }
+  .and-pad-keys button:first-child { border-right: 1px solid rgba(255,255,255,0.08); }
+
+  .and-toolbar {
+    position: absolute; left: 10px; right: 10px; bottom: 10px;
+    background: var(--panel-bg); border: 1px solid var(--panel-border);
+    border-radius: 11px; padding: 4px 6px; overflow-x: auto;
+    display: flex; align-items: center; gap: 4px; z-index: 30;
+  }
+  .and-tb-btn {
+    min-width: 38px; height: 30px; padding: 0 8px; border-radius: 6px;
+    border: 1px solid rgba(255,255,255,0.09); background: rgba(255,255,255,0.06);
+    color: var(--text-1); font-size: 11.5px; white-space: nowrap; cursor: pointer; font-family: inherit; flex-shrink: 0;
+  }
+  .and-tb-btn.mod-on { background: rgba(255,159,10,0.24); border-color: rgba(255,159,10,0.65); color: #FFD166; }
+
+  .adj-banner {
+    position: absolute; left: 50%; top: 12px; transform: translateX(-50%);
+    background: var(--panel-bg); border: 1px solid rgba(255,255,255,0.14);
+    color: var(--text-1); font-size: 11.5px; padding: 4px 11px; border-radius: 99px;
+    display: flex; align-items: center; gap: 8px; z-index: 28;
+  }
+  .adj-banner button {
+    border: none; background: rgba(255,255,255,0.13); color: #fff;
+    font-size: 11px; padding: 2px 8px; border-radius: 99px; cursor: pointer;
+  }
+  .toast-pill {
+    position: absolute; left: 50%; bottom: 52px; transform: translateX(-50%);
+    background: rgba(24, 24, 27, 0.94); border: 1px solid rgba(255,255,255,0.13);
+    color: #fff; font-size: 12px; padding: 6px 14px; border-radius: 99px;
+    z-index: 50; pointer-events: none; white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+  <header class="top-bar">
+    <div class="brand">
+      <svg width="16" height="16" viewBox="0 0 24 24" style="color:#0A84FF;">
+        <rect x="10.2" y="3" width="10.6" height="10.6" rx="3" fill="none" stroke="currentColor" stroke-width="2.2"/>
+        <rect x="3.2" y="9.4" width="11.6" height="11.6" rx="3.2" fill="currentColor"/>
+      </svg>
+      <span>MioCube 全端统一串流菜单</span>
+    </div>
+
+    <div class="seg" id="viewSeg">
+      <button data-view="split" class="active">双端同套对比</button>
+      <button data-view="win">Windows</button>
+      <button data-view="android">Android</button>
+    </div>
+
+    <div class="seg" id="dispSeg" title="测试不同屏幕数量下的菜单表现">
+      <button data-dc="1">1 屏</button>
+      <button data-dc="2">2 屏</button>
+      <button data-dc="4" class="active">4 屏</button>
+    </div>
+
+    <div class="bar-actions">
+      <button class="bar-btn" id="btnToggleRelay">直连 12ms</button>
+      <button class="bar-btn" id="btnToggleBoth">展开/收起菜单</button>
+      <a class="bar-btn" href="stream-current-reality.html">↗ 旧现状</a>
+    </div>
+  </header>
+
+  <main class="stage">
+    <div class="stage-grid is-split" id="stageGrid"></div>
+  </main>
+
+<script>
+(() => {
+  const $ = (s) => document.querySelector(s);
+
+  const ICO = {
+    mio: '<svg width="16" height="16" viewBox="0 0 24 24"><rect x="10.2" y="3" width="10.6" height="10.6" rx="3" fill="none" stroke="currentColor" stroke-width="2.2"/><rect x="3.2" y="9.4" width="11.6" height="11.6" rx="3.2" fill="currentColor"/></svg>',
+    chevR: '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5 10.5 8 6 12.5"/></svg>',
+    chevL: '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5 5.5 8 10 12.5"/></svg>',
+    check: '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8.4 6.5 11.7 13 4.8"/></svg>',
+    winMin: '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 8.5h10"/></svg>',
+    winMax: '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3.2" y="3.2" width="9.6" height="9.6" rx="1"/></svg>',
+    winCls: '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>'
+  };
+
+  const ALL_DISPLAYS = [
+    { id: 1, name: '显示器 1（主屏）', short: '显示器 1', meta: '2560×1440 · 144Hz' },
+    { id: 2, name: '显示器 2', short: '显示器 2', meta: '1920×1080 · 60Hz' },
+    { id: 3, name: '显示器 3（竖屏）', short: '显示器 3', meta: '1440×2560 · 60Hz' },
+    { id: 4, name: '显示器 4（4K）', short: '显示器 4', meta: '3840×2160 · 60Hz' }
+  ];
+
+  // Unified session state factory — identical schema for Windows & Android!
+  function createSession(platform) {
+    return {
+      platform, // 'win' | 'and'
+      menuOpen: true,
+      subPage: 'root', // 'root' | 'displays' | 'quality' | 'input' | 'screen'
+      osdOn: true,
+      orbEdge: 'left', // 'left' | 'right' (user can drag orb to either side)
+      orbTopPx: 12,
+      displayId: 1,
+      codec: platform === 'win' ? 'AV1' : 'HEVC',
+      resCap: '原画',
+      fps: 60,
+      bitrate: '10M',
+      hostDisplayMode: '保持主机',
+      vsync: false,
+      cfr: false,
+      // Desktop-only capabilities
+      fullscreen: false,
+      immersive: false,
+      // Touch-only capabilities
+      landscape: true,
+      mode: '触控直点',
+      toolbarOpen: false,
+      adjusting: false,
+      zoom: 1.0,
+      captureMouse: false,
+      pointerPercent: 100,
+      scrollPercent: 100,
+      threeFinger: true,
+      fourFinger: true,
+      autoRotate: false,
+      stickyMods: { Ctrl: false, Alt: false, Shift: false, Win: false },
+      disconnected: false,
+      toast: ''
+    };
+  }
+
+  const state = {
+    viewMode: 'split',
+    displayCount: 4,
+    isRelay: false,
+    win: createSession('win'),
+    and: createSession('and')
+  };
+
+  let timers = { win: null, and: null };
+  function toast(side, msg) {
+    state[side].toast = msg;
+    render();
+    if (timers[side]) clearTimeout(timers[side]);
+    timers[side] = setTimeout(() => { state[side].toast = ''; render(); }, 1800);
+  }
+  function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+  function currentDisplays() { return ALL_DISPLAYS.slice(0, state.displayCount); }
+  function activeDisplay(side) {
+    const list = currentDisplays();
+    return list.find(d => d.id === state[side].displayId) || list[0];
+  }
+
+  function desktopWallpaperHtml(dispId) {
+    const d = ALL_DISPLAYS.find(x => x.id === dispId) || ALL_DISPLAYS[0];
+    return `
+      <div class="remote-desktop disp-${dispId}">
+        <div class="rd-win" style="left:6%;top:16%;width:52%;height:56%;">
+          <div class="rd-win-head"><span>MioCube — Visual Studio Code</span><span>—  □  ×</span></div>
+          <div class="rd-code">
+            <div>// Windows 与 Android 100% 同一套悬浮球 + 同一套菜单</div>
+            <div>// 相同视觉、相同位置、相同顶层顺序、零音量冗余</div>
+            <div>// 悬浮球可自由拖拽贴左/右边缘</div>
+          </div>
+        </div>
+        <div class="rd-win" style="right:6%;top:24%;width:32%;height:44%;">
+          <div class="rd-win-head"><span>PowerShell</span><span>×</span></div>
+          <div class="rd-code" style="color:#a5d6ff;">
+            <div>PS&gt; miocube peers</div>
+            <div style="color:#30D158;">MAIN   direct 12ms</div>
+            <div style="color:#30D158;">u22sz  direct 18ms</div>
+          </div>
+        </div>
+        <div class="rd-disp-tag">LAPTOP · ${esc(d.name)} · ${esc(d.meta)}</div>
+        <div class="rd-taskbar">
+          <span class="rd-tb-icon">⊞</span><span class="rd-tb-icon">📁</span><span class="rd-tb-icon">🌐</span><span class="rd-tb-icon">&gt;_</span>
+          <span class="rd-tb-clock">07:56</span>
+        </div>
+      </div>
+    `;
+  }
+
+  // ==================== 100% UNIFIED RENDERERS (SHARED BY WIN & ANDROID) ====================
+  function renderUnifiedOsd(side) {
+    const s = state[side];
+    if (!s.osdOn || s.disconnected) return '';
+    const bw = s.bitrate === '自动' ? '10.2M' : s.bitrate;
+    const encMs = s.codec === 'AV1' ? '2.4' : s.codec === 'HEVC' ? '2.1' : '1.7';
+    const decMs = side === 'win' ? '1.4' : '2.2';
+    const rtt = state.isRelay ? '42' : '12';
+    const pathTxt = state.isRelay ? '中继' : '直连';
+    // Avoid overlapping orb if user dragged orb to top-right
+    const osdSideStyle = (s.orbEdge === 'right' && s.orbTopPx < 48) ? 'left:12px;right:auto;' : 'right:12px;left:auto;';
+    return `
+      <div class="osd-strip" style="${osdSideStyle}">
+        <span class="osd-dot ${state.isRelay ? 'relay' : 'direct'}"></span>
+        <span class="osd-codec">${esc(s.codec)}</span>
+        <span>${s.fps}fps</span>
+        <span class="osd-sep">·</span>
+        <span>${esc(bw)}</span>
+        <span class="osd-sep">·</span>
+        <span><span class="osd-muted">编</span>${encMs}/<span class="osd-muted">解</span>${decMs}ms</span>
+        <span class="osd-sep">·</span>
+        <span><span class="osd-muted">RTT</span> ${rtt}ms ${pathTxt}</span>
+      </div>
+    `;
+  }
+
+  function renderUnifiedOrb(side) {
+    const s = state[side];
+    if (s.disconnected) return '';
+    const pos = s.orbEdge === 'left'
+      ? `left:12px;top:${s.orbTopPx}px;`
+      : `right:12px;top:${s.orbTopPx}px;`;
+    return `
+      <button class="mio-orb ${s.menuOpen ? 'is-open' : ''}"
+        style="${pos}"
+        data-orb-side="${side}"
+        data-side="${side}"
+        data-act="toggle-menu"
+        title="点击展开菜单 · 拖动可贴靠左右边缘">
+        ${ICO.mio}
+      </button>
+    `;
+  }
+
+  function renderUnifiedMenu(side) {
+    const s = state[side];
+    if (s.disconnected || !s.menuOpen) return '';
+    const disp = activeDisplay(side);
+    const rtt = state.isRelay ? '42ms · 中继' : '12ms · 直连';
+
+    let inner = '';
+    if (s.subPage === 'displays') {
+      const list = currentDisplays();
+      inner = `
+        <div class="menu-head">
+          <div class="menu-head-left">
+            <button class="menu-back" data-side="${side}" data-act="sub" data-val="root">${ICO.chevL}<span>返回</span></button>
+            <span class="menu-title">切换显示器</span>
+          </div>
+          ${side === 'win' ? '<span class="menu-head-meta">Ctrl+Shift+D</span>' : ''}
+        </div>
+        <div class="menu-body">
+          ${list.map(d => `
+            <button class="m-row" data-side="${side}" data-act="disp" data-val="${d.id}">
+              <span class="m-row-label-col">
+                <span>${esc(d.name)}</span>
+                <span class="m-row-sub">${esc(d.meta)}</span>
+              </span>
+              <span class="m-check">${disp.id === d.id ? ICO.check : ''}</span>
+            </button>
+          `).join('')}
+        </div>
+      `;
+    } else if (s.subPage === 'quality') {
+      inner = `
+        <div class="menu-head">
+          <div class="menu-head-left">
+            <button class="menu-back" data-side="${side}" data-act="sub" data-val="root">${ICO.chevL}<span>返回</span></button>
+            <span class="menu-title">画质与编码</span>
+          </div>
+        </div>
+        <div class="menu-body">
+          <div class="m-sec">视频编码</div>
+          <div class="m-seg">
+            ${['AV1','HEVC','H.264'].map(c => `<button class="${s.codec === c ? 'active' : ''}" data-side="${side}" data-act="codec" data-val="${c}">${c}</button>`).join('')}
+          </div>
+          <div class="m-sec">分辨率上限</div>
+          <div class="m-seg">
+            ${['原画','1440p','1080p','720p'].map(r => `<button class="${s.resCap === r ? 'active' : ''}" data-side="${side}" data-act="res" data-val="${r}">${r}</button>`).join('')}
+          </div>
+          <div class="m-sec">目标帧率</div>
+          <div class="m-seg">
+            ${[30,60,120].map(f => `<button class="${s.fps === f ? 'active' : ''}" data-side="${side}" data-act="fps" data-val="${f}">${f} FPS</button>`).join('')}
+          </div>
+          <div class="m-sec">码率上限</div>
+          <div class="m-chips">
+            ${['自动','3M','5M','10M','20M','30M','50M'].map(b => `<button class="m-chip ${s.bitrate === b ? 'active' : ''}" data-side="${side}" data-act="bitrate" data-val="${b}">${b}</button>`).join('')}
+          </div>
+          <div class="m-sec">主机分辨率</div>
+          <div class="m-seg">
+            ${['保持主机','跟随本机'].map(m => `<button class="${s.hostDisplayMode === m ? 'active' : ''}" data-side="${side}" data-act="hostmode" data-val="${m}">${m}</button>`).join('')}
+          </div>
+          <div class="m-sep"></div>
+          <button class="m-row" data-side="${side}" data-act="vsync"><span>垂直同步 (VSync)</span><span class="m-sw ${s.vsync ? 'on' : ''}"></span></button>
+          <button class="m-row" data-side="${side}" data-act="cfr"><span>恒定帧率 (CFR)</span><span class="m-sw ${s.cfr ? 'on' : ''}"></span></button>
+        </div>
+      `;
+    } else if (s.subPage === 'input') {
+      const modes = [
+        { id: '触控直点', desc: '手指点哪鼠标点哪' },
+        { id: '触控板', desc: '整屏作为笔记本触控板' },
+        { id: '屏上板', desc: '弹出可拖动虚拟触控板' },
+        { id: '原生多点', desc: '透传 Windows 10 指触控' }
+      ];
+      inner = `
+        <div class="menu-head">
+          <div class="menu-head-left">
+            <button class="menu-back" data-side="${side}" data-act="sub" data-val="root">${ICO.chevL}<span>返回</span></button>
+            <span class="menu-title">输入与指针</span>
+          </div>
+        </div>
+        <div class="menu-body">
+          <div class="m-sec">触控模式</div>
+          ${modes.map(m => `
+            <button class="m-row" data-side="${side}" data-act="mode" data-val="${m.id}">
+              <span class="m-row-label-col"><span>${m.id}</span><span class="m-row-sub">${m.desc}</span></span>
+              <span class="m-check">${s.mode === m.id ? ICO.check : ''}</span>
+            </button>
+          `).join('')}
+          <div class="m-sep"></div>
+          <div class="m-sec">指针与外接键鼠</div>
+          <button class="m-row" data-side="${side}" data-act="capture"><span>捕获外接鼠标</span><span class="m-sw ${s.captureMouse ? 'on' : ''}"></span></button>
+          <div class="m-slider-row">
+            <div class="m-slider-head"><span>指针速度</span><span id="andPtrVal">${s.pointerPercent}%</span></div>
+            <input class="m-range" type="range" min="25" max="200" step="25" value="${s.pointerPercent}" data-slider="and-ptr">
+          </div>
+          <div class="m-slider-row">
+            <div class="m-slider-head"><span>滚动速度</span><span id="andScrVal">${s.scrollPercent}%</span></div>
+            <input class="m-range" type="range" min="25" max="400" step="25" value="${s.scrollPercent}" data-slider="and-scr">
+          </div>
+          <button class="m-row" data-side="${side}" data-act="three"><span>三指切窗 · 原始触点</span><span class="m-sw ${s.threeFinger ? 'on' : ''}"></span></button>
+          <button class="m-row" data-side="${side}" data-act="four"><span>四指桌面 · 原始触点</span><span class="m-sw ${s.fourFinger ? 'on' : ''}"></span></button>
+        </div>
+      `;
+    } else if (s.subPage === 'screen') {
+      inner = `
+        <div class="menu-head">
+          <div class="menu-head-left">
+            <button class="menu-back" data-side="${side}" data-act="sub" data-val="root">${ICO.chevL}<span>返回</span></button>
+            <span class="menu-title">画面与方向</span>
+          </div>
+        </div>
+        <div class="menu-body">
+          <button class="m-row" data-side="${side}" data-act="orient"><span>切换横竖屏</span><span class="m-val">${s.landscape ? '当前横屏' : '当前竖屏'}</span></button>
+          <button class="m-row" data-side="${side}" data-act="autorot"><span>跟随重力自动旋转</span><span class="m-sw ${s.autoRotate ? 'on' : ''}"></span></button>
+          <button class="m-row" data-side="${side}" data-act="adjust"><span>${s.adjusting ? '结束画面缩放' : '双指缩放画面'}</span><span class="m-val mono">${s.zoom.toFixed(1)}×</span></button>
+        </div>
+      `;
+    } else {
+      // ONE unified root menu structure across ALL platforms!
+      // Top section: identical core stream controls (Display, Quality & Codec, Performance OSD)
+      // Middle section: platform input/window capabilities rendered with exact same row grammar
+      // Bottom section: identical Disconnect
+      const platformRows = side === 'win' ? `
+        <button class="m-row" data-side="win" data-act="immersive">
+          <span>沉浸热键</span>
+          <span class="m-sw ${s.immersive ? 'on' : ''}"></span>
+        </button>
+        <button class="m-row" data-side="win" data-act="f11">
+          <span>${s.fullscreen ? '退出全屏' : '无边框全屏'}</span>
+          <span class="m-val mono">F11</span>
+        </button>
+        <button class="m-row" data-side="win" data-act="cad">
+          <span>发送 Ctrl+Alt+Del</span>
+        </button>
+      ` : `
+        <button class="m-row" data-side="and" data-act="sub" data-val="input">
+          <span>输入与指针</span>
+          <span class="m-val">${esc(s.mode)} ${ICO.chevR}</span>
+        </button>
+        <div class="m-row static">
+          <span>键盘</span>
+          <span class="m-inline-btns">
+            <button class="m-mini-btn" data-side="and" data-act="ime">输入法</button>
+            <button class="m-mini-btn ${s.toolbarOpen ? 'on' : ''}" data-side="and" data-act="shortcuts">快捷条</button>
+          </span>
+        </div>
+        <button class="m-row" data-side="and" data-act="sub" data-val="screen">
+          <span>画面与方向</span>
+          <span class="m-val">${s.landscape ? '横屏' : '竖屏'}${s.zoom > 1 ? ` · ${s.zoom.toFixed(1)}×` : ''} ${ICO.chevR}</span>
+        </button>
+      `;
+
+      inner = `
+        <div class="menu-head">
+          <div class="menu-head-left">
+            <span class="osd-dot ${state.isRelay ? 'relay' : 'direct'}"></span>
+            <span class="menu-title">LAPTOP</span>
+          </div>
+          <span class="menu-head-meta">${rtt}</span>
+        </div>
+        <div class="menu-body">
+          ${state.displayCount > 1 ? `
+            <button class="m-row" data-side="${side}" data-act="sub" data-val="displays">
+              <span>显示器</span>
+              <span class="m-val">${esc(disp.short)} (${state.displayCount}) ${ICO.chevR}</span>
+            </button>
+          ` : ''}
+          <button class="m-row" data-side="${side}" data-act="sub" data-val="quality">
+            <span>画质与编码</span>
+            <span class="m-val mono">${esc(s.codec)}·${s.fps}·${esc(s.bitrate)} ${ICO.chevR}</span>
+          </button>
+          <button class="m-row" data-side="${side}" data-act="osd">
+            <span>性能 OSD</span>
+            <span class="m-sw ${s.osdOn ? 'on' : ''}"></span>
+          </button>
+          <div class="m-sep"></div>
+          ${platformRows}
+          <div class="m-sep"></div>
+          <button class="m-row danger" data-side="${side}" data-act="disconnect">断开连接</button>
+        </div>
+      `;
+    }
+
+    // Identical anchored popup positioning next to the orb on BOTH Windows and Android!
+    const topPos = Math.max(12, Math.min(s.orbTopPx + 42, 160));
+    const anchorStyle = s.orbEdge === 'left'
+      ? `left:12px;top:${topPos}px;`
+      : `right:12px;top:${topPos}px;`;
+
+    return `
+      <div class="menu-scrim" data-side="${side}" data-act="close-menu"></div>
+      <div class="mio-menu" style="${anchorStyle}" role="dialog">${inner}</div>
+    `;
+  }
+
+  function renderWindowsPanel() {
+    const w = state.win;
+    const disp = activeDisplay('win');
+    const discHtml = w.disconnected ? `
+      <div style="position:absolute;inset:0;background:rgba(0,0,0,0.86);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;z-index:45;">
+        <div style="font-size:13px;color:var(--text-2);">已断开与 LAPTOP 的连接</div>
+        <button class="bar-btn" data-side="win" data-act="reconnect">重新进入画面</button>
+      </div>
+    ` : '';
+    return `
+      <div class="panel-wrap">
+        <div class="panel-meta">
+          <div><strong>Windows</strong>（同一套悬浮球 + 同一套下拉菜单）</div>
+          <span class="meta-hint">悬浮球可拖拽贴边 · F11 全屏 · Ctrl+Alt+~ 菜单 · Ctrl+Shift+D 切屏</span>
+        </div>
+        <div class="win-frame ${w.fullscreen ? 'is-f11' : ''}">
+          <div class="win-titlebar">
+            <div class="win-tb-left">
+              <span class="osd-dot ${state.isRelay ? 'relay' : 'direct'}"></span>
+              <span>LAPTOP${state.displayCount > 1 ? ` · ${esc(disp.short)}` : ''}</span>
+            </div>
+            <div class="win-sys-btns">
+              <button class="win-sys-btn" data-side="win" data-act="noop">${ICO.winMin}</button>
+              <button class="win-sys-btn" data-side="win" data-act="f11">${ICO.winMax}</button>
+              <button class="win-sys-btn cls" data-side="win" data-act="disconnect">${ICO.winCls}</button>
+            </div>
+          </div>
+          <div class="win-canvas" data-stage-box="win">
+            ${desktopWallpaperHtml(disp.id)}
+            ${renderUnifiedOsd('win')}
+            ${renderUnifiedOrb('win')}
+            ${renderUnifiedMenu('win')}
+            ${discHtml}
+            ${w.toast ? `<div class="toast-pill">${esc(w.toast)}</div>` : ''}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderAndroidPanel() {
+    const a = state.and;
+    const disp = activeDisplay('and');
+    const padHtml = (!a.disconnected && a.mode === '屏上板') ? `
+      <div class="and-pad">
+        <div class="and-pad-grip"></div>
+        <div class="and-pad-mid">
+          <div class="and-pad-area">屏上触控区</div>
+          <div class="and-pad-scroll">↕</div>
+        </div>
+        <div class="and-pad-keys">
+          <button data-side="and" data-act="pad" data-val="左键">左键</button>
+          <button data-side="and" data-act="pad" data-val="右键">右键</button>
+        </div>
+      </div>
+    ` : '';
+    const tbKeys = ['Esc','Tab','Ctrl','Alt','Shift','Win','←','↑','↓','→','Del','Ctrl+Alt+Del','右键','F1','F5','F11','F12'];
+    const toolbarHtml = (!a.disconnected && a.toolbarOpen) ? `
+      <div class="and-toolbar">
+        ${tbKeys.map(k => {
+          const on = ['Ctrl','Alt','Shift','Win'].includes(k) && a.stickyMods[k];
+          return `<button class="and-tb-btn ${on ? 'mod-on' : ''}" data-side="and" data-act="tb-key" data-val="${esc(k)}">${esc(k)}</button>`;
+        }).join('')}
+        <button class="and-tb-btn" data-side="and" data-act="shortcuts">收起</button>
+      </div>
+    ` : '';
+    const adjHtml = (!a.disconnected && a.adjusting) ? `
+      <div class="adj-banner">
+        <span>画面缩放 ${a.zoom.toFixed(1)}×</span>
+        <button data-side="and" data-act="zoom-in">放大</button>
+        <button data-side="and" data-act="zoom-reset">重置</button>
+        <button data-side="and" data-act="adjust">完成</button>
+      </div>
+    ` : '';
+    const discHtml = a.disconnected ? `
+      <div style="position:absolute;inset:0;background:rgba(0,0,0,0.88);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;z-index:45;">
+        <div style="font-size:13px;color:var(--text-2);">已断开与 LAPTOP 的连接</div>
+        <button class="bar-btn" data-side="and" data-act="reconnect">重新进入画面</button>
+      </div>
+    ` : '';
+    return `
+      <div class="panel-wrap">
+        <div class="panel-meta">
+          <div><strong>Android</strong>（与 Windows 100% 同一套悬浮球、同一位置、同一套菜单结构）</div>
+          <span class="meta-hint">悬浮球可拖拽贴边 · 右键模拟长按开快捷条</span>
+        </div>
+        <div class="and-shell ${a.landscape ? 'landscape' : 'portrait'}" data-stage-box="and">
+          <div class="and-video-wrap">
+            <div class="and-video-surface" style="transform:scale(${a.zoom});">
+              ${desktopWallpaperHtml(disp.id)}
+            </div>
+          </div>
+          ${renderUnifiedOsd('and')}
+          ${padHtml}
+          ${toolbarHtml}
+          ${adjHtml}
+          ${renderUnifiedOrb('and')}
+          ${renderUnifiedMenu('and')}
+          ${discHtml}
+          ${a.toast ? `<div class="toast-pill">${esc(a.toast)}</div>` : ''}
+        </div>
+      </div>
+    `;
+  }
+
+  function render() {
+    const grid = $('#stageGrid');
+    grid.classList.toggle('is-split', state.viewMode === 'split');
+    let html = '';
+    if (state.viewMode === 'split' || state.viewMode === 'win') html += renderWindowsPanel();
+    if (state.viewMode === 'split' || state.viewMode === 'android') html += renderAndroidPanel();
+    grid.innerHTML = html;
+
+    document.querySelectorAll('#viewSeg button').forEach(b => b.classList.toggle('active', b.dataset.view === state.viewMode));
+    document.querySelectorAll('#dispSeg button').forEach(b => b.classList.toggle('active', Number(b.dataset.dc) === state.displayCount));
+    $('#btnToggleRelay').textContent = state.isRelay ? '中继 42ms' : '直连 12ms';
+  }
+
+  // Real drag-and-snap for the unified floating orb on BOTH Windows & Android
+  let drag = null;
+  let suppressNextClick = false;
+  $('#stageGrid').addEventListener('pointerdown', (e) => {
+    const orb = e.target.closest('.mio-orb[data-orb-side]');
+    if (!orb || e.button !== 0) return;
+    const side = orb.dataset.orbSide;
+    const box = orb.closest('[data-stage-box]');
+    if (!box) return;
+    const rect = box.getBoundingClientRect();
+    drag = { side, orb, rect, startX: e.clientX, startY: e.clientY, moved: false };
+    orb.setPointerCapture?.(e.pointerId);
+  });
+  window.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (!drag.moved && Math.hypot(dx, dy) > 6) {
+      drag.moved = true;
+      drag.orb.classList.add('is-dragging');
+    }
+    if (!drag.moved) return;
+    const x = Math.max(10, Math.min(drag.rect.width - 44, e.clientX - drag.rect.left - 17));
+    const y = Math.max(10, Math.min(drag.rect.height - 44, e.clientY - drag.rect.top - 17));
+    drag.orb.style.left = `${x}px`;
+    drag.orb.style.right = 'auto';
+    drag.orb.style.top = `${y}px`;
+    drag.lastX = x;
+    drag.lastY = y;
+  });
+  window.addEventListener('pointerup', () => {
+    if (!drag) return;
+    const d = drag;
+    drag = null;
+    if (d.moved) {
+      suppressNextClick = true;
+      const s = state[d.side];
+      s.orbEdge = (d.lastX + 17) < d.rect.width / 2 ? 'left' : 'right';
+      s.orbTopPx = Math.round(Math.max(12, Math.min(d.rect.height - 52, d.lastY)));
+      render();
+    }
+  });
+
+  $('#stageGrid').addEventListener('click', (e) => {
+    if (suppressNextClick) { suppressNextClick = false; return; }
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    const side = el.dataset.side;
+    const act = el.dataset.act;
+    const val = el.dataset.val;
+    const s = state[side];
+    if (!s) return;
+
+    if (act === 'toggle-menu') { s.menuOpen = !s.menuOpen; if (s.menuOpen) s.subPage = 'root'; render(); }
+    else if (act === 'close-menu') { s.menuOpen = false; s.subPage = 'root'; render(); }
+    else if (act === 'sub') { s.subPage = val; render(); }
+    else if (act === 'osd') { s.osdOn = !s.osdOn; render(); }
+    else if (act === 'disp') { s.displayId = Number(val); render(); toast(side, `已切至显示器 ${val}`); }
+    else if (act === 'codec') { s.codec = val; render(); }
+    else if (act === 'res') { s.resCap = val; render(); }
+    else if (act === 'fps') { s.fps = Number(val); render(); }
+    else if (act === 'bitrate') { s.bitrate = val; render(); }
+    else if (act === 'hostmode') { s.hostDisplayMode = val; render(); }
+    else if (act === 'vsync') { s.vsync = !s.vsync; render(); }
+    else if (act === 'cfr') { s.cfr = !s.cfr; render(); }
+    else if (act === 'immersive') { s.immersive = !s.immersive; render(); }
+    else if (act === 'f11') { s.fullscreen = !s.fullscreen; if (s.fullscreen) s.menuOpen = false; render(); }
+    else if (act === 'cad') { toast(side, '已发送 Ctrl+Alt+Del'); }
+    else if (act === 'mode') { s.mode = val; if (val !== '触控直点') s.adjusting = false; render(); }
+    else if (act === 'ime') { s.menuOpen = false; render(); toast('and', '已唤起系统输入法'); }
+    else if (act === 'shortcuts') { s.toolbarOpen = !s.toolbarOpen; if (s.toolbarOpen) s.menuOpen = false; render(); }
+    else if (act === 'orient') { s.landscape = !s.landscape; render(); }
+    else if (act === 'autorot') { s.autoRotate = !s.autoRotate; render(); }
+    else if (act === 'adjust') { s.adjusting = !s.adjusting; if (s.adjusting) s.menuOpen = false; render(); }
+    else if (act === 'zoom-in') { s.zoom = Math.min(2.4, +(s.zoom + 0.3).toFixed(1)); render(); }
+    else if (act === 'zoom-reset') { s.zoom = 1.0; render(); }
+    else if (act === 'capture') { s.captureMouse = !s.captureMouse; render(); }
+    else if (act === 'three') { s.threeFinger = !s.threeFinger; render(); }
+    else if (act === 'four') { s.fourFinger = !s.fourFinger; render(); }
+    else if (act === 'pad') { toast('and', `屏上板：${val}`); }
+    else if (act === 'tb-key') {
+      if (['Ctrl','Alt','Shift','Win'].includes(val)) { s.stickyMods[val] = !s.stickyMods[val]; render(); }
+      else toast('and', `已发送 ${val}`);
+    }
+    else if (act === 'disconnect') { s.disconnected = true; s.menuOpen = false; render(); }
+    else if (act === 'reconnect') { s.disconnected = false; s.menuOpen = true; s.subPage = 'root'; render(); }
+  });
+
+  $('#stageGrid').addEventListener('input', (e) => {
+    const sl = e.target.closest('[data-slider]');
+    if (!sl) return;
+    const v = Number(sl.value);
+    if (sl.dataset.slider === 'and-ptr') { state.and.pointerPercent = v; const l = $('#andPtrVal'); if (l) l.textContent = `${v}%`; }
+    if (sl.dataset.slider === 'and-scr') { state.and.scrollPercent = v; const l = $('#andScrVal'); if (l) l.textContent = `${v}%`; }
+  });
+
+  $('#stageGrid').addEventListener('contextmenu', (e) => {
+    if (e.target.closest('.mio-orb[data-orb-side="and"]')) {
+      e.preventDefault();
+      state.and.toolbarOpen = !state.and.toolbarOpen;
+      render();
+      toast('and', '长按悬浮球：切换快捷键盘条');
+    }
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'F11') { e.preventDefault(); state.win.fullscreen = !state.win.fullscreen; if (state.win.fullscreen) state.win.menuOpen = false; render(); }
+    else if (e.ctrlKey && e.altKey && (e.key === '`' || e.key === '~')) { e.preventDefault(); state.win.menuOpen = !state.win.menuOpen; render(); }
+    else if (e.ctrlKey && e.altKey && e.shiftKey && e.key.toLowerCase() === 's') { e.preventDefault(); state.win.osdOn = !state.win.osdOn; render(); }
+    else if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'd' && state.displayCount > 1) {
+      e.preventDefault();
+      state.win.displayId = (state.win.displayId % state.displayCount) + 1;
+      render(); toast('win', `已切至显示器 ${state.win.displayId}`);
+    }
+  });
+
+  $('#viewSeg').addEventListener('click', (e) => { const b = e.target.closest('button[data-view]'); if (!b) return; state.viewMode = b.dataset.view; render(); });
+  $('#dispSeg').addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-dc]'); if (!b) return;
+    state.displayCount = Number(b.dataset.dc);
+    if (state.win.displayId > state.displayCount) state.win.displayId = 1;
+    if (state.and.displayId > state.displayCount) state.and.displayId = 1;
+    if (state.displayCount === 1) {
+      if (state.win.subPage === 'displays') state.win.subPage = 'root';
+      if (state.and.subPage === 'displays') state.and.subPage = 'root';
+    }
+    render();
+  });
+  $('#btnToggleRelay').addEventListener('click', () => { state.isRelay = !state.isRelay; render(); });
+  $('#btnToggleBoth').addEventListener('click', () => {
+    const next = !(state.win.menuOpen && state.and.menuOpen);
+    state.win.menuOpen = next; state.win.subPage = 'root';
+    state.and.menuOpen = next; state.and.subPage = 'root';
+    render();
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>
