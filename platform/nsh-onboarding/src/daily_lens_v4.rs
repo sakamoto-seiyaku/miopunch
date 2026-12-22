@@ -27,7 +27,7 @@ use nsh_core::{
 };
 
 use crate::{
-    AddDeviceSheetPage, NotifSheetPage, Overlay, Route, SettingsSheetPage, Ui,
+    AddDeviceSheetPage, NotifSheetPage, Overlay, Route, Ui,
     devices_v3::InboundFileOffer,
     node::{Action, Device, PendingRequest, Snapshot},
     terminal_launch::{self, LaunchOutcome},
@@ -1043,7 +1043,7 @@ fn remote_desktop_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
             (supported, enabled, viewer, denied)
         })
     });
-    let active_blue = computed(move || !paused.get() && stream_info.with(|v| v.1));
+    let active_on = computed(move || !paused.get() && stream_info.with(|v| v.1));
 
     view()
         .flex_col()
@@ -1053,21 +1053,9 @@ fn remote_desktop_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
         .px(px(13.0))
         .py(px(11.0))
         .rounded(px(16.0))
-        .bg(move || {
-            if active_blue.get() {
-                rgb(0xedf5ff).to_packed()
-            } else {
-                p.bg_card
-            }
-        })
+        .bg(p.bg_card)
         .border_1()
-        .border_color(move || {
-            if active_blue.get() {
-                Color::rgba(0, 122, 255, 56)
-            } else {
-                p.border
-            }
-        })
+        .border_color(p.border)
         .shadow([card_shadow()])
         .opacity(move || if paused.get() { 0.62_f32 } else { 1.0_f32 })
         .child(
@@ -1085,11 +1073,10 @@ fn remote_desktop_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                         .min_w(px(0.0))
                         .bg(Color::TRANSPARENT)
                         .on_press(move || {
-                            ui.overlay
-                                .set(Some(Overlay::Settings(SettingsSheetPage::LocalServices)));
+                            ui.overlay.set(Some(Overlay::RemoteDesktopOpts));
                         })
                         .child(dynamic(move || {
-                            bento_icon_box(UiIcon::Monitor, active_blue.get(), false, p)
+                            bento_icon_box(UiIcon::Monitor, active_on.get(), false, p)
                         }))
                         .child(
                             text("远程桌面")
@@ -1104,9 +1091,9 @@ fn remote_desktop_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                     let disabled = paused.get() || !supported;
                     ios_switch(
                         Some(SharedString::from("开关远程桌面")),
-                        move || active_blue.get(),
+                        move || active_on.get(),
                         disabled,
-                        true,
+                        false,
                         move |next| {
                             #[cfg(any(windows, test, not(feature = "host-runtime")))]
                             ui.send(Action::DesktopStream(
@@ -1147,19 +1134,12 @@ fn remote_desktop_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                         }
                     })
                     .text_size(px(11.5))
-                    .text_color(move || {
-                        if active_blue.get() {
-                            rgb(0x005ec4).to_packed()
-                        } else {
-                            p.text_3
-                        }
-                    })
+                    .text_color(p.text_3)
                     .truncate()
                     .flex_1(),
                 )
                 .child(bento_footer_link("选项 ›", p, move || {
-                    ui.overlay
-                        .set(Some(Overlay::Settings(SettingsSheetPage::LocalServices)));
+                    ui.overlay.set(Some(Overlay::RemoteDesktopOpts));
                 })),
         )
 }
@@ -1184,7 +1164,7 @@ fn clipboard_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                 .unwrap_or((false, false, 0, default_allow, denied))
         })
     });
-    let active_blue = computed(move || !paused.get() && clip.with(|v| v.1));
+    let active_on = computed(move || !paused.get() && clip.with(|v| v.1));
 
     view()
         .flex_col()
@@ -1194,21 +1174,9 @@ fn clipboard_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
         .px(px(13.0))
         .py(px(11.0))
         .rounded(px(16.0))
-        .bg(move || {
-            if active_blue.get() {
-                rgb(0xedf5ff).to_packed()
-            } else {
-                p.bg_card
-            }
-        })
+        .bg(p.bg_card)
         .border_1()
-        .border_color(move || {
-            if active_blue.get() {
-                Color::rgba(0, 122, 255, 56)
-            } else {
-                p.border
-            }
-        })
+        .border_color(p.border)
         .shadow([card_shadow()])
         .opacity(move || if paused.get() { 0.62_f32 } else { 1.0_f32 })
         .child(
@@ -1227,7 +1195,7 @@ fn clipboard_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                         .bg(Color::TRANSPARENT)
                         .on_press(move || ui.overlay.set(Some(Overlay::ClipboardOpts)))
                         .child(dynamic(move || {
-                            bento_icon_box(UiIcon::Clipboard, active_blue.get(), false, p)
+                            bento_icon_box(UiIcon::Clipboard, active_on.get(), false, p)
                         }))
                         .child(
                             text("通用剪贴板")
@@ -1242,9 +1210,9 @@ fn clipboard_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                     let disabled = paused.get() || !present;
                     ios_switch(
                         Some(SharedString::from("开关通用剪贴板")),
-                        move || active_blue.get(),
+                        move || active_on.get(),
                         disabled,
-                        true,
+                        false,
                         move |next| ui.send(Action::ClipboardEnabled(next)),
                         p,
                     )
@@ -1267,7 +1235,7 @@ fn clipboard_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                         } else if !enabled {
                             "已关闭 · 点右侧开启".to_owned()
                         } else if denied > 0 {
-                            format!("私网互通 · 已排除 {denied} 台")
+                            format!("同网互通 · 已排除 {denied} 台")
                         } else if default_allow || allowed > 0 {
                             "文本、图片与文件接力".to_owned()
                         } else {
@@ -1275,13 +1243,7 @@ fn clipboard_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                         }
                     })
                     .text_size(px(11.5))
-                    .text_color(move || {
-                        if active_blue.get() {
-                            rgb(0x005ec4).to_packed()
-                        } else {
-                            p.text_3
-                        }
-                    })
+                    .text_color(p.text_3)
                     .truncate()
                     .flex_1(),
                 )
@@ -1337,7 +1299,7 @@ fn notifications_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                                 .set(Some(Overlay::NotifOpts(NotifSheetPage::Root)));
                         })
                         .child(dynamic(move || {
-                            bento_icon_box(UiIcon::Bell, notif_on.get(), true, p)
+                            bento_icon_box(UiIcon::Bell, notif_on.get(), false, p)
                         }))
                         .child(
                             text("跨设备通知")

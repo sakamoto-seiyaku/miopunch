@@ -243,21 +243,19 @@ pub(crate) fn render_status_popover(ui: Ui, p: UiPalette) -> AnyElement {
 
     #[cfg(windows)]
     {
-        let show_service_row = computed(move || {
-            state.with(|s| s.runtime_mode.background_service_controls())
-        });
-        let pipe_up = computed(move || {
+        let show_service_recovery = computed(move || {
             state.with(|s| {
-                matches!(
-                    s.runtime_mode,
-                    RuntimeMode::ServiceAttached {
-                        pipe_connected: true,
-                        ..
-                    }
-                )
+                s.runtime_mode.background_service_controls()
+                    && !matches!(
+                        s.runtime_mode,
+                        RuntimeMode::ServiceAttached {
+                            pipe_connected: true,
+                            ..
+                        }
+                    )
             })
         });
-        action_card = action_card.child(when(show_service_row, move || {
+        action_card = action_card.child(when(show_service_recovery, move || {
             apple_list_row(p, true)
                 .child(
                     view()
@@ -272,46 +270,19 @@ pub(crate) fn render_status_popover(ui: Ui, p: UiPalette) -> AnyElement {
                                 .text_color(p.text_1),
                         )
                         .child(
-                            text(move || {
-                                if pipe_up.get() {
-                                    "系统服务运行中"
-                                } else {
-                                    "服务未连接"
-                                }
-                            })
-                            .text_size(px(11.5))
-                            .text_color(p.text_3),
+                            text("后台服务未连接，点击恢复")
+                                .text_size(px(11.5))
+                                .text_color(p.text_3),
                         ),
                 )
-                .child(dynamic(move || {
-                    let restart_btn =
-                        action_button_xs("重启服务", ButtonVariant::Secondary, p, move || {
-                            ui.send(Action::RestartBackgroundService);
-                        });
-                    if pipe_up.get() {
-                        button_row()
-                            .child(restart_btn)
-                            .child(action_button_xs(
-                                "停止服务",
-                                ButtonVariant::Secondary,
-                                p,
-                                move || {
-                                    ui.send(Action::ControlBackgroundService(false));
-                                },
-                            ))
-                    } else {
-                        button_row()
-                            .child(action_button_xs(
-                                "启动服务",
-                                ButtonVariant::Primary,
-                                p,
-                                move || {
-                                    ui.send(Action::ControlBackgroundService(true));
-                                },
-                            ))
-                            .child(restart_btn)
-                    }
-                }))
+                .child(action_button_xs(
+                    "启动服务",
+                    ButtonVariant::Primary,
+                    p,
+                    move || {
+                        ui.send(Action::ControlBackgroundService(true));
+                    },
+                ))
         }));
     }
 
@@ -480,7 +451,7 @@ pub(crate) fn render_diag_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                     }
                     DiagFix::RunNetcheck => ui.send(Action::RunNetcheck),
                     DiagFix::OpenRelaySettings => {
-                        ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Relay)))
+                        ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::RelayFromDiag)))
                     }
                 })
             });
@@ -577,7 +548,8 @@ fn diag_details_section(ui: Ui, summary: Memo<Summary>, p: UiPalette) -> AnyElem
                 .bg(Color::TRANSPARENT)
                 .hover(|s| s.bg(p.bg_hover))
                 .on_press(move || {
-                    ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Relay)));
+                    ui.overlay
+                        .set(Some(Overlay::Settings(SettingsSheetPage::RelayFromDiag)));
                 })
                 .child(
                     apple_list_row(p, false)
@@ -1837,10 +1809,11 @@ fn add_device_more_invites(ui: Ui, p: UiPalette) -> AnyElement {
     let guest_ttl = signal(3_600_u64);
 
     let available_guest_services = computed(move || {
+        let dev_enabled = ui.dev_lens_enabled.get();
         state.with(|s| {
             s.host_features
                 .as_ref()
-                .map(guest_services)
+                .map(|f| guest_services(f, dev_enabled))
                 .unwrap_or_default()
         })
     });
@@ -1872,14 +1845,15 @@ fn add_device_more_invites(ui: Ui, p: UiPalette) -> AnyElement {
                 .child(dynamic(move || {
                     let choices = available_guest_services.get();
                     if choices.is_empty() {
+                        let empty_hint = if ui.dev_lens_enabled.get() {
+                            "当前没有已开启且支持临时访客的单向服务（文件 / 剪贴板 / 端口转发 / Web / 终端）。"
+                        } else {
+                            "当前没有已开启且支持临时访客的单向服务（文件 / 剪贴板）。"
+                        };
                         return view()
                             .flex_col()
                             .gap(px(6.0))
-                            .child(inline_note(
-                                "当前没有已开启且支持临时访客的单向服务（文件 / 剪贴板 / 端口转发 / Web / 终端）。",
-                                Tone::Neutral,
-                                p,
-                            ))
+                            .child(inline_note(empty_hint, Tone::Neutral, p))
                             .child(
                                 action_button_xs(
                                     "前往开启本机共享服务 ›",
@@ -2128,7 +2102,7 @@ fn one_shot_inline_banner(ui: Ui, p: UiPalette) -> AnyElement {
     })
 }
 
-fn guest_services(features: &HostFeaturesSnapshot) -> Vec<AclService> {
+fn guest_services(features: &HostFeaturesSnapshot, dev_enabled: bool) -> Vec<AclService> {
     features
         .local_acl
         .as_ref()
@@ -2137,15 +2111,14 @@ fn guest_services(features: &HostFeaturesSnapshot) -> Vec<AclService> {
         .filter(|entry| {
             entry.supported
                 && entry.enabled
-                && matches!(
-                    entry.service,
-                    AclService::Files
-                        | AclService::Clipboard
-                        | AclService::TcpForward
-                        | AclService::UdpForward
-                        | AclService::Web
-                        | AclService::Terminal
-                )
+                && match entry.service {
+                    AclService::Files | AclService::Clipboard => true,
+                    AclService::TcpForward
+                    | AclService::UdpForward
+                    | AclService::Web
+                    | AclService::Terminal => dev_enabled,
+                    _ => false,
+                }
         })
         .map(|entry| entry.service)
         .collect()

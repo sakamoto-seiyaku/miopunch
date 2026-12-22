@@ -52,13 +52,21 @@ pub(crate) fn render(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyElemen
     let title = match page {
         SettingsSheetPage::Root => "设置",
         SettingsSheetPage::LocalServices => "本机共享与权限",
-        SettingsSheetPage::Relay => "P2P 中继服务器",
+        SettingsSheetPage::Relay | SettingsSheetPage::RelayFromDiag => "网络中继",
         SettingsSheetPage::Backup => "安全、备份与退出网络",
         SettingsSheetPage::Advanced => "进阶能力与调试",
     };
 
     let back: Option<(String, Rc<dyn Fn()>)> = match page {
         SettingsSheetPage::Root => None,
+        SettingsSheetPage::Relay => Some((
+            "进阶能力与调试".to_owned(),
+            Rc::new(move || ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Advanced)))),
+        )),
+        SettingsSheetPage::RelayFromDiag => Some((
+            "连接体检".to_owned(),
+            Rc::new(move || ui.overlay.set(Some(Overlay::Diag))),
+        )),
         _ => Some((
             "设置".to_owned(),
             Rc::new(move || ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Root)))),
@@ -68,7 +76,7 @@ pub(crate) fn render(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyElemen
     let body = match page {
         SettingsSheetPage::Root => root_page(ui, p),
         SettingsSheetPage::LocalServices => local_services_page(ui, p),
-        SettingsSheetPage::Relay => relay_page(ui, p),
+        SettingsSheetPage::Relay | SettingsSheetPage::RelayFromDiag => relay_page(ui, p),
         SettingsSheetPage::Backup => backup_page(ui, p),
         SettingsSheetPage::Advanced => advanced_page(ui, p),
     };
@@ -79,7 +87,7 @@ pub(crate) fn render(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyElemen
 }
 
 // ---------------------------------------------------------------------------
-// Subpage 1: Root (1 card × 6 rows + subtle Advanced entry at bottom)
+// Subpage 1: Root (1 card × 5 rows + subtle Advanced entry at bottom)
 // ---------------------------------------------------------------------------
 
 fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
@@ -101,6 +109,7 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
     let has_alias = computed(move || state.with(|s| s.has_device_alias));
 
     let enabled_services_text = computed(move || {
+        let dev_enabled = ui.dev_lens_enabled.get();
         state.with(|s| {
             let Some(acl) = s
                 .host_features
@@ -109,25 +118,17 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
             else {
                 return "查看服务权限".to_owned();
             };
-            let enabled = acl.services.iter().filter(|entry| entry.enabled).count();
-            let total = acl.services.len().max(9);
-            format!("已开启 {enabled} / {total} 项服务")
-        })
-    });
-
-    let relay_summary_text = computed(move || {
-        state.with(|s| match &s.netcheck {
-            NetcheckState::Ready(report) => preferred_relay_brief(report),
-            _ => relay_state_brief(s),
-        })
-    });
-
-    let backup_summary_text = computed(move || {
-        state.with(|s| {
-            if s.holds_genesis {
-                "持有创世凭证"
+            if dev_enabled {
+                let enabled = acl.services.iter().filter(|entry| entry.enabled).count();
+                let total = acl.services.len().max(9);
+                format!("已开启 {enabled} / {total} 项")
             } else {
-                "备份与退出"
+                let enabled = acl
+                    .services
+                    .iter()
+                    .filter(|entry| is_daily_service(entry.service) && entry.enabled)
+                    .count();
+                format!("已开启 {enabled} / 5 项")
             }
         })
     });
@@ -265,31 +266,55 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
     // Row 3: Close to tray (desktop) / auto-start on boot (Android)
     let row_tray = tray_or_boot_row(ui, p);
 
-    // Row 4: Local services & permissions
-    let row_services = nav_row(
-        "本机共享与权限",
-        Some("控制桌面、键鼠、剪贴板、文件与开发服务放行"),
-        move || enabled_services_text.get(),
-        true,
-        move || ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::LocalServices))),
-        p,
-    );
+    // Row 4: Local services & permissions (subtitle adapts cleanly when Dev is off)
+    let row_services = button()
+        .accessibility_label(Some(SharedString::from("本机共享与权限")))
+        .w_full()
+        .bg(Color::TRANSPARENT)
+        .hover(|s| s.bg(p.bg_hover))
+        .on_press(move || ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::LocalServices))))
+        .child(
+            apple_list_row(p, true)
+                .w_full()
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(row_title("本机共享与权限", p))
+                        .child(
+                            text(move || {
+                                if ui.dev_lens_enabled.get() {
+                                    "管理日常协作与远程开发服务放行"
+                                } else {
+                                    "远程桌面、键鼠、剪贴板、文件与通知"
+                                }
+                            })
+                            .text_size(px(12.0))
+                            .text_color(p.text_2),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            text(move || enabled_services_text.get())
+                                .text_size(px(12.0))
+                                .text_color(p.text_3),
+                        )
+                        .child(text("›").text_size(px(16.0)).text_color(p.text_3)),
+                ),
+        );
 
-    // Row 5: P2P relay servers
-    let row_relay = nav_row(
-        "P2P 中继服务器",
-        Some("直连受限时自动回落中继与协助转发"),
-        move || relay_summary_text.get(),
-        true,
-        move || ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Relay))),
-        p,
-    );
-
-    // Row 6: Security, backup & leave network
+    // Row 5: Security, backup & leave network
     let row_backup = nav_row(
         "安全、备份与退出网络",
         Some("加密备份、离线恢复卡校验与退出当前网络"),
-        move || backup_summary_text.get().to_owned(),
+        || "备份与恢复".to_owned(),
         true,
         move || ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Backup))),
         p,
@@ -337,7 +362,6 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
                 .child(row_folder)
                 .child(row_tray)
                 .child(row_services)
-                .child(row_relay)
                 .child(row_backup),
         )
         .child(advanced_entry)
@@ -685,10 +709,14 @@ fn local_services_page(ui: Ui, p: UiPalette) -> AnyElement {
     });
     let live = computed(move || state.with(host_ready));
 
-    // Auto-load local virtual network ACL once when virtual network is enabled on this page.
+    // Auto-load local virtual network ACL only when Mesh lens & virtual network are enabled.
     let vn_acl_requested = signal(false);
     effect(move || {
+        let mesh_on = ui.mesh_lens_enabled.get();
         let (enabled, needs_refresh) = state.with(|s| {
+            if !mesh_on {
+                return (false, false);
+            }
             let Some(vn) = s.virtual_network.as_ref() else {
                 return (false, false);
             };
@@ -720,9 +748,15 @@ fn local_services_page(ui: Ui, p: UiPalette) -> AnyElement {
         .flex_col()
         .gap(px(14.0))
         .child(
-            text("日常协作服务总开关开启即默认放行同网正式成员，下方可对单台设备做减法禁止或恢复；开发服务按白名单放行；关闭总开关会保留单机规则。")
-                .text_size(px(12.5))
-                .text_color(p.text_2),
+            text(move || {
+                if ui.dev_lens_enabled.get() {
+                    "日常协作服务开启即对同网正式成员自动可用，可单独限制某台设备；开发服务按白名单放行。"
+                } else {
+                    "总开关开启即对同网设备自动可用，可按需单独限制某台设备。"
+                }
+            })
+            .text_size(px(12.5))
+            .text_color(p.text_2),
         )
         .child(when(
             move || services.with(Vec::is_empty),
@@ -744,17 +778,25 @@ fn local_services_page(ui: Ui, p: UiPalette) -> AnyElement {
             expanded_limit_service,
             p,
         ))
-        .child(service_group_section(
-            "远程开发服务",
-            dev_order,
-            ui,
-            services,
-            peers,
-            live,
-            expanded_limit_service,
-            p,
+        .child(when(
+            move || ui.dev_lens_enabled.get(),
+            move || {
+                service_group_section(
+                    "远程开发服务",
+                    dev_order,
+                    ui,
+                    services,
+                    peers,
+                    live,
+                    expanded_limit_service,
+                    p,
+                )
+            },
         ))
-        .child(virtual_network_inbound_section(ui, peers, live, p))
+        .child(when(
+            move || ui.mesh_lens_enabled.get(),
+            move || virtual_network_inbound_section(ui, peers, live, p),
+        ))
         .into_element()
 }
 
@@ -1826,7 +1868,7 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                 .child(
                     apple_list_row(p, true)
                         .child(
-                            text("自定义或自建中继节点需通过节点配置文件或签名资源表下发。")
+                            text("默认自动就近选择中继节点，无需手动配置。")
                                 .text_size(px(11.5))
                                 .text_color(p.text_3)
                                 .flex_1(),
@@ -2502,10 +2544,17 @@ fn segmented_verify_form(
 }
 
 // ---------------------------------------------------------------------------
-// Subpage 5: Advanced (Intro text + 1 card with strictly 3 switches)
+// Subpage 5: Advanced (Intro text + 3 switches + Network Relay entry)
 // ---------------------------------------------------------------------------
 
 fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
+    let relay_summary_text = computed(move || {
+        ui.state.with(|s| match &s.netcheck {
+            NetcheckState::Ready(report) => preferred_relay_brief(report),
+            _ => relay_state_brief(s),
+        })
+    });
+
     view()
         .flex_col()
         .gap(px(14.0))
@@ -2592,6 +2641,14 @@ fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
                         )),
                 ),
         )
+        .child(apple_group_card(p).child(nav_row(
+            "网络中继",
+            Some("直连受限时自动回落中继与成员协助转发"),
+            move || relay_summary_text.get(),
+            false,
+            move || ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Relay))),
+            p,
+        )))
         .into_element()
 }
 

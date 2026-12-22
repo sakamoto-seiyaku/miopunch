@@ -1415,7 +1415,8 @@ fn product_navigation_reaches_service_and_peer_tools_without_debug() {
         find_accessible_view(&services, label);
     }
     let settings_root = press(&mut core, find_accessible_view(&services, "返回 设置"));
-    let relay = press(&mut core, find_accessible_view(&settings_root, "P2P 中继服务器"));
+    let advanced = press(&mut core, find_accessible_view(&settings_root, "进阶能力与调试"));
+    let relay = press(&mut core, find_accessible_view(&advanced, "网络中继"));
     assert_no_developer_ui(&relay);
     find_accessible_view(&relay, "允许本机临时协助转发");
     press(&mut core, find_accessible_view(&relay, "关闭"));
@@ -1612,7 +1613,7 @@ fn ready_screen_keeps_unchanged_controls_during_refresh() {
     let settings = press(&mut core, settings_btn);
     let local = press(&mut core, find_accessible_view(&settings, "本机共享与权限"));
     assert!(local.iter().any(|item| {
-        matches!(item, MountItem::Text { text, .. } if text.text.contains("默认放行同网正式成员"))
+        matches!(item, MountItem::Text { text, .. } if text.text.contains("对同网设备自动可用"))
     }));
     press(&mut core, find_accessible_view(&local, "关闭"));
     let desk = press(&mut core, desk_btn);
@@ -8442,5 +8443,245 @@ fn desktop_stream_playback_issue_emits_chinese_toast_once_per_timestamp() {
     assert!(mounted.items.iter().any(|item| matches!(
         item,
         MountItem::Text { text, .. } if text.text.contains("没有可用的活动显示器")
+    )));
+}
+
+#[test]
+fn ordinary_daily_mode_hides_dev_and_mesh_leaks_and_opens_remote_desktop_sheet() {
+    #[component]
+    fn OrdinaryWorkbench() -> impl IntoElement {
+        let ui = product_ui();
+        ui.state.update(|s| {
+            if let Some(acl) = s
+                .host_features
+                .as_mut()
+                .and_then(|f| f.local_acl.as_mut())
+            {
+                acl.services.push(node::AclServiceSummary {
+                    service: node::AclService::Terminal,
+                    enabled: true,
+                    supported: true,
+                    active: None,
+                    members_default_allow: false,
+                    peer_rules: BTreeMap::new(),
+                });
+            }
+        });
+        ui.screen_region()
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(1120.), Points(860.)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<OrdinaryWorkbench>());
+    let home = core.commit().unwrap().items;
+
+    // 1. Clicking Remote Desktop tile opens dedicated RemoteDesktopOpts sheet (not Settings).
+    let rd = press(&mut core, find_press_node(&home, "远程桌面"));
+    assert!(rd.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "远程桌面选项"
+    )));
+    find_accessible_view(&rd, "启用远程桌面");
+    find_accessible_view(&rd, "别人看我桌面时自动静音本机扬声器");
+    press(&mut core, find_accessible_view(&rd, "关闭"));
+
+    // 2. Settings root shows / 5 daily count and omits P2P Relay / genesis wording; LocalServices hides Dev & Mesh groups.
+    let settings = press(&mut core, find_accessible_view(&home, "设置"));
+    assert!(settings.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text.contains("/ 5 项")
+    )));
+    assert!(!settings.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text.contains("P2P 中继服务器") || text.text.contains("持有创世凭证")
+    )));
+    let services = press(&mut core, find_accessible_view(&settings, "本机共享与权限"));
+    assert!(!services.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "远程开发服务" || text.text.contains("虚拟私网入站")
+    )));
+    press(&mut core, find_accessible_view(&services, "关闭"));
+
+    // 3. Device sheet hides Dev & Mesh leaks when both lenses are off while keeping governance untouched.
+    let expanded = press(&mut core, find_press_node(&home, "当前离线 (1 台) · Remote"));
+    let peer = press(&mut core, find_accessible_view(&expanded, "单机选项"));
+    assert!(!peer.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. }
+            if text.text.contains("复制 VIP")
+                || text.text.contains("开发服务与私网")
+                || text.text == "远程终端"
+                || text.text == "端口转发"
+                || text.text.contains("对端虚拟私网 IP")
+    )));
+    find_press_node(&peer, "高级权限与成员治理");
+    press(&mut core, find_accessible_view(&peer, "关闭"));
+
+    // 4. Status popover omits dangerous Stop/Restart background service buttons while healthy.
+    let status = press(&mut core, find_accessible_view(&home, "状态与快捷控制"));
+    assert!(!status.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "停止服务" || text.text == "重启服务"
+    )));
+    let diag = press(&mut core, find_accessible_view(&status, "连接体检"));
+    let diag_expanded = press(&mut core, find_accessible_view(&diag, "查看详细测速与诊断数据"));
+    let relay_from_diag = press(&mut core, find_accessible_view(&diag_expanded, "P2P 中继服务器"));
+    let back_to_diag = press(&mut core, find_accessible_view(&relay_from_diag, "返回 连接体检"));
+    assert!(back_to_diag.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "连接体检与自诊断"
+    )));
+    press(&mut core, find_accessible_view(&back_to_diag, "关闭"));
+
+    // 5. Add-device MoreInvites guest options do not leak Dev services when dev_lens_enabled is false.
+    let add = press(&mut core, find_accessible_view(&home, "添加设备"));
+    let more = press(&mut core, find_accessible_view(&add, "入网码与临时访客管理"));
+    assert!(!more.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text.contains("端口转发") || text.text == "终端"
+    )));
+}
+
+#[test]
+fn dev_only_and_mesh_only_lenses_reveal_only_their_own_sections() {
+    #[component]
+    fn DevOnlyWorkbench() -> impl IntoElement {
+        let ui = product_ui();
+        ui.state.update(|s| {
+            if let Some(acl) = s
+                .host_features
+                .as_mut()
+                .and_then(|f| f.local_acl.as_mut())
+            {
+                acl.services.push(node::AclServiceSummary {
+                    service: node::AclService::Terminal,
+                    enabled: true,
+                    supported: true,
+                    active: None,
+                    members_default_allow: false,
+                    peer_rules: BTreeMap::new(),
+                });
+            }
+        });
+        ui.set_dev_lens_enabled(true);
+        ui.screen_region()
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(1120.), Points(860.)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<DevOnlyWorkbench>());
+    let home = core.commit().unwrap().items;
+    let settings = press(&mut core, find_accessible_view(&home, "设置"));
+    let services = press(&mut core, find_accessible_view(&settings, "本机共享与权限"));
+    assert!(services.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "远程开发服务"
+    )));
+    assert!(!services.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text.contains("虚拟私网入站")
+    )));
+    press(&mut core, find_accessible_view(&services, "关闭"));
+    let expanded = press(&mut core, find_press_node(&home, "当前离线 (1 台) · Remote"));
+    let peer = press(&mut core, find_accessible_view(&expanded, "单机选项"));
+    assert!(peer.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "远程开发访问"
+    )));
+    assert!(!peer.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text.contains("对端虚拟私网 IP")
+    )));
+
+    #[component]
+    fn MeshOnlyWorkbench() -> impl IntoElement {
+        let ui = product_ui();
+        ui.set_mesh_lens_enabled(true);
+        ui.screen_region()
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(1120.), Points(860.)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<MeshOnlyWorkbench>());
+    let home = core.commit().unwrap().items;
+    let settings = press(&mut core, find_accessible_view(&home, "设置"));
+    let services = press(&mut core, find_accessible_view(&settings, "本机共享与权限"));
+    assert!(!services.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "远程开发服务"
+    )));
+    assert!(services.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text.contains("虚拟私网入站")
+    )));
+    press(&mut core, find_accessible_view(&services, "关闭"));
+    let expanded = press(&mut core, find_press_node(&home, "当前离线 (1 台) · Remote"));
+    let peer = press(&mut core, find_accessible_view(&expanded, "单机选项"));
+    assert!(peer.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "私网 IP 访问"
+    )));
+    assert!(!peer.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "远程终端" || text.text == "端口转发"
+    )));
+}
+
+#[test]
+fn enabling_dev_or_mesh_lens_reveals_matching_settings_and_device_sheet_sections() {
+    #[component]
+    fn LensSwitchWorkbench() -> impl IntoElement {
+        let ui = product_ui();
+        ui.state.update(|s| {
+            if let Some(acl) = s
+                .host_features
+                .as_mut()
+                .and_then(|f| f.local_acl.as_mut())
+            {
+                acl.services.push(node::AclServiceSummary {
+                    service: node::AclService::Terminal,
+                    enabled: true,
+                    supported: true,
+                    active: None,
+                    members_default_allow: false,
+                    peer_rules: BTreeMap::new(),
+                });
+            }
+        });
+        ui.set_dev_lens_enabled(true);
+        ui.set_mesh_lens_enabled(true);
+        ui.screen_region()
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(1120.), Points(860.)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<LensSwitchWorkbench>());
+    let home = core.commit().unwrap().items;
+
+    let settings = press(&mut core, find_accessible_view(&home, "设置"));
+    let services = press(&mut core, find_accessible_view(&settings, "本机共享与权限"));
+    assert!(services.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "远程开发服务"
+    )));
+    assert!(services.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text.contains("虚拟私网入站")
+    )));
+    press(&mut core, find_accessible_view(&services, "关闭"));
+
+    let expanded = press(&mut core, find_press_node(&home, "当前离线 (1 台) · Remote"));
+    let peer = press(&mut core, find_accessible_view(&expanded, "单机选项"));
+    assert!(peer.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "开发服务与私网 IP 访问"
+    )));
+    assert!(peer.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "远程终端"
+    )));
+    assert!(peer.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "端口转发"
     )));
 }

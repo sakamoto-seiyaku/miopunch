@@ -224,6 +224,7 @@ pub(crate) enum SettingsSheetPage {
     Root,
     LocalServices,
     Relay,
+    RelayFromDiag,
     Backup,
     Advanced,
 }
@@ -252,6 +253,7 @@ pub(crate) enum Overlay {
     Settings(SettingsSheetPage),
     AddDevice(AddDeviceSheetPage),
     DeskMat,
+    RemoteDesktopOpts,
     ClipboardOpts,
     NotifOpts(NotifSheetPage),
     DeviceSheet { id: String, governance: bool },
@@ -1761,6 +1763,7 @@ impl Ui {
             Overlay::Settings(page) => settings_sheet_v4::render(self, page, p),
             Overlay::AddDevice(page) => shell_overlays_v4::render_add_device_sheet(self, page, QR, p),
             Overlay::DeskMat => daily_sheets_v4::render_desk_mat_sheet(self, p),
+            Overlay::RemoteDesktopOpts => daily_sheets_v4::render_remote_desktop_sheet(self, p),
             Overlay::ClipboardOpts => daily_sheets_v4::render_clip_sheet(self, p),
             Overlay::NotifOpts(page) => daily_sheets_v4::render_notif_sheet(self, page, p),
             Overlay::DeviceSheet { id, governance } => {
