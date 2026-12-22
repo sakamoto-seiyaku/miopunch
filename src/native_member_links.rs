@@ -153,6 +153,88 @@ impl NativeClient {
         Ok(())
     }
 
+    /// Read the saved router port-mapping protocol switches.
+    pub async fn port_mapping(&self) -> Result<crate::resources::PortMapping, ClientError> {
+        let runtime = self.runtime();
+        let node = runtime.node.lock().await;
+        Ok(node.resource_configuration()?.port_mapping)
+    }
+
+    /// Read the saved router port-mapping switches together with live UDP and
+    /// TCP lease status.
+    pub async fn port_mapping_status(
+        &self,
+    ) -> Result<crate::resources::PortMappingRuntimeStatus, ClientError> {
+        let runtime = self.runtime();
+        let node = runtime.node.lock().await;
+        let config = node.resource_configuration()?.port_mapping;
+        Ok(runtime.resources.port_mapping_status(config))
+    }
+
+    /// Save updated router port-mapping protocol switches and apply them
+    /// immediately to both live UDP and TCP transports without restarting.
+    pub async fn set_port_mapping(
+        &self,
+        upnp: Option<bool>,
+        pcp: Option<bool>,
+        nat_pmp: Option<bool>,
+    ) -> Result<crate::resources::PortMappingRuntimeStatus, ClientError> {
+        self.apply_port_mapping_update(upnp, pcp, nat_pmp, false)
+            .await
+    }
+
+    /// Save updated router port-mapping protocol switches, apply them to live
+    /// UDP and TCP transports, and wait for both portmapper actors to process
+    /// the update.
+    pub async fn set_port_mapping_and_wait(
+        &self,
+        upnp: Option<bool>,
+        pcp: Option<bool>,
+        nat_pmp: Option<bool>,
+    ) -> Result<crate::resources::PortMappingRuntimeStatus, ClientError> {
+        self.apply_port_mapping_update(upnp, pcp, nat_pmp, true)
+            .await
+    }
+
+    async fn apply_port_mapping_update(
+        &self,
+        upnp: Option<bool>,
+        pcp: Option<bool>,
+        nat_pmp: Option<bool>,
+        wait: bool,
+    ) -> Result<crate::resources::PortMappingRuntimeStatus, ClientError> {
+        if upnp.is_none() && pcp.is_none() && nat_pmp.is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "specify at least one port mapping protocol (upnp, pcp, nat_pmp)",
+            )
+            .into());
+        }
+        let runtime = self.runtime();
+        runtime.require_active()?;
+        let updated = {
+            let node = runtime.node.lock().await;
+            let mut config = node.resource_configuration()?;
+            if let Some(value) = upnp {
+                config.port_mapping.upnp = value;
+            }
+            if let Some(value) = pcp {
+                config.port_mapping.pcp = value;
+            }
+            if let Some(value) = nat_pmp {
+                config.port_mapping.nat_pmp = value;
+            }
+            node.save_resource_configuration(&config)?;
+            config.port_mapping
+        };
+        if wait {
+            runtime.resources.set_port_mapping_and_wait(updated).await;
+        } else {
+            runtime.resources.set_port_mapping(updated);
+        }
+        Ok(runtime.resources.port_mapping_status(updated))
+    }
+
     /// Read the current admitted peers and the owner's existing sessions.
     pub async fn member_links(&self) -> MemberLinks {
         let runtime = self.runtime();

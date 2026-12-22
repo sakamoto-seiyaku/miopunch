@@ -212,6 +212,46 @@ pub(crate) struct SetArgs {
     /// Claim a replacement virtual IPv6 address. If both salts are supplied, they must match.
     #[arg(long, value_name = "SALT", conflicts_with_all = ["config_edit", "vnet", "vnet_pool", "claim_vip", "claim_vip6"])]
     pub vnet_claim_ipv6_salt: Option<u32>,
+    /// Switch all router port-mapping protocols (UPnP, PCP, NAT-PMP) on or off together.
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with_all = [
+            "config_edit", "vnet", "vnet_pool", "vnet_ula",
+            "claim_vip", "claim_vip6", "vnet_claim_ipv4_salt", "vnet_claim_ipv6_salt",
+        ]
+    )]
+    pub port_mapping: Option<Switch>,
+    /// Switch UPnP IGD router port mapping on or off.
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with_all = [
+            "config_edit", "vnet", "vnet_pool", "vnet_ula",
+            "claim_vip", "claim_vip6", "vnet_claim_ipv4_salt", "vnet_claim_ipv6_salt",
+        ]
+    )]
+    pub port_mapping_upnp: Option<Switch>,
+    /// Switch PCP (RFC 6887) router port mapping on or off.
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with_all = [
+            "config_edit", "vnet", "vnet_pool", "vnet_ula",
+            "claim_vip", "claim_vip6", "vnet_claim_ipv4_salt", "vnet_claim_ipv6_salt",
+        ]
+    )]
+    pub port_mapping_pcp: Option<Switch>,
+    /// Switch NAT-PMP (RFC 6886) router port mapping on or off.
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with_all = [
+            "config_edit", "vnet", "vnet_pool", "vnet_ula",
+            "claim_vip", "claim_vip6", "vnet_claim_ipv4_salt", "vnet_claim_ipv6_salt",
+        ]
+    )]
+    pub port_mapping_nat_pmp: Option<Switch>,
 }
 
 #[derive(Args)]

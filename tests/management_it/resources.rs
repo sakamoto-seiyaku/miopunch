@@ -1410,7 +1410,7 @@ async fn default_lan_discovery_publishes_and_local_disclosure_choices_are_respec
     disabled.save_resource_configuration(&config).unwrap();
     let mut bundled = active.resource_configuration().unwrap();
     assert_eq!(bundled.lan_discovery, LanDiscovery::Active);
-    assert_eq!(bundled.port_mapping, PortMapping::NatPmp);
+    assert_eq!(bundled.port_mapping, PortMapping::all());
     assert!(!bundled.udp_direct_disabled);
     assert!(!bundled.tcp_direct_disabled);
     assert!(!bundled.member_data_relay_disabled);
@@ -1419,7 +1419,7 @@ async fn default_lan_discovery_publishes_and_local_disclosure_choices_are_respec
     assert_eq!(bundled.udp_stun_resources().len(), 2);
     assert_eq!(bundled.tcp_stun_resources().len(), 1);
     bundled.replacement = Some(Vec::new());
-    bundled.port_mapping = PortMapping::Disabled;
+    bundled.port_mapping = PortMapping::disabled();
     active.save_resource_configuration(&bundled).unwrap();
     config.lan_discovery = LanDiscovery::Passive;
     passive.save_resource_configuration(&config).unwrap();

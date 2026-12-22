@@ -1,6 +1,10 @@
 //! Definitions and utilities to interact with a PCP server.
 
-use std::{net::Ipv4Addr, num::NonZeroU16, time::Duration};
+use std::{
+    net::Ipv4Addr,
+    num::{NonZeroU16, NonZeroU32},
+    time::Duration,
+};
 
 use n0_error::{e, stack_error};
 use netwatch::UdpSocket;
@@ -31,7 +35,7 @@ pub struct Mapping {
     /// External address of the mapping.
     external_address: Ipv4Addr,
     /// Allowed time for this mapping as informed by the server.
-    lifetime_seconds: u32,
+    lifetime_seconds: NonZeroU32,
     /// The nonce of the mapping, used for modifications with the PCP server, for example releasing
     /// the mapping.
     nonce: [u8; 12],
@@ -49,8 +53,12 @@ pub enum Error {
     PortMissmatch {},
     #[error("received 0 external port for mapping")]
     ZeroExternalPort {},
+    #[error("server returned a zero mapping lifetime")]
+    ZeroLifetime {},
     #[error("received external address is not ipv4")]
     NotIpv4 {},
+    #[error("received invalid external ipv4 address")]
+    InvalidExternalIp {},
     #[error("received an announce response for a map request")]
     InvalidAnnounce {},
     #[error("IO error during PCP")]
@@ -68,7 +76,8 @@ impl super::mapping::PortMapped for Mapping {
     }
 
     fn half_lifetime(&self) -> Duration {
-        Duration::from_secs((self.lifetime_seconds / 2).into())
+        let secs = u64::from(self.lifetime_seconds.get()) / 2;
+        Duration::from_secs(secs.max(1))
     }
 }
 
@@ -147,6 +156,9 @@ impl Mapping {
                 if received_local_port != sent_port {
                     return Err(e!(Error::PortMissmatch));
                 }
+                let lifetime_seconds =
+                    NonZeroU32::new(lifetime_seconds).ok_or_else(|| e!(Error::ZeroLifetime))?;
+
                 let external_port = external_port
                     .try_into()
                     .map_err(|_| e!(Error::ZeroExternalPort))?;
@@ -154,6 +166,9 @@ impl Mapping {
                 let external_address = external_address
                     .to_ipv4_mapped()
                     .ok_or(e!(Error::NotIpv4))?;
+                if !crate::is_valid_external_ipv4(external_address) {
+                    return Err(e!(Error::InvalidExternalIp));
+                }
 
                 Ok(Mapping {
                     protocol: received_protocol,
@@ -243,4 +258,43 @@ async fn probe_available_fallible(
     let response = protocol::Response::decode(&buffer[..read])?;
 
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mapping::PortMapped;
+
+    #[test]
+    fn half_lifetime_clamps_minimum_to_one_second() {
+        let mapping = Mapping {
+            protocol: protocol::MapProtocol::Udp,
+            external_port: NonZeroU16::new(40000).unwrap(),
+            external_address: Ipv4Addr::new(203, 0, 113, 5),
+            lifetime_seconds: NonZeroU32::new(1).unwrap(),
+            nonce: [1; 12],
+            local_ip: Ipv4Addr::new(192, 168, 1, 2),
+            local_port: NonZeroU16::new(40000).unwrap(),
+            gateway: Ipv4Addr::new(192, 168, 1, 1),
+        };
+        assert_eq!(mapping.half_lifetime(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn pcp_external_ipv4_validation_rejects_invalid_and_virtual_addresses() {
+        assert!(crate::is_valid_external_ipv4(Ipv4Addr::new(203, 0, 113, 5)));
+        assert!(!crate::is_valid_external_ipv4(Ipv4Addr::UNSPECIFIED));
+        assert!(!crate::is_valid_external_ipv4(Ipv4Addr::LOCALHOST));
+        assert!(!crate::is_valid_external_ipv4(Ipv4Addr::BROADCAST));
+        assert!(!crate::is_valid_external_ipv4(Ipv4Addr::new(169, 254, 1, 1)));
+        assert!(!crate::is_valid_external_ipv4(Ipv4Addr::new(224, 0, 0, 1)));
+        let _guard = netwatch::interfaces::register_virtual_network_exclusion(
+            netwatch::interfaces::VirtualNetworkExclusionSpec {
+                ipv4_cidrs: vec![(Ipv4Addr::new(100, 126, 251, 0), 24)],
+                ..Default::default()
+            },
+        );
+        assert!(!crate::is_valid_external_ipv4(Ipv4Addr::new(100, 126, 251, 9)));
+        assert!(NonZeroU32::new(0).is_none());
+    }
 }

@@ -105,7 +105,8 @@ pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAcc
         | QueryRemoteProviderPolicies
         | VirtualNetworkStatus
         | SubnetConflicts { .. }
-        | VirtualNetworkAcl { .. } => ReadOnly,
+        | VirtualNetworkAcl { .. }
+        | PortMappingStatus => ReadOnly,
 
         // Notifications use the same operator gate for ACLs and toggles.
         // Card data and actions never enter this control plane.
@@ -128,6 +129,7 @@ pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAcc
         | SaveDeviceAlias { .. }
         | UseSystemDeviceName
         | SetMemberDataRelayEnabled { .. }
+        | SetPortMapping { .. }
         | SetFilesEnabled { .. }
         | SetFilesAccess { .. }
         | SetFileReceiveFolder { .. }
@@ -862,6 +864,22 @@ mod tests {
         };
         let dto = MemberLinksDto::from(&links);
         assert_eq!(MemberLinks::try_from(dto).unwrap(), links);
+    }
+
+    #[test]
+    fn port_mapping_user_control_access_tiers_match_policy() {
+        assert_eq!(
+            required_control_tier(&UserControlRequest::PortMappingStatus),
+            LocalApiAccessTier::ReadOnly
+        );
+        assert_eq!(
+            required_control_tier(&UserControlRequest::SetPortMapping {
+                upnp: Some(false),
+                pcp: Some(true),
+                nat_pmp: None,
+            }),
+            LocalApiAccessTier::Operator
+        );
     }
 }
 

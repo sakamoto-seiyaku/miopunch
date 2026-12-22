@@ -310,6 +310,15 @@ pub enum UserControlRequest {
     SetMemberDataRelayEnabled {
         enabled: bool,
     },
+    SetPortMapping {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upnp: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pcp: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nat_pmp: Option<bool>,
+    },
+    PortMappingStatus,
 
     // Files service
     SetFilesEnabled {
@@ -579,6 +588,9 @@ pub enum UserControlResponse {
     },
     DiagnosticsSnapshot {
         snapshot: ServiceDiagnosticsSnapshot,
+    },
+    PortMappingStatus {
+        port_mapping: PortMappingStatusDto,
     },
     PingResult {
         ping: MemberPingDto,

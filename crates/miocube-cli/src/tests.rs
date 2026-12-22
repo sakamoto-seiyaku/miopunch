@@ -5215,6 +5215,7 @@ mod upload_batch {
                                     has_device_alias: false,
                                     active_services: vec![],
                                     notifications: Default::default(),
+                                    port_mapping: None,
                                     pending_actions: vec![],
                                 },
                             },
@@ -5405,5 +5406,106 @@ mod upload_batch {
                 assert_eq!(stderr.0, b"Sending file: 0/0\n");
             }
         }
+    }
+
+    #[test]
+    fn set_port_mapping_flags_and_status_output() {
+        use miocube_types::host_ipc::{
+            ConfigEdit, LocalApiAccessTier, LocalApiHostMode, LocalApiRequest, LocalApiResponse,
+            LocalApiStage, LocalApiStatusDto, PortMappingConfigDto, PortMappingProtocolDto,
+            PortMappingStatusDto, PortMappingTransportStatusDto,
+        };
+
+        let mut stderr = Vec::new();
+        let mut stdout = Vec::new();
+        let mut out = Output::new(false, &mut stdout, &mut stderr);
+
+        // Master switch expands to all three protocols.
+        let cli = parse("set --port-mapping off").unwrap();
+        let Command::Set(args) = cli.command else {
+            panic!("expected set command");
+        };
+        let req = super::set_request(args, &mut out).unwrap();
+        assert!(matches!(
+            req,
+            LocalApiRequest::SetConfig(ConfigEdit::SetPortMapping {
+                upnp: Some(false),
+                pcp: Some(false),
+                nat_pmp: Some(false),
+            })
+        ));
+
+        // Per-protocol flags compose freely and preserve omitted protocols as None.
+        let cli = parse("set --port-mapping-upnp off --port-mapping-pcp on").unwrap();
+        let Command::Set(args) = cli.command else {
+            panic!("expected set command");
+        };
+        let req = super::set_request(args, &mut out).unwrap();
+        assert!(matches!(
+            req,
+            LocalApiRequest::SetConfig(ConfigEdit::SetPortMapping {
+                upnp: Some(false),
+                pcp: Some(true),
+                nat_pmp: None,
+            })
+        ));
+
+        // Master switch composes with individual protocol overrides (master first, then specific overrides).
+        let cli = parse("set --port-mapping off --port-mapping-pcp on").unwrap();
+        let Command::Set(args) = cli.command else {
+            panic!("expected set command");
+        };
+        let req = super::set_request(args, &mut out).unwrap();
+        assert!(matches!(
+            req,
+            LocalApiRequest::SetConfig(ConfigEdit::SetPortMapping {
+                upnp: Some(false),
+                pcp: Some(true),
+                nat_pmp: Some(false),
+            })
+        ));
+        assert!(parse("set --port-mapping-pcp off --alias foo").is_err());
+
+        // Status renders PortMap line clearly in text mode.
+        let response = LocalApiResponse::Status {
+            snapshot: LocalApiStatusDto {
+                stage: LocalApiStage::Running,
+                run_id: None,
+                guest_phase: None,
+                node_id: None,
+                network_id: None,
+                host_mode: LocalApiHostMode::UnixDaemon,
+                access_tier: LocalApiAccessTier::Admin,
+                operator: None,
+                display_name: None,
+                has_device_alias: false,
+                active_services: vec![],
+                notifications: Default::default(),
+                port_mapping: Some(PortMappingStatusDto {
+                    config: PortMappingConfigDto {
+                        upnp: false,
+                        pcp: true,
+                        nat_pmp: true,
+                    },
+                    udp: PortMappingTransportStatusDto {
+                        active_protocol: Some(PortMappingProtocolDto::Pcp),
+                        external_addr: Some("203.0.113.8:51820".into()),
+                    },
+                    tcp: PortMappingTransportStatusDto::default(),
+                }),
+                pending_actions: vec![],
+            },
+        };
+        let mut rendered = Vec::new();
+        Output::new(false, &mut rendered, &mut Vec::new())
+            .response(&response, false)
+            .unwrap();
+        let text = String::from_utf8(rendered).unwrap();
+        assert!(
+            text.contains(
+                "PortMap:   upnp=off pcp=on nat-pmp=on  udp=pcp (203.0.113.8:51820)  tcp=none"
+            ),
+            "unexpected status output:\n{text}"
+        );
     }
 }

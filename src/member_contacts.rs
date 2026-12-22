@@ -657,7 +657,7 @@ mod tests {
         config.replacement = Some(vec![]);
         config.tcp_direct_disabled = true;
         config.lan_discovery = crate::resources::LanDiscovery::Disabled;
-        config.port_mapping = crate::resources::PortMapping::Disabled;
+        config.port_mapping = crate::resources::PortMapping::disabled();
         node.save_resource_configuration(&config).unwrap();
         let resources = node
             .bind_application_endpoint(Ipv4Addr::LOCALHOST)
@@ -721,7 +721,7 @@ mod tests {
         config.replacement = Some(vec![]);
         config.tcp_direct_disabled = true;
         config.lan_discovery = crate::resources::LanDiscovery::Disabled;
-        config.port_mapping = crate::resources::PortMapping::Disabled;
+        config.port_mapping = crate::resources::PortMapping::disabled();
         node.save_resource_configuration(&config).unwrap();
         let raw_alpn = b"miocube/contact-clock-fixture/1";
         node.admission_gate()

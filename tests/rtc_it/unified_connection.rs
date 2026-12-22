@@ -193,7 +193,7 @@ async fn admitted_pair() -> (tempfile::TempDir, NativeNetwork, NativeNetwork) {
         let mut config = node.resource_configuration().unwrap();
         config.replacement = Some(vec![]);
         config.lan_discovery = miocube_native::resources::LanDiscovery::Disabled;
-        config.port_mapping = miocube_native::resources::PortMapping::Disabled;
+        config.port_mapping = miocube_native::resources::PortMapping::disabled();
         config.tcp_listen = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
         node.save_resource_configuration(&config).unwrap();
     }

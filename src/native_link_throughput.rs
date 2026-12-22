@@ -1987,7 +1987,7 @@ pub(crate) mod tests {
             replacement: Some(Vec::new()),
             tcp_listen: Some((Ipv4Addr::LOCALHOST, 0).into()),
             lan_discovery: crate::resources::LanDiscovery::Disabled,
-            port_mapping: crate::resources::PortMapping::Disabled,
+            port_mapping: crate::resources::PortMapping::disabled(),
             ..ResourceConfig::default()
         };
         let provider = NativeClient::create_with_resources(

@@ -38,13 +38,129 @@ pub enum LanDiscovery {
 }
 
 /// Local gateway consent, independent of public facilities and data relay.
-/// NAT-PMP is the protocol validated by the native mapping integration.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum PortMapping {
-    /// Preserve the absence of gateway probes when omitted from a saved profile.
-    #[default]
-    Disabled,
-    NatPmp,
+/// Protocols are attempted in priority order: `PCP -> NAT-PMP -> UPnP`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct PortMapping {
+    pub upnp: bool,
+    pub pcp: bool,
+    pub nat_pmp: bool,
+}
+
+impl PortMapping {
+    /// Enable all three automatic port mapping protocols (product default for new nodes).
+    pub const fn all() -> Self {
+        Self {
+            upnp: true,
+            pcp: true,
+            nat_pmp: true,
+        }
+    }
+
+    /// Disable all automatic port mapping protocols (zero gateway packets).
+    pub const fn disabled() -> Self {
+        Self {
+            upnp: false,
+            pcp: false,
+            nat_pmp: false,
+        }
+    }
+
+    /// Returns whether at least one mapping protocol is enabled.
+    pub const fn any_enabled(self) -> bool {
+        self.upnp || self.pcp || self.nat_pmp
+    }
+
+    /// Converts to iroh's [`iroh::endpoint::PortmapperConfig`].
+    pub const fn to_iroh(self) -> iroh::endpoint::PortmapperConfig {
+        iroh::endpoint::PortmapperConfig::from_protocols(self.upnp, self.pcp, self.nat_pmp)
+    }
+}
+
+impl<'de> Deserialize<'de> for PortMapping {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ProtocolsWire {
+            #[serde(default)]
+            upnp: bool,
+            #[serde(default)]
+            pcp: bool,
+            #[serde(default)]
+            nat_pmp: bool,
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Protocols(ProtocolsWire),
+            Legacy(String),
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Protocols(ProtocolsWire { upnp, pcp, nat_pmp }) => Ok(Self { upnp, pcp, nat_pmp }),
+            Wire::Legacy(s) if s == "Disabled" => Ok(Self::disabled()),
+            Wire::Legacy(s) if s == "NatPmp" => Ok(Self::all()),
+            Wire::Legacy(other) => Err(serde::de::Error::unknown_variant(
+                &other,
+                &["Disabled", "NatPmp", "{ upnp, pcp, nat_pmp }"],
+            )),
+        }
+    }
+}
+
+/// Live router port-mapping state for one transport (UDP or TCP).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PortMappingTransportStatus {
+    pub active_protocol: Option<iroh::endpoint::PortmapperProtocol>,
+    pub external_addr: Option<std::net::SocketAddr>,
+}
+
+impl From<iroh::endpoint::PortmapperStatus> for PortMappingTransportStatus {
+    fn from(status: iroh::endpoint::PortmapperStatus) -> Self {
+        Self {
+            active_protocol: status.active_protocol,
+            external_addr: status.external_address.map(std::net::SocketAddr::V4),
+        }
+    }
+}
+
+impl From<PortMappingTransportStatus> for miocube_types::host_ipc::PortMappingTransportStatusDto {
+    fn from(status: PortMappingTransportStatus) -> Self {
+        Self {
+            active_protocol: status.active_protocol.map(|protocol| match protocol {
+                iroh::endpoint::PortmapperProtocol::Pcp => {
+                    miocube_types::host_ipc::PortMappingProtocolDto::Pcp
+                }
+                iroh::endpoint::PortmapperProtocol::NatPmp => {
+                    miocube_types::host_ipc::PortMappingProtocolDto::NatPmp
+                }
+                iroh::endpoint::PortmapperProtocol::Upnp => {
+                    miocube_types::host_ipc::PortMappingProtocolDto::Upnp
+                }
+            }),
+            external_addr: status.external_addr.map(|addr| addr.to_string()),
+        }
+    }
+}
+
+/// Combined saved port-mapping configuration and live UDP/TCP lease state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PortMappingRuntimeStatus {
+    pub config: PortMapping,
+    pub udp: PortMappingTransportStatus,
+    pub tcp: PortMappingTransportStatus,
+}
+
+impl From<PortMappingRuntimeStatus> for miocube_types::host_ipc::PortMappingStatusDto {
+    fn from(status: PortMappingRuntimeStatus) -> Self {
+        Self {
+            config: miocube_types::host_ipc::PortMappingConfigDto {
+                upnp: status.config.upnp,
+                pcp: status.config.pcp,
+                nat_pmp: status.config.nat_pmp,
+            },
+            udp: status.udp.into(),
+            tcp: status.tcp.into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -176,7 +292,7 @@ impl Default for ResourceConfig {
                 .collect(),
         });
         config.lan_discovery = LanDiscovery::Active;
-        config.port_mapping = PortMapping::NatPmp;
+        config.port_mapping = PortMapping::all();
         config
     }
 }
@@ -215,7 +331,7 @@ impl ResourceConfig {
             disabled: BTreeSet::new(),
             disabled_uses: BTreeSet::new(),
             lan_discovery: LanDiscovery::Disabled,
-            port_mapping: PortMapping::Disabled,
+            port_mapping: PortMapping::disabled(),
             tcp_listen: None,
             observation_addresses: BTreeMap::new(),
             observation_quic_ports: BTreeMap::new(),
@@ -502,9 +618,7 @@ impl ResourceConfig {
                     traffic,
                 ),
             };
-            if self.port_mapping == PortMapping::NatPmp {
-                transport = transport.with_nat_pmp_mapping();
-            }
+            transport = transport.with_port_mapping(self.port_mapping);
             if !self.tcp_stun_resources().is_empty() {
                 transport = transport.with_punching();
             }
@@ -515,10 +629,7 @@ impl ResourceConfig {
         } else {
             builder
         };
-        let builder = builder.portmapper_config(match self.port_mapping {
-            PortMapping::Disabled => iroh::endpoint::PortmapperConfig::Disabled,
-            PortMapping::NatPmp => iroh::endpoint::PortmapperConfig::NatPmp,
-        });
+        let builder = builder.portmapper_config(self.port_mapping.to_iroh());
         let observation_config = self.clone();
         let custom_config = self.clone();
         Ok((
@@ -1372,6 +1483,48 @@ impl ResourceEndpoint {
         )
     }
 
+    /// Apply updated router port-mapping switches immediately to both live UDP
+    /// and TCP transports without recreating the endpoint.
+    pub(crate) fn set_port_mapping(&self, mapping: PortMapping) {
+        if !self.config.udp_direct_disabled {
+            self.endpoint.set_portmapper_config(mapping.to_iroh());
+        }
+        if let Some(tcp) = &self.tcp {
+            tcp.set_port_mapping(mapping);
+        }
+    }
+
+    /// Apply updated router port-mapping switches and wait for both live UDP
+    /// and TCP portmapper tasks to process the configuration change.
+    pub(crate) async fn set_port_mapping_and_wait(&self, mapping: PortMapping) {
+        let udp = async {
+            if !self.config.udp_direct_disabled {
+                self.endpoint
+                    .set_portmapper_config_and_wait(mapping.to_iroh())
+                    .await;
+            }
+        };
+        let tcp = async {
+            if let Some(tcp) = &self.tcp {
+                tcp.set_port_mapping_and_wait(mapping).await;
+            }
+        };
+        tokio::join!(udp, tcp);
+    }
+
+    /// Read the current live UDP and TCP port-mapping lease state paired with
+    /// the saved protocol switches.
+    pub(crate) fn port_mapping_status(&self, config: PortMapping) -> PortMappingRuntimeStatus {
+        let udp = PortMappingTransportStatus::from(self.endpoint.portmapper_status());
+        let tcp = self
+            .tcp
+            .as_ref()
+            .map(crate::tcp_transport::TcpTransport::port_mapping_status)
+            .map(PortMappingTransportStatus::from)
+            .unwrap_or_default();
+        PortMappingRuntimeStatus { config, udp, tcp }
+    }
+
     /// Candidate eligibility for an existing member data connection. Unknown
     /// custom/signaling carriers are never promoted by the repair coordinator.
     pub(crate) fn allows_data_path(&self, path: &iroh::TransportAddr) -> bool {
@@ -1968,7 +2121,7 @@ impl ResourceEndpoint {
         }
         target.replacement = Some(facilities);
         target.lan_discovery = LanDiscovery::Disabled;
-        target.port_mapping = PortMapping::Disabled;
+        target.port_mapping = PortMapping::disabled();
         // Direct paths can be reached from destination-only signaling without
         // competing for the active application's explicit TCP listen port.
         target.tcp_listen = None;
@@ -2271,8 +2424,8 @@ impl ResourceEndpoint {
 #[cfg(test)]
 mod tests {
     use super::{
-        ContactObservationQueue, MAX_PENDING_CONTACT_OBSERVATIONS, NonZeroU16, Resource,
-        ResourceConfig, ResourceTable, ResourceUse, SignedResourceTable, SigningKey,
+        ContactObservationQueue, MAX_PENDING_CONTACT_OBSERVATIONS, NonZeroU16, PortMapping,
+        Resource, ResourceConfig, ResourceTable, ResourceUse, SignedResourceTable, SigningKey,
         resource_origin,
     };
     use std::time::Duration;
@@ -2523,5 +2676,48 @@ mod tests {
         assert_eq!(done.first(), Some(&0));
         assert!(!done.contains(&10), "stale duplicate must be coalesced");
         assert!(done.len() <= MAX_PENDING_CONTACT_OBSERVATIONS + 1);
+    }
+
+    #[test]
+    fn port_mapping_defaults_and_json_round_trip() {
+        assert_eq!(ResourceConfig::default().port_mapping, PortMapping::all());
+        assert_eq!(PortMapping::default(), PortMapping::disabled());
+        assert!(PortMapping::all().any_enabled());
+        assert!(!PortMapping::disabled().any_enabled());
+
+        let custom = PortMapping {
+            upnp: true,
+            pcp: false,
+            nat_pmp: true,
+        };
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: PortMapping = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, custom);
+
+        // Omitted fields default to false for explicit safety.
+        let partial: PortMapping = serde_json::from_str(r#"{"pcp":true}"#).unwrap();
+        assert_eq!(
+            partial,
+            PortMapping {
+                upnp: false,
+                pcp: true,
+                nat_pmp: false,
+            }
+        );
+
+        // Legacy string variants from older resources.json files migrate cleanly.
+        assert_eq!(
+            serde_json::from_str::<PortMapping>(r#""Disabled""#).unwrap(),
+            PortMapping::disabled()
+        );
+        assert_eq!(
+            serde_json::from_str::<PortMapping>(r#""NatPmp""#).unwrap(),
+            PortMapping::all()
+        );
+        assert!(serde_json::from_str::<PortMapping>(r#""Unknown""#).is_err());
+        assert!(
+            serde_json::from_str::<PortMapping>(r#"{"natpmp":true}"#).is_err(),
+            "unknown keys in PortMapping object must be rejected"
+        );
     }
 }

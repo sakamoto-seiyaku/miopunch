@@ -944,7 +944,6 @@ impl EndpointInner {
                 static_config.relay_resource_policy.clone(),
                 metrics.address_lookup.clone(),
             );
-        let port_mapper = portmapper::create_client(&portmapper_config);
 
         let relay_transport_configs: Vec<_> = transport_configs
             .iter()
@@ -1042,20 +1041,18 @@ impl EndpointInner {
         )
         .map_err(|err| e!(BindError::Sockets, err))?;
 
-        if let Some(v4_port) = transports.local_addrs().into_iter().find_map(|t| {
+        let v4_port = transports.local_addrs().into_iter().find_map(|t| {
             if let transports::Addr::Ip(SocketAddr::V4(addr)) = t {
-                Some(addr.port())
+                std::num::NonZeroU16::new(addr.port())
             } else {
                 None
             }
-        }) {
-            // NOTE: we can end up with a zero port if `netwatch::UdpSocket::socket_addr` fails
-            match v4_port.try_into() {
-                Ok(non_zero_port) => {
-                    port_mapper.update_local_port(non_zero_port);
-                }
-                Err(_zero_port) => debug!("Skipping port mapping with zero local port"),
-            }
+        });
+        let port_mapper = portmapper::create_client(&portmapper_config, v4_port.is_some());
+        if let Some(non_zero_port) = v4_port {
+            port_mapper.update_local_port(non_zero_port);
+        } else {
+            debug!("Skipping port mapping without a valid non-zero local IPv4 port");
         }
 
         let (actor_sender, actor_receiver) = mpsc::channel(256);
@@ -1270,6 +1267,21 @@ impl EndpointInner {
             #[cfg(not(wasm_browser))]
             local_interfaces_watcher,
         })
+    }
+
+    pub(crate) fn set_portmapper_config(&self, config: portmapper::PortmapperConfig) {
+        self.sock.port_mapper.update_config(&config);
+    }
+
+    pub(crate) async fn set_portmapper_config_and_wait(&self, config: portmapper::PortmapperConfig) {
+        self.sock
+            .port_mapper
+            .update_config_and_wait(&config)
+            .await;
+    }
+
+    pub(crate) fn portmapper_status(&self) -> portmapper::PortmapperStatus {
+        self.sock.port_mapper.status()
     }
 
     /// Returns a reference to the underlying [`noq::Endpoint`].

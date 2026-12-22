@@ -1123,6 +1123,25 @@ fn render_response(
                 label(notifications.receive),
                 notifications.active_subscriptions
             )?;
+            if let Some(pm) = &snapshot.port_mapping {
+                let on_off = |enabled| if enabled { "on" } else { "off" };
+                let transport = |t: &miocube_types::host_ipc::PortMappingTransportStatusDto| {
+                    match (t.active_protocol, t.external_addr.as_deref()) {
+                        (Some(proto), Some(addr)) => format!("{} ({addr})", label(proto)),
+                        (Some(proto), None) => label(proto),
+                        (None, _) => "none".to_owned(),
+                    }
+                };
+                writeln!(
+                    out,
+                    "PortMap:   upnp={} pcp={} nat-pmp={}  udp={}  tcp={}",
+                    on_off(pm.config.upnp),
+                    on_off(pm.config.pcp),
+                    on_off(pm.config.nat_pmp),
+                    transport(&pm.udp),
+                    transport(&pm.tcp),
+                )?;
+            }
             if !snapshot.pending_actions.is_empty() {
                 let pending = snapshot
                     .pending_actions

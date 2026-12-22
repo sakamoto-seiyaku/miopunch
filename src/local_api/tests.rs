@@ -4806,3 +4806,134 @@ async fn recovery_verify_resolves_a_user_file_and_returns_only_its_network() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn port_mapping_set_config_persists_hot_reconfigures_and_reports_in_status() {
+    use miocube_types::host_ipc::PortMappingConfigDto;
+
+    let profile = tempfile::tempdir().unwrap();
+    let server = Arc::new(LocalApiServer::unconfigured(
+        profile.path().to_path_buf(),
+        LocalApiHostMode::UnixDaemon,
+        None,
+        LeaseRegistry::new(),
+    ));
+    let (mut admin, admin_task) = connect(server.clone(), |_| Ok(context(Admin)));
+    assert!(matches!(
+        connect_and_call(
+            &mut admin,
+            Request::Init {
+                alias: Some("PM Node".into()),
+            }
+        )
+        .await
+        .unwrap(),
+        Response::Ok
+    ));
+
+    // Initial default has all three protocols enabled in Status.
+    let initial = status(&mut admin, Stage::Running).await;
+    assert_eq!(
+        initial.port_mapping.as_ref().map(|pm| pm.config),
+        Some(PortMappingConfigDto {
+            upnp: true,
+            pcp: true,
+            nat_pmp: true,
+        })
+    );
+
+    // ReadOnly callers cannot mutate port mapping settings.
+    let (mut readonly, ro_task) = connect(server.clone(), |_| Ok(context(ReadOnly)));
+    let denied = connect_and_call(
+        &mut readonly,
+        Request::SetConfig(ConfigEdit::SetPortMapping {
+            upnp: Some(false),
+            pcp: None,
+            nat_pmp: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        denied,
+        Response::Error {
+            code: Code::PermissionDenied,
+            ..
+        }
+    ));
+    drop(readonly);
+    finish(ro_task).await;
+
+    // Empty patch is rejected as InvalidArgument.
+    let invalid = connect_and_call(
+        &mut admin,
+        Request::SetConfig(ConfigEdit::SetPortMapping {
+            upnp: None,
+            pcp: None,
+            nat_pmp: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        invalid,
+        Response::Error {
+            code: Code::InvalidArgument,
+            ..
+        }
+    ));
+
+    // Operator can patch individual protocols; omitted protocols keep their values.
+    let (mut operator, op_task) = connect(server.clone(), |_| Ok(context(Operator)));
+    assert!(matches!(
+        connect_and_call(
+            &mut operator,
+            Request::SetConfig(ConfigEdit::SetPortMapping {
+                upnp: Some(false),
+                pcp: None,
+                nat_pmp: Some(false),
+            })
+        )
+        .await
+        .unwrap(),
+        Response::Ok
+    ));
+    let updated = status(&mut operator, Stage::Running).await;
+    assert_eq!(
+        updated.port_mapping.as_ref().map(|pm| pm.config),
+        Some(PortMappingConfigDto {
+            upnp: false,
+            pcp: true,
+            nat_pmp: false,
+        })
+    );
+
+    // Persists across Down -> Up restart.
+    assert!(matches!(
+        connect_and_call(&mut operator, Request::Down)
+            .await
+            .unwrap(),
+        Response::Ok
+    ));
+    let down = status(&mut operator, Stage::Down).await;
+    assert!(down.port_mapping.is_none());
+    assert!(matches!(
+        connect_and_call(&mut operator, Request::Up).await.unwrap(),
+        Response::Ok
+    ));
+    let reopened = status(&mut operator, Stage::Running).await;
+    assert_eq!(
+        reopened.port_mapping.as_ref().map(|pm| pm.config),
+        Some(PortMappingConfigDto {
+            upnp: false,
+            pcp: true,
+            nat_pmp: false,
+        })
+    );
+
+    drop(operator);
+    finish(op_task).await;
+    drop(admin);
+    finish(admin_task).await;
+    server.shutdown().await;
+}

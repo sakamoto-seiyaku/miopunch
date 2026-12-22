@@ -180,6 +180,20 @@ impl LocalApiServer {
                             self.set_operator(Some(operator)).await
                         }
                         ConfigEdit::ClearOperator {} => self.set_operator(None).await,
+                        ConfigEdit::SetPortMapping { upnp, pcp, nat_pmp } => {
+                            if upnp.is_none() && pcp.is_none() && nat_pmp.is_none() {
+                                return Err(invalid(
+                                    "specify at least one port mapping protocol (upnp, pcp, nat_pmp)",
+                                ));
+                            }
+                            self.active()
+                                .await?
+                                .client
+                                .set_port_mapping_and_wait(*upnp, *pcp, *nat_pmp)
+                                .await
+                                .map_err(failed("could not update port mapping settings"))?;
+                            Ok(Response::Ok)
+                        }
                     },
                     _ => unreachable!(),
                 };

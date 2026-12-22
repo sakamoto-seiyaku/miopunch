@@ -593,7 +593,11 @@ impl LocalControl {
             Request::Up
             | Request::Down
             | Request::PairCancel
-            | Request::SetConfig(ConfigEdit::SetAlias { .. } | ConfigEdit::UseSystemName {})
+            | Request::SetConfig(
+                ConfigEdit::SetAlias { .. }
+                | ConfigEdit::UseSystemName {}
+                | ConfigEdit::SetPortMapping { .. },
+            )
             | Request::InviteOneTime
             | Request::InvitePrecode { .. }
             | Request::InviteGuest { .. }
@@ -1108,6 +1112,7 @@ impl LocalApiServer {
             has_device_alias: false,
             active_services: Vec::new(),
             notifications: NotificationHostStatus::default(),
+            port_mapping: None,
             pending_actions: Vec::new(),
         };
         let active = if let Some(hooks) = &self.host_hooks {
@@ -1185,6 +1190,12 @@ impl LocalApiServer {
             if snapshot.stage != Stage::Down {
                 snapshot.run_id = Some(active.run_id);
                 snapshot.notifications = active.client.notification_status();
+                snapshot.port_mapping = active
+                    .client
+                    .port_mapping_status()
+                    .await
+                    .ok()
+                    .map(Into::into);
             }
             if snapshot.stage == Stage::Running && membership.view.stage.is_ready() {
                 snapshot.active_services = commands::active_services(&active.client).await;

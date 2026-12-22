@@ -4083,6 +4083,36 @@ impl UserControlBackend for ServiceNodeHost {
                         },
                     }
                 }
+                UserControlRequest::SetPortMapping { upnp, pcp, nat_pmp } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.set_port_mapping_and_wait(upnp, pcp, nat_pmp).await {
+                        Ok(status) => UserControlResponse::PortMappingStatus {
+                            port_mapping: status.into(),
+                        },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::PortMappingStatus => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.port_mapping_status().await {
+                        Ok(status) => UserControlResponse::PortMappingStatus {
+                            port_mapping: status.into(),
+                        },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
                 UserControlRequest::SetFilesEnabled { enabled } => {
                     file_rpc_result(self.set_files_enabled(enabled).await)
                 }

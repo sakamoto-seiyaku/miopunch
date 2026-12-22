@@ -49,6 +49,8 @@ pub enum Error {
     ZeroExternalPort {},
     #[error("server returned a zero mapping lifetime")]
     ZeroLifetime {},
+    #[error("server returned an invalid external IPv4 address")]
+    InvalidExternalIp {},
     #[error(transparent)]
     Io {
         #[error(std_err)]
@@ -65,6 +67,27 @@ impl super::mapping::PortMapped for Mapping {
 
     fn half_lifetime(&self) -> Duration {
         Duration::from_secs(u64::from(self.lifetime_seconds.get())) / 2
+    }
+}
+
+#[cfg(test)]
+impl Mapping {
+    pub(crate) fn test_fake(
+        external_addr: Ipv4Addr,
+        external_port: NonZeroU16,
+        local_ip: Ipv4Addr,
+        local_port: NonZeroU16,
+        gateway: Ipv4Addr,
+    ) -> Self {
+        Self {
+            protocol: MapProtocol::Udp,
+            local_ip,
+            local_port,
+            gateway,
+            external_port,
+            external_addr,
+            lifetime_seconds: NonZeroU32::new(7200).unwrap(),
+        }
     }
 }
 
@@ -195,6 +218,9 @@ impl Mapping {
             } => public_ip,
             _ => return Err(e!(Error::UnexpectedServerResponse)),
         };
+        if !crate::is_valid_external_ipv4(external_addr) {
+            return Err(e!(Error::InvalidExternalIp));
+        }
 
         allocation.armed = false; // transfer cleanup responsibility to Mapping
         Ok(Mapping {

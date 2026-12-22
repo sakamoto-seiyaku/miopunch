@@ -146,7 +146,10 @@ pub use self::{
 #[cfg(not(wasm_browser))]
 use crate::socket::transports::IpConfig;
 use crate::socket::transports::TransportConfig;
-pub use crate::{net_report::NetReportConfig, portmapper::PortmapperConfig};
+pub use crate::{
+    net_report::NetReportConfig,
+    portmapper::{PortmapperConfig, PortmapperProbe, PortmapperProtocol, PortmapperStatus},
+};
 #[cfg(not(wasm_browser))]
 pub use bind::{BindOpts, InvalidSocketAddr, ToSocketAddr};
 pub use hooks::{AfterHandshakeOutcome, BeforeConnectOutcome, EndpointHooks};
@@ -1636,6 +1639,21 @@ impl Endpoint {
     #[cfg(feature = "unstable-net-report")]
     pub fn net_report(&self) -> impl Watcher<Value = Option<NetReport>> + use<> {
         self.inner.published_net_report()
+    }
+
+    /// Live-updates the UDP port mapping protocol flags on this endpoint.
+    pub fn set_portmapper_config(&self, config: PortmapperConfig) {
+        self.inner.set_portmapper_config(config);
+    }
+
+    /// Live-updates the UDP port mapping protocol flags and waits until any disabled lease is released.
+    pub async fn set_portmapper_config_and_wait(&self, config: PortmapperConfig) {
+        self.inner.set_portmapper_config_and_wait(config).await;
+    }
+
+    /// Returns the current read-only UDP port mapping status snapshot.
+    pub fn portmapper_status(&self) -> PortmapperStatus {
+        self.inner.portmapper_status()
     }
 
     /// Returns the local socket addresses on which the underlying sockets are bound.

@@ -1949,6 +1949,7 @@ pub mod release {
                     has_device_alias: false,
                     active_services: vec![],
                     notifications: Default::default(),
+                    port_mapping: None,
                     pending_actions: vec![],
                 },
             })

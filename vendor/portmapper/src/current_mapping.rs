@@ -31,6 +31,16 @@ impl Mapping for super::mapping::Mapping {
     }
 }
 
+pub(super) trait ActiveProtocol {
+    fn protocol(&self) -> super::mapping::MappingProtocol;
+}
+
+impl ActiveProtocol for super::mapping::Mapping {
+    fn protocol(&self) -> super::mapping::MappingProtocol {
+        self.protocol()
+    }
+}
+
 /// Models the lifetime of an active mapping.
 #[derive(Debug)]
 struct ActiveMapping<M> {
@@ -117,6 +127,14 @@ impl<M: Mapping> CurrentMapping<M> {
             update
         });
         old_mapping
+    }
+
+    /// Returns the active mapping protocol, if any.
+    pub(super) fn active_protocol(&self) -> Option<super::mapping::MappingProtocol>
+    where
+        M: ActiveProtocol,
+    {
+        self.mapping.as_ref().map(|m| m.mapping.protocol())
     }
 
     fn poll(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Event> {

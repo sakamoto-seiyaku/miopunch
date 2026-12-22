@@ -138,6 +138,50 @@ pub enum ConfigEdit {
     UseSystemName {},
     SetOperator { operator: String },
     ClearOperator {},
+    /// Update one or more router port-mapping protocol switches (`upnp`, `pcp`, `nat_pmp`).
+    /// Omitted fields retain their saved values; at least one field must be supplied.
+    SetPortMapping {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upnp: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pcp: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nat_pmp: Option<bool>,
+    },
+}
+
+/// Active router port-mapping protocol reported for a transport.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortMappingProtocolDto {
+    Pcp,
+    NatPmp,
+    Upnp,
+}
+
+/// Saved per-protocol port-mapping switches.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PortMappingConfigDto {
+    pub upnp: bool,
+    pub pcp: bool,
+    pub nat_pmp: bool,
+}
+
+/// Live router port-mapping lease state for a single transport (UDP or TCP).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PortMappingTransportStatusDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_protocol: Option<PortMappingProtocolDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_addr: Option<String>,
+}
+
+/// Combined port-mapping configuration and live UDP/TCP lease status.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PortMappingStatusDto {
+    pub config: PortMappingConfigDto,
+    pub udp: PortMappingTransportStatusDto,
+    pub tcp: PortMappingTransportStatusDto,
 }
 
 /// Requests own any credential strings and wipe them on drop. Match by
@@ -965,6 +1009,8 @@ pub struct LocalApiStatusDto {
     pub active_services: Vec<String>,
     #[serde(default)]
     pub notifications: super::NotificationHostStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_mapping: Option<PortMappingStatusDto>,
     pub pending_actions: Vec<LocalApiPendingAction>,
 }
 
@@ -1308,6 +1354,7 @@ mod tests {
             has_device_alias: false,
             active_services: vec![],
             notifications: Default::default(),
+            port_mapping: None,
             pending_actions: vec![],
         };
         assert_eq!(status.configuration_identity(), Ok(Unconfigured));

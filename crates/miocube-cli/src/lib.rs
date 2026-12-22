@@ -686,6 +686,27 @@ fn set_request(args: SetArgs, out: &mut Output<'_>) -> Result<LocalApiRequest> {
             ipv6_salt: args.vnet_claim_ipv6_salt,
         });
     }
+    if args.port_mapping.is_some()
+        || args.port_mapping_upnp.is_some()
+        || args.port_mapping_pcp.is_some()
+        || args.port_mapping_nat_pmp.is_some()
+    {
+        let base = args.port_mapping.map(|s| matches!(s, Switch::On));
+        return Ok(LocalApiRequest::SetConfig(ConfigEdit::SetPortMapping {
+            upnp: args
+                .port_mapping_upnp
+                .map(|s| matches!(s, Switch::On))
+                .or(base),
+            pcp: args
+                .port_mapping_pcp
+                .map(|s| matches!(s, Switch::On))
+                .or(base),
+            nat_pmp: args
+                .port_mapping_nat_pmp
+                .map(|s| matches!(s, Switch::On))
+                .or(base),
+        }));
+    }
     let edit = match (args.alias, args.operator, args.clear_operator) {
         (Some(alias), None, false) => ConfigEdit::SetAlias { alias },
         (None, Some(operator), false) => ConfigEdit::SetOperator { operator },

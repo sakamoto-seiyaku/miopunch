@@ -479,6 +479,21 @@ impl RestrictedEndpoint {
     pub async fn online(&self) {
         self.inner.online().await
     }
+    /// Live-updates the UDP port mapping protocol flags on the underlying endpoint.
+    pub fn set_portmapper_config(&self, config: super::PortmapperConfig) {
+        self.inner.set_portmapper_config(config);
+    }
+
+    /// Live-updates the UDP port mapping protocol flags and waits until any disabled lease is released.
+    pub async fn set_portmapper_config_and_wait(&self, config: super::PortmapperConfig) {
+        self.inner.set_portmapper_config_and_wait(config).await;
+    }
+
+    /// Returns the current read-only UDP port mapping status snapshot.
+    pub fn portmapper_status(&self) -> super::PortmapperStatus {
+        self.inner.portmapper_status()
+    }
+
     /// Returns the current local network interface snapshot from the endpoint's network monitor.
     #[cfg(not(wasm_browser))]
     pub fn interfaces_state(&self) -> netwatch::interfaces::State {

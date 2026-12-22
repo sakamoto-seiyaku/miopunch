@@ -33,12 +33,16 @@ fn gateway_node_worker() {
                     (
                         &admin,
                         if case == "disabled" {
-                            PortMapping::Disabled
+                            PortMapping::disabled()
                         } else {
-                            PortMapping::NatPmp
+                            PortMapping {
+                                upnp: false,
+                                pcp: false,
+                                nat_pmp: true,
+                            }
                         },
                     ),
-                    (&joining, PortMapping::Disabled),
+                    (&joining, PortMapping::disabled()),
                 ] {
                     let mut config = node.resource_configuration().unwrap();
                     config.replacement = Some(vec![]);
@@ -425,7 +429,7 @@ async fn local_gateway_consent_survives_release_updates_and_node_restore() {
         .unwrap();
     let publisher = SigningKey::generate();
     let mut config = node.resource_configuration().unwrap();
-    config.port_mapping = PortMapping::NatPmp;
+    config.port_mapping = PortMapping::all();
     config.trusted_update_key = Some(publisher.verifying_key());
     let update = SignedResourceTable::sign(
         &publisher,
@@ -437,7 +441,7 @@ async fn local_gateway_consent_survives_release_updates_and_node_restore() {
     .unwrap();
     config.apply_signed_update(&update).unwrap();
     config.import_trusted_replacement(vec![]).unwrap();
-    assert_eq!(config.port_mapping, PortMapping::NatPmp);
+    assert_eq!(config.port_mapping, PortMapping::all());
     node.save_resource_configuration(&config).unwrap();
     let backup = directory.path().join("backup");
     node.create_backup(&backup).await.unwrap();
@@ -446,7 +450,7 @@ async fn local_gateway_consent_survives_release_updates_and_node_restore() {
         .unwrap();
     assert_eq!(
         restored.resource_configuration().unwrap().port_mapping,
-        PortMapping::NatPmp
+        PortMapping::all()
     );
     restored.close().await;
 }
@@ -457,7 +461,15 @@ fn old_resource_configuration_does_not_start_new_gateway_probes() {
     let mut document = serde_json::to_value(ResourceConfig::default()).unwrap();
     document.as_object_mut().unwrap().remove("port_mapping");
     let config: ResourceConfig = serde_json::from_value(document.clone()).unwrap();
-    assert_eq!(config.port_mapping, PortMapping::Disabled);
+    assert_eq!(config.port_mapping, PortMapping::disabled());
+    // Legacy string transition compatibility:
+    document["port_mapping"] = serde_json::json!("Disabled");
+    let legacy_disabled: ResourceConfig = serde_json::from_value(document.clone()).unwrap();
+    assert_eq!(legacy_disabled.port_mapping, PortMapping::disabled());
+    document["port_mapping"] = serde_json::json!("NatPmp");
+    let legacy_nat_pmp: ResourceConfig = serde_json::from_value(document.clone()).unwrap();
+    assert_eq!(legacy_nat_pmp.port_mapping, PortMapping::all());
+    // Unknown values remain rejected:
     document["port_mapping"] = serde_json::json!("UnknownGatewayProtocol");
     assert!(serde_json::from_value::<ResourceConfig>(document).is_err());
 }

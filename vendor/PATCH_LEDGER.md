@@ -17,7 +17,7 @@
 | `noq-proto` | `1.6.0` | `src/connection/miocube_ext.rs` (`MiocubeConnFields`)、`src/connection/client_hello.rs`、`src/connection/streams/credit.rs`、`src/packet_witness.rs` | [PATCH_NOTES.md](noq-proto/PATCH_NOTES.md) |
 | `noq` | `1.6.0` | `src/miocube_ext.rs` | [PATCH_NOTES.md](noq/PATCH_NOTES.md) |
 | `netwatch` | `0.20.3` | `src/address_scope.rs`、`src/interfaces/linux/sane/snapshot.rs`、`src/udp/traversal.rs` | [PATCH_NOTES.md](netwatch/PATCH_NOTES.md) |
-| `portmapper` | `0.20.3` | 无独立文件（3 个原文件共 `+244 / -23`：`lib.rs` / `current_mapping.rs` / `nat_pmp.rs`） | [PATCH_NOTES.md](portmapper/PATCH_NOTES.md) |
+| `portmapper` | `0.20.3` | 无独立文件（6 个原文件：`lib.rs` / `current_mapping.rs` / `mapping.rs` / `nat_pmp.rs` / `pcp.rs` / `upnp.rs`） | [PATCH_NOTES.md](portmapper/PATCH_NOTES.md) |
 | `swarm-discovery` | `0.6.6` | `src/socket/ipv6_interfaces.rs` | [PATCH_NOTES.md](swarm-discovery/PATCH_NOTES.md) |
 | `p2panda-auth` | `0.8.2` | `src/group/crdt/members.rs`（`Arc` HAMT 成员树） | [PATCH_NOTES.md](p2panda-auth/PATCH_NOTES.md) |
 | `p2panda-net` | `0.8.2` | `src/iroh_endpoint/access.rs`、`src/mdns/` | [PATCH_NOTES.md](p2panda-net/PATCH_NOTES.md) |
@@ -36,7 +36,7 @@
   - `Cargo.toml`（`+2 / -4`）、`Cargo.toml.orig`（`+2 / -3`）：两份清单均将 `[lib] crate-type` 收敛为 `["lib"]`（避免 Windows 调试构建超出 PE 导出序号上限）并增加 `miocube-test-hooks` 特性（转发至 `netwatch` / `noq`）；`Cargo.toml.orig` 并非未修改的上游原件。
 - **Crate 根导出、Portmapper 与 TLS（4 个原文件）**：
   - `src/lib.rs`（`+22 / -0`）：重导出 `netwatch::AddressScope`、`pub mod address_scope` 统一三层地址作用域与测试验证钩子。
-  - `src/portmapper.rs`（`+22 / -2`）：增加 `PortmapperConfig::NatPmp` 仅 UDP NAT-PMP 模式、`Client: Clone` 及受限关闭等待 `Client::deactivate_and_wait`。
+  - `src/portmapper.rs` / `src/socket.rs` / `src/endpoint.rs` / `src/endpoint/restricted.rs`：`PortmapperConfig` 支持三协议独立开关 `Enabled { upnp, pcp, nat_pmp }`（默认全开）与 `Disabled`；仅在绑定 IPv4 UDP 端口时启用后台热更新客户端（无 IPv4 UDP 时返回零开销 `Client::Disabled`）；暴露 `set_portmapper_config`、`set_portmapper_config_and_wait`（1s 有界等待）、`portmapper_status` 及受限关闭等待 `Client::deactivate_and_wait`。
   - `src/tls.rs`（`+28 / -2`）、`src/tls/misc.rs`（`+1 / -1`）：提供 `make_{client,server}_config_with_early_data`（受限端点禁用 0-RTT/early-data）、服务端优先 ChaCha20 套件协商，以及 `RustlsTokenKey` 显式筛选 32 字节 AEAD 密钥长度的 TLS 1.3 套件。
 - **Endpoint、Connection、Hooks、QUIC 与路由注册（5 个原文件）**：
   - **IC29-01**：原生与浏览器在共享成员首拨中按不同对端共用八席；健康会话直接复用，同一对端的加入者不占新席。队列沿用原截止时间，最后一名等待者离开或本轮结束即释放。原生物理探测池仍独立限制实际出口。回归：`member_fusion::session::tests`、浏览器 `shared_browser_dials_wait_for_a_different_member_to_leave`。
@@ -98,15 +98,15 @@
 - **可撤回的 VN DATAGRAM**：noq-proto 独立维护 High 与带 tag 的 Normal FIFO；Normal 最多占发送预算的一半，两队都有积压时最多连发 8 个 High。noq 和 iroh 透出 `send_normal_datagram_wait` 与 `purge_datagrams_by_tag`；撤回只影响本连接尚未组包的同 tag Normal 帧，同时释放容量并通知等待方。
 
 ### 4. `netwatch` (`0.20.3`)、`portmapper` (`0.20.3`)、`swarm-discovery` (`0.6.6`)
-- **`netwatch/src/{lib.rs,address_scope.rs,ip.rs,interfaces.rs}`**：`interfaces.rs` 为 `+115 / -13`（已达 `< 350` 行薄钩子目标），地址分类引擎已抽至旁路模块 `src/address_scope.rs`（`PrivateLan → Public → Overlay` 优先级、虚拟网桥和隧道识别）。`netwatch/src/interfaces/{linux.rs,linux/sane/snapshot.rs,netdev_impl.rs,wasm_browser.rs}` 统一接口快照入口；`netwatch/src/{netmon.rs,netmon/actor.rs,netmon/linux.rs}` 按快照更新接口状态；`netwatch/src/{udp.rs,udp/traversal.rs}` 保留 `UdpSocket::poll_send_datagram` 的逐包 TTL 和源地址控制。
-  - **守护测试**：`verify.py l1`（`netwatch --lib` 的 `address_scope::tests` 与 `interfaces::netdev_impl` 的 `test_is_advertisable_v6`）。
+- **`netwatch/src/{lib.rs,address_scope.rs,ip.rs,interfaces.rs}`**：`interfaces.rs` 为 `+115 / -13`（已达 `< 350` 行薄钩子目标），地址分类引擎已抽至旁路模块 `src/address_scope.rs`（`PrivateLan → Public → Overlay` 优先级、虚拟网桥和隧道识别）。`netwatch/src/interfaces/{linux.rs,linux/sane/snapshot.rs,netdev_impl.rs,wasm_browser.rs}` 统一接口快照入口，`netdev_impl::home_router` 强约束默认网关与本机 IPv4 同网卡同子网并排除虚拟/隧道/网桥接口及已注册虚拟 IP；`netwatch/src/{netmon.rs,netmon/actor.rs,netmon/linux.rs}` 按快照更新接口状态；`netwatch/src/{udp.rs,udp/traversal.rs}` 保留 `UdpSocket::poll_send_datagram` 的逐包 TTL 和源地址控制。
+  - **守护测试**：`verify.py l1`（`netwatch --lib` 的 `address_scope::tests` 与 `interfaces::netdev_impl` 的 `test_is_advertisable_v6`、`home_router_from_interface_prefers_same_subnet_and_rejects_virtual`）。
 - **实际 UDP 出口**：netwatch 在提交前复核目的、源及系统路由所选接口（Linux RTM_GETROUTE / Windows GetBestRoute2）；iroh 主 socket、池化探测、显式源 STUN/重传和 QAD 共用排除策略。Pending 恢复后重新判定，单路径拒绝不关闭共享 endpoint。
 
-- **`portmapper/src/{lib.rs,current_mapping.rs,nat_pmp.rs}`**（合计 `+244 / -23`）：
-  - `src/lib.rs`（`+81 / -5`）：保留 `Client::deactivate_and_wait` 受限同步释放等待；
-  - `src/current_mapping.rs`（`+38 / -3`）：修复 `CurrentMapping::poll` 中 `waker.will_wake` 反转条件（`!waker.will_wake(cx.waker())`），确保映射变更始终唤醒最新轮询者；
-  - `src/nat_pmp.rs`（`+125 / -15`）：除 RFC 6886 §3.4 按协议与非零内网端口精确释放 NAT-PMP 映射外，拒绝网关返回 `lifetime_seconds == 0` 的无效确认（`Error::ZeroLifetime`）、为 1 秒租约计算亚秒级 `half_lifetime` 续期，并通过 `PendingAllocation` 的 `Drop` 守卫在建链中途取消时尽力发出非阻塞释放请求。
-  - **守护测试**：`verify.py l1`（`portmapper --lib`，含 `current_mapping::tests::mapping_change_wakes_the_latest_poller`、`nat_pmp::tests::zero_lifetime_does_not_confirm_a_mapping`、`nat_pmp::tests::one_second_lease_renews_after_half_a_second`）。
+- **`portmapper/src/{lib.rs,current_mapping.rs,mapping.rs,nat_pmp.rs,pcp.rs,upnp.rs}`**：
+  - `src/lib.rs`：默认启用 UPnP/PCP/NAT-PMP 三协议并按 `PCP → NAT-PMP → UPnP` 严格优先级执行同轮探测与回退；禁用协议零发包；支持运行期 `update_config` / `update_config_and_wait` 热切（无关开关不中断租约、禁用当前协议立即并行释放并切换、全关清状态静默）；`NetworkChanged` 递增 `network_epoch` 并清空 `full_probe`/在途任务；`ip_and_gateway` 移除 `127.0.0.1` 回退并统一校验外网 IPv4 合法性；保留 `Client::deactivate_and_wait`；
+  - `src/current_mapping.rs` / `src/mapping.rs`：修复 `CurrentMapping::poll` 中 `waker.will_wake` 反转条件，并暴露 `MappingProtocol` / `CurrentMapping::active_protocol`；
+  - `src/nat_pmp.rs` / `src/pcp.rs` / `src/upnp.rs`：三协议统一拒绝非法或虚拟网段外网 IPv4；NAT-PMP 与 PCP 均拒绝 `lifetime_seconds == 0`（`Error::ZeroLifetime`）并保障 `half_lifetime` 合法；UPnP 绑定 `(local_ip, 0)` 仅 IPv4 SSDP、校验响应网关与默认网关一致、获取上限 4s / 释放上限 800ms。
+  - **守护测试**：`portmapper --lib`（含 `protocol_priority_order_is_pcp_then_nat_pmp_then_upnp`、`all_disabled_config_stays_silent_with_zero_attempts`、`update_config_preserves_unrelated_lease_and_releases_when_disabled`、`network_changed_clears_full_probe_cache`、`upnp::tests::*`、`pcp::tests::*`、`nat_pmp::tests::*`）。
 - **`swarm-discovery/src/{lib.rs,guardian.rs,receiver.rs,sender.rs,socket.rs,socket/ipv6_interfaces.rs,updater.rs}`**：沿用上游 `0.6.6` 的 `TTL=120` DNS-SD 与无默认路由容错；本地保留网卡热增删、跳过 `127.0.0.1`、按对端去重响应、IPv6 成员组 `ENOBUFS` 优先级驱逐和 `receive_scope`。注：上游 `examples/` 与集成测试 `tests/discovery.rs` 未迁入本地 vendor（`Cargo.toml` 置 `autotests = false`）。
   - **守护测试**：`verify.py l1`（`swarm-discovery --lib`，覆盖 `guardian.rs`、`lib.rs`、`sender.rs`、`socket.rs`、`socket/ipv6_interfaces.rs` 单元测试，以及 `miocube-mdns --lib`）。
 

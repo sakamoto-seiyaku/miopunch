@@ -189,7 +189,9 @@ pub struct TcpTransport {
     dual_stack: bool,
     traffic: Arc<Traffic>,
     bound_addr: Arc<Mutex<Option<SocketAddr>>>,
-    nat_pmp_mapping: bool,
+    port_mapping: crate::resources::PortMapping,
+    port_mapping_hot_reconfigure: bool,
+    active_mapping: Arc<Mutex<Weak<TcpMapping>>>,
     bind_policy: Option<iroh::endpoint::RelayResourcePolicy>,
     punching: bool,
     reuse_local_port: bool,
@@ -228,7 +230,9 @@ impl TcpTransport {
             dual_stack: false,
             traffic,
             bound_addr: Arc::new(Mutex::new(None)),
-            nat_pmp_mapping: false,
+            port_mapping: crate::resources::PortMapping::disabled(),
+            port_mapping_hot_reconfigure: false,
+            active_mapping: Arc::new(Mutex::new(Weak::new())),
             bind_policy: None,
             punching: false,
             reuse_local_port: false,
@@ -254,10 +258,56 @@ impl TcpTransport {
     }
 
     /// Explicit local gateway consent. Each bound IPv4 listener owns a TCP
-    /// NAT-PMP service, independently of the QUIC socket's UDP mapping.
-    pub fn with_nat_pmp_mapping(mut self) -> Self {
-        self.nat_pmp_mapping = true;
+    /// port mapping service (UPnP/PCP/NAT-PMP), independently of the QUIC
+    /// socket's UDP mapping, and supports live reconfiguration without restart.
+    pub fn with_port_mapping(mut self, mapping: crate::resources::PortMapping) -> Self {
+        self.port_mapping = mapping;
+        self.port_mapping_hot_reconfigure = true;
         self
+    }
+
+    /// Live-updates the TCP port mapping protocol flags on the active endpoint.
+    pub(crate) fn set_port_mapping(&self, mapping: crate::resources::PortMapping) {
+        if let Some(active) = self.active_mapping.lock().unwrap().upgrade() {
+            active
+                .client
+                .update_config(mapping.upnp, mapping.pcp, mapping.nat_pmp);
+        }
+    }
+
+    /// Live-updates the TCP port mapping protocol flags and waits until any disabled lease is released.
+    pub(crate) async fn set_port_mapping_and_wait(&self, mapping: crate::resources::PortMapping) {
+        let active = self.active_mapping.lock().unwrap().upgrade();
+        if let Some(active) = active {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                active
+                    .client
+                    .update_config_and_wait(mapping.upnp, mapping.pcp, mapping.nat_pmp),
+            )
+            .await;
+        }
+    }
+
+    /// Returns the read-only TCP port mapping status snapshot.
+    pub(crate) fn port_mapping_status(&self) -> iroh::endpoint::PortmapperStatus {
+        let Some(active) = self.active_mapping.lock().unwrap().upgrade() else {
+            return iroh::endpoint::PortmapperStatus::default();
+        };
+        let st = active.client.watch_status().borrow().clone();
+        iroh::endpoint::PortmapperStatus {
+            external_address: st.external_address,
+            active_protocol: st.active_protocol.map(|p| match p {
+                portmapper::MappingProtocol::Pcp => iroh::endpoint::PortmapperProtocol::Pcp,
+                portmapper::MappingProtocol::NatPmp => iroh::endpoint::PortmapperProtocol::NatPmp,
+                portmapper::MappingProtocol::Upnp => iroh::endpoint::PortmapperProtocol::Upnp,
+            }),
+            last_probe: st.last_probe.map(|p| iroh::endpoint::PortmapperProbe {
+                upnp: p.upnp,
+                pcp: p.pcp,
+                nat_pmp: p.nat_pmp,
+            }),
+        }
     }
 
     pub(crate) fn with_punching(mut self) -> Self {
@@ -1254,8 +1304,11 @@ struct TcpMapping {
 impl CustomEndpointShutdown for TcpMapping {
     fn close(&self) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async {
-            let _change = self.changes.lock().await;
-            self.client.deactivate_and_wait().await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                let _change = self.changes.lock().await;
+                self.client.deactivate_and_wait().await;
+            })
+            .await;
         })
     }
 }
@@ -1434,11 +1487,10 @@ impl CustomTransport for TcpTransport {
         policy: &iroh::endpoint::RelayResourcePolicy,
     ) -> io::Result<Box<dyn CustomEndpoint>> {
         let mut transport = self.clone();
-        transport.nat_pmp_mapping &= matches!(
-            config,
-            iroh::endpoint::PortmapperConfig::NatPmp
-                | iroh::endpoint::PortmapperConfig::Enabled { .. }
-        );
+        let (cfg_upnp, cfg_pcp, cfg_nat_pmp) = config.protocols();
+        transport.port_mapping.upnp &= cfg_upnp;
+        transport.port_mapping.pcp &= cfg_pcp;
+        transport.port_mapping.nat_pmp &= cfg_nat_pmp;
         transport.bind_policy = Some(policy.clone());
         transport.bind()
     }
@@ -1547,24 +1599,30 @@ impl CustomTransport for TcpTransport {
                 })
             })
             .collect();
-        let mapping = if self.nat_pmp_mapping
+        let mapping = if (self.port_mapping.any_enabled() || self.port_mapping_hot_reconfigure)
             && local.is_ipv4()
             && self
                 .bind_policy
                 .as_ref()
                 .is_none_or(|policy| policy.allows_custom(&TcpTransport::address(local)))
         {
-            // Keep consent even when the initial network has no usable
-            // gateway. The interface owner activates only compatible bindings.
-            Some(Arc::new(TcpMapping {
-                client: portmapper::Client::new(portmapper::Config {
-                    enable_upnp: false,
-                    enable_pcp: false,
-                    enable_nat_pmp: true,
-                    protocol: portmapper::Protocol::Tcp,
-                }),
+            // Keep consent (or hot-reconfigure handle) even when the initial network
+            // has no usable gateway. Stagger TCP probe startup by 75ms behind UDP so
+            // low-end home routers do not see concurrent SSDP/SOAP spikes.
+            let active = Arc::new(TcpMapping {
+                client: portmapper::Client::new_with_probe_jitter(
+                    portmapper::Config {
+                        enable_upnp: self.port_mapping.upnp,
+                        enable_pcp: self.port_mapping.pcp,
+                        enable_nat_pmp: self.port_mapping.nat_pmp,
+                        protocol: portmapper::Protocol::Tcp,
+                    },
+                    Duration::from_millis(75),
+                ),
                 changes: tokio::sync::Mutex::new(()),
-            }))
+            });
+            *self.active_mapping.lock().unwrap() = Arc::downgrade(&active);
+            Some(active)
         } else {
             None
         };
@@ -1679,7 +1737,11 @@ impl TcpAddressSource {
                             .set(snapshot.candidates(&shared.locals, None))
                             .ok();
                         let _change = mapping.changes.lock().await;
-                        mapping.client.deactivate_and_wait().await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            mapping.client.deactivate_and_wait(),
+                        )
+                        .await;
                         mapped_gateway = gateway;
                         if gateway.is_some() && !*shutdown.borrow() {
                             mapping

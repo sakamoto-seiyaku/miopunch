@@ -8,9 +8,13 @@
 //! expressed in terms of the types defined in [`crate::interfaces`].
 
 use std::net::IpAddr;
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+use std::net::Ipv4Addr;
 
 use super::{Interface, InterfaceKind, IpNet, Ipv6AddrFlags, State};
 use crate::address_scope::{build_local_addresses, is_virtual_bridge_interface_name};
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+use crate::address_scope::{is_excluded_virtual_interface, is_excluded_virtual_ip};
 use crate::ip::LocalAddresses;
 
 /// Converts netdev's IPv6 address flags into our mirrored [`Ipv6AddrFlags`].
@@ -135,6 +139,68 @@ async fn enumerate() -> Vec<Interface> {
     .expect("interface enumeration task")
 }
 
+/// Selects a usable non-virtual IPv4 source address on the same interface as `gateway`.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+fn same_interface_ipv4(iface: &Interface, gateway: Ipv4Addr) -> Option<IpAddr> {
+    let usable = |ip: Ipv4Addr| {
+        !ip.is_unspecified()
+            && !ip.is_loopback()
+            && !ip.is_link_local()
+            && !ip.is_multicast()
+            && !is_excluded_virtual_ip(IpAddr::V4(ip))
+    };
+    // Prefer an IPv4 address whose subnet directly contains the gateway.
+    if let Some(ip) = iface.addrs().find_map(|net| match net {
+        IpNet::V4(v4) if usable(v4.addr()) && v4.contains(&gateway) => Some(IpAddr::V4(v4.addr())),
+        _ => None,
+    }) {
+        return Some(ip);
+    }
+    iface.addrs().find_map(|net| match net {
+        IpNet::V4(v4) if usable(v4.addr()) => Some(IpAddr::V4(v4.addr())),
+        _ => None,
+    })
+}
+
+/// Builds a [`super::HomeRouter`] from one interface and its gateway IP lists, rejecting
+/// excluded virtual interfaces and excluded virtual gateways.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+fn home_router_from_interface(
+    iface: &Interface,
+    gateway_v4: &[Ipv4Addr],
+    gateway_v6: &[std::net::Ipv6Addr],
+) -> Option<super::HomeRouter> {
+    if is_excluded_virtual_interface(iface) || iface.is_tunnel() || iface.is_virtual_bridge() {
+        return None;
+    }
+    if let Some(&gw) = gateway_v4
+        .iter()
+        .find(|&&ip| !ip.is_unspecified() && !is_excluded_virtual_ip(IpAddr::V4(ip)))
+    {
+        return Some(super::HomeRouter {
+            gateway: IpAddr::V4(gw),
+            my_ip: same_interface_ipv4(iface, gw),
+        });
+    }
+    let gw6 = gateway_v6
+        .iter()
+        .copied()
+        .find(|ip| !ip.is_unspecified() && !is_excluded_virtual_ip(IpAddr::V6(*ip)))?;
+    Some(super::HomeRouter {
+        gateway: IpAddr::V6(gw6),
+        my_ip: iface.addrs().find_map(|net| match net {
+            IpNet::V6 { net, .. }
+                if !net.addr().is_unspecified()
+                    && !net.addr().is_loopback()
+                    && !is_excluded_virtual_ip(IpAddr::V6(net.addr())) =>
+            {
+                Some(IpAddr::V6(net.addr()))
+            }
+            _ => None,
+        }),
+    })
+}
+
 /// The shared home-router lookup for linux, android and windows.
 ///
 /// BSD platforms do not use this as `netdev` cannot yet determine their default
@@ -145,6 +211,14 @@ pub(super) fn home_router() -> Option<super::HomeRouter> {
     if let Some(snapshot) = super::linux::android_interfaces() {
         super::linux::android_default(&snapshot)?;
     }
+    if let Ok(default_iface) = netdev::get_default_interface() {
+        let (gw_v4, gw_v6) = match default_iface.gateway.as_ref() {
+            Some(gw) => (gw.ipv4.clone(), gw.ipv6.clone()),
+            None => return None,
+        };
+        let converted = to_interface(default_iface);
+        return home_router_from_interface(&converted, &gw_v4, &gw_v6);
+    }
     let gateway = netdev::get_default_gateway().ok()?;
     let gateway = gateway
         .ipv4
@@ -152,12 +226,10 @@ pub(super) fn home_router() -> Option<super::HomeRouter> {
         .copied()
         .map(IpAddr::V4)
         .chain(gateway.ipv6.iter().copied().map(IpAddr::V6))
-        .next()?;
+        .find(|ip| !ip.is_unspecified() && !is_excluded_virtual_ip(*ip))?;
 
-    Some(super::HomeRouter {
-        gateway,
-        my_ip: local_ip(),
-    })
+    let my_ip = local_ip().filter(|ip| !is_excluded_virtual_ip(*ip));
+    Some(super::HomeRouter { gateway, my_ip })
 }
 
 /// The local IP address of this machine, as reported by `netdev`.
@@ -216,5 +288,92 @@ mod tests {
 
         let random_2603 = Ipv6Addr::new(0x2603, 0x3ff, 0xf1, 0xc3aa, 0x1, 0x2, 0x3, 0x1);
         assert!(is_advertisable_ip(random_2603.into()));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+    #[test]
+    fn home_router_from_interface_prefers_same_subnet_and_rejects_virtual() {
+        use ipnet::Ipv4Net;
+
+        use crate::address_scope::{
+            InterfaceKind, InterfaceSpec, VirtualNetworkExclusionSpec,
+            register_virtual_network_exclusion,
+        };
+
+        let _guard = register_virtual_network_exclusion(VirtualNetworkExclusionSpec {
+            interface_names: vec!["custom-virt0".to_string()],
+            ipv4_cidrs: vec![(Ipv4Addr::new(100, 126, 250, 0), 24)],
+            ..Default::default()
+        });
+
+        let make_iface = |name: &str, kind: InterfaceKind, addrs: Vec<IpNet>| {
+            Interface::from_spec(InterfaceSpec {
+                name: name.to_string(),
+                friendly_name: None,
+                description: None,
+                index: 1,
+                is_up: true,
+                mac_addr: None,
+                addrs,
+                kind,
+                is_default_route: true,
+            })
+        };
+
+        let physical = make_iface(
+            "eth0",
+            InterfaceKind::Regular,
+            vec![
+                IpNet::V4(Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 5), 24).unwrap()),
+                IpNet::V4(Ipv4Net::new(Ipv4Addr::new(192, 168, 50, 22), 24).unwrap()),
+                IpNet::V4(Ipv4Net::new(Ipv4Addr::new(100, 126, 250, 2), 24).unwrap()),
+            ],
+        );
+        let router = home_router_from_interface(&physical, &[Ipv4Addr::new(192, 168, 50, 1)], &[])
+            .expect("physical gateway should be accepted");
+        assert_eq!(router.gateway, IpAddr::V4(Ipv4Addr::new(192, 168, 50, 1)));
+        assert_eq!(
+            router.my_ip,
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 50, 22)))
+        );
+
+        // Tunnel, virtual bridge, and registered virtual interfaces must be rejected outright.
+        for (name, kind) in [
+            ("miocube0", InterfaceKind::Tunnel),
+            ("wg0", InterfaceKind::Tunnel),
+            ("docker0", InterfaceKind::VirtualBridge),
+            ("custom-virt0", InterfaceKind::Regular),
+        ] {
+            let virt = make_iface(
+                name,
+                kind,
+                vec![IpNet::V4(
+                    Ipv4Net::new(Ipv4Addr::new(192, 168, 50, 22), 24).unwrap(),
+                )],
+            );
+            assert!(
+                home_router_from_interface(&virt, &[Ipv4Addr::new(192, 168, 50, 1)], &[]).is_none(),
+                "virtual interface {name} must be rejected"
+            );
+        }
+
+        // Excluded virtual gateway IP (registered 100.126.250.0/24) must be rejected.
+        assert!(
+            home_router_from_interface(&physical, &[Ipv4Addr::new(100, 126, 250, 1)], &[]).is_none()
+        );
+
+        // Link-local / loopback / excluded virtual source IPs must never be chosen as my_ip.
+        let bad_ips = make_iface(
+            "enp3s0",
+            InterfaceKind::Regular,
+            vec![
+                IpNet::V4(Ipv4Net::new(Ipv4Addr::LOCALHOST, 8).unwrap()),
+                IpNet::V4(Ipv4Net::new(Ipv4Addr::new(169, 254, 1, 10), 16).unwrap()),
+                IpNet::V4(Ipv4Net::new(Ipv4Addr::new(100, 126, 250, 10), 24).unwrap()),
+            ],
+        );
+        let router = home_router_from_interface(&bad_ips, &[Ipv4Addr::new(192, 168, 1, 1)], &[])
+            .expect("gateway valid even when source ip absent");
+        assert_eq!(router.my_ip, None);
     }
 }

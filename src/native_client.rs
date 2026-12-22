@@ -3346,10 +3346,15 @@ impl NativeClient {
 }
 
 impl NativeClientRuntime {
-    pub(crate) fn require_ready(&self) -> Result<(), ClientError> {
+    pub(crate) fn require_active(&self) -> Result<(), ClientError> {
         if self.cancel.is_cancelled() {
             return Err("client network is no longer active".into());
         }
+        Ok(())
+    }
+
+    pub(crate) fn require_ready(&self) -> Result<(), ClientError> {
+        self.require_active()?;
         if !self.recovery_saved.load(Ordering::Acquire) {
             return Err("recovery card save confirmation required".into());
         }
@@ -4298,7 +4303,7 @@ mod tests {
             udp_direct_disabled: true,
             tcp_direct_disabled: true,
             lan_discovery: crate::resources::LanDiscovery::Disabled,
-            port_mapping: crate::resources::PortMapping::Disabled,
+            port_mapping: crate::resources::PortMapping::disabled(),
             maintenance: crate::maintenance_policy::MaintenancePolicy {
                 exploration_interval_ms: 250,
                 quality_interval_ms: 250,
@@ -4446,7 +4451,7 @@ mod tests {
             replacement: Some(Vec::new()),
             tcp_direct_disabled: true,
             lan_discovery: crate::resources::LanDiscovery::Disabled,
-            port_mapping: crate::resources::PortMapping::Disabled,
+            port_mapping: crate::resources::PortMapping::disabled(),
             // Ping must initiate the member session, not reuse a standby dial.
             maintenance: crate::maintenance_policy::MaintenancePolicy {
                 standby_member_limit: Some(0),

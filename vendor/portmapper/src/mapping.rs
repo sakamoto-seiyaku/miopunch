@@ -13,6 +13,17 @@ pub(super) trait PortMapped: std::fmt::Debug + Unpin {
     fn half_lifetime(&self) -> Duration;
 }
 
+/// Protocol that produced an active port mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MappingProtocol {
+    /// Port Control Protocol (RFC 6887).
+    Pcp,
+    /// NAT Port Mapping Protocol (RFC 6886).
+    NatPmp,
+    /// Universal Plug and Play IGD.
+    Upnp,
+}
+
 /// A port mapping created with one of the supported protocols.
 #[derive(derive_more::Debug)]
 pub enum Mapping {
@@ -35,6 +46,8 @@ pub enum Error {
     NatPmp { source: nat_pmp::Error },
     #[error("UPnP mapping failed")]
     Upnp { source: upnp::Error },
+    #[error("no enabled port mapping protocol responded")]
+    NoAvailableProtocol {},
 }
 
 impl Mapping {
@@ -77,13 +90,30 @@ impl Mapping {
         protocol: Protocol,
         local_ip: Ipv4Addr,
         local_port: NonZeroU16,
+        expected_gateway: Ipv4Addr,
         gateway: Option<upnp::Gateway>,
         external_port: Option<NonZeroU16>,
     ) -> Result<Self, Error> {
-        upnp::Mapping::new(protocol, local_ip, local_port, gateway, external_port)
-            .await
-            .map(Self::Upnp)
-            .map_err(Error::from)
+        upnp::Mapping::new(
+            protocol,
+            local_ip,
+            local_port,
+            expected_gateway,
+            gateway,
+            external_port,
+        )
+        .await
+        .map(Self::Upnp)
+        .map_err(Error::from)
+    }
+
+    /// Which protocol owns this mapping.
+    pub(crate) fn protocol(&self) -> MappingProtocol {
+        match self {
+            Mapping::Pcp(_) => MappingProtocol::Pcp,
+            Mapping::NatPmp(_) => MappingProtocol::NatPmp,
+            Mapping::Upnp(_) => MappingProtocol::Upnp,
+        }
     }
 
     /// Release the mapping.
