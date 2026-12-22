@@ -1125,9 +1125,15 @@ async fn service_agent_duplex_roundtrip_video_audio_cursor_controls_and_sas() {
             .events
             .send_stream_displays(stream.stream_id, reconfig_topology.clone())
     );
+    assert!(
+        agent_stream
+            .events
+            .send_stream_host_telemetry(stream.stream_id, 2_150)
+    );
     let mut saw_cursor = false;
     let mut saw_displays = false;
-    for _ in 0..2 {
+    let mut saw_telemetry = false;
+    for _ in 0..3 {
         match tokio::time::timeout(Duration::from_secs(2), stream.control_rx.recv())
             .await
             .unwrap()
@@ -1141,9 +1147,13 @@ async fn service_agent_duplex_roundtrip_video_audio_cursor_controls_and_sas() {
                 assert_eq!(d, reconfig_topology);
                 saw_displays = true;
             }
+            HostControlItem::Telemetry { encode_us } => {
+                assert_eq!(encode_us, 2_150);
+                saw_telemetry = true;
+            }
         }
     }
-    assert!(saw_cursor && saw_displays);
+    assert!(saw_cursor && saw_displays && saw_telemetry);
 
     // Service -> Agent: UpdateSettings, RequestKeyframe, Telemetry, AudioEnabled, ViewerEvent, ReleaseInput, Stop.
     let mut updated = initial_settings;

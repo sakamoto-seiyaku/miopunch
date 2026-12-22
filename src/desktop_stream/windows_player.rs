@@ -34,7 +34,7 @@ use super::{
     StreamSettings, Viewer, ViewerEvent, ViewerInput, ViewerInputIntent, ViewerMediaEvent,
     ViewerPhase, ViewerVideo, interrupted, retry_open, stream_issue_from_error,
     viewer_input::HeldControls,
-    viewer_prefs::{ViewerPrefs, ViewerPrefsStore},
+    viewer_prefs::{ViewerPrefs, ViewerPrefsPatch, ViewerPrefsStore},
     windows_audio_player::{self, ViewerAudioControls, ViewerAudioSource},
     windows_evidence::{
         DecodePoint, Sample, Timeline, attempt_directory, hardware_session, micros, write_json,
@@ -111,6 +111,13 @@ enum RouteMonitor {
 }
 
 impl ActiveViewer {
+    fn codec(&self) -> Codec {
+        match self {
+            Self::Direct(v) => v.codec(),
+            Self::Proxy(p) => p.info().codec,
+        }
+    }
+
     fn encoder_name(&self) -> Option<&str> {
         match self {
             Self::Direct(v) => v.encoder_name(),
@@ -703,6 +710,7 @@ async fn play<P: WindowsVideoPresenter>(
     let monitor = window.monitor_size();
     let mut preferences = ViewerPreferenceConsumer {
         last_rev: initial_rev,
+        last_prefs: initial_prefs,
         settings: session_settings(initial_prefs, monitor),
         monitor,
         vsync: &vsync_flag,
@@ -712,8 +720,8 @@ async fn play<P: WindowsVideoPresenter>(
     };
 
     let result = 'watch: loop {
-        let codec = preferences.settings.codec;
-        status.transition(phase, Some(codec), issue.take());
+        let requested_codec = preferences.settings.codec;
+        status.transition(phase, Some(requested_codec), issue.take());
         let dial_target = &target;
         let dial_settings = preferences.settings;
         let attempt = async move {
@@ -751,14 +759,20 @@ async fn play<P: WindowsVideoPresenter>(
                     };
                     match signal {
                         WindowSignal::UpdatePrefs(patch) => {
-                            let Ok(snapshot) = prefs_store.apply_patch_async(patch).await else { continue };
-                            ViewerPreferenceChange::Saved(snapshot, PrefsSource::Viewer)
+                            ViewerPreferenceChange::apply_patch_or_in_memory(
+                                &prefs_store,
+                                patch,
+                                PrefsSource::Viewer,
+                            )
+                            .await
                         }
                         WindowSignal::SelectDisplay(id) => {
-                            let Ok(change) = ViewerPreferenceChange::select_display(
-                                &prefs_store, id, PrefsSource::Viewer,
-                            ).await else { continue };
-                            change
+                            ViewerPreferenceChange::select_display_or_in_memory(
+                                &prefs_store,
+                                id,
+                                PrefsSource::Viewer,
+                            )
+                            .await
                         }
                         WindowSignal::ClientMonitor { width, height } => {
                             ViewerPreferenceChange::Monitor(width, height)
@@ -812,6 +826,9 @@ async fn play<P: WindowsVideoPresenter>(
             }
         };
 
+        let negotiated_codec = viewer.codec();
+        preferences.sync_negotiated_codec(negotiated_codec);
+
         let active_presenter = match presenter.take() {
             Some(p) => p,
             None => {
@@ -824,7 +841,7 @@ async fn play<P: WindowsVideoPresenter>(
         };
 
         if product {
-            status.ready(codec, viewer.encoder_name().map(str::to_owned));
+            status.ready(negotiated_codec, viewer.encoder_name().map(str::to_owned));
         }
         status.displays(viewer.displays().clone());
         status.set_supported_codecs(viewer.supported_codecs().to_vec());
@@ -833,7 +850,7 @@ async fn play<P: WindowsVideoPresenter>(
             .transpose()?
             .map(|directory| AttemptEvidence {
                 directory,
-                codec,
+                codec: negotiated_codec,
                 watch_started,
             });
         if let (Some(evidence), Some(transport)) = (&evidence, viewer.direct_transport()) {
@@ -916,6 +933,7 @@ fn session_settings(prefs: ViewerPrefs, monitor: Option<(u32, u32)>) -> StreamSe
 /// A store revision names a complete snapshot, regardless of which field its writer edited.
 struct ViewerPreferenceConsumer<'a> {
     last_rev: u64,
+    last_prefs: ViewerPrefs,
     settings: StreamSettings,
     monitor: Option<(u32, u32)>,
     vsync: &'a AtomicBool,
@@ -926,10 +944,27 @@ struct ViewerPreferenceConsumer<'a> {
 
 enum ViewerPreferenceChange {
     Saved((u64, ViewerPrefs), PrefsSource),
+    InMemoryPatch(ViewerPrefsPatch, PrefsSource),
     Monitor(u32, u32),
 }
 
 impl ViewerPreferenceChange {
+    async fn apply_patch_or_in_memory(
+        store: &ViewerPrefsStore,
+        patch: ViewerPrefsPatch,
+        source: PrefsSource,
+    ) -> Self {
+        match store.apply_patch_async(patch).await {
+            Ok(snapshot) => Self::Saved(snapshot, source),
+            Err(error) => {
+                eprintln!(
+                    "MioCube viewer prefs save failed for {patch:?} (applying in-memory only): {error}"
+                );
+                Self::InMemoryPatch(patch, source)
+            }
+        }
+    }
+
     async fn adopt_display(
         store: &ViewerPrefsStore,
         expected: Option<u32>,
@@ -945,15 +980,32 @@ impl ViewerPreferenceChange {
         Ok(Self::Saved(saved, source))
     }
 
-    async fn select_display(
+    async fn adopt_display_or_in_memory(
+        store: &ViewerPrefsStore,
+        expected: Option<u32>,
+        id: u32,
+        available: Vec<u32>,
+    ) -> Self {
+        match Self::adopt_display(store, expected, id, available).await {
+            Ok(change) => change,
+            Err(error) => {
+                eprintln!(
+                    "MioCube viewer prefs save failed while adopting host display {id} (applying in-memory only): {error}"
+                );
+                Self::InMemoryPatch(
+                    ViewerPrefsPatch::DisplayId(Some(id)),
+                    PrefsSource::HostTopology,
+                )
+            }
+        }
+    }
+
+    async fn select_display_or_in_memory(
         store: &ViewerPrefsStore,
         id: u32,
         source: PrefsSource,
-    ) -> io::Result<Self> {
-        let saved = store
-            .apply_patch_async(super::ViewerPrefsPatch::DisplayId(Some(id)))
-            .await?;
-        Ok(Self::Saved(saved, source))
+    ) -> Self {
+        Self::apply_patch_or_in_memory(store, ViewerPrefsPatch::DisplayId(Some(id)), source).await
     }
 }
 
@@ -976,10 +1028,19 @@ enum PrefsAction {
 }
 
 impl ViewerPreferenceConsumer<'_> {
+    /// Align the in-session baseline codec with the host-negotiated codec
+    /// without mutating persisted disk preferences.
+    fn sync_negotiated_codec(&mut self, codec: Codec) {
+        self.settings.codec = codec;
+    }
+
     fn apply(&mut self, change: ViewerPreferenceChange, phase: PrefsPhase<'_>) -> PrefsAction {
         match change {
             ViewerPreferenceChange::Saved(snapshot, source) => {
                 self.consume(snapshot, source, phase)
+            }
+            ViewerPreferenceChange::InMemoryPatch(patch, source) => {
+                self.consume_in_memory_patch(patch, source, phase)
             }
             ViewerPreferenceChange::Monitor(width, height) => {
                 self.set_monitor((width, height), phase)
@@ -996,6 +1057,29 @@ impl ViewerPreferenceConsumer<'_> {
         if rev <= self.last_rev {
             return PrefsAction::None;
         }
+        let action = self.apply_prefs(prefs, source, phase);
+        self.last_rev = rev;
+        action
+    }
+
+    fn consume_in_memory_patch(
+        &mut self,
+        patch: ViewerPrefsPatch,
+        source: PrefsSource,
+        phase: PrefsPhase<'_>,
+    ) -> PrefsAction {
+        let mut next_prefs = self.last_prefs;
+        patch.apply(&mut next_prefs);
+        next_prefs = next_prefs.normalized();
+        self.apply_prefs(next_prefs, source, phase)
+    }
+
+    fn apply_prefs(
+        &mut self,
+        prefs: ViewerPrefs,
+        source: PrefsSource,
+        phase: PrefsPhase<'_>,
+    ) -> PrefsAction {
         self.vsync.store(prefs.vsync, Ordering::Release);
         (self.apply_audio)(prefs);
         self.status
@@ -1006,9 +1090,15 @@ impl ViewerPreferenceConsumer<'_> {
             // The host already selected this display. Other merged fields still need comparison.
             self.settings.display_id = prefs.display_id;
         }
-        let action = self.transition(session_settings(prefs, self.monitor), phase);
-        self.last_rev = rev;
-        action
+        let mut next = session_settings(prefs, self.monitor);
+        if prefs.codec == self.last_prefs.codec {
+            // When the user edited an unrelated preference (e.g. OSD, orb position,
+            // bitrate, FPS, or VSync) after the host downgraded the codec, preserve
+            // the live negotiated codec rather than re-requesting the unsupported one.
+            next.codec = self.settings.codec;
+        }
+        self.last_prefs = prefs;
+        self.transition(next, phase)
     }
 
     fn set_monitor(&mut self, size: (u32, u32), phase: PrefsPhase<'_>) -> PrefsAction {
@@ -1688,7 +1778,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     intent: ViewerInputIntent,
     presented: &mut bool,
 ) -> (Result<End, AttemptError>, Option<P>) {
-    let initial_codec = preferences.settings.codec;
+    let initial_codec = viewer.codec();
     // Display the host actually captures (HostReady / DisplaysUpdated). The send
     // loop adopts it as the session request so a stale pick (unplugged display,
     // host fallback) can neither be silently deduplicated nor re-trigger a switch.
@@ -2090,6 +2180,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
     });
 
     let closed = window.closed();
+    let (active_codec_tx, mut active_codec_rx) = watch::channel(viewer.codec());
     let mut path_trace = evidence.as_ref().map(|_| Timeline::new());
     let transport = viewer.direct_transport();
     let path_evidence = evidence.as_ref().and_then(|evidence| {
@@ -2187,6 +2278,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     if product {
                         status.epoch_ready(next_codec, encoder_name);
                     }
+                    active_codec_tx.send_replace(next_codec);
                     if !receive_mailbox.push_reset_with_rotation(
                         Some(rotation),
                         next_gen,
@@ -2224,6 +2316,9 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 ViewerMediaEvent::Cursor(update) => window.apply_cursor(update),
                 ViewerMediaEvent::CtrlAltDelResult { outcome, detail } => {
                     status.set_ctrl_alt_del_result(outcome, detail);
+                }
+                ViewerMediaEvent::HostTelemetry { encode_us } => {
+                    status.set_encode_us(encode_us);
                 }
                 ViewerMediaEvent::Frame { media_epoch, frame } => {
                     if media_epoch != receive_epoch {
@@ -2302,9 +2397,9 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 biased;
                 _ = stop_viewer.cancelled() => Outgoing::Close,
                 Some((id, topology)) = std::future::ready(adopt_display) => {
-                    let Ok(change) = ViewerPreferenceChange::adopt_display(
+                    let change = ViewerPreferenceChange::adopt_display_or_in_memory(
                         prefs_store, preferences.settings.display_id, id, topology.display_ids.clone(),
-                    ).await else { continue };
+                    ).await;
                     if matches!(change, ViewerPreferenceChange::Saved(_, PrefsSource::Viewer)) {
                         display_guard.observe(topology);
                     }
@@ -2317,6 +2412,12 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         let snapshot = *prefs_rx.borrow_and_update();
                         Outgoing::Preferences(ViewerPreferenceChange::Saved(snapshot, PrefsSource::Viewer))
                     }
+                }
+                changed = active_codec_rx.changed() => {
+                    if changed.is_ok() {
+                        preferences.sync_negotiated_codec(*active_codec_rx.borrow_and_update());
+                    }
+                    continue;
                 }
                 _ = heartbeat.tick() => {
                     let readiness = match &controls {
@@ -2393,13 +2494,21 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             continue;
                         }
                         WindowSignal::UpdatePrefs(patch) => {
-                            let Ok(snapshot) = prefs_store.apply_patch_async(patch).await else { continue };
-                            Outgoing::Preferences(ViewerPreferenceChange::Saved(snapshot, PrefsSource::Viewer))
+                            let change = ViewerPreferenceChange::apply_patch_or_in_memory(
+                                prefs_store,
+                                patch,
+                                PrefsSource::Viewer,
+                            )
+                            .await;
+                            Outgoing::Preferences(change)
                         }
                         WindowSignal::SelectDisplay(id) => {
-                            let Ok(change) = ViewerPreferenceChange::select_display(
-                                prefs_store, id, PrefsSource::Viewer,
-                            ).await else { continue };
+                            let change = ViewerPreferenceChange::select_display_or_in_memory(
+                                prefs_store,
+                                id,
+                                PrefsSource::Viewer,
+                            )
+                            .await;
                             Outgoing::Preferences(change)
                         }
                         WindowSignal::ClientMonitor { width, height } => Outgoing::Preferences(
@@ -2900,6 +3009,7 @@ mod tests {
             let window_updates = Mutex::new(Vec::new());
             let mut consumer = ViewerPreferenceConsumer {
                 last_rev: initial_rev,
+                last_prefs: initial,
                 settings: session_settings(initial, None),
                 monitor: None,
                 vsync: &vsync,
@@ -2980,6 +3090,7 @@ mod tests {
         let store = ViewerPrefsStore::in_memory(initial);
         let mut consumer = ViewerPreferenceConsumer {
             last_rev: 0,
+            last_prefs: initial,
             settings: session_settings(initial, None),
             monitor: None,
             vsync: &AtomicBool::new(initial.vsync),
@@ -3643,5 +3754,197 @@ mod tests {
             presented_any.load(Ordering::Acquire),
             "sticky presented flag must stay true when disconnecting during Switching"
         );
+    }
+
+    #[tokio::test]
+    async fn negotiated_codec_sync_avoids_redundant_switch_and_preserves_codec_on_local_edits() {
+        let initial = ViewerPrefs::default(); // codec: Codec::Av1
+        let store = ViewerPrefsStore::in_memory(initial);
+        let vsync = AtomicBool::new(initial.vsync);
+        let status = PlaybackStatus::default();
+        let window_updates = Mutex::new(Vec::new());
+        let mut consumer = ViewerPreferenceConsumer {
+            last_rev: 0,
+            last_prefs: initial,
+            settings: session_settings(initial, None),
+            monitor: None,
+            vsync: &vsync,
+            apply_audio: &|_| {},
+            status: &status,
+            set_window: &|prefs| window_updates.lock().unwrap().push(prefs),
+        };
+        let mut guard = DisplayAdoptionGuard::default();
+
+        // Host does not support AV1 and negotiates HEVC on open.
+        consumer.sync_negotiated_codec(Codec::Hevc);
+        assert_eq!(consumer.settings.codec, Codec::Hevc);
+
+        // Local overlay patches (OSD toggle + orb position) must not trigger
+        // redundant network `UpdateSettings` or revert to unsupported AV1.
+        let osd_change = ViewerPreferenceChange::apply_patch_or_in_memory(
+            &store,
+            ViewerPrefsPatch::OsdEnabled(true),
+            PrefsSource::Viewer,
+        )
+        .await;
+        assert_eq!(
+            consumer.apply(osd_change, PrefsPhase::Playing(&mut guard)),
+            PrefsAction::None
+        );
+        assert_eq!(consumer.settings.codec, Codec::Hevc);
+
+        let orb_change = ViewerPreferenceChange::apply_patch_or_in_memory(
+            &store,
+            ViewerPrefsPatch::OrbPosition {
+                x_bps: 4_200,
+                y_bps: 6_800,
+            },
+            PrefsSource::Viewer,
+        )
+        .await;
+        assert_eq!(
+            consumer.apply(orb_change, PrefsPhase::Playing(&mut guard)),
+            PrefsAction::None
+        );
+        assert_eq!(consumer.settings.codec, Codec::Hevc);
+        let last_win = *window_updates.lock().unwrap().last().unwrap();
+        assert!(last_win.osd_enabled);
+        assert_eq!(last_win.orb_x_bps, Some(4_200));
+        assert_eq!(last_win.orb_y_bps, Some(6_800));
+
+        // Changing FPS keeps the negotiated HEVC codec instead of reverting to disk AV1.
+        let fps_change = ViewerPreferenceChange::apply_patch_or_in_memory(
+            &store,
+            ViewerPrefsPatch::TargetFps(super::super::TargetFps::Fps120),
+            PrefsSource::Viewer,
+        )
+        .await;
+        assert_eq!(
+            consumer.apply(fps_change, PrefsPhase::Playing(&mut guard)),
+            PrefsAction::UpdateSettings {
+                codec_changed: false
+            }
+        );
+        assert_eq!(consumer.settings.codec, Codec::Hevc);
+        assert_eq!(consumer.settings.target_fps, super::super::TargetFps::Fps120);
+
+        // Clicking the already-running negotiated codec (HEVC) persists to store
+        // without triggering a redundant in-session codec switch.
+        let same_codec = ViewerPreferenceChange::apply_patch_or_in_memory(
+            &store,
+            ViewerPrefsPatch::Codec(Codec::Hevc),
+            PrefsSource::Viewer,
+        )
+        .await;
+        assert_eq!(
+            consumer.apply(same_codec, PrefsPhase::Playing(&mut guard)),
+            PrefsAction::None
+        );
+        assert_eq!(store.current().codec, Codec::Hevc);
+
+        // Explicitly switching to H.264 emits `UpdateSettings { codec_changed: true }`.
+        let h264_change = ViewerPreferenceChange::apply_patch_or_in_memory(
+            &store,
+            ViewerPrefsPatch::Codec(Codec::H264),
+            PrefsSource::Viewer,
+        )
+        .await;
+        assert_eq!(
+            consumer.apply(h264_change, PrefsPhase::Playing(&mut guard)),
+            PrefsAction::UpdateSettings {
+                codec_changed: true
+            }
+        );
+        assert_eq!(consumer.settings.codec, Codec::H264);
+    }
+
+    #[tokio::test]
+    async fn failed_prefs_disk_save_still_applies_in_memory_and_emits_update_settings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("readonly-blocker");
+        fs::write(&blocker, b"not a directory").expect("create blocking file");
+
+        let store = ViewerPrefsStore::open(blocker);
+        let initial = store.current();
+        let vsync = AtomicBool::new(initial.vsync);
+        let status = PlaybackStatus::default();
+        let window_updates = Mutex::new(Vec::new());
+        let mut consumer = ViewerPreferenceConsumer {
+            last_rev: 0,
+            last_prefs: initial,
+            settings: session_settings(initial, None),
+            monitor: None,
+            vsync: &vsync,
+            apply_audio: &|_| {},
+            status: &status,
+            set_window: &|prefs| window_updates.lock().unwrap().push(prefs),
+        };
+        let mut guard = DisplayAdoptionGuard::default();
+
+        // Disk save fails, yet codec change must still apply in memory and emit UpdateSettings.
+        let codec_change = ViewerPreferenceChange::apply_patch_or_in_memory(
+            &store,
+            ViewerPrefsPatch::Codec(Codec::H264),
+            PrefsSource::Viewer,
+        )
+        .await;
+        assert!(matches!(
+            codec_change,
+            ViewerPreferenceChange::InMemoryPatch(ViewerPrefsPatch::Codec(Codec::H264), _)
+        ));
+        assert_eq!(
+            consumer.apply(codec_change, PrefsPhase::Playing(&mut guard)),
+            PrefsAction::UpdateSettings {
+                codec_changed: true
+            }
+        );
+        assert_eq!(consumer.settings.codec, Codec::H264);
+
+        // A second failed save stacks on top of the in-memory state without losing H.264.
+        let fps_change = ViewerPreferenceChange::apply_patch_or_in_memory(
+            &store,
+            ViewerPrefsPatch::TargetFps(super::super::TargetFps::Fps120),
+            PrefsSource::Viewer,
+        )
+        .await;
+        assert_eq!(
+            consumer.apply(fps_change, PrefsPhase::Playing(&mut guard)),
+            PrefsAction::UpdateSettings {
+                codec_changed: false
+            }
+        );
+        assert_eq!(consumer.settings.codec, Codec::H264);
+        assert_eq!(consumer.settings.target_fps, super::super::TargetFps::Fps120);
+
+        // Local overlay toggles still sync to the window without network UpdateSettings.
+        let osd_change = ViewerPreferenceChange::apply_patch_or_in_memory(
+            &store,
+            ViewerPrefsPatch::OsdEnabled(true),
+            PrefsSource::Viewer,
+        )
+        .await;
+        assert_eq!(
+            consumer.apply(osd_change, PrefsPhase::Playing(&mut guard)),
+            PrefsAction::None
+        );
+        let latest_win = *window_updates.lock().unwrap().last().unwrap();
+        assert!(latest_win.osd_enabled);
+        assert_eq!(latest_win.codec, Codec::H264);
+        assert_eq!(latest_win.target_fps, super::super::TargetFps::Fps120);
+
+        // Failed display pick still emits UpdateSettings for the chosen display.
+        let display_change = ViewerPreferenceChange::select_display_or_in_memory(
+            &store,
+            2,
+            PrefsSource::Viewer,
+        )
+        .await;
+        assert_eq!(
+            consumer.apply(display_change, PrefsPhase::Playing(&mut guard)),
+            PrefsAction::UpdateSettings {
+                codec_changed: false
+            }
+        );
+        assert_eq!(consumer.settings.display_id, Some(2));
     }
 }

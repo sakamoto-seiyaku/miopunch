@@ -66,15 +66,14 @@ unsafe extern "system" {
 static SUPPORTED_CODEC_CACHE: LazyLock<Mutex<BTreeMap<i64, Vec<Codec>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
-fn probe_supported_codecs<F, E>(
+fn probe_supported_codecs_with<F, E>(
     luid: i64,
-    active_codec: Codec,
-    desktop: &DesktopCapture,
-    open_factory: &F,
+    open_codec: &F,
     desktop_policy: &DesktopSwitchPolicy,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Vec<Codec>
 where
-    F: Fn(&DesktopCapture, EncoderParameters) -> io::Result<E>,
+    F: Fn(EncoderParameters) -> io::Result<E>,
     E: WindowsVideoEncoder,
 {
     if let Some(cached) = SUPPORTED_CODEC_CACHE
@@ -83,18 +82,13 @@ where
         .get(&luid)
         .cloned()
     {
-        let mut codecs = cached;
-        if !codecs.contains(&active_codec) {
-            codecs.push(active_codec);
-        }
-        return codecs;
+        return cached;
     }
     let mut supported = Vec::with_capacity(3);
     let mut cacheable = true;
     for codec in [Codec::Av1, Codec::Hevc, Codec::H264] {
-        if codec == active_codec {
-            supported.push(codec);
-            continue;
+        if cancel.is_cancelled() {
+            return supported;
         }
         let Ok(params) =
             EncoderConfig::desktop_stream(media_codec(codec), 640, 360, 30, 2_000).parameters()
@@ -102,7 +96,7 @@ where
             cacheable = false;
             continue;
         };
-        match open_factory(desktop, params) {
+        match open_codec(params) {
             Ok(probe_enc) => {
                 let qualified = qualify_capture(
                     codec,
@@ -119,9 +113,6 @@ where
             }
             Err(err) if is_recoverable_encoder_error(&err, desktop_policy) => {
                 // Transient desktop switch / device lost: skip caching incomplete result.
-                if !supported.contains(&active_codec) {
-                    supported.push(active_codec);
-                }
                 return supported;
             }
             Err(err) if err.kind() == io::ErrorKind::Unsupported => {
@@ -143,9 +134,144 @@ where
     supported
 }
 
+fn probe_supported_codecs<F, E>(
+    luid: i64,
+    desktop: &DesktopCapture,
+    open_factory: &F,
+    desktop_policy: &DesktopSwitchPolicy,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Vec<Codec>
+where
+    F: Fn(&DesktopCapture, EncoderParameters) -> io::Result<E>,
+    E: WindowsVideoEncoder,
+{
+    probe_supported_codecs_with(
+        luid,
+        &|params| open_factory(desktop, params),
+        desktop_policy,
+        cancel,
+    )
+}
+
 const TIMERR_NOERROR: u32 = 0;
 const TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
+const HOST_TELEMETRY_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_IDLE_ACQUIRE_WAIT: Duration = Duration::from_millis(33);
+
+/// Lightweight smoothed host encode-latency tracker (1/8 integer EWMA,
+/// throttled to at most one telemetry push per 500 ms when fresh samples exist).
+struct EncodeLatencyTracker {
+    ewma_us: Option<u64>,
+    last_sent: Option<Instant>,
+    dirty: bool,
+}
+
+impl EncodeLatencyTracker {
+    fn new() -> Self {
+        Self {
+            ewma_us: None,
+            last_sent: None,
+            dirty: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.ewma_us = None;
+        self.last_sent = None;
+        self.dirty = false;
+    }
+
+    fn record(&mut self, sample_us: u64) -> u64 {
+        let next = match self.ewma_us {
+            Some(prev) => prev.saturating_mul(7).saturating_add(sample_us) / 8,
+            None => sample_us,
+        };
+        self.ewma_us = Some(next);
+        self.dirty = true;
+        next
+    }
+
+    fn take_due(&mut self, now: Instant) -> Option<u64> {
+        if !self.dirty {
+            return None;
+        }
+        let due = match self.last_sent {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= HOST_TELEMETRY_INTERVAL,
+        };
+        if !due {
+            return None;
+        }
+        let value = self.ewma_us?;
+        self.last_sent = Some(now);
+        self.dirty = false;
+        Some(value)
+    }
+}
+
+enum ReconfigureOutcome<E> {
+    Replaced {
+        encoder: E,
+        params: EncoderParameters,
+        capture: VerifiedCapture,
+        in_place: bool,
+    },
+    Recoverable(io::Error),
+    KeptExisting(io::Error),
+}
+
+fn reopen_encoder_with_rollback<E>(
+    active_encoder: &mut Option<E>,
+    mut open_new: impl FnMut() -> io::Result<(E, EncoderParameters, VerifiedCapture, bool)>,
+    reopen_old: impl FnOnce() -> io::Result<(E, EncoderParameters, VerifiedCapture, bool)>,
+    desktop_policy: &DesktopSwitchPolicy,
+) -> ReconfigureOutcome<E> {
+    // 1. Try hot-opening while keeping the current encoder alive so GPUs with
+    //    ample session slots switch with zero gap on failure.
+    let first_err = match open_new() {
+        Ok((encoder, params, capture, in_place)) => {
+            return ReconfigureOutcome::Replaced {
+                encoder,
+                params,
+                capture,
+                in_place,
+            };
+        }
+        Err(error) if is_recoverable_encoder_error(&error, desktop_policy) => {
+            return ReconfigureOutcome::Recoverable(error);
+        }
+        Err(error) => error,
+    };
+
+    // 2. GPUs with tight concurrent hardware encode session limits reject a
+    //    second encoder while the active one is still open. Release the active
+    //    encoder, retry the requested configuration, and roll back to the old
+    //    configuration if the retry still fails.
+    drop(active_encoder.take());
+    match open_new() {
+        Ok((encoder, params, capture, in_place)) => ReconfigureOutcome::Replaced {
+            encoder,
+            params,
+            capture,
+            in_place,
+        },
+        Err(error) if is_recoverable_encoder_error(&error, desktop_policy) => {
+            ReconfigureOutcome::Recoverable(error)
+        }
+        Err(second_err) => match reopen_old() {
+            Ok((restored, _, _, _)) => {
+                *active_encoder = Some(restored);
+                ReconfigureOutcome::KeptExisting(second_err)
+            }
+            Err(restore_err) => ReconfigureOutcome::Recoverable(io::Error::new(
+                restore_err.kind(),
+                format!(
+                    "reconfigure failed ({first_err}; retry {second_err}) and rollback failed: {restore_err}"
+                ),
+            )),
+        },
+    }
+}
 /// Video handoff queue depth between capture/encode and QUIC media writer.
 /// Four slots absorb normal 60/120 FPS encoder/scheduler micro-bursts without
 /// spuriously triggering `SendBacklog` while keeping worst-case latency bounded.
@@ -1136,6 +1262,19 @@ where
                 let open_validated = |desktop: &DesktopCapture, codec, width, height, fps, kbps| {
                     open_using(&open, desktop, codec, width, height, fps, kbps)
                 };
+                // Probe supported codecs BEFORE opening `initial_encoder` so adapters
+                // with strict concurrent hardware-encoder session limits do not falsely
+                // reject other codecs while a primary encoder session is held.
+                let mut supported_codecs = probe_supported_codecs(
+                    display.adapter.luid,
+                    open_capture(&desktop)?,
+                    &open,
+                    &desktop_policy,
+                    &worker_cancel,
+                );
+                if worker_cancel.is_cancelled() {
+                    return Ok(());
+                }
                 // Keep profile preference ahead of adapter preference. An encoder
                 // failure does not invalidate this desktop duplication.
                 let mut failure = None;
@@ -1169,13 +1308,9 @@ where
                 }
                 let (chosen, mut rate_ctrl, (initial_encoder, initial_params, mut initial_capture, mut supports_in_place_bitrate), mut active_width, mut active_height) =
                     selected.ok_or_else(|| failure.unwrap_or_else(|| io::ErrorKind::Unsupported.into()))?;
-                let supported_codecs = probe_supported_codecs(
-                    display.adapter.luid,
-                    chosen.codec,
-                    open_capture(&desktop)?,
-                    &open,
-                    &desktop_policy,
-                );
+                if !supported_codecs.contains(&chosen.codec) {
+                    supported_codecs.push(chosen.codec);
+                }
                 initial_capture = initial_capture.with_supported_codecs(supported_codecs);
                 let mut applied_settings = chosen;
                 let mut active_codec = chosen.codec;
@@ -1221,6 +1356,7 @@ where
                 let mut transition_streak = 0u32;
                 let mut next = clock;
                 let mut last_telemetry = clock;
+                let mut encode_latency = EncodeLatencyTracker::new();
                 let mut pending_reconfigure: Option<PendingReconfigure> = None;
                 let mut captures = evidence.as_ref().map(|_| Timeline::new());
                 let mut queue = evidence.as_ref().map(|_| Timeline::new());
@@ -1258,6 +1394,7 @@ where
                             None
                         };
                         let mut ordinary: Option<StreamSettings> = None;
+                        let prev_applied_settings = applied_settings;
                         if settings_rx.has_changed().unwrap_or(false) {
                             let updated = *settings_rx.borrow_and_update();
                             let request_changed = updated.display_id.is_some()
@@ -1360,7 +1497,7 @@ where
                             );
                             let next_fps = rate_ctrl.effective_fps();
                             let next_kbps = rate_ctrl.target_bitrate_kbps();
-                            let (reopened, new_params, new_capture, in_place) = match open_validated(
+                            let (reopened, new_params, new_capture, in_place, reopened_codec) = match open_validated(
                                 open_capture(&desktop)?,
                                 applied_settings.codec,
                                 next_w,
@@ -1368,7 +1505,7 @@ where
                                 next_fps,
                                 next_kbps,
                             ) {
-                                Ok(opened) => opened,
+                                Ok((e, p, c, ip)) => (e, p, c, ip, applied_settings.codec),
                                 Err(error)
                                     if is_recoverable_encoder_error(&error, &desktop_policy) =>
                                 {
@@ -1381,11 +1518,45 @@ where
                                     display_lost = true;
                                     continue;
                                 }
+                                Err(error) if applied_settings.codec != active_codec => {
+                                    eprintln!(
+                                        "MioCube host codec switch to {} during display reopen failed ({error}); falling back to {}",
+                                        applied_settings.codec.label(),
+                                        active_codec.label(),
+                                    );
+                                    applied_settings.codec = active_codec;
+                                    match open_validated(
+                                        open_capture(&desktop)?,
+                                        active_codec,
+                                        next_w,
+                                        next_h,
+                                        next_fps,
+                                        next_kbps,
+                                    ) {
+                                        Ok((e, p, c, ip)) => (e, p, c, ip, active_codec),
+                                        Err(fallback_err)
+                                            if is_recoverable_encoder_error(
+                                                &fallback_err,
+                                                &desktop_policy,
+                                            ) =>
+                                        {
+                                            record_recoverable_rebind(
+                                                fallback_err,
+                                                &desktop_policy,
+                                                &mut transition_streak,
+                                                &mut lost_streak,
+                                            )?;
+                                            display_lost = true;
+                                            continue;
+                                        }
+                                        Err(fallback_err) => return Err(fallback_err),
+                                    }
+                                }
                                 Err(error) => return Err(error),
                             };
                             validate_monitor_bounds(display.origin, display.width, display.height)?;
                             encoder = Some(reopened);
-                            active_codec = applied_settings.codec;
+                            active_codec = reopened_codec;
                             encoder_codec = media_codec(active_codec);
                             active_width = next_w;
                             active_height = next_h;
@@ -1394,6 +1565,7 @@ where
                             supports_in_place_bitrate = in_place;
                             period = Duration::from_secs_f64(1.0 / f64::from(active_fps.as_u32()));
                             rate_ctrl.mark_applied(now, active_bitrate_kbps, active_fps);
+                            encode_latency.reset();
                             if last_request.is_some() && last_request != Some(display.id) {
                                 last_request = None;
                             }
@@ -1427,52 +1599,127 @@ where
                             let next_vbv = tight_vbv_buffer_bits(next_kbps, next_fps.as_u32());
                             let fps_changed = next_fps != active_fps;
                             if structural_change || fps_changed {
-                                encoder.take();
-                                let (reopened, new_params, new_capture, in_place) =
-                                    match open_validated(
-                                        open_capture(&desktop)?,
-                                        updated.codec,
-                                        next_w,
-                                        next_h,
-                                        next_fps,
-                                        next_kbps,
-                                    ) {
-                                        Ok(opened) => opened,
-                                        Err(error)
-                                            if is_recoverable_encoder_error(
-                                                &error,
-                                                &desktop_policy,
-                                            ) =>
+                                let desktop_ref = open_capture(&desktop)?;
+                                match reopen_encoder_with_rollback(
+                                    &mut encoder,
+                                    || {
+                                        open_validated(
+                                            desktop_ref,
+                                            updated.codec,
+                                            next_w,
+                                            next_h,
+                                            next_fps,
+                                            next_kbps,
+                                        )
+                                    },
+                                    || {
+                                        open_validated(
+                                            desktop_ref,
+                                            active_codec,
+                                            active_width,
+                                            active_height,
+                                            active_fps,
+                                            active_bitrate_kbps,
+                                        )
+                                    },
+                                    &desktop_policy,
+                                ) {
+                                    ReconfigureOutcome::Replaced {
+                                        encoder: reopened,
+                                        params: new_params,
+                                        capture: new_capture,
+                                        in_place,
+                                    } => {
+                                        encoder = Some(reopened);
+                                        active_codec = updated.codec;
+                                        encoder_codec = media_codec(active_codec);
+                                        active_width = next_w;
+                                        active_height = next_h;
+                                        active_fps = next_fps;
+                                        active_bitrate_kbps = new_params.bitrate_kbps;
+                                        supports_in_place_bitrate = in_place;
+                                        period = Duration::from_secs_f64(
+                                            1.0 / f64::from(active_fps.as_u32()),
+                                        );
+                                        rate_ctrl.mark_applied(
+                                            now,
+                                            active_bitrate_kbps,
+                                            active_fps,
+                                        );
+                                        encode_latency.reset();
+                                        let prev = pending_reconfigure.take();
+                                        pending_reconfigure = Some(PendingReconfigure {
+                                            capture: new_capture,
+                                            topology: prev.as_ref().and_then(|p| p.topology.clone()),
+                                            target: prev.and_then(|p| p.target),
+                                        });
+                                        next = now;
+                                    }
+                                    ReconfigureOutcome::Recoverable(error) => {
+                                        record_recoverable_rebind(
+                                            error,
+                                            &desktop_policy,
+                                            &mut transition_streak,
+                                            &mut lost_streak,
+                                        )?;
+                                        display_lost = true;
+                                        continue;
+                                    }
+                                    ReconfigureOutcome::KeptExisting(error) => {
+                                        eprintln!(
+                                            "MioCube host encoder reconfigure failed (codec={} {}x{}@{}fps {}kbps): {error}; keeping active encoder (codec={} {}x{}@{}fps)",
+                                            updated.codec.label(),
+                                            next_w,
+                                            next_h,
+                                            next_fps.as_u32(),
+                                            next_kbps,
+                                            active_codec.label(),
+                                            active_width,
+                                            active_height,
+                                            active_fps.as_u32(),
+                                        );
+                                        applied_settings.codec = active_codec;
+                                        applied_settings.resolution_cap =
+                                            prev_applied_settings.resolution_cap;
+                                        applied_settings.target_fps =
+                                            prev_applied_settings.target_fps;
+                                        applied_settings.max_bitrate =
+                                            prev_applied_settings.max_bitrate;
+                                        applied_settings.constant_fps =
+                                            prev_applied_settings.constant_fps;
+                                        rate_ctrl.on_settings_changed(
+                                            now,
+                                            applied_settings,
+                                            active_width,
+                                            active_height,
+                                            telemetry.route(),
+                                        );
+                                        rate_ctrl.mark_applied(
+                                            now,
+                                            active_bitrate_kbps,
+                                            active_fps,
+                                        );
+                                        if updated.codec != active_codec
+                                            && let Some(existing) = encoder.as_ref()
+                                            && let Ok((rollback_capture, _)) = qualify_capture(
+                                                active_codec,
+                                                active_width,
+                                                active_height,
+                                                active_fps,
+                                                existing.hardware_session(),
+                                            )
                                         {
-                                            record_recoverable_rebind(
-                                                error,
-                                                &desktop_policy,
-                                                &mut transition_streak,
-                                                &mut lost_streak,
-                                            )?;
-                                            display_lost = true;
-                                            continue;
+                                            let prev = pending_reconfigure.take();
+                                            pending_reconfigure = Some(PendingReconfigure {
+                                                capture: rollback_capture,
+                                                topology: prev
+                                                    .as_ref()
+                                                    .and_then(|p| p.topology.clone()),
+                                                target: prev.and_then(|p| p.target),
+                                            });
                                         }
-                                        Err(error) => return Err(error),
-                                    };
-                                encoder = Some(reopened);
-                                active_codec = updated.codec;
-                                encoder_codec = media_codec(active_codec);
-                                active_width = next_w;
-                                active_height = next_h;
-                                active_fps = next_fps;
-                                active_bitrate_kbps = new_params.bitrate_kbps;
-                                supports_in_place_bitrate = in_place;
-                                period =
-                                    Duration::from_secs_f64(1.0 / f64::from(active_fps.as_u32()));
-                                rate_ctrl.mark_applied(now, active_bitrate_kbps, active_fps);
-                                let prev = pending_reconfigure.take();
-                                pending_reconfigure = Some(PendingReconfigure {
-                                    capture: new_capture,
-                                    topology: prev.as_ref().and_then(|p| p.topology.clone()),
-                                    target: prev.and_then(|p| p.target),
-                                });
-                                next = now;
+                                    }
+                                }
                             } else if next_kbps != active_bitrate_kbps {
                                 let applied_in_place = if supports_in_place_bitrate {
                                     match encoder
@@ -1508,22 +1755,55 @@ where
                                     rate_ctrl.mark_applied(now, active_bitrate_kbps, active_fps);
                                 } else {
                                     supports_in_place_bitrate = false;
-                                    encoder.take();
-                                    let (reopened, new_params, new_capture, _) = match open_validated(
-                                        open_capture(&desktop)?,
-                                        active_codec,
-                                        active_width,
-                                        active_height,
-                                        active_fps,
-                                        next_kbps,
+                                    let desktop_ref = open_capture(&desktop)?;
+                                    match reopen_encoder_with_rollback(
+                                        &mut encoder,
+                                        || {
+                                            open_validated(
+                                                desktop_ref,
+                                                active_codec,
+                                                active_width,
+                                                active_height,
+                                                active_fps,
+                                                next_kbps,
+                                            )
+                                        },
+                                        || {
+                                            open_validated(
+                                                desktop_ref,
+                                                active_codec,
+                                                active_width,
+                                                active_height,
+                                                active_fps,
+                                                active_bitrate_kbps,
+                                            )
+                                        },
+                                        &desktop_policy,
                                     ) {
-                                        Ok(opened) => opened,
-                                        Err(error)
-                                            if is_recoverable_encoder_error(
-                                                &error,
-                                                &desktop_policy,
-                                            ) =>
-                                        {
+                                        ReconfigureOutcome::Replaced {
+                                            encoder: reopened,
+                                            params: new_params,
+                                            capture: new_capture,
+                                            ..
+                                        } => {
+                                            encoder = Some(reopened);
+                                            active_bitrate_kbps = new_params.bitrate_kbps;
+                                            rate_ctrl.mark_applied(
+                                                now,
+                                                active_bitrate_kbps,
+                                                active_fps,
+                                            );
+                                            let prev = pending_reconfigure.take();
+                                            pending_reconfigure = Some(PendingReconfigure {
+                                                capture: new_capture,
+                                                topology: prev
+                                                    .as_ref()
+                                                    .and_then(|p| p.topology.clone()),
+                                                target: prev.and_then(|p| p.target),
+                                            });
+                                            next = now;
+                                        }
+                                        ReconfigureOutcome::Recoverable(error) => {
                                             record_recoverable_rebind(
                                                 error,
                                                 &desktop_policy,
@@ -1533,18 +1813,29 @@ where
                                             display_lost = true;
                                             continue;
                                         }
-                                        Err(error) => return Err(error),
-                                    };
-                                    encoder = Some(reopened);
-                                    active_bitrate_kbps = new_params.bitrate_kbps;
-                                    rate_ctrl.mark_applied(now, active_bitrate_kbps, active_fps);
-                                    let prev = pending_reconfigure.take();
-                                    pending_reconfigure = Some(PendingReconfigure {
-                                        capture: new_capture,
-                                        topology: prev.as_ref().and_then(|p| p.topology.clone()),
-                                        target: prev.and_then(|p| p.target),
-                                    });
-                                    next = now;
+                                        ReconfigureOutcome::KeptExisting(error) => {
+                                            eprintln!(
+                                                "MioCube host bitrate reopen failed (codec={} {}kbps): {error}; keeping active encoder ({}kbps)",
+                                                active_codec.label(),
+                                                next_kbps,
+                                                active_bitrate_kbps,
+                                            );
+                                            applied_settings.max_bitrate =
+                                                prev_applied_settings.max_bitrate;
+                                            rate_ctrl.on_settings_changed(
+                                                now,
+                                                applied_settings,
+                                                active_width,
+                                                active_height,
+                                                telemetry.route(),
+                                            );
+                                            rate_ctrl.mark_applied(
+                                                now,
+                                                active_bitrate_kbps,
+                                                active_fps,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1611,49 +1902,85 @@ where
                                 RateAction::ReopenEncoder {
                                     bitrate_kbps, fps, ..
                                 } => {
-                                    encoder.take();
-                                    let (reopened, new_params, new_capture, in_place) =
-                                        match open_validated(
-                                            open_capture(&desktop)?,
-                                            active_codec,
-                                            active_width,
-                                            active_height,
-                                            fps,
-                                            bitrate_kbps,
-                                        ) {
-                                            Ok(opened) => opened,
-                                            Err(error)
-                                                if is_recoverable_encoder_error(
-                                                    &error,
-                                                    &desktop_policy,
-                                                ) =>
-                                            {
-                                                record_recoverable_rebind(
-                                                    error,
-                                                    &desktop_policy,
-                                                    &mut transition_streak,
-                                                    &mut lost_streak,
-                                                )?;
-                                                display_lost = true;
-                                                continue;
-                                            }
-                                            Err(error) => return Err(error),
-                                        };
-                                    encoder = Some(reopened);
-                                    active_fps = fps;
-                                    active_bitrate_kbps = new_params.bitrate_kbps;
-                                    supports_in_place_bitrate = in_place;
-                                    period = Duration::from_secs_f64(
-                                        1.0 / f64::from(active_fps.as_u32()),
-                                    );
-                                    rate_ctrl.mark_applied(now, active_bitrate_kbps, active_fps);
-                                    let prev = pending_reconfigure.take();
-                                    pending_reconfigure = Some(PendingReconfigure {
-                                        capture: new_capture,
-                                        topology: prev.as_ref().and_then(|p| p.topology.clone()),
-                                        target: prev.and_then(|p| p.target),
-                                    });
-                                    next = now;
+                                    let desktop_ref = open_capture(&desktop)?;
+                                    match reopen_encoder_with_rollback(
+                                        &mut encoder,
+                                        || {
+                                            open_validated(
+                                                desktop_ref,
+                                                active_codec,
+                                                active_width,
+                                                active_height,
+                                                fps,
+                                                bitrate_kbps,
+                                            )
+                                        },
+                                        || {
+                                            open_validated(
+                                                desktop_ref,
+                                                active_codec,
+                                                active_width,
+                                                active_height,
+                                                active_fps,
+                                                active_bitrate_kbps,
+                                            )
+                                        },
+                                        &desktop_policy,
+                                    ) {
+                                        ReconfigureOutcome::Replaced {
+                                            encoder: reopened,
+                                            params: new_params,
+                                            capture: new_capture,
+                                            in_place,
+                                        } => {
+                                            encoder = Some(reopened);
+                                            active_fps = fps;
+                                            active_bitrate_kbps = new_params.bitrate_kbps;
+                                            supports_in_place_bitrate = in_place;
+                                            period = Duration::from_secs_f64(
+                                                1.0 / f64::from(active_fps.as_u32()),
+                                            );
+                                            rate_ctrl.mark_applied(
+                                                now,
+                                                active_bitrate_kbps,
+                                                active_fps,
+                                            );
+                                            let prev = pending_reconfigure.take();
+                                            pending_reconfigure = Some(PendingReconfigure {
+                                                capture: new_capture,
+                                                topology: prev
+                                                    .as_ref()
+                                                    .and_then(|p| p.topology.clone()),
+                                                target: prev.and_then(|p| p.target),
+                                            });
+                                            next = now;
+                                        }
+                                        ReconfigureOutcome::Recoverable(error) => {
+                                            record_recoverable_rebind(
+                                                error,
+                                                &desktop_policy,
+                                                &mut transition_streak,
+                                                &mut lost_streak,
+                                            )?;
+                                            display_lost = true;
+                                            continue;
+                                        }
+                                        ReconfigureOutcome::KeptExisting(error) => {
+                                            eprintln!(
+                                                "MioCube host rate-control reopen failed (codec={} {}fps {}kbps): {error}; keeping active encoder ({}fps {}kbps)",
+                                                active_codec.label(),
+                                                fps.as_u32(),
+                                                bitrate_kbps,
+                                                active_fps.as_u32(),
+                                                active_bitrate_kbps,
+                                            );
+                                            rate_ctrl.mark_applied(
+                                                now,
+                                                active_bitrate_kbps,
+                                                active_fps,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1933,11 +2260,12 @@ where
                             }
                             Err(error) => return Err(error),
                         };
+                        let encode_us = micros(encode_started.elapsed());
                         if let Some(captures) = &mut captures {
                             captures.record(CapturePoint {
                                 sender_capture_us: (pts_ms as u64).saturating_mul(1000),
                                 acquire_wait_us: micros(acquire),
-                                encode_call_us: micros(encode_started.elapsed()),
+                                encode_call_us: encode_us,
                                 output_packets: packets.len(),
                             });
                         }
@@ -1946,6 +2274,15 @@ where
                                 keyframe.store(true, Ordering::Release);
                             }
                             continue;
+                        }
+                        encode_latency.record(encode_us);
+                        if let Some(report_us) = encode_latency.take_due(Instant::now()) {
+                            match controls_tx.try_send(HostControlItem::Telemetry {
+                                encode_us: report_us,
+                            }) {
+                                Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                                Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+                            }
                         }
                         let mut repeat_hit_full = false;
                         let mut emitted_random_access = false;
@@ -2412,5 +2749,229 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn encode_latency_tracker_ewma_and_500ms_throttle() {
+        let mut tracker = EncodeLatencyTracker::new();
+        let t0 = Instant::now();
+        assert_eq!(tracker.take_due(t0), None);
+
+        // First sample seeds EWMA directly and is immediately eligible for reporting.
+        assert_eq!(tracker.record(4_000), 4_000);
+        assert_eq!(tracker.take_due(t0), Some(4_000));
+        // Without a fresh sample, subsequent ticks must not emit duplicates.
+        assert_eq!(tracker.take_due(t0 + Duration::from_secs(1)), None);
+
+        // 1/8 EWMA update: (4000 * 7 + 12000) / 8 = 5000.
+        assert_eq!(tracker.record(12_000), 5_000);
+        assert_eq!(tracker.take_due(t0 + Duration::from_millis(499)), None);
+
+        // Next update: (5000 * 7 + 13000) / 8 = 6000; eligible once 500 ms elapsed.
+        assert_eq!(tracker.record(13_000), 6_000);
+        assert_eq!(
+            tracker.take_due(t0 + Duration::from_millis(500)),
+            Some(6_000)
+        );
+        assert_eq!(tracker.take_due(t0 + Duration::from_millis(500)), None);
+
+        // Reset clears both EWMA history and throttle window.
+        tracker.reset();
+        assert_eq!(tracker.take_due(t0 + Duration::from_millis(510)), None);
+        assert_eq!(tracker.record(2_400), 2_400);
+        assert_eq!(
+            tracker.take_due(t0 + Duration::from_millis(510)),
+            Some(2_400)
+        );
+    }
+
+    struct StubProbeEncoder {
+        info: HardwareSessionInfo,
+        active_sessions: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for StubProbeEncoder {
+        fn drop(&mut self) {
+            self.active_sessions.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl WindowsVideoEncoder for StubProbeEncoder {
+        fn hardware_session(&self) -> &HardwareSessionInfo {
+            &self.info
+        }
+
+        fn encode(
+            &mut self,
+            _frame: &CapturedFrame<'_>,
+            _pts_ms: i64,
+            _force_random_access: bool,
+        ) -> io::Result<Vec<BackendPacket>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn probe_supported_codecs_probes_serially_and_respects_cacheability() {
+        let policy = DesktopSwitchPolicy::standalone();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let open_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let luid_cacheable = 0x5011_i64;
+
+        let probed = probe_supported_codecs_with(
+            luid_cacheable,
+            &|params| {
+                open_count.fetch_add(1, Ordering::SeqCst);
+                let prev = active.fetch_add(1, Ordering::SeqCst);
+                let current = prev + 1;
+                max_concurrent.fetch_max(current, Ordering::SeqCst);
+                if current > 1 {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    return Err(io::Error::other("concurrent encoder session limit"));
+                }
+                let implementation = match params.codec {
+                    miocube_windows_media::Codec::Av1 => {
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        return Err(io::Error::new(io::ErrorKind::Unsupported, "no AV1"));
+                    }
+                    miocube_windows_media::Codec::Hevc => "hevc_nvenc",
+                    miocube_windows_media::Codec::H264 => "h264_nvenc",
+                };
+                Ok(StubProbeEncoder {
+                    info: HardwareSessionInfo {
+                        codec: params.codec,
+                        implementation: implementation.into(),
+                        adapter: AdapterInfo {
+                            name: "Mock GPU".into(),
+                            luid: luid_cacheable,
+                            vendor_id: VENDOR_NVIDIA,
+                            device_id: 1,
+                        },
+                        ffmpeg_version: String::new(),
+                        hardware_frame_format: "d3d11/nv12".into(),
+                        visible_width: params.width,
+                        visible_height: params.height,
+                        coded_width: params.width,
+                        coded_height: params.height,
+                        alignment: String::new(),
+                    },
+                    active_sessions: active.clone(),
+                })
+            },
+            &policy,
+            &cancel,
+        );
+        assert_eq!(probed, vec![Codec::Hevc, Codec::H264]);
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(open_count.load(Ordering::SeqCst), 3);
+
+        // Second call hits cache without opening any encoder.
+        let cached = probe_supported_codecs_with(
+            luid_cacheable,
+            &|_params| -> io::Result<StubProbeEncoder> {
+                panic!("cached LUID must not re-open encoders");
+            },
+            &policy,
+            &cancel,
+        );
+        assert_eq!(cached, vec![Codec::Hevc, Codec::H264]);
+
+        // Transient non-Unsupported failure must NOT be negative-cached.
+        let luid_transient = 0x5012_i64;
+        let transient_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first = probe_supported_codecs_with(
+            luid_transient,
+            &|_params| -> io::Result<StubProbeEncoder> {
+                transient_calls.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::other("transient session limit"))
+            },
+            &policy,
+            &cancel,
+        );
+        assert!(first.is_empty());
+        assert_eq!(transient_calls.load(Ordering::SeqCst), 3);
+
+        let second = probe_supported_codecs_with(
+            luid_transient,
+            &|_params| -> io::Result<StubProbeEncoder> {
+                transient_calls.fetch_add(1, Ordering::SeqCst);
+                Err(io::Error::other("still transient"))
+            },
+            &policy,
+            &cancel,
+        );
+        assert!(second.is_empty());
+        assert_eq!(transient_calls.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn reconfigure_helper_handles_session_limit_and_rolls_back_on_unsupported() {
+        let policy = DesktopSwitchPolicy::standalone();
+        let dummy_params = EncoderParameters {
+            codec: miocube_windows_media::Codec::Hevc,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 10_000,
+            vbv_buffer_bits: 1_000_000,
+            gop: 0,
+            min_qp: 0,
+        };
+        let dummy_capture = VerifiedCapture::from_agent(
+            Codec::Hevc,
+            1920,
+            1080,
+            "mock".into(),
+        )
+        .unwrap()
+        .with_supported_codecs(vec![Codec::Hevc, Codec::H264]);
+
+        // 1. Single-slot GPU: hot open fails while active is held, succeeds once dropped.
+        let mut active = Some(1u32);
+        let attempts = std::cell::Cell::new(0usize);
+        let replaced = reopen_encoder_with_rollback(
+            &mut active,
+            || {
+                let n = attempts.get() + 1;
+                attempts.set(n);
+                if n == 1 {
+                    Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "concurrent session limit",
+                    ))
+                } else {
+                    Ok((2u32, dummy_params.clone(), dummy_capture.clone(), true))
+                }
+            },
+            || unreachable!("should succeed after releasing active encoder"),
+            &policy,
+        );
+        assert!(matches!(replaced, ReconfigureOutcome::Replaced { encoder: 2, .. }));
+        assert_eq!(attempts.get(), 2);
+
+        // 2. Truly unsupported codec: releases active, retries, fails, and restores old encoder.
+        let mut active = Some(10u32);
+        let unsupported = reopen_encoder_with_rollback(
+            &mut active,
+            || Err(io::Error::new(io::ErrorKind::Unsupported, "AV1 unsupported")),
+            || Ok((11u32, dummy_params.clone(), dummy_capture.clone(), true)),
+            &policy,
+        );
+        assert!(matches!(unsupported, ReconfigureOutcome::KeptExisting(_)));
+        assert_eq!(active, Some(11u32));
+
+        // 3. Recoverable device-lost error propagates immediately.
+        let mut active = Some(20u32);
+        let recoverable = reopen_encoder_with_rollback(
+            &mut active,
+            || Err(io::Error::other(DeviceLostError("DXGI_ERROR_DEVICE_REMOVED".into()))),
+            || unreachable!("recoverable error must not roll back locally"),
+            &policy,
+        );
+        assert!(matches!(recoverable, ReconfigureOutcome::Recoverable(_)));
+        assert_eq!(active, Some(20u32));
     }
 }

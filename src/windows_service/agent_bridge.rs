@@ -367,18 +367,29 @@ impl CoalescedCursorSlot {
 async fn pump_reliable_controls(
     mut displays_rx: watch::Receiver<Option<DisplayTopology>>,
     cursor_slot: Arc<CoalescedCursorSlot>,
+    mut host_telemetry_rx: watch::Receiver<Option<u64>>,
     controls_tx: mpsc::Sender<HostControlItem>,
     cancel: CancellationToken,
 ) {
+    #[derive(Clone, Copy)]
+    enum ControlKind {
+        Displays,
+        Cursor,
+        Telemetry,
+    }
     loop {
-        let display_changed = tokio::select! {
+        let kind = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
             changed = displays_rx.changed() => {
                 if changed.is_err() { break; }
-                true
+                ControlKind::Displays
             }
-            _ = cursor_slot.notify.notified() => false,
+            _ = cursor_slot.notify.notified() => ControlKind::Cursor,
+            changed = host_telemetry_rx.changed() => {
+                if changed.is_err() { break; }
+                ControlKind::Telemetry
+            }
         };
         let permit = tokio::select! {
             biased;
@@ -388,14 +399,24 @@ async fn pump_reliable_controls(
                 permit
             }
         };
-        if display_changed {
-            // Read after reserving downstream space so updates that arrive
-            // while the consumer is blocked collapse to the newest topology.
-            if let Some(topology) = displays_rx.borrow_and_update().clone() {
-                permit.send(HostControlItem::Displays(topology));
+        match kind {
+            ControlKind::Displays => {
+                // Read after reserving downstream space so updates that arrive
+                // while the consumer is blocked collapse to the newest topology.
+                if let Some(topology) = displays_rx.borrow_and_update().clone() {
+                    permit.send(HostControlItem::Displays(topology));
+                }
             }
-        } else if let Some(cursor) = cursor_slot.take() {
-            permit.send(HostControlItem::Cursor(cursor));
+            ControlKind::Cursor => {
+                if let Some(cursor) = cursor_slot.take() {
+                    permit.send(HostControlItem::Cursor(cursor));
+                }
+            }
+            ControlKind::Telemetry => {
+                if let Some(encode_us) = *host_telemetry_rx.borrow_and_update() {
+                    permit.send(HostControlItem::Telemetry { encode_us });
+                }
+            }
         }
     }
 }
@@ -410,6 +431,7 @@ struct ActiveStreamBridge {
     frames_tx: VideoDelivery,
     displays_tx: watch::Sender<Option<DisplayTopology>>,
     cursor_slot: Arc<CoalescedCursorSlot>,
+    host_telemetry_tx: watch::Sender<Option<u64>>,
     audio: Arc<AudioInbox<AgentAudioControl>>,
     media: MediaReceiver,
     pending_reconfigure: Option<PendingStreamReconfigure>,
@@ -1375,6 +1397,19 @@ impl AgentBridgeHub {
                         stream.displays_tx.send_replace(Some(topology));
                     }
                 }
+                ControlMessage::StreamHostTelemetry {
+                    stream_id,
+                    encode_us,
+                } => {
+                    let slot = self.active_stream.lock().unwrap();
+                    if let Some(stream) = slot.as_ref()
+                        && stream.session.stream_id == stream_id
+                        && stream.agent_generation == generation
+                        && !stream.cancel.is_cancelled()
+                    {
+                        stream.host_telemetry_tx.send_replace(Some(encode_us));
+                    }
+                }
                 ControlMessage::StreamAudioState {
                     stream_id,
                     state,
@@ -1763,6 +1798,7 @@ impl AgentBridgeHub {
         let (controls_tx, controls_rx) = mpsc::channel(STREAM_CONTROL_BUFFER);
         let (displays_tx, displays_rx) = watch::channel(None);
         let cursor_slot = CoalescedCursorSlot::new();
+        let (host_telemetry_tx, host_telemetry_rx) = watch::channel(None);
         let session_scope = SessionScope { stream_id };
         let audio = Arc::new(AudioInbox::new(
             session_scope,
@@ -1788,6 +1824,7 @@ impl AgentBridgeHub {
                 frames_tx,
                 displays_tx,
                 cursor_slot: Arc::clone(&cursor_slot),
+                host_telemetry_tx,
                 audio: Arc::clone(&audio),
                 media: MediaReceiver::new(MediaWire::Agent, session_scope, EpochScope::default()),
                 pending_reconfigure: None,
@@ -1848,6 +1885,7 @@ impl AgentBridgeHub {
         let control_task = tokio::spawn(pump_reliable_controls(
             displays_rx,
             cursor_slot,
+            host_telemetry_rx,
             controls_tx,
             bridge_cancel.child_token(),
         ));
@@ -3149,6 +3187,7 @@ mod generation_state_tests {
             frames_tx,
             displays_tx: watch::channel(None).0,
             cursor_slot: CoalescedCursorSlot::new(),
+            host_telemetry_tx: watch::channel(None).0,
             audio: Arc::new(AudioInbox::new(session, 0, 1, 1)),
             media: MediaReceiver::new(MediaWire::Agent, session, EpochScope::default()),
             pending_reconfigure: None,
@@ -3175,8 +3214,15 @@ mod generation_state_tests {
         let (controls_tx, mut controls_rx) = mpsc::channel(1);
         let blocking_permit = controls_tx.reserve().await.unwrap();
         let cursor = CoalescedCursorSlot::new();
+        let (_telemetry_tx, telemetry_rx) = watch::channel(None);
         let cancel = CancellationToken::new();
-        let pump = pump_reliable_controls(displays_rx, cursor, controls_tx.clone(), cancel.clone());
+        let pump = pump_reliable_controls(
+            displays_rx,
+            cursor,
+            telemetry_rx,
+            controls_tx.clone(),
+            cancel.clone(),
+        );
         tokio::pin!(pump);
         let publish = |id| {
             displays_tx.send_replace(Some(DisplayTopology {

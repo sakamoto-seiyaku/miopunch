@@ -30,6 +30,10 @@ impl PlaybackStatus {
         self.0.lock().unwrap().status.supported_codecs = supported_codecs;
     }
 
+    pub fn set_encode_us(&self, encode_us: u64) {
+        self.0.lock().unwrap().status.encode_us = Some(encode_us);
+    }
+
     pub fn audio_capture_kind(&self) -> super::AudioCaptureKind {
         self.0.lock().unwrap().status.audio_state.capture_kind()
     }
@@ -136,6 +140,21 @@ impl PlaybackStatus {
             } else {
                 state.status.supported_codecs.clone()
             },
+            encode_us: if reset_session {
+                None
+            } else {
+                state.status.encode_us
+            },
+            decode_present_us: if reset_session {
+                None
+            } else {
+                state.status.decode_present_us
+            },
+            decode_present_ms: if reset_session {
+                None
+            } else {
+                state.status.decode_present_ms
+            },
             audio_enabled: state.status.audio_enabled,
             audio_volume_percent: state.status.audio_volume_percent,
             ..Default::default()
@@ -222,6 +241,9 @@ impl PlaybackStatus {
         state.status.codec = Some(codec);
         state.status.decoder = None;
         state.status.decoder_name = None;
+        state.status.encode_us = None;
+        state.status.decode_present_us = None;
+        state.status.decode_present_ms = None;
         state.received.clear();
         state.presented.clear();
     }
@@ -233,6 +255,9 @@ impl PlaybackStatus {
         if codec_changed || state.status.phase == ViewerPhase::Switching {
             state.status.decoder = None;
             state.status.decoder_name = None;
+            state.status.encode_us = None;
+            state.status.decode_present_us = None;
+            state.status.decode_present_ms = None;
             state.received.clear();
             state.presented.clear();
         }
@@ -288,8 +313,9 @@ impl PlaybackStatus {
         }
         state.presented.push_back(now);
         state.status.phase = ViewerPhase::Live;
-        state.status.decode_present_ms =
-            Some(now.duration_since(decode_started).as_millis() as u64);
+        let elapsed = now.duration_since(decode_started);
+        state.status.decode_present_us = Some(elapsed.as_micros() as u64);
+        state.status.decode_present_ms = Some(elapsed.as_millis() as u64);
     }
 }
 

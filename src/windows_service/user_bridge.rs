@@ -6069,6 +6069,8 @@ impl UserBridgeHub {
                                 outcome,
                                 detail,
                             }),
+                        ViewerMediaEvent::HostTelemetry { encode_us } => video_egress
+                            .push_control(UserViewerServerMessage::HostTelemetry { encode_us }),
                     };
                     if !delivered {
                         break Ok(());
@@ -8620,6 +8622,11 @@ impl UserViewerClient {
                                 reader_video.push_control(ViewerMediaEvent::CtrlAltDelResult {
                                     outcome,
                                     detail,
+                                })
+                            }
+                            UserViewerServerMessage::HostTelemetry { encode_us } => {
+                                reader_video.push_control(ViewerMediaEvent::HostTelemetry {
+                                    encode_us,
                                 })
                             }
                             UserViewerServerMessage::AudioEpochReset {

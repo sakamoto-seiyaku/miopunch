@@ -1,8 +1,10 @@
 //! Hardware cursor synchronisation for the desktop stream.
 //!
 //! The host forwards DXGI pointer shapes over the control stream only when the
-//! visibility or the shape bytes change. The viewer turns them into a local
-//! `HCURSOR` and never rescales the shape or warps the local pointer.
+//! visibility or the shape bytes change. The viewer rescales shapes
+//! proportionally to the video viewport (when host physical resolution differs
+//! from the viewport) and turns them into a local `HCURSOR`, never warping the
+//! local pointer.
 //!
 //! Everything except [`WinCursorHandle`] is pure Rust. All peer supplied data
 //! is validated with checked 64-bit arithmetic before any allocation sized from
@@ -375,6 +377,294 @@ fn pack_mask_row(dst: &mut [u8], src: &[u8], width: usize, pad_ones: bool) {
     }
 }
 
+/// Relative scale deviation from `1.0` below which a cursor is passed through
+/// untouched to avoid resampling blur on 1:1 or near-1:1 viewports.
+const CURSOR_SCALE_DEADBAND: f64 = 0.03;
+
+/// Computes the target `(width, logical_height)` for scaling `shape` from host
+/// physical resolution `(host_w, host_h)` to video viewport `(dst_w, dst_h)`.
+///
+/// Returns `(shape.width, shape.logical_height())` unchanged when any input
+/// dimension is zero or both axis ratios are within [`CURSOR_SCALE_DEADBAND`]
+/// of `1.0`.
+pub fn scaled_cursor_dimensions(
+    shape: &CursorShape,
+    host_w: u32,
+    host_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> (u32, u32) {
+    let src_w = shape.width;
+    let src_h = shape.logical_height();
+    if src_w == 0 || src_h == 0 || host_w == 0 || host_h == 0 || dst_w == 0 || dst_h == 0 {
+        return (src_w, src_h);
+    }
+    let scale_x = f64::from(dst_w) / f64::from(host_w);
+    let scale_y = f64::from(dst_h) / f64::from(host_h);
+    let scale = scale_x.min(scale_y);
+    if (scale - 1.0).abs() < CURSOR_SCALE_DEADBAND {
+        return (src_w, src_h);
+    }
+    let min_w = 16u32.min(src_w).max(1);
+    let min_h = 16u32.min(src_h).max(1);
+    let new_w = ((f64::from(src_w) * scale).round() as u32).clamp(min_w, MAX_CURSOR_DIM);
+    let new_h = ((f64::from(src_h) * scale).round() as u32).clamp(min_h, MAX_CURSOR_DIM);
+    (new_w, new_h)
+}
+
+/// Rescales `shape` proportionally from host physical resolution
+/// `(host_w, host_h)` to viewer video viewport `(dst_w, dst_h)`.
+///
+/// - Zero dimensions, invalid shapes, or ratios within 3% of `1.0` return a
+///   lossless clone of `shape`.
+/// - [`CursorShapeKind::Monochrome`]: coverage box reduction so 1 px I-beam
+///   and outline strokes never disappear when downscaling.
+/// - [`CursorShapeKind::MaskedColor`]: mask-preserving nearest-neighbor so
+///   opaque (`0x00`) and XOR (`0xFF`) pixels never blend into dirty edges.
+/// - [`CursorShapeKind::Color`]: premultiplied-alpha area-weighted box filter
+///   so transparent neighbors never cause dark fringes on bright cursors.
+pub fn scale_cursor_shape(
+    shape: &CursorShape,
+    host_w: u32,
+    host_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> CursorShape {
+    if shape.validate().is_err() {
+        return shape.clone();
+    }
+    let src_w = shape.width;
+    let src_h = shape.logical_height();
+    let (new_w, new_h) = scaled_cursor_dimensions(shape, host_w, host_h, dst_w, dst_h);
+    if new_w == src_w && new_h == src_h {
+        return shape.clone();
+    }
+    let new_hot_x = ((f64::from(shape.hotspot_x) * (f64::from(new_w) / f64::from(src_w))).round()
+        as u32)
+        .min(new_w - 1);
+    let new_hot_y = ((f64::from(shape.hotspot_y) * (f64::from(new_h) / f64::from(src_h))).round()
+        as u32)
+        .min(new_h - 1);
+
+    match shape.kind {
+        CursorShapeKind::Monochrome => {
+            scale_monochrome(shape, src_w, src_h, new_w, new_h, new_hot_x, new_hot_y)
+        }
+        CursorShapeKind::MaskedColor => {
+            scale_masked_color(shape, src_w, src_h, new_w, new_h, new_hot_x, new_hot_y)
+        }
+        CursorShapeKind::Color => {
+            scale_color_premul(shape, src_w, src_h, new_w, new_h, new_hot_x, new_hot_y)
+        }
+    }
+}
+
+/// Partitioned source index interval `[start, end)` mapped to destination pixel
+/// `dst`. Downscaling partitions `[0, src_len)` into disjoint non-empty bins so
+/// every 1 px stroke maps to exactly one destination pixel without disappearing
+/// or unevenly doubling; upscaling picks the exact nearest source pixel.
+#[inline]
+fn mono_src_range(dst: u32, src_len: u32, dst_len: u32) -> (u32, u32) {
+    if dst_len >= src_len {
+        let s = (((f64::from(dst) + 0.5) * f64::from(src_len) / f64::from(dst_len)).floor() as u32)
+            .min(src_len - 1);
+        (s, s + 1)
+    } else {
+        let start = ((u64::from(dst) * u64::from(src_len)) / u64::from(dst_len)) as u32;
+        let end = (((u64::from(dst) + 1) * u64::from(src_len)) / u64::from(dst_len)) as u32;
+        let start = start.min(src_len - 1);
+        let end = end.max(start + 1).min(src_len);
+        (start, end)
+    }
+}
+
+fn scale_monochrome(
+    shape: &CursorShape,
+    src_w: u32,
+    src_h: u32,
+    new_w: u32,
+    new_h: u32,
+    new_hot_x: u32,
+    new_hot_y: u32,
+) -> CursorShape {
+    let src_pitch = shape.pitch as usize;
+    let new_pitch = new_w.div_ceil(8);
+    let new_pitch_usize = new_pitch as usize;
+    let plane_bytes = new_pitch_usize * new_h as usize;
+    let mut data = vec![0u8; plane_bytes * 2];
+    // Initialize AND mask to all 1s (transparent) and XOR mask to all 0s.
+    data[..plane_bytes].fill(0xFF);
+
+    for dy in 0..new_h {
+        let (sy0, sy1) = mono_src_range(dy, src_h, new_h);
+        let dst_and_row = dy as usize * new_pitch_usize;
+        let dst_xor_row = plane_bytes + dst_and_row;
+        for dx in 0..new_w {
+            let (sx0, sx1) = mono_src_range(dx, src_w, new_w);
+            let mut any_and_zero = false;
+            let mut any_xor_one = false;
+            'cell: for sy in sy0..sy1 {
+                let src_and_row = sy as usize * src_pitch;
+                let src_xor_row = (src_h + sy) as usize * src_pitch;
+                for sx in sx0..sx1 {
+                    let byte_idx = (sx / 8) as usize;
+                    let bit_mask = 0x80u8 >> (sx % 8);
+                    if shape.data[src_and_row + byte_idx] & bit_mask == 0 {
+                        any_and_zero = true;
+                    }
+                    if shape.data[src_xor_row + byte_idx] & bit_mask != 0 {
+                        any_xor_one = true;
+                    }
+                    if any_and_zero && any_xor_one {
+                        break 'cell;
+                    }
+                }
+            }
+            let dst_byte = (dx / 8) as usize;
+            let dst_bit = 0x80u8 >> (dx % 8);
+            if any_and_zero {
+                data[dst_and_row + dst_byte] &= !dst_bit;
+            }
+            if any_xor_one {
+                data[dst_xor_row + dst_byte] |= dst_bit;
+            }
+        }
+    }
+
+    CursorShape {
+        kind: CursorShapeKind::Monochrome,
+        width: new_w,
+        height: new_h * 2,
+        pitch: new_pitch,
+        hotspot_x: new_hot_x,
+        hotspot_y: new_hot_y,
+        data,
+    }
+}
+
+fn scale_masked_color(
+    shape: &CursorShape,
+    src_w: u32,
+    src_h: u32,
+    new_w: u32,
+    new_h: u32,
+    new_hot_x: u32,
+    new_hot_y: u32,
+) -> CursorShape {
+    let src_pitch = shape.pitch as usize;
+    let new_pitch = new_w * 4;
+    let mut data = vec![0u8; new_pitch as usize * new_h as usize];
+
+    for dy in 0..new_h {
+        let sy = (((f64::from(dy) + 0.5) * f64::from(src_h) / f64::from(new_h)).floor() as u32)
+            .min(src_h - 1);
+        let src_row = sy as usize * src_pitch;
+        let dst_row = dy as usize * new_pitch as usize;
+        for dx in 0..new_w {
+            let sx = (((f64::from(dx) + 0.5) * f64::from(src_w) / f64::from(new_w)).floor() as u32)
+                .min(src_w - 1);
+            let s = src_row + sx as usize * 4;
+            let d = dst_row + dx as usize * 4;
+            let mask_alpha = if shape.data[s + 3] == 0x00 { 0x00 } else { 0xFF };
+            data[d] = shape.data[s];
+            data[d + 1] = shape.data[s + 1];
+            data[d + 2] = shape.data[s + 2];
+            data[d + 3] = mask_alpha;
+        }
+    }
+
+    CursorShape {
+        kind: CursorShapeKind::MaskedColor,
+        width: new_w,
+        height: new_h,
+        pitch: new_pitch,
+        hotspot_x: new_hot_x,
+        hotspot_y: new_hot_y,
+        data,
+    }
+}
+
+fn scale_color_premul(
+    shape: &CursorShape,
+    src_w: u32,
+    src_h: u32,
+    new_w: u32,
+    new_h: u32,
+    new_hot_x: u32,
+    new_hot_y: u32,
+) -> CursorShape {
+    let src_pitch = shape.pitch as usize;
+    let new_pitch = new_w * 4;
+    let mut data = vec![0u8; new_pitch as usize * new_h as usize];
+    let inv_x = f64::from(src_w) / f64::from(new_w);
+    let inv_y = f64::from(src_h) / f64::from(new_h);
+
+    for dy in 0..new_h {
+        let fy0 = f64::from(dy) * inv_y;
+        let fy1 = f64::from(dy + 1) * inv_y;
+        let sy0 = (fy0.floor() as u32).min(src_h - 1);
+        let sy1 = (fy1.ceil() as u32).max(sy0 + 1).min(src_h);
+        let dst_row = dy as usize * new_pitch as usize;
+
+        for dx in 0..new_w {
+            let fx0 = f64::from(dx) * inv_x;
+            let fx1 = f64::from(dx + 1) * inv_x;
+            let sx0 = (fx0.floor() as u32).min(src_w - 1);
+            let sx1 = (fx1.ceil() as u32).max(sx0 + 1).min(src_w);
+
+            let mut sum_w = 0.0f64;
+            let mut sum_a = 0.0f64;
+            let mut sum_b = 0.0f64;
+            let mut sum_g = 0.0f64;
+            let mut sum_r = 0.0f64;
+
+            for sy in sy0..sy1 {
+                let wy = (f64::from(sy + 1).min(fy1) - f64::from(sy).max(fy0)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let src_row = sy as usize * src_pitch;
+                for sx in sx0..sx1 {
+                    let wx = (f64::from(sx + 1).min(fx1) - f64::from(sx).max(fx0)).max(0.0);
+                    if wx <= 0.0 {
+                        continue;
+                    }
+                    let w = wx * wy;
+                    let s = src_row + sx as usize * 4;
+                    let a = f64::from(shape.data[s + 3]) / 255.0;
+                    let wa = w * a;
+                    sum_w += w;
+                    sum_a += wa;
+                    sum_b += wa * f64::from(shape.data[s]);
+                    sum_g += wa * f64::from(shape.data[s + 1]);
+                    sum_r += wa * f64::from(shape.data[s + 2]);
+                }
+            }
+
+            let d = dst_row + dx as usize * 4;
+            if sum_w > 0.0 && sum_a > 1e-9 {
+                let out_a = ((sum_a / sum_w).clamp(0.0, 1.0) * 255.0).round() as u8;
+                if out_a > 0 {
+                    data[d] = (sum_b / sum_a).round().clamp(0.0, 255.0) as u8;
+                    data[d + 1] = (sum_g / sum_a).round().clamp(0.0, 255.0) as u8;
+                    data[d + 2] = (sum_r / sum_a).round().clamp(0.0, 255.0) as u8;
+                    data[d + 3] = out_a;
+                }
+            }
+        }
+    }
+
+    CursorShape {
+        kind: CursorShapeKind::Color,
+        width: new_w,
+        height: new_h,
+        pitch: new_pitch,
+        hotspot_x: new_hot_x,
+        hotspot_y: new_hot_y,
+        data,
+    }
+}
+
 /// Convert a validated-on-entry shape into Win32 cursor bitmaps. Calls
 /// [`CursorShape::validate`] itself, so untrusted shapes can be passed directly.
 pub fn normalize_cursor_shape(shape: &CursorShape) -> Result<NormalizedCursor, CursorError> {
@@ -560,7 +850,7 @@ mod win {
 
     use super::{
         CursorError, CursorShape, MAX_CURSOR_DIM, NormalizedCursor, mask_stride,
-        normalize_cursor_shape,
+        normalize_cursor_shape, scale_cursor_shape,
     };
 
     fn last_os_error() -> CursorError {
@@ -1189,5 +1479,253 @@ mod tests {
             state.apply_remote_update(&clear),
             EffectiveCursor::LocalDefault
         );
+    }
+
+    fn monochrome_ibeam(size: u32) -> CursorShape {
+        let pitch = size.div_ceil(8);
+        let plane = pitch as usize * size as usize;
+        let mut data = vec![0u8; plane * 2];
+        // AND = all 1s (transparent), XOR = all 0s.
+        data[..plane].fill(0xFF);
+        let mid_x = size / 2;
+        let set_xor = |buf: &mut [u8], x: u32, y: u32| {
+            let row = plane + y as usize * pitch as usize;
+            buf[row + (x / 8) as usize] |= 0x80u8 >> (x % 8);
+        };
+        let clear_and = |buf: &mut [u8], x: u32, y: u32| {
+            let row = y as usize * pitch as usize;
+            buf[row + (x / 8) as usize] &= !(0x80u8 >> (x % 8));
+        };
+        // 1px vertical inverted I-beam stem (AND=1, XOR=1) across every row.
+        for y in 0..size {
+            set_xor(&mut data, mid_x, y);
+        }
+        // Top and bottom 1px black serifs (AND=0, XOR=0).
+        for x in (mid_x.saturating_sub(3))..=(mid_x + 3).min(size - 1) {
+            clear_and(&mut data, x, 0);
+            clear_and(&mut data, x, size - 1);
+        }
+        CursorShape {
+            kind: CursorShapeKind::Monochrome,
+            width: size,
+            height: size * 2,
+            pitch,
+            hotspot_x: mid_x,
+            hotspot_y: size / 2,
+            data,
+        }
+    }
+
+    #[test]
+    fn scale_cursor_passthrough_on_zero_or_near_unity_ratio() {
+        let mut s = shape(
+            CursorShapeKind::Color,
+            32,
+            32,
+            32 * 4,
+            vec![0xAA; 32 * 32 * 4],
+        );
+        s.hotspot_x = 10;
+        s.hotspot_y = 14;
+        // Zero dimensions pass through untouched.
+        assert_eq!(scale_cursor_shape(&s, 0, 1080, 1920, 1080), s);
+        assert_eq!(scale_cursor_shape(&s, 1920, 0, 1920, 1080), s);
+        assert_eq!(scale_cursor_shape(&s, 1920, 1080, 0, 1080), s);
+        assert_eq!(scale_cursor_shape(&s, 1920, 1080, 1920, 0), s);
+        // Exact 1:1 passes through losslessly.
+        assert_eq!(scale_cursor_shape(&s, 1920, 1080, 1920, 1080), s);
+        // Within 3% deadband passes through losslessly.
+        assert_eq!(scale_cursor_shape(&s, 1920, 1080, 1900, 1069), s);
+    }
+
+    #[test]
+    fn scale_cursor_monochrome_preserves_1px_ibeam_and_hotspot() {
+        let ibeam = monochrome_ibeam(64);
+        assert_eq!(ibeam.validate(), Ok(()));
+
+        // 3072x1920 -> 1920x1080 (uniform scale = min(0.625, 0.5625) = 0.5625 => 36x36)
+        let scaled_a = scale_cursor_shape(&ibeam, 3072, 1920, 1920, 1080);
+        assert_eq!(scaled_a.validate(), Ok(()));
+        assert_eq!(scaled_a.kind, CursorShapeKind::Monochrome);
+        assert_eq!((scaled_a.width, scaled_a.logical_height()), (36, 36));
+        assert_eq!(scaled_a.height, 72);
+        assert_eq!((scaled_a.hotspot_x, scaled_a.hotspot_y), (18, 18));
+        assert!(normalize_cursor_shape(&scaled_a).is_ok());
+
+        // Every destination row must still contain an inverted XOR=1 I-beam stem pixel!
+        let plane = scaled_a.pitch as usize * scaled_a.logical_height() as usize;
+        for y in 0..scaled_a.logical_height() {
+            let xor_row = &scaled_a.data[plane + y as usize * scaled_a.pitch as usize
+                ..plane + (y as usize + 1) * scaled_a.pitch as usize];
+            assert!(
+                xor_row.iter().any(|&b| b != 0),
+                "1px I-beam stem disappeared on row {y}"
+            );
+        }
+        // Top and bottom rows must preserve opaque AND=0 serif pixels.
+        for row_idx in [0usize, (scaled_a.logical_height() - 1) as usize] {
+            let and_row = &scaled_a.data
+                [row_idx * scaled_a.pitch as usize..(row_idx + 1) * scaled_a.pitch as usize];
+            assert!(
+                and_row.iter().any(|&b| b != 0xFF),
+                "serif AND=0 pixel disappeared on row {row_idx}"
+            );
+        }
+
+        // 2560x1440 -> 1280x720 (exact 0.5x)
+        let scaled_b = scale_cursor_shape(&ibeam, 2560, 1440, 1280, 720);
+        assert_eq!(scaled_b.validate(), Ok(()));
+        assert_eq!((scaled_b.width, scaled_b.logical_height()), (32, 32));
+        assert_eq!((scaled_b.hotspot_x, scaled_b.hotspot_y), (16, 16));
+        let plane_b = scaled_b.pitch as usize * scaled_b.logical_height() as usize;
+        for y in 0..scaled_b.logical_height() {
+            let xor_row = &scaled_b.data[plane_b + y as usize * scaled_b.pitch as usize
+                ..plane_b + (y as usize + 1) * scaled_b.pitch as usize];
+            assert!(
+                xor_row.iter().any(|&b| b != 0),
+                "1px I-beam disappeared at 0.5x on row {y}"
+            );
+        }
+    }
+
+    #[test]
+    fn scale_cursor_masked_color_preserves_binary_mask_semantics() {
+        let size = 64u32;
+        let mut data = vec![0u8; (size * size * 4) as usize];
+        // Left half: opaque replace (alpha = 0x00, bright white RGB).
+        // Right half: XOR mask (alpha = 0xFF, cyan XOR or transparent black).
+        for y in 0..size {
+            for x in 0..size {
+                let idx = ((y * size + x) * 4) as usize;
+                if x < size / 2 {
+                    data[idx..idx + 4].copy_from_slice(&[250, 240, 230, 0x00]);
+                } else if y < size / 2 {
+                    data[idx..idx + 4].copy_from_slice(&[255, 255, 0, 0xFF]);
+                } else {
+                    data[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0xFF]);
+                }
+            }
+        }
+        let mut src = shape(CursorShapeKind::MaskedColor, size, size, size * 4, data);
+        src.hotspot_x = 16;
+        src.hotspot_y = 48;
+
+        for ((hw, hh, dw, dh), (ew, eh), (ehx, ehy)) in [
+            ((3072, 1920, 1920, 1080), (36, 36), (9, 27)),
+            ((2560, 1440, 1280, 720), (32, 32), (8, 24)),
+        ] {
+            let scaled = scale_cursor_shape(&src, hw, hh, dw, dh);
+            assert_eq!(scaled.validate(), Ok(()));
+            assert_eq!(scaled.kind, CursorShapeKind::MaskedColor);
+            assert_eq!((scaled.width, scaled.height), (ew, eh));
+            assert_eq!((scaled.hotspot_x, scaled.hotspot_y), (ehx, ehy));
+            assert!(normalize_cursor_shape(&scaled).is_ok());
+            // Every pixel alpha must strictly be 0x00 or 0xFF (zero dirty blended alpha).
+            let mut saw_opaque = false;
+            let mut saw_xor = false;
+            for px in scaled.data.chunks_exact(4) {
+                assert!(
+                    px[3] == 0x00 || px[3] == 0xFF,
+                    "masked color produced invalid alpha {}",
+                    px[3]
+                );
+                if px[3] == 0x00 {
+                    assert_eq!(&px[..3], &[250, 240, 230]);
+                    saw_opaque = true;
+                } else {
+                    saw_xor = true;
+                }
+            }
+            assert!(saw_opaque && saw_xor);
+        }
+    }
+
+    #[test]
+    fn scale_cursor_color_uses_premultiplied_alpha_without_dark_fringe() {
+        let size = 64u32;
+        let mut data = vec![0u8; (size * size * 4) as usize];
+        // Upper-left quadrant: pure white opaque `[255, 255, 255, 255]`.
+        // Elsewhere: fully transparent `[0, 0, 0, 0]` (with garbage RGB in one area to ensure alpha=0 is ignored).
+        for y in 0..size {
+            for x in 0..size {
+                let idx = ((y * size + x) * 4) as usize;
+                if x < 31 && y < 31 {
+                    data[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+                } else {
+                    data[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        let mut src = shape(CursorShapeKind::Color, size, size, size * 4, data);
+        src.hotspot_x = 16;
+        src.hotspot_y = 32;
+
+        for ((hw, hh, dw, dh), (ew, eh), (ehx, ehy)) in [
+            ((3072, 1920, 1920, 1080), (36, 36), (9, 18)),
+            ((2560, 1440, 1280, 720), (32, 32), (8, 16)),
+        ] {
+            let scaled = scale_cursor_shape(&src, hw, hh, dw, dh);
+            assert_eq!(scaled.validate(), Ok(()));
+            assert_eq!(scaled.kind, CursorShapeKind::Color);
+            assert_eq!((scaled.width, scaled.height), (ew, eh));
+            assert_eq!((scaled.hotspot_x, scaled.hotspot_y), (ehx, ehy));
+            assert!(normalize_cursor_shape(&scaled).is_ok());
+
+            let mut saw_partial_alpha = false;
+            let mut saw_transparent = false;
+            for px in scaled.data.chunks_exact(4) {
+                if px[3] == 0 {
+                    assert_eq!(px, &[0, 0, 0, 0], "transparent pixel must stay zeroed");
+                    saw_transparent = true;
+                } else {
+                    // Unpremultiplied white adjacent to transparent must remain pure white (no black halo!).
+                    assert_eq!(
+                        &px[..3],
+                        &[255, 255, 255],
+                        "premultiplied box filter must not darken white edges: {px:?}"
+                    );
+                    if px[3] < 255 {
+                        saw_partial_alpha = true;
+                    }
+                }
+            }
+            assert!(saw_partial_alpha, "expected antialiased edge pixels");
+            assert!(saw_transparent, "expected transparent background pixels");
+        }
+    }
+
+    #[test]
+    fn scale_cursor_clamps_dimensions_and_hotspot_bounds() {
+        let mut tiny = shape(CursorShapeKind::Color, 4, 4, 16, vec![255; 64]);
+        tiny.hotspot_x = 3;
+        tiny.hotspot_y = 3;
+        let down = scale_cursor_shape(&tiny, 4000, 4000, 100, 100);
+        assert_eq!(down.validate(), Ok(()));
+        // Cursors smaller than 16px clamp at their own source dimension (4x4).
+        assert_eq!((down.width, down.height), (4, 4));
+        assert_eq!((down.hotspot_x, down.hotspot_y), (3, 3));
+
+        let mut medium = shape(CursorShapeKind::Color, 64, 64, 64 * 4, vec![255; 64 * 64 * 4]);
+        medium.hotspot_x = 32;
+        medium.hotspot_y = 32;
+        let clamped_min = scale_cursor_shape(&medium, 4000, 4000, 100, 100);
+        assert_eq!(clamped_min.validate(), Ok(()));
+        assert_eq!((clamped_min.width, clamped_min.height), (16, 16));
+        assert_eq!((clamped_min.hotspot_x, clamped_min.hotspot_y), (8, 8));
+
+        let mut large = shape(
+            CursorShapeKind::Color,
+            128,
+            128,
+            128 * 4,
+            vec![255; 128 * 128 * 4],
+        );
+        large.hotspot_x = 127;
+        large.hotspot_y = 127;
+        let up = scale_cursor_shape(&large, 640, 480, 3840, 2160);
+        assert_eq!(up.validate(), Ok(()));
+        assert_eq!((up.width, up.height), (MAX_CURSOR_DIM, MAX_CURSOR_DIM));
+        assert_eq!((up.hotspot_x, up.hotspot_y), (254, 254));
+        assert!(up.hotspot_x < MAX_CURSOR_DIM && up.hotspot_y < MAX_CURSOR_DIM);
     }
 }

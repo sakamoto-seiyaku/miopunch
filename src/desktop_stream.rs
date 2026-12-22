@@ -412,6 +412,9 @@ pub enum ViewerMediaEvent {
         outcome: CtrlAltDelOutcome,
         detail: Option<String>,
     },
+    HostTelemetry {
+        encode_us: u64,
+    },
 }
 
 /// Host-side handler for remote `Ctrl+Alt+Del` (Windows Secure Attention Sequence) requests.
@@ -1069,6 +1072,8 @@ pub enum HostControlItem {
     /// Host pointer visibility or shape changed. Pending updates may be
     /// merged with [`CursorUpdate::merge`].
     Cursor(CursorUpdate),
+    /// Periodic smoothed host encode latency telemetry (microseconds).
+    Telemetry { encode_us: u64 },
 }
 
 /// Waits for the next control item; pends forever once there is no control
@@ -1340,6 +1345,7 @@ impl HostSession {
                             Some(pending) => pending.merge(update),
                             None => pending_cursor = Some(update),
                         },
+                        Some(HostControlItem::Telemetry { .. }) => {}
                         None => controls = None,
                     }
                     continue;
@@ -1849,6 +1855,9 @@ impl HostSession {
                                     continue;
                                 }
                                 Some(HostControlItem::Displays(topology)) => displays_control(&topology),
+                                Some(HostControlItem::Telemetry { encode_us }) => {
+                                    HostControl::HostTelemetry { encode_us }
+                                }
                                 None => {
                                     controls = None;
                                     continue;
@@ -2617,6 +2626,7 @@ struct VideoControlMailboxState {
     displays: Option<HostControl>,
     cursor: Option<CursorUpdate>,
     ctrl_alt_del_result: Option<HostControl>,
+    host_telemetry: Option<u64>,
     terminal_error: Option<io::Error>,
     closed: bool,
 }
@@ -2692,6 +2702,9 @@ impl VideoControlMailbox {
             msg @ HostControl::CtrlAltDelResult { .. } => {
                 guard.ctrl_alt_del_result = Some(msg);
             }
+            HostControl::HostTelemetry { encode_us } => {
+                guard.host_telemetry = Some(encode_us);
+            }
             HostControl::Error { issue, detail } => {
                 if guard.terminal_error.is_none() {
                     guard.terminal_error = Some(issue_to_io(issue, detail));
@@ -2742,6 +2755,10 @@ impl VideoControlMailbox {
                 if let Some(msg) = guard.ctrl_alt_del_result.take() {
                     guard.activity = false;
                     return Some(Ok(msg));
+                }
+                if let Some(encode_us) = guard.host_telemetry.take() {
+                    guard.activity = false;
+                    return Some(Ok(HostControl::HostTelemetry { encode_us }));
                 }
                 if let Some(err) = guard.terminal_error.take() {
                     return Some(Err(err));
@@ -2970,6 +2987,9 @@ impl ViewerVideo {
                         Ok(HostControl::CtrlAltDelResult { outcome, detail }) => {
                             return Ok(ViewerMediaEvent::CtrlAltDelResult { outcome, detail });
                         }
+                        Ok(HostControl::HostTelemetry { encode_us }) => {
+                            return Ok(ViewerMediaEvent::HostTelemetry { encode_us });
+                        }
                         Ok(HostControl::Error { issue, detail }) => {
                             return Err(issue_to_io(issue, detail));
                         }
@@ -3047,7 +3067,8 @@ impl ViewerVideo {
                 | ViewerMediaEvent::SequenceGap { .. }
                 | ViewerMediaEvent::DisplaysUpdated { .. }
                 | ViewerMediaEvent::Cursor(_)
-                | ViewerMediaEvent::CtrlAltDelResult { .. } => {}
+                | ViewerMediaEvent::CtrlAltDelResult { .. }
+                | ViewerMediaEvent::HostTelemetry { .. } => {}
             }
         }
     }

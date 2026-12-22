@@ -176,7 +176,7 @@ mod transport {
     use miocube_native::desktop_stream::{
         DisplayTopology, EncodeResolutionCap, HostDisplayMode, InputCapabilities, InputStamp,
         KeyframeReason, MaxBitrate, MouseButton, PresentationRetry, StreamSettings, TargetFps,
-        TextCommit, VideoProfile, ViewerEvent, ViewerInputIntent,
+        TextCommit, VideoProfile, ViewerEvent, ViewerInputIntent, ViewerPrefs, ViewerPrefsStore,
     };
     #[cfg(target_os = "android")]
     use miocube_native::desktop_stream::{
@@ -197,7 +197,7 @@ mod transport {
         collections::BTreeMap,
         sync::{
             Arc, Condvar, Mutex, Weak,
-            atomic::{AtomicI64, Ordering},
+            atomic::{AtomicI64, AtomicU64, Ordering},
         },
         time::{Duration, Instant},
     };
@@ -208,6 +208,7 @@ mod transport {
     const TIMEOUT: i32 = 0;
     const INPUT_LIMIT: usize = 64;
     const TERMINATED_LIMIT: usize = 8;
+    const NO_ENCODE_US: u64 = u64::MAX;
     #[cfg(target_os = "android")]
     const CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
     #[cfg(target_os = "android")]
@@ -255,6 +256,8 @@ mod transport {
             self: &Arc<Self>,
             format: Option<VideoFormat>,
             intent: ViewerInputIntent,
+            prefs_store: Option<ViewerPrefsStore>,
+            has_persisted_prefs: bool,
             spawn: impl FnOnce(Arc<AndroidStreamSession>) -> JoinHandle<()>,
         ) -> Result<i64, String> {
             let mut sessions = self.sessions.lock().unwrap();
@@ -264,11 +267,13 @@ mod transport {
             let handle = NEXT_HANDLE
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .map_err(|_| "远程桌面会话编号已用尽。")?;
-            let session = Arc::new(AndroidStreamSession::new(
+            let session = Arc::new(AndroidStreamSession::new_with_prefs_store(
                 handle,
                 Arc::downgrade(self),
                 format,
                 intent,
+                prefs_store,
+                has_persisted_prefs,
             ));
             let task = spawn(session.clone());
             sessions.active = Some((handle, session, task));
@@ -531,14 +536,28 @@ mod transport {
     }
 
     #[cfg(target_os = "android")]
-    fn default_telemetry() -> [i64; 12] {
-        [0, -1, 0, 0, 0, 0, 60, 1080, 3, 0, 0, 0]
+    fn default_telemetry() -> [i64; 13] {
+        [0, -1, 0, 0, 0, 0, 60, 1080, 3, 0, 0, 0, -1]
+    }
+
+    #[cfg(target_os = "android")]
+    fn open_android_prefs_store() -> (Option<ViewerPrefsStore>, bool) {
+        match android_bridge::app_data_dir() {
+            Some(dir) => {
+                let existed = ViewerPrefs::path_in(dir).is_file();
+                (Some(ViewerPrefsStore::open(dir.to_path_buf())), existed)
+            }
+            None => (None, false),
+        }
     }
 
     pub(crate) struct AndroidStreamSession {
         handle: i64,
         manager: Weak<AndroidStreamSessionManager>,
         intent: ViewerInputIntent,
+        prefs_store: Option<ViewerPrefsStore>,
+        has_persisted_prefs: bool,
+        encode_us: AtomicU64,
         state: Mutex<State>,
         decoder_ready: Condvar,
         audio_ready: Condvar,
@@ -549,13 +568,28 @@ mod transport {
     }
 
     impl AndroidStreamSession {
+        #[cfg(test)]
         fn new(
             handle: i64,
             manager: Weak<AndroidStreamSessionManager>,
             format: Option<VideoFormat>,
             intent: ViewerInputIntent,
         ) -> Self {
+            Self::new_with_prefs_store(handle, manager, format, intent, None, false)
+        }
+
+        fn new_with_prefs_store(
+            handle: i64,
+            manager: Weak<AndroidStreamSessionManager>,
+            format: Option<VideoFormat>,
+            intent: ViewerInputIntent,
+            prefs_store: Option<ViewerPrefsStore>,
+            has_persisted_prefs: bool,
+        ) -> Self {
             let mut state = State::default();
+            if let Some(store) = &prefs_store {
+                state.vsync = store.current().vsync;
+            }
             if let Some(format) = format {
                 state.mailbox.reset_video(format);
             }
@@ -563,6 +597,9 @@ mod transport {
                 handle,
                 manager,
                 intent,
+                prefs_store,
+                has_persisted_prefs,
+                encode_us: AtomicU64::new(NO_ENCODE_US),
                 state: Mutex::new(state),
                 decoder_ready: Condvar::new(),
                 audio_ready: Condvar::new(),
@@ -571,6 +608,32 @@ mod transport {
                 input_ready: Notify::new(),
                 stopping: Notify::new(),
             }
+        }
+
+        fn initial_prefs(&self) -> (ViewerPrefs, bool) {
+            match &self.prefs_store {
+                Some(store) => (store.current(), self.has_persisted_prefs),
+                None => (ViewerPrefs::default(), false),
+            }
+        }
+
+        fn persist_prefs(&self, mutate: impl FnOnce(&mut ViewerPrefs) + Send + 'static) {
+            let Some(store) = self.prefs_store.clone() else {
+                return;
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    if let Err(error) = store.update(mutate) {
+                        eprintln!("保存 Android 串流观看偏好失败：{error}");
+                    }
+                });
+            } else if let Err(error) = store.update(mutate) {
+                eprintln!("保存 Android 串流观看偏好失败：{error}");
+            }
+        }
+
+        pub(crate) fn record_host_telemetry(&self, encode_us: u64) {
+            self.encode_us.store(encode_us, Ordering::Relaxed);
         }
 
         fn interactive(&self) -> bool {
@@ -584,6 +647,9 @@ mod transport {
         fn reset_media(&self, state: &mut State, format: VideoFormat) {
             state.mailbox.reset_video(format);
             if let Some(settings) = &mut state.settings {
+                if settings.codec != format.codec {
+                    self.encode_us.store(NO_ENCODE_US, Ordering::Relaxed);
+                }
                 settings.codec = format.codec;
             }
             #[cfg(target_os = "android")]
@@ -605,7 +671,7 @@ mod transport {
             supported_codecs_mask(&state.supported_codecs)
         }
 
-        pub(crate) fn telemetry_snapshot(&self) -> [i64; 12] {
+        pub(crate) fn telemetry_snapshot(&self) -> [i64; 13] {
             let mut state = self.state.lock().unwrap();
             let kbps = current_kbps(&mut state.bitrate_samples, Instant::now());
             let rtt_ms = state.rtt_ms.map(|ms| ms as i64).unwrap_or(-1);
@@ -638,6 +704,10 @@ mod transport {
                 } else {
                     (0, 60, 1080, 3, 0, 0)
                 };
+            let encode_us = match self.encode_us.load(Ordering::Relaxed) {
+                NO_ENCODE_US => -1,
+                value => i64::try_from(value).unwrap_or(i64::MAX),
+            };
             [
                 kbps,
                 rtt_ms,
@@ -651,6 +721,7 @@ mod transport {
                 host_display_mode,
                 i64::from(state.vsync),
                 cfr_bit,
+                encode_us,
             ]
         }
 
@@ -679,9 +750,12 @@ mod transport {
                         "name": d.name,
                         "w": d.width,
                         "h": d.height,
+                        "width": d.width,
+                        "height": d.height,
                         "hz": d.refresh_hz,
                         "primary": d.primary,
                         "active": Some(d.id) == active_id,
+                        "active_display_id": active_id,
                     })
                 })
                 .collect();
@@ -692,22 +766,27 @@ mod transport {
             let Ok(id) = u32::try_from(display_id) else {
                 return;
             };
-            let mut state = self.state.lock().unwrap();
-            if state.terminal.is_some() {
-                return;
-            }
-            let Some(mut settings) = state.settings else {
-                return;
-            };
-            settings.display_id = Some(id);
-            state.displays.active_display_id = Some(id);
-            state.settings = Some(settings);
-            state.update = Some(settings);
-            #[cfg(target_os = "android")]
             {
-                state.audio_toggle = None;
+                let mut state = self.state.lock().unwrap();
+                if state.terminal.is_some() {
+                    return;
+                }
+                let Some(mut settings) = state.settings else {
+                    return;
+                };
+                settings.display_id = Some(id);
+                state.displays.active_display_id = Some(id);
+                state.settings = Some(settings);
+                state.update = Some(settings);
+                #[cfg(target_os = "android")]
+                {
+                    state.audio_toggle = None;
+                }
+                self.input_ready.notify_one();
             }
-            self.input_ready.notify_one();
+            self.persist_prefs(move |prefs| {
+                prefs.display_id = Some(id);
+            });
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -721,72 +800,128 @@ mod transport {
             vsync: i32,
             cfr: i32,
         ) {
-            let mut state = self.state.lock().unwrap();
-            if state.terminal.is_some() {
-                return;
-            }
-            if vsync != -1 {
-                state.vsync = vsync != 0;
-            }
-            let Some(mut settings) = state.settings else {
-                return;
-            };
-            let mut wire_changed = false;
-            if codec != -1
-                && let Ok(wire) = u8::try_from(codec)
-                && let Some(next_codec) = Codec::from_wire(wire)
+            let mut persist_codec = None;
+            let mut persist_res_cap = None;
+            let mut persist_fps = None;
+            let mut persist_max_bitrate = None;
+            let mut persist_host_display_mode = None;
+            let mut persist_vsync = None;
+            let mut persist_cfr = None;
+
             {
-                let allowed = state.supported_codecs.is_empty()
-                    || state.supported_codecs.contains(&next_codec);
-                if allowed && settings.codec != next_codec {
-                    settings.codec = next_codec;
-                    wire_changed = true;
+                let mut state = self.state.lock().unwrap();
+                if state.terminal.is_some() {
+                    return;
+                }
+                if vsync != -1 {
+                    let next_vsync = vsync != 0;
+                    state.vsync = next_vsync;
+                    persist_vsync = Some(next_vsync);
+                }
+                if let Some(mut settings) = state.settings {
+                    let mut wire_changed = false;
+                    if codec != -1
+                        && let Ok(wire) = u8::try_from(codec)
+                        && let Some(next_codec) = Codec::from_wire(wire)
+                    {
+                        let allowed = state.supported_codecs.is_empty()
+                            || state.supported_codecs.contains(&next_codec);
+                        if allowed {
+                            persist_codec = Some(next_codec);
+                            if settings.codec != next_codec {
+                                settings.codec = next_codec;
+                                wire_changed = true;
+                            }
+                        }
+                    }
+                    if res_cap != -1
+                        && let Some(next_cap) = res_cap_from_i32(res_cap)
+                    {
+                        persist_res_cap = Some(next_cap);
+                        if settings.resolution_cap != next_cap {
+                            settings.resolution_cap = next_cap;
+                            wire_changed = true;
+                        }
+                    }
+                    if fps != -1
+                        && let Ok(fps_u16) = u16::try_from(fps)
+                        && let Some(next_fps) = TargetFps::from_u16(fps_u16)
+                    {
+                        persist_fps = Some(next_fps);
+                        if settings.target_fps != next_fps {
+                            settings.target_fps = next_fps;
+                            wire_changed = true;
+                        }
+                    }
+                    if max_bitrate != -1
+                        && let Some(next_bitrate) = max_bitrate_from_i32(max_bitrate)
+                    {
+                        persist_max_bitrate = Some(next_bitrate);
+                        if settings.max_bitrate != next_bitrate {
+                            settings.max_bitrate = next_bitrate;
+                            wire_changed = true;
+                        }
+                    }
+                    if host_display_mode != -1
+                        && let Some(next_mode) = host_display_mode_from_i32(host_display_mode)
+                    {
+                        persist_host_display_mode = Some(next_mode);
+                        if settings.host_display_mode != next_mode {
+                            settings.host_display_mode = next_mode;
+                            wire_changed = true;
+                        }
+                    }
+                    if cfr != -1 {
+                        let next_cfr = cfr != 0;
+                        persist_cfr = Some(next_cfr);
+                        if settings.constant_fps != next_cfr {
+                            settings.constant_fps = next_cfr;
+                            wire_changed = true;
+                        }
+                    }
+                    if wire_changed {
+                        state.settings = Some(settings);
+                        state.update = Some(settings);
+                        #[cfg(target_os = "android")]
+                        {
+                            state.audio_toggle = None;
+                        }
+                        self.input_ready.notify_one();
+                    }
                 }
             }
-            if res_cap != -1
-                && let Some(next_cap) = res_cap_from_i32(res_cap)
-                && settings.resolution_cap != next_cap
+
+            if persist_codec.is_some()
+                || persist_res_cap.is_some()
+                || persist_fps.is_some()
+                || persist_max_bitrate.is_some()
+                || persist_host_display_mode.is_some()
+                || persist_vsync.is_some()
+                || persist_cfr.is_some()
             {
-                settings.resolution_cap = next_cap;
-                wire_changed = true;
-            }
-            if fps != -1
-                && let Ok(fps_u16) = u16::try_from(fps)
-                && let Some(next_fps) = TargetFps::from_u16(fps_u16)
-                && settings.target_fps != next_fps
-            {
-                settings.target_fps = next_fps;
-                wire_changed = true;
-            }
-            if max_bitrate != -1
-                && let Some(next_bitrate) = max_bitrate_from_i32(max_bitrate)
-                && settings.max_bitrate != next_bitrate
-            {
-                settings.max_bitrate = next_bitrate;
-                wire_changed = true;
-            }
-            if host_display_mode != -1
-                && let Some(next_mode) = host_display_mode_from_i32(host_display_mode)
-                && settings.host_display_mode != next_mode
-            {
-                settings.host_display_mode = next_mode;
-                wire_changed = true;
-            }
-            if cfr != -1 {
-                let next_cfr = cfr != 0;
-                if settings.constant_fps != next_cfr {
-                    settings.constant_fps = next_cfr;
-                    wire_changed = true;
-                }
-            }
-            if wire_changed {
-                state.settings = Some(settings);
-                state.update = Some(settings);
-                #[cfg(target_os = "android")]
-                {
-                    state.audio_toggle = None;
-                }
-                self.input_ready.notify_one();
+                self.persist_prefs(move |prefs| {
+                    if let Some(c) = persist_codec {
+                        prefs.codec = c;
+                    }
+                    if let Some(cap) = persist_res_cap {
+                        prefs.resolution_cap = cap;
+                    }
+                    if let Some(f) = persist_fps {
+                        prefs.target_fps = f;
+                    }
+                    if let Some(b) = persist_max_bitrate {
+                        prefs.max_bitrate = b;
+                    }
+                    if let Some(m) = persist_host_display_mode {
+                        prefs.host_display_mode = m;
+                    }
+                    if let Some(v) = persist_vsync {
+                        prefs.vsync = v;
+                    }
+                    if let Some(c) = persist_cfr {
+                        prefs.constant_fps = c;
+                    }
+                });
             }
         }
 
@@ -864,6 +999,7 @@ mod transport {
                     state.keyframe = None;
                 }
             }
+            self.encode_us.store(NO_ENCODE_US, Ordering::Relaxed);
             self.decoder_ready.notify_all();
             self.audio_ready.notify_all();
             #[cfg(target_os = "android")]
@@ -1270,6 +1406,9 @@ mod transport {
                             settings.display_id = Some(id);
                         }
                     }
+                    ViewerMediaEvent::HostTelemetry { encode_us } => {
+                        self.record_host_telemetry(encode_us);
+                    }
                     _ => {}
                 }
                 tokio::task::yield_now().await;
@@ -1604,6 +1743,77 @@ mod transport {
         profiles
     }
 
+    fn build_initial_offer(
+        mask: i32,
+        prefs: ViewerPrefs,
+        has_persisted_prefs: bool,
+    ) -> Option<(StreamSettings, Vec<Codec>, Vec<VideoProfile>)> {
+        let base_profiles = offered_profiles(mask);
+        let first = *base_profiles.first()?;
+        let mut codecs = Vec::new();
+        for profile in &base_profiles {
+            if !codecs.contains(&profile.codec) {
+                codecs.push(profile.codec);
+            }
+        }
+        let promote_codec = has_persisted_prefs
+            || base_profiles.contains(&VideoProfile {
+                codec: prefs.codec,
+                ..first
+            });
+        if promote_codec && let Some(pos) = codecs.iter().position(|&c| c == prefs.codec) {
+            let chosen = codecs.remove(pos);
+            codecs.insert(0, chosen);
+        }
+        let preferred_codec = codecs[0];
+
+        let mut profiles = Vec::with_capacity(base_profiles.len() + 1);
+        if has_persisted_prefs {
+            let desired = VideoProfile {
+                codec: preferred_codec,
+                resolution_cap: prefs.resolution_cap,
+                target_fps: prefs.target_fps,
+            };
+            let device_supports_top_startup = base_profiles.contains(&VideoProfile {
+                codec: preferred_codec,
+                resolution_cap: EncodeResolutionCap::P1080,
+                target_fps: TargetFps::Fps60,
+            });
+            let is_high_tier = matches!(
+                prefs.resolution_cap,
+                EncodeResolutionCap::Original | EncodeResolutionCap::P1440
+            ) || prefs.target_fps == TargetFps::Fps120;
+            if base_profiles.contains(&desired) || (is_high_tier && device_supports_top_startup) {
+                profiles.push(desired);
+            }
+        }
+        for profile in base_profiles
+            .iter()
+            .copied()
+            .filter(|p| p.codec == preferred_codec)
+        {
+            if !profiles.contains(&profile) {
+                profiles.push(profile);
+            }
+        }
+        for profile in base_profiles {
+            if !profiles.contains(&profile) {
+                profiles.push(profile);
+            }
+        }
+        let chosen = *profiles.first()?;
+        let opus_supported = mask & 4096 != 0;
+        let mut settings = StreamSettings::with_codec(chosen.codec);
+        settings.resolution_cap = chosen.resolution_cap;
+        settings.target_fps = chosen.target_fps;
+        settings.max_bitrate = prefs.max_bitrate;
+        settings.host_display_mode = prefs.host_display_mode;
+        settings.display_id = prefs.display_id;
+        settings.constant_fps = prefs.constant_fps;
+        settings.audio_enabled = prefs.audio_enabled && opus_supported;
+        Some((settings, codecs, profiles))
+    }
+
     #[cfg(target_os = "android")]
     async fn connect(
         client: &NativeClient,
@@ -1616,24 +1826,20 @@ mod transport {
                 .await
                 .map_err(|_| "等待 Android 解码器超时。")?
                 .map_err(|_| "远程桌面窗口已关闭。")?;
-            let profiles = offered_profiles(mask);
-            let first = profiles.first().ok_or("此设备没有可用的视频硬解码器。")?;
-            let mut codecs = Vec::new();
-            for profile in &profiles {
-                if !codecs.contains(&profile.codec) {
-                    codecs.push(profile.codec);
-                }
+            let (prefs, has_persisted_prefs) = session.initial_prefs();
+            let (settings, codecs, profiles) =
+                build_initial_offer(mask, prefs, has_persisted_prefs)
+                    .ok_or("此设备没有可用的视频硬解码器。")?;
+            {
+                let mut state = session.state.lock().unwrap();
+                state.settings = Some(settings);
+                state.vsync = prefs.vsync;
             }
-            let mut settings = StreamSettings::with_codec(first.codec);
-            settings.resolution_cap = first.resolution_cap;
-            settings.target_fps = first.target_fps;
-            settings.audio_enabled = mask & 4096 != 0;
-            session.state.lock().unwrap().settings = Some(settings);
             let caps = ViewerCapabilities {
                 codecs,
                 profiles,
                 strict_codec: false,
-                opus_48k_stereo: settings.audio_enabled,
+                opus_48k_stereo: mask & 4096 != 0,
                 datagrams: true,
                 inputs: session.offered_inputs(),
             };
@@ -1663,11 +1869,12 @@ mod transport {
     ) -> Result<(), String> {
         let client = android_bridge::running_client().ok_or("MioCube 节点未运行。")?;
         let peer_id = peer.to_string();
+        let (prefs_store, has_persisted_prefs) = open_android_prefs_store();
         let (offer_tx, offer_rx) = tokio::sync::oneshot::channel();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = android_bridge::with_running_client(&client, || {
             let client = client.clone();
-            SESSIONS.start_session(None, intent, |session| {
+            SESSIONS.start_session(None, intent, prefs_store, has_persisted_prefs, |session| {
                 session.state.lock().unwrap().offer = Some(offer_tx);
                 tokio::spawn(async move {
                     let result = tokio::select! {
@@ -2096,38 +2303,51 @@ mod transport {
                         }
                     }
                     5 | 6 => {
-                        let mut state = session.state.lock().unwrap();
-                        let Some(mut settings) = state.settings else {
-                            return Ok(());
-                        };
-                        if kind == 5 {
-                            settings.resolution_cap = match a {
-                                720 => EncodeResolutionCap::P720,
-                                1080 => EncodeResolutionCap::P1080,
-                                1440 => EncodeResolutionCap::P1440,
-                                2160 => EncodeResolutionCap::Original,
-                                _ => return Ok(()),
-                            };
-                            let Some(fps) =
-                                TargetFps::from_u16(u16::try_from(b).unwrap_or_default())
-                            else {
+                        let persisted = {
+                            let mut state = session.state.lock().unwrap();
+                            let Some(mut settings) = state.settings else {
                                 return Ok(());
                             };
-                            settings.target_fps = fps;
-                            state.update = Some(settings);
-                            state.audio_toggle = None;
-                        } else {
-                            settings.audio_enabled = a != 0 && state.capabilities & 4096 != 0;
-                            state.audio.push_audio(Event::reset(AUDIO_RESET, [0; 8]));
-                            session.audio_ready.notify_one();
-                            if state.update.is_some() {
+                            if kind == 5 {
+                                settings.resolution_cap = match a {
+                                    720 => EncodeResolutionCap::P720,
+                                    1080 => EncodeResolutionCap::P1080,
+                                    1440 => EncodeResolutionCap::P1440,
+                                    2160 => EncodeResolutionCap::Original,
+                                    _ => return Ok(()),
+                                };
+                                let Some(fps) =
+                                    TargetFps::from_u16(u16::try_from(b).unwrap_or_default())
+                                else {
+                                    return Ok(());
+                                };
+                                settings.target_fps = fps;
                                 state.update = Some(settings);
+                                state.audio_toggle = None;
                             } else {
-                                state.audio_toggle = Some(settings.audio_enabled);
+                                settings.audio_enabled = a != 0 && state.capabilities & 4096 != 0;
+                                state.audio.push_audio(Event::reset(AUDIO_RESET, [0; 8]));
+                                session.audio_ready.notify_one();
+                                if state.update.is_some() {
+                                    state.update = Some(settings);
+                                } else {
+                                    state.audio_toggle = Some(settings.audio_enabled);
+                                }
                             }
+                            state.settings = Some(settings);
+                            session.input_ready.notify_one();
+                            settings
+                        };
+                        if kind == 5 {
+                            session.persist_prefs(move |prefs| {
+                                prefs.resolution_cap = persisted.resolution_cap;
+                                prefs.target_fps = persisted.target_fps;
+                            });
                         }
-                        state.settings = Some(settings);
-                        session.input_ready.notify_one();
+                        // Note: kind == 6 (AUDIO) is driven by Activity focus/lifecycle
+                        // transitions (onPause / onWindowFocusChanged); never persist it
+                        // into `prefs.audio_enabled`, otherwise backgrounding the viewer
+                        // would permanently mute future sessions.
                     }
                     _ => {}
                 }
@@ -2347,6 +2567,8 @@ mod transport {
             manager.start_session(
                 Some(VideoFormat { epoch, ..FORMAT }),
                 ViewerInputIntent::Interactive,
+                None,
+                false,
                 |session| tokio::spawn(async move { session.stopping.notified().await }),
             )
         }
@@ -2836,6 +3058,10 @@ mod transport {
             assert_eq!(tel[9], 0);
             assert_eq!(tel[10], 0);
             assert_eq!(tel[11], 0);
+            assert_eq!(tel[12], -1);
+
+            session.record_host_telemetry(2_450);
+            assert_eq!(session.telemetry_snapshot()[12], 2_450);
 
             let parsed: serde_json::Value =
                 serde_json::from_str(&session.displays_json()).unwrap();
@@ -2843,8 +3069,11 @@ mod transport {
             assert_eq!(parsed[0]["id"], 1);
             assert_eq!(parsed[0]["w"], 2560);
             assert_eq!(parsed[0]["h"], 1440);
+            assert_eq!(parsed[0]["width"], 2560);
+            assert_eq!(parsed[0]["height"], 1440);
             assert_eq!(parsed[0]["primary"], true);
             assert_eq!(parsed[0]["active"], true);
+            assert_eq!(parsed[0]["active_display_id"], 1);
             assert_eq!(parsed[1]["active"], false);
 
             // Switching display updates active display id and queues UpdateSettings.
@@ -2865,10 +3094,110 @@ mod transport {
             assert_eq!(tel2[9], 1);
             assert_eq!(tel2[10], 1);
             assert_eq!(tel2[11], 1);
+            assert_eq!(tel2[12], 2_450);
 
             // Supported H264 codec patch applies cleanly.
             session.patch_prefs(Codec::H264 as i32, -1, -1, -1, -1, -1, -1);
             assert_eq!(session.telemetry_snapshot()[5], Codec::H264 as i64);
+        }
+
+        #[test]
+        fn prefs_store_persists_patches_and_drives_initial_offer_with_fallback() {
+            let dir = std::env::temp_dir().join(format!(
+                "miocube-android-stream-prefs-test-{}-{}",
+                std::process::id(),
+                NEXT_HANDLE.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let store = ViewerPrefsStore::open(dir.clone());
+            let session = AndroidStreamSession::new_with_prefs_store(
+                1,
+                Weak::new(),
+                Some(FORMAT),
+                ViewerInputIntent::Interactive,
+                Some(store),
+                false,
+            );
+            {
+                let mut state = session.state.lock().unwrap();
+                state.settings = Some(StreamSettings::with_codec(Codec::H264));
+                state.supported_codecs = vec![Codec::H264, Codec::Hevc, Codec::Av1];
+            }
+
+            session.patch_prefs(Codec::Hevc as i32, 1440, 120, 4, 1, 0, 1);
+            session.select_display(2);
+
+            let reloaded = ViewerPrefs::load(&dir);
+            assert_eq!(reloaded.codec, Codec::Hevc);
+            assert_eq!(reloaded.resolution_cap, EncodeResolutionCap::P1440);
+            assert_eq!(reloaded.target_fps, TargetFps::Fps120);
+            assert_eq!(reloaded.max_bitrate, MaxBitrate::Mbps20);
+            assert_eq!(reloaded.host_display_mode, HostDisplayMode::UseClient);
+            assert_eq!(reloaded.display_id, Some(2));
+            assert!(!reloaded.vsync);
+            assert!(reloaded.constant_fps);
+
+            // Build initial offer on reconnect with persisted prefs and H264+HEVC 1080p60 device mask.
+            let mask = 4096 | 1 | 2 | (1 << 6) | (2 << 6);
+            let (settings, codecs, profiles) = build_initial_offer(mask, reloaded, true).unwrap();
+            assert_eq!(codecs[0], Codec::Hevc);
+            assert!(codecs.contains(&Codec::H264));
+            assert_eq!(settings.codec, Codec::Hevc);
+            assert_eq!(settings.resolution_cap, EncodeResolutionCap::P1440);
+            assert_eq!(settings.target_fps, TargetFps::Fps120);
+            assert_eq!(settings.max_bitrate, MaxBitrate::Mbps20);
+            assert_eq!(settings.host_display_mode, HostDisplayMode::UseClient);
+            assert_eq!(settings.display_id, Some(2));
+            assert!(settings.constant_fps);
+            assert_eq!(profiles[0], VideoProfile::from(settings));
+
+            // Strict_codec=false allows host fallback when host only supports H264.
+            use miocube_native::desktop_stream::{ClientHello, PROTOCOL_VERSION};
+            let hello = ClientHello {
+                version: PROTOCOL_VERSION,
+                session_id: 1,
+                codecs,
+                profiles,
+                strict_codec: false,
+                settings,
+                inputs: Default::default(),
+                opus_48k_stereo: true,
+                datagrams: true,
+            };
+            hello.validate().unwrap();
+            let negotiated = hello
+                .select_profile(|p| p.codec == Codec::H264)
+                .unwrap();
+            assert_eq!(negotiated.codec, Codec::H264);
+            assert_eq!(negotiated.max_bitrate, MaxBitrate::Mbps20);
+            assert_eq!(negotiated.display_id, Some(2));
+            assert!(negotiated.constant_fps);
+
+            // Disk write failure never blocks in-memory patch application.
+            let blocker = dir.join("blocked-file");
+            std::fs::write(&blocker, b"not a dir").unwrap();
+            let failing_store = ViewerPrefsStore::open(blocker);
+            let session2 = AndroidStreamSession::new_with_prefs_store(
+                2,
+                Weak::new(),
+                Some(FORMAT),
+                ViewerInputIntent::Interactive,
+                Some(failing_store),
+                false,
+            );
+            session2.state.lock().unwrap().settings = Some(StreamSettings::with_codec(Codec::H264));
+            session2.patch_prefs(Codec::Hevc as i32, 720, 30, 2, 1, 0, 1);
+            let tel = session2.telemetry_snapshot();
+            assert_eq!(tel[5], Codec::Hevc as i64);
+            assert_eq!(tel[6], 30);
+            assert_eq!(tel[7], 720);
+            assert_eq!(tel[8], 2);
+            assert_eq!(tel[9], 1);
+            assert_eq!(tel[10], 0);
+            assert_eq!(tel[11], 1);
+            assert_eq!(session2.initial_prefs().0, ViewerPrefs::default());
+
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

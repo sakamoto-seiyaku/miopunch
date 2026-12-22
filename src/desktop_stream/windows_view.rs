@@ -71,7 +71,10 @@ use crate::{
 
 use super::{
     Codec, DisplayTopology, MouseButton, PlaybackStatus, ViewerEvent, ViewerStatus,
-    cursor_sync::{CursorUpdate, EffectiveCursor, ViewerCursorState, WinCursorHandle},
+    cursor_sync::{
+        CursorShape, CursorUpdate, EffectiveCursor, ViewerCursorState, WinCursorHandle,
+        scale_cursor_shape, scaled_cursor_dimensions,
+    },
     display_routing::next_display_id,
     immersive_keys::{
         ImmersiveKeyState, LlKeyDecision, PhysicalModifiers, decide_ll_keyboard_event,
@@ -645,8 +648,12 @@ struct WindowState {
     sizeall_cursor: Cell<*mut c_void>,
     /// Viewport/focus/overlay-aware synced remote cursor state.
     cursor: RefCell<ViewerCursorState>,
-    /// Current remote shape. Dropped (DestroyIcon) when replaced or on teardown.
+    /// Current remote shape (already scaled for the viewport). Dropped when replaced or on teardown.
     cursor_handle: RefCell<Option<WinCursorHandle>>,
+    /// Latest unscaled host cursor shape plus its cached content hash, for live viewport rescaling.
+    raw_cursor_shape: RefCell<Option<(u64, CursorShape)>>,
+    /// Last `(raw_hash, scaled_w, scaled_h)` used to build `cursor_handle`.
+    cursor_build_key: Cell<Option<(u64, u32, u32)>>,
     /// Optional immersive system-key routing (hook-side state machine).
     immersive: RefCell<ImmersiveKeyState>,
     /// `Ctrl+Alt+~` left Immersive until focus returns or the pref is toggled.
@@ -948,6 +955,72 @@ impl WindowState {
         self.refresh_cursor(window);
     }
 
+    /// Resolves `(host_phys_w, host_phys_h, dst_w, dst_h)` for proportional
+    /// remote cursor scaling. Uses the active host `DisplayDescriptor` physical
+    /// resolution first so a 4K/HiDPI host capped to 1080p encode still scales
+    /// cleanly relative to physical desktop coordinates, falling back to the
+    /// presented video frame dimensions when topology is unavailable.
+    fn cursor_scale_geometry(&self, window: HWND) -> Option<(u32, u32, u32, u32)> {
+        let rect = self.video_rect(window)?;
+        let dst_w = u32::try_from(rect.width()).ok().filter(|&v| v > 0)?;
+        let dst_h = u32::try_from(rect.height()).ok().filter(|&v| v > 0)?;
+        let topology = self.shared.playback.snapshot().displays;
+        let active_id = self.effective_display(&topology);
+        let fallback_frame = self
+            .shared
+            .lock_state()
+            .shown
+            .map(|meta| (meta.width, meta.height));
+        let (host_w, host_h) = resolve_host_physical_size(&topology, active_id, fallback_frame)?;
+        Some((host_w, host_h, dst_w, dst_h))
+    }
+
+    /// Rebuilds the cached scaled `HCURSOR` only when the integer target cursor
+    /// dimensions `(scaled_w, scaled_h)` or raw shape hash actually changed, so
+    /// smooth window resize drags never flicker or churn GDI handles.
+    fn rebuild_scaled_cursor_if_needed(&self, window: HWND) {
+        if self.raw_cursor_shape.borrow().is_none() {
+            return;
+        }
+        let (host_w, host_h, dst_w, dst_h) =
+            self.cursor_scale_geometry(window).unwrap_or((0, 0, 0, 0));
+        let (key, scaled) = {
+            let borrowed = self.raw_cursor_shape.borrow();
+            let Some((raw_hash, raw_shape)) = borrowed.as_ref() else {
+                return;
+            };
+            let (scaled_w, scaled_h) =
+                scaled_cursor_dimensions(raw_shape, host_w, host_h, dst_w, dst_h);
+            let key = (*raw_hash, scaled_w, scaled_h);
+            if self.cursor_build_key.get() == Some(key) {
+                return;
+            }
+            (key, scale_cursor_shape(raw_shape, host_w, host_h, dst_w, dst_h))
+        };
+        match WinCursorHandle::from_shape(&scaled) {
+            Ok(created) => {
+                let replaced = self.cursor_handle.replace(Some(created));
+                self.cursor_build_key.set(Some(key));
+                self.refresh_cursor(window);
+                drop(replaced);
+            }
+            Err(error) => {
+                eprintln!(
+                    "MioCube failed to build scaled cursor ({}x{}): {error}",
+                    scaled.width,
+                    scaled.logical_height()
+                );
+                // Record the failed build key so the 250ms timer does not spin
+                // retrying the exact same failing geometry until shape or size changes.
+                self.cursor_build_key.set(Some(key));
+                let replaced = self.cursor_handle.replace(None);
+                self.cursor.borrow_mut().has_custom_shape = false;
+                self.refresh_cursor(window);
+                drop(replaced);
+            }
+        }
+    }
+
     /// Both messages are wakeups: adoption and draining must sample the
     /// same stream generation, before touching any window-owned cursor state.
     fn sync_cursor(&self, window: HWND) {
@@ -956,18 +1029,39 @@ impl WindowState {
             .lock_state()
             .take_cursor(self.stream_generation.get());
         if !delivery.reset && delivery.update.is_none() {
+            self.rebuild_scaled_cursor_if_needed(window);
             return;
         }
         self.stream_generation.set(delivery.stream_generation);
         let mut replace_shape = delivery.reset;
+        if delivery.reset {
+            *self.raw_cursor_shape.borrow_mut() = None;
+            self.cursor_build_key.set(None);
+        }
         let mut handle = None;
+        let mut next_key = None;
         if let Some(update) = delivery.update.as_mut() {
-            replace_shape |= update.clear_shape || update.shape.is_some();
+            if update.clear_shape {
+                replace_shape = true;
+                *self.raw_cursor_shape.borrow_mut() = None;
+                self.cursor_build_key.set(None);
+            }
             if let Some(shape) = update.shape.as_ref() {
-                match WinCursorHandle::from_shape(shape) {
-                    Ok(created) => handle = Some(created),
+                replace_shape = true;
+                let (host_w, host_h, dst_w, dst_h) =
+                    self.cursor_scale_geometry(window).unwrap_or((0, 0, 0, 0));
+                let scaled = scale_cursor_shape(shape, host_w, host_h, dst_w, dst_h);
+                match WinCursorHandle::from_shape(&scaled) {
+                    Ok(created) => {
+                        let raw_hash = shape.content_hash();
+                        *self.raw_cursor_shape.borrow_mut() = Some((raw_hash, shape.clone()));
+                        next_key = Some((raw_hash, scaled.width, scaled.logical_height()));
+                        handle = Some(created);
+                    }
                     Err(_) => {
                         // Fall back to the local arrow, never a stale image.
+                        *self.raw_cursor_shape.borrow_mut() = None;
+                        self.cursor_build_key.set(None);
                         update.shape = None;
                         update.clear_shape = true;
                     }
@@ -976,10 +1070,14 @@ impl WindowState {
         }
         delivery.apply(&mut self.cursor.borrow_mut());
         let replaced = if replace_shape {
+            self.cursor_build_key.set(next_key);
             self.cursor_handle.replace(handle)
         } else {
             None
         };
+        if !replace_shape {
+            self.rebuild_scaled_cursor_if_needed(window);
+        }
         self.refresh_cursor(window);
         // Destroy the superseded HCURSOR only after refreshing the cursor.
         drop(replaced);
@@ -1247,6 +1345,55 @@ impl WindowState {
         (snapshot, key, active)
     }
 
+    fn toggle_osd_and_persist(&self, video: HWND) {
+        let next = {
+            let mut overlay = self.overlay.borrow_mut();
+            overlay.toggle_osd();
+            overlay.osd_enabled
+        };
+        let patch = ViewerPrefsPatch::OsdEnabled(next);
+        {
+            let mut slot = self.shared.lock_state();
+            patch.apply(&mut slot.prefs);
+        }
+        self.emit_signal(WindowSignal::UpdatePrefs(patch));
+        if !video.is_null() {
+            self.sync_overlay(video, true);
+        }
+    }
+
+    fn finish_orb_drag_and_persist(&self, video: HWND) -> bool {
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(video, &mut client) } == 0 {
+            self.overlay.borrow_mut().orb_dragging = false;
+            return false;
+        }
+        let client_w = client.right - client.left;
+        let client_h = client.bottom - client.top;
+        let dpi = unsafe { GetDpiForWindow(video) };
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        let prev_pos = {
+            let st = self.overlay.borrow();
+            (st.orb_x_bps, st.orb_y_bps)
+        };
+        let patch = self
+            .overlay
+            .borrow_mut()
+            .finish_orb_drag(client_w, client_h, dpi);
+        let next_pos = {
+            let st = self.overlay.borrow();
+            (st.orb_x_bps, st.orb_y_bps)
+        };
+        if next_pos != prev_pos {
+            {
+                let mut slot = self.shared.lock_state();
+                patch.apply(&mut slot.prefs);
+            }
+            self.emit_signal(WindowSignal::UpdatePrefs(patch));
+        }
+        true
+    }
+
     fn handle_overlay_hit(&self, hit: OverlayHit) {
         let video = self.video_hwnd.get();
         if video.is_null() {
@@ -1255,14 +1402,14 @@ impl WindowState {
         self.release(Boundary::LocalControl);
         let prefs = self.current_prefs();
         if let Some(patch) = overlay_hit_patch(prefs, hit) {
-            let hide_floating = {
+            let updated_prefs = {
                 let mut slot = self.shared.lock_state();
                 patch.apply(&mut slot.prefs);
-                slot.prefs.hide_floating_button
+                slot.prefs
             };
             self.overlay
                 .borrow_mut()
-                .set_hide_floating_button(hide_floating);
+                .apply_persisted_prefs(&updated_prefs);
             self.emit_signal(WindowSignal::UpdatePrefs(patch));
             self.sync_immersive();
             self.sync_overlay(video, true);
@@ -1285,8 +1432,7 @@ impl WindowState {
                 self.sync_overlay(video, true);
             }
             OverlayAction::ToggleOsd => {
-                self.overlay.borrow_mut().toggle_osd();
-                self.sync_overlay(video, true);
+                self.toggle_osd_and_persist(video);
             }
             OverlayAction::UpdatePrefs(_) => {}
             OverlayAction::ToggleFullscreen => {
@@ -1369,39 +1515,54 @@ impl WindowState {
             self.hide_osd();
             return;
         };
-        let key = format!("{}\u{1}{:?}\u{1}{client_w}x{client_h}@{dpi}", osd.text, osd.corner);
+        let key = format!(
+            "{}\u{1}{:?}\u{1}{:?}\u{1}{client_w}x{client_h}@{dpi}",
+            osd.text, osd.corner, osd.route
+        );
         if !force_redraw && self.osd_visible.get() && *self.osd_last_key.borrow() == key {
             let (dst_x, dst_y) = paint_osd_origin(origin, client_w, client_h, &osd, dpi);
+            // Never steal Z-order (SWP_NOZORDER): the 250ms telemetry timer must
+            // never push the click-through OSD above an open dropdown menu.
             unsafe {
                 SetWindowPos(
                     osd_hwnd,
-                    HWND_TOP,
+                    null_mut(),
                     dst_x,
                     dst_y,
                     0,
                     0,
-                    SWP_NOSIZE | SWP_NOACTIVATE,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
                 );
             }
             return;
         }
-        let (dst_x, dst_y) = paint_osd_layered(osd_hwnd, origin, client_w, client_h, &osd, dpi);
+        paint_osd_layered(osd_hwnd, origin, client_w, client_h, &osd, dpi);
         *self.osd_last_key.borrow_mut() = key;
-        if !self.osd_visible.replace(true) {
+        let was_visible = self.osd_visible.replace(true);
+        if !was_visible {
             unsafe {
                 ShowWindow(osd_hwnd, SW_SHOWNOACTIVATE);
             }
         }
-        unsafe {
-            SetWindowPos(
-                osd_hwnd,
-                HWND_TOP,
-                dst_x,
-                dst_y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE,
-            );
+        // Keep the click-through OSD strictly beneath the orb/dropdown popup whenever
+        // the overlay popup is visible (especially when the dropdown menu is expanded
+        // or the OSD just transitioned from hidden to visible).
+        let overlay_hwnd = self.overlay_hwnd.get();
+        if self.overlay_visible.get()
+            && !overlay_hwnd.is_null()
+            && (!was_visible || state_copy.display() == OverlayDisplay::ExpandedBar)
+        {
+            unsafe {
+                SetWindowPos(
+                    osd_hwnd,
+                    overlay_hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
         }
     }
 
@@ -1417,7 +1578,7 @@ impl WindowState {
         let prefs = self.current_prefs();
         let state_copy = {
             let mut st = self.overlay.borrow_mut();
-            st.set_hide_floating_button(prefs.hide_floating_button);
+            st.apply_persisted_prefs(&prefs);
             st.set_owner_visibility(visible, minimized);
             *st
         };
@@ -1454,13 +1615,14 @@ impl WindowState {
         }
         let dpi = unsafe { GetDpiForWindow(video) };
         let dpi = if dpi == 0 { 96 } else { dpi };
+        let expected_orb = state_copy.resolved_orb_rect(client_w, client_h, dpi);
         let (snapshot, key, active_display) = if display == OverlayDisplay::ExpandedBar {
             let (snapshot, base_key, active) = self.overlay_state(prefs);
             let full_key = format!(
-                "{base_key}\u{1}{client_w}x{client_h}@{dpi}\u{1}{:?}\u{1}{:?}\u{1}{}\u{1}{}\u{1}{}",
+                "{base_key}\u{1}{client_w}x{client_h}@{dpi}\u{1}{:?}\u{1}{},{}\u{1}{}\u{1}{}",
                 state_copy.menu_page,
-                state_copy.dock_side,
-                state_copy.orb_y,
+                expected_orb.left,
+                expected_orb.top,
                 state_copy.osd_enabled,
                 state_copy.fullscreen,
             );
@@ -1474,17 +1636,17 @@ impl WindowState {
                 && *self.overlay_last_telemetry.borrow() == key)
                 || display == OverlayDisplay::FloatingPill)
         {
-            let expected_orb = state_copy.resolved_orb_rect(client_w, client_h, dpi);
             let cached = self
                 .overlay_layout
                 .borrow()
                 .as_ref()
                 .filter(|layout| {
                     layout.display == display
-                        && layout.dock_side == state_copy.dock_side
                         && (display != OverlayDisplay::FloatingPill
                             || (layout.offset_x == expected_orb.left
-                                && layout.offset_y == expected_orb.top))
+                                && layout.offset_y == expected_orb.top
+                                && layout.width == expected_orb.width()
+                                && layout.height == expected_orb.height()))
                 })
                 .map(|layout| (layout.offset_x, layout.offset_y));
             if let Some((offset_x, offset_y)) = cached {
@@ -1551,6 +1713,9 @@ impl WindowState {
     }
 
     fn refresh_overlay_telemetry(&self, video: HWND) {
+        // Re-check scaled cursor geometry in case `DisplaysUpdated` changed the
+        // host physical display resolution without a local window resize.
+        self.rebuild_scaled_cursor_if_needed(video);
         let state_copy = *self.overlay.borrow();
         if state_copy.show_osd() {
             self.sync_osd(video, false);
@@ -1583,7 +1748,7 @@ fn run_window(
             return Err(error);
         }
     };
-    let initial_hide = shared.lock_state().prefs.hide_floating_button;
+    let initial_prefs = shared.lock_state().prefs;
     let mut state = Box::new(WindowState {
         pointer_slot: RefCell::default(),
         shared,
@@ -1600,7 +1765,7 @@ fn run_window(
         tracking_mouse: Cell::new(false),
         overlay_tracking_mouse: Cell::new(false),
         input: RefCell::default(),
-        overlay: RefCell::new(OverlayState::new(initial_hide)),
+        overlay: RefCell::new(OverlayState::from_prefs(&initial_prefs)),
         overlay_layout: RefCell::new(None),
         overlay_hovered: Cell::new(None),
         overlay_pressed: Cell::new(None),
@@ -1618,6 +1783,8 @@ fn run_window(
         sizeall_cursor: Cell::new(null_mut()),
         cursor: RefCell::new(ViewerCursorState::new()),
         cursor_handle: RefCell::new(None),
+        raw_cursor_shape: RefCell::new(None),
+        cursor_build_key: Cell::new(None),
         immersive: RefCell::new(ImmersiveKeyState::new()),
         immersive_escaped: Cell::new(false),
         immersive_pref_seen: Cell::new(false),
@@ -1887,8 +2054,7 @@ unsafe fn window_proc_inner(window: HWND, message: u32, wparam: WPARAM, lparam: 
             match decision {
                 OsdHotkeyDecision::ToggleOsd => {
                     state.release(Boundary::LocalControl);
-                    state.overlay.borrow_mut().toggle_osd();
-                    state.sync_overlay(window, true);
+                    state.toggle_osd_and_persist(window);
                     return 0;
                 }
                 OsdHotkeyDecision::Swallow => return 0,
@@ -1970,7 +2136,7 @@ unsafe fn window_proc_inner(window: HWND, message: u32, wparam: WPARAM, lparam: 
         }
         WM_SETCURSOR if (lparam & 0xffff) as u32 == HTCLIENT => {
             // Synced remote cursor at zero latency: set from the cached
-            // handle, never rescaled and never warping the local pointer.
+            // viewport-scaled handle, never warping the local pointer.
             let effective = state.effective_cursor(window);
             state.set_effective_cursor(effective);
             return 1;
@@ -1984,6 +2150,7 @@ unsafe fn window_proc_inner(window: HWND, message: u32, wparam: WPARAM, lparam: 
             unsafe {
                 SetWindowTextW(window, state.title.as_ptr());
             }
+            state.rebuild_scaled_cursor_if_needed(window);
             state.refresh_overlay_telemetry(window);
             state.sync_escape_bar_cursor(window);
             return 0;
@@ -2019,10 +2186,14 @@ unsafe fn window_proc_inner(window: HWND, message: u32, wparam: WPARAM, lparam: 
                     .store(pack_size(width, height), Ordering::Release);
                 state.emit_signal(WindowSignal::Resized { width, height });
             }
+            state.rebuild_scaled_cursor_if_needed(window);
             state.sync_overlay(window, false);
             return 0;
         }
         WM_MOVE | WM_WINDOWPOSCHANGED | WM_SHOWWINDOW | WM_DISPLAYCHANGE => {
+            if message == WM_DISPLAYCHANGE {
+                state.rebuild_scaled_cursor_if_needed(window);
+            }
             state.sync_overlay(window, false);
             state.report_monitor(window);
         }
@@ -2040,6 +2211,7 @@ unsafe fn window_proc_inner(window: HWND, message: u32, wparam: WPARAM, lparam: 
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
+            state.rebuild_scaled_cursor_if_needed(window);
             state.sync_overlay(window, true);
             return 0;
         }
@@ -2437,18 +2609,11 @@ unsafe fn overlay_proc_inner(
                 let video = state.video_hwnd.get();
                 if drag.dragging {
                     if !video.is_null() {
-                        let mut client = RECT::default();
-                        if unsafe { GetClientRect(video, &mut client) } != 0 {
-                            let client_w = client.right - client.left;
-                            let client_h = client.bottom - client.top;
-                            let dpi = unsafe { GetDpiForWindow(video) };
-                            let dpi = if dpi == 0 { 96 } else { dpi };
-                            state
-                                .overlay
-                                .borrow_mut()
-                                .finish_orb_drag(client_w, client_h, dpi);
+                        if state.finish_orb_drag_and_persist(video) {
                             state.sync_overlay(video, true);
                         }
+                    } else {
+                        state.overlay.borrow_mut().orb_dragging = false;
                     }
                 } else {
                     state.handle_overlay_hit(OverlayHit::ToggleBar);
@@ -2482,21 +2647,8 @@ unsafe fn overlay_proc_inner(
             {
                 let video = state.video_hwnd.get();
                 if !video.is_null() {
-                    let mut client = RECT::default();
-                    if unsafe { GetClientRect(video, &mut client) } != 0 {
-                        let client_w = client.right - client.left;
-                        let client_h = client.bottom - client.top;
-                        let dpi = unsafe { GetDpiForWindow(video) };
-                        let dpi = if dpi == 0 { 96 } else { dpi };
-                        state
-                            .overlay
-                            .borrow_mut()
-                            .finish_orb_drag(client_w, client_h, dpi);
-                        needs_sync = true;
-                    } else {
-                        state.overlay.borrow_mut().orb_dragging = false;
-                        needs_sync = true;
-                    }
+                    state.finish_orb_drag_and_persist(video);
+                    needs_sync = true;
                 } else {
                     state.overlay.borrow_mut().orb_dragging = false;
                 }
@@ -2750,6 +2902,44 @@ fn composite_text_mask(canvas: &mut [u32], mask: &[u32], r: u8, g: u8, b: u8, ma
         if lum != 0 {
             let a = ((lum * max_alpha as u32 + 127) / 255) as u8;
             *dst = blend_over(*dst, r, g, b, a);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_text_mask_offset(
+    canvas: &mut [u32],
+    width: i32,
+    height: i32,
+    mask: &[u32],
+    dx: i32,
+    dy: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    max_alpha: u8,
+) {
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    for y in 0..height {
+        let dst_y = y + dy;
+        if dst_y < 0 || dst_y >= height {
+            continue;
+        }
+        let src_row = (y * width) as usize;
+        let dst_row = (dst_y * width) as usize;
+        for x in 0..width {
+            let dst_x = x + dx;
+            if dst_x < 0 || dst_x >= width {
+                continue;
+            }
+            let lum = (mask[src_row + x as usize] >> 8) & 0xff;
+            if lum != 0 {
+                let a = ((lum * max_alpha as u32 + 127) / 255) as u8;
+                let idx = dst_row + dst_x as usize;
+                canvas[idx] = blend_over(canvas[idx], r, g, b, a);
+            }
         }
     }
 }
@@ -3702,20 +3892,30 @@ fn measure_osd_box(
     let scale = (dpi.max(96) as f32) / 96.0;
     let margin = ((OSD_MARGIN_LOGICAL as f32) * scale).round() as i32;
     let body = osd.text.strip_prefix("● ").unwrap_or(&osd.text);
-    let height = osd.rect.height().max((22.0 * scale).round() as i32).min(client_h.max(1));
+    let height = osd
+        .rect
+        .height()
+        .max((22.0 * scale).round() as i32)
+        .min(client_h.max(1));
+    // Measure on a 32bpp DIB surface matching `paint_osd_layered` (instead of a
+    // 1bpp monochrome compatible DC) and sum segmented `codec_label` + `rest`
+    // widths with generous slack so `DT_END_ELLIPSIS` never clips the right edge.
     let mut text_w = osd.rect.width();
-    let scratch = unsafe { CreateCompatibleDC(null_mut()) };
-    if !scratch.is_null() {
+    if let Some(scratch) = DibSurface::new(1, 1) {
         let font = create_ui_font_weight((11.0 * scale).round() as i32, FW_MEDIUM as i32, false);
         let old = if !font.is_null() {
-            unsafe { SelectObject(scratch, font) }
+            unsafe { SelectObject(scratch.dc, font) }
         } else {
             null_mut()
         };
-        text_w = measure_text_width(scratch, body);
+        text_w = if let Some(rest) = body.strip_prefix(&osd.codec_label) {
+            measure_text_width(scratch.dc, &osd.codec_label) + measure_text_width(scratch.dc, rest)
+        } else {
+            measure_text_width(scratch.dc, body)
+        };
         if !old.is_null() {
             unsafe {
-                SelectObject(scratch, old);
+                SelectObject(scratch.dc, old);
             }
         }
         if !font.is_null() {
@@ -3723,14 +3923,12 @@ fn measure_osd_box(
                 DeleteObject(font);
             }
         }
-        unsafe {
-            DeleteDC(scratch);
-        }
     }
-    let pad_left = (20.0 * scale).round() as i32;
+    let pad_left = (19.0 * scale).round() as i32;
     let pad_right = (10.0 * scale).round() as i32;
+    let slack = (8.0 * scale).round() as i32;
     let max_w = (client_w - margin * 2).max(1);
-    let width = (text_w + pad_left + pad_right)
+    let width = (pad_left + text_w + pad_right + slack)
         .max((80.0 * scale).round() as i32)
         .min(max_w);
     let local_x = match osd.corner {
@@ -3759,27 +3957,29 @@ fn paint_osd_layered(
     client_h: i32,
     osd: &OsdLayout,
     dpi: u32,
-) -> (i32, i32) {
+) {
     let (local_x, local_y, width, height) = measure_osd_box(client_w, client_h, osd, dpi);
     let dst_x = origin.x + local_x;
     let dst_y = origin.y + local_y;
     let Some(mut canvas) = DibSurface::new(width, height) else {
-        return (dst_x, dst_y);
+        return;
     };
     let Some(mut mask) = DibSurface::new(width, height) else {
-        return (dst_x, dst_y);
+        return;
     };
     let scale = (dpi.max(96) as f32) / 96.0;
     let pixels = canvas.pixels_mut();
 
+    // Translucent cool-gray frosted glass (`rgba(18, 20, 26, 144)`) + crisp 1px
+    // cool-white outline (`rgba(255, 255, 255, 68)`) readable on pure black & white.
     fill_rounded_rect(
         pixels,
         width,
         height,
         PixelRect::new(0, 0, width, height),
         6.0 * scale,
-        (12, 13, 16, 174),
-        (255, 255, 255, 24),
+        (18, 20, 26, 144),
+        (255, 255, 255, 68),
     );
     fill_circle(
         pixels,
@@ -3807,7 +4007,12 @@ fn paint_osd_layered(
     let text_right = (width - (8.0 * scale).round() as i32).max(text_left + 1);
     if let Some(rest) = body.strip_prefix(&osd.codec_label) {
         let codec_w = measure_text_width(mask.dc, &osd.codec_label);
-        let codec_rect = PixelRect::new(text_left, 0, (text_left + codec_w + 2).min(text_right), height);
+        let codec_rect = PixelRect::new(
+            text_left,
+            0,
+            (text_left + codec_w + (2.0 * scale).round() as i32).min(text_right),
+            height,
+        );
         draw_text_line(
             mask.dc,
             codec_rect,
@@ -3817,7 +4022,8 @@ fn paint_osd_layered(
         unsafe {
             GdiFlush();
         }
-        composite_text_mask(pixels, mask.pixels(), 124, 192, 255, 255);
+        composite_text_mask_offset(pixels, width, height, mask.pixels(), 0, 1, 0, 0, 0, 145);
+        composite_text_mask(pixels, mask.pixels(), 142, 206, 255, 255);
 
         mask.pixels_mut().fill(0);
         let rest_rect = PixelRect::new((text_left + codec_w).min(text_right), 0, text_right, height);
@@ -3830,7 +4036,8 @@ fn paint_osd_layered(
         unsafe {
             GdiFlush();
         }
-        composite_text_mask(pixels, mask.pixels(), 244, 244, 246, 238);
+        composite_text_mask_offset(pixels, width, height, mask.pixels(), 0, 1, 0, 0, 0, 145);
+        composite_text_mask(pixels, mask.pixels(), 248, 249, 252, 255);
     } else {
         let text_rect = PixelRect::new(text_left, 0, text_right, height);
         draw_text_line(
@@ -3842,7 +4049,8 @@ fn paint_osd_layered(
         unsafe {
             GdiFlush();
         }
-        composite_text_mask(pixels, mask.pixels(), 244, 244, 246, 238);
+        composite_text_mask_offset(pixels, width, height, mask.pixels(), 0, 1, 0, 0, 0, 145);
+        composite_text_mask(pixels, mask.pixels(), 248, 249, 252, 255);
     }
 
     if !old_font.is_null() {
@@ -3877,7 +4085,22 @@ fn paint_osd_layered(
             ReleaseDC(null_mut(), screen_dc);
         }
     }
-    (dst_x, dst_y)
+}
+
+/// Resolves the active host display's physical `(width, height)` for cursor
+/// scaling, falling back to primary / first display and finally to the latest
+/// presented video frame dimensions when topology is unavailable.
+fn resolve_host_physical_size(
+    topology: &DisplayTopology,
+    active_display_id: Option<u32>,
+    fallback_frame: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    active_display_id
+        .and_then(|id| topology.displays.iter().find(|d| d.id == id))
+        .or_else(|| topology.displays.iter().find(|d| d.primary))
+        .or_else(|| topology.displays.first())
+        .and_then(|d| (d.width > 0 && d.height > 0).then_some((d.width, d.height)))
+        .or_else(|| fallback_frame.filter(|&(w, h)| w > 0 && h > 0))
 }
 
 fn extract_host_name(title: &str) -> String {
@@ -4033,6 +4256,8 @@ mod tests {
             sizeall_cursor: Cell::new(null_mut()),
             cursor: RefCell::new(ViewerCursorState::new()),
             cursor_handle: RefCell::new(None),
+            raw_cursor_shape: RefCell::new(None),
+            cursor_build_key: Cell::new(None),
             immersive: RefCell::new(ImmersiveKeyState::new()),
             immersive_escaped: Cell::new(false),
             immersive_pref_seen: Cell::new(false),
@@ -4092,6 +4317,8 @@ mod tests {
             sizeall_cursor: Cell::new(null_mut()),
             cursor: RefCell::new(ViewerCursorState::new()),
             cursor_handle: RefCell::new(None),
+            raw_cursor_shape: RefCell::new(None),
+            cursor_build_key: Cell::new(None),
             immersive: RefCell::new(ImmersiveKeyState::new()),
             immersive_escaped: Cell::new(false),
             immersive_pref_seen: Cell::new(false),
@@ -4246,6 +4473,8 @@ mod tests {
             sizeall_cursor: Cell::new(null_mut()),
             cursor: RefCell::new(ViewerCursorState::new()),
             cursor_handle: RefCell::new(None),
+            raw_cursor_shape: RefCell::new(None),
+            cursor_build_key: Cell::new(None),
             immersive: RefCell::new(ImmersiveKeyState::new()),
             immersive_escaped: Cell::new(false),
             immersive_pref_seen: Cell::new(false),
@@ -4293,5 +4522,139 @@ mod tests {
         state.shared.destroy_allowed.store(true, Ordering::Release);
         assert!(state.handle_disconnect(null_mut()));
         assert!(state.handle_close(null_mut()));
+    }
+
+    #[test]
+    fn host_physical_size_prefers_active_display_over_encoded_frame() {
+        use super::super::DisplayDescriptor;
+
+        let disp1 = DisplayDescriptor {
+            id: 1,
+            name: "主屏".into(),
+            width: 3072,
+            height: 1920,
+            refresh_hz: 120,
+            origin_x: 0,
+            origin_y: 0,
+            primary: true,
+            device_name: "\\\\.\\DISPLAY1".into(),
+        };
+        let disp2 = DisplayDescriptor {
+            id: 2,
+            name: "副屏".into(),
+            width: 2560,
+            height: 1440,
+            refresh_hz: 60,
+            origin_x: 3072,
+            origin_y: 0,
+            primary: false,
+            device_name: "\\\\.\\DISPLAY2".into(),
+        };
+        let topo = DisplayTopology {
+            displays: vec![disp1, disp2],
+            active_display_id: Some(1),
+            mode_notice: None,
+        };
+        // Even when the encoded stream is capped to 1920x1080, denominator stays physical 3072x1920
+        assert_eq!(
+            resolve_host_physical_size(&topo, Some(1), Some((1920, 1080))),
+            Some((3072, 1920))
+        );
+        // Active display override picks display 2
+        assert_eq!(
+            resolve_host_physical_size(&topo, Some(2), Some((1920, 1080))),
+            Some((2560, 1440))
+        );
+        // Unknown active id falls back to primary
+        assert_eq!(
+            resolve_host_physical_size(&topo, Some(99), Some((1920, 1080))),
+            Some((3072, 1920))
+        );
+        // Empty topology falls back to presented frame size
+        assert_eq!(
+            resolve_host_physical_size(&DisplayTopology::default(), None, Some((1920, 1080))),
+            Some((1920, 1080))
+        );
+    }
+
+    #[test]
+    fn toggle_osd_and_persist_emits_patch_and_updates_prefs() {
+        let (events, mut receiver) = channel(8);
+        let initial_prefs = ViewerPrefs {
+            osd_enabled: false,
+            orb_x_bps: Some(5_000),
+            orb_y_bps: Some(4_000),
+            ..ViewerPrefs::default()
+        };
+        let state = WindowState {
+            pointer_slot: RefCell::default(),
+            shared: Arc::new(Shared {
+                state: Mutex::new(PresentationSlot {
+                    prefs: initial_prefs,
+                    ..PresentationSlot::default()
+                }),
+                client_size: AtomicU64::new(pack_size(1280, 760)),
+                stop: CancellationToken::new(),
+                closed: CancellationToken::new(),
+                destroy_allowed: AtomicBool::new(false),
+                playback: PlaybackStatus::default(),
+            }),
+            events,
+            show_overlay: true,
+            host_name: "LAPTOP".into(),
+            video_hwnd: Cell::new(null_mut()),
+            overlay_hwnd: Cell::new(null_mut()),
+            osd_hwnd: Cell::new(null_mut()),
+            title: Vec::new(),
+            waiting_title: Vec::new(),
+            generation: Cell::new(1),
+            stream_generation: Cell::new(1),
+            tracking_mouse: Cell::new(false),
+            overlay_tracking_mouse: Cell::new(false),
+            input: RefCell::default(),
+            overlay: RefCell::new(OverlayState::from_prefs(&initial_prefs)),
+            overlay_layout: RefCell::new(None),
+            overlay_hovered: Cell::new(None),
+            overlay_pressed: Cell::new(None),
+            overlay_visible: Cell::new(false),
+            overlay_last_telemetry: RefCell::new(String::new()),
+            osd_visible: Cell::new(false),
+            osd_last_key: RefCell::new(String::new()),
+            orb_drag: Cell::new(None),
+            local_osd_key: Cell::new(false),
+            pending_display: Cell::new(None),
+            monitor_size: Cell::new(None),
+            windowed: Cell::new(None),
+            error: RefCell::new(None),
+            arrow: Cell::new(null_mut()),
+            sizeall_cursor: Cell::new(null_mut()),
+            cursor: RefCell::new(ViewerCursorState::new()),
+            cursor_handle: RefCell::new(None),
+            raw_cursor_shape: RefCell::new(None),
+            cursor_build_key: Cell::new(None),
+            immersive: RefCell::new(ImmersiveKeyState::new()),
+            immersive_escaped: Cell::new(false),
+            immersive_pref_seen: Cell::new(false),
+            ll_hook: Cell::new(null_mut()),
+        };
+        assert_eq!(state.overlay.borrow().orb_x_bps, Some(5_000));
+        assert_eq!(state.overlay.borrow().orb_y_bps, Some(4_000));
+        assert!(!state.overlay.borrow().osd_enabled);
+
+        state.toggle_osd_and_persist(null_mut());
+        assert!(state.overlay.borrow().osd_enabled);
+        assert!(state.current_prefs().osd_enabled);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WindowSignal::UpdatePrefs(ViewerPrefsPatch::OsdEnabled(true)))
+        ));
+
+        state.toggle_osd_and_persist(null_mut());
+        assert!(!state.overlay.borrow().osd_enabled);
+        assert!(!state.current_prefs().osd_enabled);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(WindowSignal::UpdatePrefs(ViewerPrefsPatch::OsdEnabled(false)))
+        ));
     }
 }

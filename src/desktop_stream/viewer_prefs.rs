@@ -227,6 +227,9 @@ mod tests {
         assert!(!defaults.hide_floating_button);
         assert!(!defaults.immersive_keys);
         assert!(!defaults.constant_fps);
+        assert!(!defaults.osd_enabled);
+        assert_eq!(defaults.orb_x_bps, None);
+        assert_eq!(defaults.orb_y_bps, None);
         assert_eq!(defaults.host_display_mode, HostDisplayMode::KeepHost);
         assert_eq!(defaults.stream_settings(), StreamSettings::default());
     }
@@ -248,6 +251,9 @@ mod tests {
             audio_enabled: false,
             audio_volume_percent: 50,
             host_mute_enabled: false,
+            osd_enabled: true,
+            orb_x_bps: Some(2_500),
+            orb_y_bps: Some(7_500),
         };
         save_viewer_prefs(&first, dir.path()).expect("save first prefs");
         assert_eq!(ViewerPrefs::load(dir.path()), first);
@@ -266,6 +272,9 @@ mod tests {
             audio_enabled: true,
             audio_volume_percent: 75,
             host_mute_enabled: true,
+            osd_enabled: false,
+            orb_x_bps: None,
+            orb_y_bps: None,
         };
         save_viewer_prefs(&second, dir.path()).expect("overwrite prefs atomically");
         assert_eq!(ViewerPrefs::load(dir.path()), second);
@@ -584,5 +593,66 @@ mod tests {
         assert_eq!(ViewerPrefs::load(dir.path()).display_id, Some(3));
         let fallback = store.adopt_display(Some(2), 1, vec![1]).await.unwrap();
         assert_eq!(fallback.1.display_id, Some(1));
+    }
+
+    #[test]
+    fn osd_and_orb_position_prefs_clamp_and_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ViewerPrefsStore::open(dir.path().to_path_buf());
+        assert!(!store.current().osd_enabled);
+        assert_eq!(store.current().orb_x_bps, None);
+        assert_eq!(store.current().orb_y_bps, None);
+
+        let (rev1, saved_osd) = store
+            .apply_patch(ViewerPrefsPatch::OsdEnabled(true))
+            .expect("persist osd_enabled");
+        assert_eq!(rev1, 1);
+        assert!(saved_osd.osd_enabled);
+        assert_eq!(ViewerPrefs::load(dir.path()), saved_osd);
+
+        // Out-of-range basis points (> 10_000) must clamp to 10_000 while keeping independent fields.
+        let (rev2, saved_orb) = store
+            .apply_patch(ViewerPrefsPatch::OrbPosition {
+                x_bps: 15_000,
+                y_bps: 4_321,
+            })
+            .expect("persist clamped orb position");
+        assert_eq!(rev2, 2);
+        assert!(saved_orb.osd_enabled);
+        assert_eq!(saved_orb.orb_x_bps, Some(10_000));
+        assert_eq!(saved_orb.orb_y_bps, Some(4_321));
+
+        let (rev3, saved_bounds) = store
+            .apply_patch(ViewerPrefsPatch::OrbPosition {
+                x_bps: 0,
+                y_bps: u16::MAX,
+            })
+            .expect("persist boundary orb position");
+        assert_eq!(rev3, 3);
+        assert_eq!(saved_bounds.orb_x_bps, Some(0));
+        assert_eq!(saved_bounds.orb_y_bps, Some(10_000));
+        assert!(saved_bounds.osd_enabled);
+
+        // Reopening from disk preserves OSD and clamped orb coordinates without loss.
+        let reopened = ViewerPrefsStore::open(dir.path().to_path_buf());
+        assert_eq!(reopened.current(), saved_bounds);
+
+        // Local OSD/orb fields do not leak into wire StreamSettings and survive with_stream_settings.
+        let merged = saved_bounds.with_stream_settings(StreamSettings::with_codec(Codec::H264));
+        assert_eq!(merged.codec, Codec::H264);
+        assert!(merged.osd_enabled);
+        assert_eq!(merged.orb_x_bps, Some(0));
+        assert_eq!(merged.orb_y_bps, Some(10_000));
+
+        // Raw JSON with out-of-range orb coordinates clamps cleanly on load.
+        fs::write(
+            ViewerPrefs::path_in(dir.path()),
+            br#"{"osd_enabled":true,"orb_x_bps":25000,"orb_y_bps":10001}"#,
+        )
+        .expect("write raw out-of-range json");
+        let clamped_load = ViewerPrefs::load(dir.path());
+        assert!(clamped_load.osd_enabled);
+        assert_eq!(clamped_load.orb_x_bps, Some(10_000));
+        assert_eq!(clamped_load.orb_y_bps, Some(10_000));
     }
 }

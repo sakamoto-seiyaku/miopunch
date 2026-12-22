@@ -342,6 +342,11 @@ pub enum ControlMessage {
         stream_id: u64,
         topology: DisplayTopology,
     },
+    /// Agent -> Service: periodic smoothed host encode latency telemetry.
+    StreamHostTelemetry {
+        stream_id: u64,
+        encode_us: u64,
+    },
     /// Agent -> Service: live host audio capture / auto-mute state changed.
     StreamAudioState {
         stream_id: u64,

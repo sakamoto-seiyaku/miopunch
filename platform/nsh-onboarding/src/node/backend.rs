@@ -2506,7 +2506,9 @@ impl Controller {
         }
         #[cfg(windows)]
         if self.desktop_stream.is_none() {
-            let stream = crate::desktop_stream::Controller::new(&self.base, false);
+            let prefs_dir = crate::ui_preferences::user_writable_prefs_dir(Some(&self.base))
+                .unwrap_or_else(|| self.base.clone());
+            let stream = crate::desktop_stream::Controller::new(&prefs_dir, false);
             {
                 let mut snapshot = self.state.lock().expect("onboarding view state");
                 stream.seed_view(&mut snapshot.desktop_stream);
@@ -2771,7 +2773,9 @@ impl Controller {
                     pipe_name: pipe_name.clone(),
                     control: None,
                 };
-                let stream = crate::desktop_stream::Controller::new(&self.base, false);
+                let prefs_dir = crate::ui_preferences::user_writable_prefs_dir(Some(&self.base))
+                    .unwrap_or_else(|| self.base.clone());
+                let stream = crate::desktop_stream::Controller::new(&prefs_dir, false);
                 {
                     let mut snapshot = self.state.lock().expect("onboarding view state");
                     stream.seed_view(&mut snapshot.desktop_stream);

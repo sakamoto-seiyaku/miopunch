@@ -63,32 +63,19 @@ impl PixelRect {
             bottom: self.bottom + dy,
         }
     }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        self.left < other.right
+            && self.right > other.left
+            && self.top < other.bottom
+            && self.bottom > other.top
+    }
 }
 
 #[inline]
 fn scale_px(logical: i32, dpi: u32) -> i32 {
     let dpi = i64::from(dpi.max(96));
     ((i64::from(logical) * dpi + 48) / 96).max(1) as i32
-}
-
-#[inline]
-fn scale_coord(logical: i32, dpi: u32) -> i32 {
-    let dpi = i64::from(dpi.max(96));
-    if logical >= 0 {
-        ((i64::from(logical) * dpi + 48) / 96) as i32
-    } else {
-        ((i64::from(logical) * dpi - 48) / 96) as i32
-    }
-}
-
-#[inline]
-fn unscale_px(physical: i32, dpi: u32) -> i32 {
-    let dpi = i64::from(dpi.max(96));
-    if physical >= 0 {
-        ((i64::from(physical) * 96 + dpi / 2) / dpi) as i32
-    } else {
-        ((i64::from(physical) * 96 - dpi / 2) / dpi) as i32
-    }
 }
 
 /// Computes the visible source sub-rectangle inside a coded hardware texture,
@@ -178,14 +165,6 @@ pub fn present_params(vsync: bool, tearing_supported: bool) -> PresentParams {
     }
 }
 
-/// Horizontal edge the circular Mio floating orb snaps to after dragging.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum OrbDockSide {
-    #[default]
-    Left,
-    Right,
-}
-
 /// Active navigation page inside the unified dropdown menu.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum OverlayMenuPage {
@@ -271,12 +250,14 @@ pub struct OverlayState {
     pub owner_visible: bool,
     /// Independent click-through performance OSD toggle (`Ctrl+Alt+Shift+S`).
     pub osd_enabled: bool,
-    /// Logical (96-DPI) top-left X coordinate of the floating orb inside the viewer client area.
-    pub orb_x: i32,
-    /// Logical (96-DPI) top-left Y coordinate of the floating orb inside the viewer client area.
-    pub orb_y: i32,
-    /// Horizontal edge the floating orb is docked to when not actively dragging.
-    pub dock_side: OrbDockSide,
+    /// Free-floating orb X position in basis points (`0..=10000`); `None` = default top-left margin.
+    pub orb_x_bps: Option<u16>,
+    /// Free-floating orb Y position in basis points (`0..=10000`); `None` = default top-left margin.
+    pub orb_y_bps: Option<u16>,
+    /// Live physical client X coordinate of the orb top-left while actively dragging.
+    drag_client_x: i32,
+    /// Live physical client Y coordinate of the orb top-left while actively dragging.
+    drag_client_y: i32,
     /// True while the user is actively dragging the floating orb.
     pub orb_dragging: bool,
 }
@@ -291,10 +272,30 @@ impl OverlayState {
             minimized: false,
             owner_visible: true,
             osd_enabled: false,
-            orb_x: ORB_MARGIN_LOGICAL,
-            orb_y: ORB_MARGIN_LOGICAL,
-            dock_side: OrbDockSide::Left,
+            orb_x_bps: None,
+            orb_y_bps: None,
+            drag_client_x: ORB_MARGIN_LOGICAL,
+            drag_client_y: ORB_MARGIN_LOGICAL,
             orb_dragging: false,
+        }
+    }
+
+    /// Initializes overlay state from persisted viewer preferences.
+    pub fn from_prefs(prefs: &ViewerPrefs) -> Self {
+        let mut state = Self::new(prefs.hide_floating_button);
+        state.apply_persisted_prefs(prefs);
+        state
+    }
+
+    /// Synchronizes persisted preferences (`hide_floating_button`, `osd_enabled`,
+    /// and free-floating orb coordinates). While actively dragging, persisted orb
+    /// coordinates are ignored so the orb never jumps under the pointer.
+    pub fn apply_persisted_prefs(&mut self, prefs: &ViewerPrefs) {
+        self.hide_floating_button = prefs.hide_floating_button;
+        self.osd_enabled = prefs.osd_enabled;
+        if !self.orb_dragging {
+            self.orb_x_bps = prefs.orb_x_bps.map(ViewerPrefs::clamp_orb_bps);
+            self.orb_y_bps = prefs.orb_y_bps.map(ViewerPrefs::clamp_orb_bps);
         }
     }
 
@@ -371,13 +372,13 @@ impl OverlayState {
         client_h: i32,
         dpi: u32,
     ) {
-        let orb_px = scale_px(ORB_DIAMETER_LOGICAL, dpi);
+        let orb_px = scale_px(ORB_DIAMETER_LOGICAL, dpi)
+            .min(client_w.max(1))
+            .min(client_h.max(1));
         let max_x = (client_w - orb_px).max(0);
         let max_y = (client_h - orb_px).max(0);
-        let clamped_x = client_x.clamp(0, max_x);
-        let clamped_y = client_y.clamp(0, max_y);
-        self.orb_x = unscale_px(clamped_x, dpi);
-        self.orb_y = unscale_px(clamped_y, dpi);
+        self.drag_client_x = client_x.clamp(0, max_x);
+        self.drag_client_y = client_y.clamp(0, max_y);
         self.orb_dragging = true;
         if self.expanded {
             self.expanded = false;
@@ -385,67 +386,136 @@ impl OverlayState {
         }
     }
 
-    /// Completes an orb drag: snaps horizontally to the nearer Left/Right edge
-    /// and clamps vertically inside the visible viewer client margin.
-    pub fn finish_orb_drag(&mut self, client_w: i32, client_h: i32, dpi: u32) {
-        let orb_px = scale_px(ORB_DIAMETER_LOGICAL, dpi);
-        let margin = scale_px(ORB_MARGIN_LOGICAL, dpi);
-        let center_x = scale_coord(self.orb_x, dpi) + orb_px / 2;
-        self.dock_side = if center_x < client_w / 2 {
-            OrbDockSide::Left
-        } else {
-            OrbDockSide::Right
-        };
-        let snapped_x = match self.dock_side {
-            OrbDockSide::Left => margin.min((client_w - orb_px).max(0)),
-            OrbDockSide::Right => (client_w - margin - orb_px).max(0),
-        };
-        let min_y = margin.min((client_h - orb_px).max(0));
-        let max_y = (client_h - margin - orb_px).max(min_y);
-        let clamped_y = scale_coord(self.orb_y, dpi).clamp(min_y, max_y);
-        self.orb_x = unscale_px(snapped_x, dpi);
-        self.orb_y = unscale_px(clamped_y, dpi);
-        self.orb_dragging = false;
-    }
-
-    /// Computes the physical pixel rectangle of the `34×34` floating orb inside
-    /// the viewer client area `(0, 0, client_w, client_h)`.
-    pub fn resolved_orb_rect(&self, client_w: i32, client_h: i32, dpi: u32) -> PixelRect {
+    /// Completes a free-floating orb drag without edge snapping: clamps inside
+    /// the safe viewer client margin, updates `(orb_x_bps, orb_y_bps)`, and
+    /// returns the persistence patch `ViewerPrefsPatch::OrbPosition`.
+    pub fn finish_orb_drag(
+        &mut self,
+        client_w: i32,
+        client_h: i32,
+        dpi: u32,
+    ) -> ViewerPrefsPatch {
         let orb_px = scale_px(ORB_DIAMETER_LOGICAL, dpi)
             .min(client_w.max(1))
             .min(client_h.max(1));
         let margin = scale_px(ORB_MARGIN_LOGICAL, dpi);
+        let min_x = margin.min((client_w - orb_px).max(0));
+        let max_x = (client_w - margin - orb_px).max(min_x);
+        let min_y = margin.min((client_h - orb_px).max(0));
+        let max_y = (client_h - margin - orb_px).max(min_y);
+
+        let (raw_x, raw_y) = if self.orb_dragging {
+            (self.drag_client_x, self.drag_client_y)
+        } else {
+            let current = self.resolved_orb_rect(client_w, client_h, dpi);
+            (current.left, current.top)
+        };
+        let clamped_x = raw_x.clamp(min_x, max_x);
+        let clamped_y = raw_y.clamp(min_y, max_y);
+        let x_ratio = if max_x > min_x {
+            (clamped_x - min_x) as f32 / (max_x - min_x) as f32
+        } else {
+            0.0
+        };
+        let y_ratio = if max_y > min_y {
+            (clamped_y - min_y) as f32 / (max_y - min_y) as f32
+        } else {
+            0.0
+        };
+        let x_bps = ViewerPrefs::ratio_to_orb_bps(x_ratio);
+        let y_bps = ViewerPrefs::ratio_to_orb_bps(y_ratio);
+        self.orb_x_bps = Some(x_bps);
+        self.orb_y_bps = Some(y_bps);
+        self.drag_client_x = clamped_x;
+        self.drag_client_y = clamped_y;
+        self.orb_dragging = false;
+        ViewerPrefsPatch::OrbPosition { x_bps, y_bps }
+    }
+
+    /// Computes the physical pixel rectangle of the `34×34` free-floating orb
+    /// inside the viewer client area `(0, 0, client_w, client_h)`.
+    pub fn resolved_orb_rect(&self, client_w: i32, client_h: i32, dpi: u32) -> PixelRect {
+        let orb_px = scale_px(ORB_DIAMETER_LOGICAL, dpi)
+            .min(client_w.max(1))
+            .min(client_h.max(1));
         let (x, y) = if self.orb_dragging {
             let max_x = (client_w - orb_px).max(0);
             let max_y = (client_h - orb_px).max(0);
             (
-                scale_coord(self.orb_x, dpi).clamp(0, max_x),
-                scale_coord(self.orb_y, dpi).clamp(0, max_y),
+                self.drag_client_x.clamp(0, max_x),
+                self.drag_client_y.clamp(0, max_y),
             )
         } else {
-            let x = match self.dock_side {
-                OrbDockSide::Left => margin.min((client_w - orb_px).max(0)),
-                OrbDockSide::Right => (client_w - margin - orb_px).max(0),
-            };
+            let margin = scale_px(ORB_MARGIN_LOGICAL, dpi);
+            let min_x = margin.min((client_w - orb_px).max(0));
+            let max_x = (client_w - margin - orb_px).max(min_x);
             let min_y = margin.min((client_h - orb_px).max(0));
             let max_y = (client_h - margin - orb_px).max(min_y);
-            let y = scale_coord(self.orb_y, dpi).clamp(min_y, max_y);
+            let x = match self.orb_x_bps {
+                Some(bps) => {
+                    let ratio = ViewerPrefs::orb_bps_to_ratio(bps);
+                    (min_x + ((max_x - min_x) as f32 * ratio).round() as i32).clamp(min_x, max_x)
+                }
+                None => min_x,
+            };
+            let y = match self.orb_y_bps {
+                Some(bps) => {
+                    let ratio = ViewerPrefs::orb_bps_to_ratio(bps);
+                    (min_y + ((max_y - min_y) as f32 * ratio).round() as i32).clamp(min_y, max_y)
+                }
+                None => min_y,
+            };
             (x, y)
         };
         PixelRect::new(x, y, x + orb_px, y + orb_px)
     }
 
-    /// Resolves which top corner should host the click-through performance OSD.
-    /// Defaults to `TopRight`, automatically dodging to `TopLeft` when the
-    /// floating orb is docked on the right edge in the upper half of the window.
-    pub fn osd_corner(&self, client_w: i32, client_h: i32, dpi: u32) -> OsdCorner {
+    /// Alias of [`Self::resolved_orb_rect`] for callers computing orb placement.
+    pub fn orb_rect(&self, client_w: i32, client_h: i32, dpi: u32) -> PixelRect {
+        self.resolved_orb_rect(client_w, client_h, dpi)
+    }
+
+    /// Resolves which top corner should host the click-through performance OSD
+    /// given the candidate top-right OSD rectangle. Defaults to `TopRight`,
+    /// automatically dodging to `TopLeft` only when the free-floating orb
+    /// intersects the top-right OSD region (expanded by a 12-logical-px guard).
+    pub fn osd_corner_for_rect(
+        &self,
+        client_w: i32,
+        client_h: i32,
+        dpi: u32,
+        top_right_osd: PixelRect,
+    ) -> OsdCorner {
         let orb = self.resolved_orb_rect(client_w, client_h, dpi);
-        let orb_center_y = (orb.top + orb.bottom) / 2;
-        if self.dock_side == OrbDockSide::Right && orb_center_y < client_h / 2 {
+        let pad = scale_px(OSD_MARGIN_LOGICAL, dpi);
+        let guard = PixelRect::new(
+            top_right_osd.left - pad,
+            top_right_osd.top - pad,
+            top_right_osd.right + pad,
+            top_right_osd.bottom + pad,
+        );
+        if orb.intersects(guard) {
             OsdCorner::TopLeft
         } else {
             OsdCorner::TopRight
         }
+    }
+
+    /// Resolves which top corner should host the click-through performance OSD
+    /// using the standard top-right OSD footprint.
+    pub fn osd_corner(&self, client_w: i32, client_h: i32, dpi: u32) -> OsdCorner {
+        let margin = scale_px(OSD_MARGIN_LOGICAL, dpi);
+        let height = scale_px(OSD_HEIGHT_LOGICAL, dpi).min(client_h.max(1));
+        let max_w = (client_w - margin * 2).max(1);
+        let width = scale_px(360, dpi).min(max_w);
+        let top = margin.min((client_h - height).max(0));
+        let left = (client_w - margin - width).max(0);
+        self.osd_corner_for_rect(
+            client_w,
+            client_h,
+            dpi,
+            PixelRect::new(left, top, left + width, top + height),
+        )
     }
 
     /// True when the viewer is in borderless fullscreen with no overlay popup
@@ -569,9 +639,9 @@ pub fn overlay_hit_patch(prefs: ViewerPrefs, hit: OverlayHit) -> Option<ViewerPr
             Some(ViewerPrefsPatch::ImmersiveKeys(!prefs.immersive_keys))
         }
         OverlayHit::ToggleConstantFps => Some(ViewerPrefsPatch::ConstantFps(!prefs.constant_fps)),
+        OverlayHit::ToggleOsd => Some(ViewerPrefsPatch::OsdEnabled(!prefs.osd_enabled)),
         OverlayHit::ToggleBar
         | OverlayHit::OpenPage(_)
-        | OverlayHit::ToggleOsd
         | OverlayHit::Display(_)
         | OverlayHit::SendCtrlAltDel
         | OverlayHit::ToggleFullscreen
@@ -710,10 +780,17 @@ impl OsdLayout {
         let estimated_logical_w = estimate_osd_logical_width(&text);
         let max_w = (client_w - margin * 2).max(1);
         let width = scale_px(estimated_logical_w, dpi).min(max_w);
-        let corner = state.osd_corner(client_w, client_h, dpi);
         let top = margin.min((client_h - height).max(0));
+        let top_right_left = (client_w - margin - width).max(0);
+        let top_right_rect = PixelRect::new(
+            top_right_left,
+            top,
+            top_right_left + width,
+            top + height,
+        );
+        let corner = state.osd_corner_for_rect(client_w, client_h, dpi, top_right_rect);
         let left = match corner {
-            OsdCorner::TopRight => (client_w - margin - width).max(0),
+            OsdCorner::TopRight => top_right_left,
             OsdCorner::TopLeft => margin.min((client_w - width).max(0)),
         };
         Some(Self {
@@ -743,7 +820,6 @@ fn estimate_osd_logical_width(text: &str) -> i32 {
 pub struct OverlayLayout {
     pub display: OverlayDisplay,
     pub menu_page: OverlayMenuPage,
-    pub dock_side: OrbDockSide,
     pub offset_x: i32,
     pub offset_y: i32,
     pub width: i32,
@@ -795,7 +871,6 @@ impl OverlayLayout {
                 Some(Self {
                     display,
                     menu_page: OverlayMenuPage::Root,
-                    dock_side: state.dock_side,
                     offset_x: client_orb.left,
                     offset_y: client_orb.top,
                     width: client_orb.width(),
@@ -897,10 +972,15 @@ impl OverlayLayout {
                     built.height
                 };
 
-                let menu_client_x = match state.dock_side {
-                    OrbDockSide::Left => margin.min((client_w - menu_w).max(0)),
-                    OrbDockSide::Right => (client_w - margin - menu_w).max(0),
-                };
+                let orb_center_x = (client_orb.left + client_orb.right) / 2;
+                let min_menu_x = margin.min((client_w - menu_w).max(0));
+                let max_menu_x = (client_w - margin - menu_w).max(min_menu_x);
+                let menu_client_x = if orb_center_x <= client_w / 2 {
+                    client_orb.left
+                } else {
+                    client_orb.right - menu_w
+                }
+                .clamp(min_menu_x, max_menu_x);
                 let menu_client_y = if place_below {
                     (client_orb.bottom + gap).min((client_h - menu_h).max(0))
                 } else {
@@ -967,7 +1047,6 @@ impl OverlayLayout {
                 Some(Self {
                     display,
                     menu_page: effective_page,
-                    dock_side: state.dock_side,
                     offset_x,
                     offset_y,
                     width,
@@ -1624,8 +1703,14 @@ pub fn format_menu_header_meta(status: &ViewerStatus) -> String {
     format!("{rtt} · {route}")
 }
 
+fn format_us_as_tenths_ms(us: u64) -> String {
+    let tenths = us.saturating_add(50) / 100;
+    format!("{}.{}", tenths / 10, tenths % 10)
+}
+
 /// Formats the independent single-line performance OSD strip:
-/// `● <Codec> <fps>fps · <Mbps>M · 解<ms>ms · RTT <ms>ms · 直连/中继`
+/// - With host encode telemetry: `● <Codec> <fps>fps · <Mbps>M · 编<enc>/解<dec>ms · RTT <ms>ms · 直连/中继`
+/// - Without host encode telemetry: `● <Codec> <fps>fps · <Mbps>M · 解<dec>ms · RTT <ms>ms · 直连/中继`
 pub fn format_osd_strip(status: &ViewerStatus, fallback_codec: Codec) -> String {
     let codec = status.codec.unwrap_or(fallback_codec).label();
     let fps = format!("{}fps", status.fps);
@@ -1636,16 +1721,21 @@ pub fn format_osd_strip(status: &ViewerStatus, fallback_codec: Codec) -> String 
     } else {
         "--M".to_owned()
     };
-    let decode = match status.decode_present_ms {
-        Some(ms) => format!("解{ms}ms"),
-        None => "解--ms".to_owned(),
+    let decode_text = match (status.decode_present_us, status.decode_present_ms) {
+        (Some(us), _) => format_us_as_tenths_ms(us),
+        (None, Some(ms)) => ms.to_string(),
+        (None, None) => "--".to_owned(),
+    };
+    let timing = match status.encode_us {
+        Some(us) => format!("编{}/解{}ms", format_us_as_tenths_ms(us), decode_text),
+        None => format!("解{decode_text}ms"),
     };
     let rtt = match status.rtt_ms {
         Some(ms) => format!("RTT {ms}ms"),
         None => "RTT --ms".to_owned(),
     };
     let route = format_route_label(status);
-    format!("● {codec} {fps} · {bitrate} · {decode} · {rtt} · {route}")
+    format!("● {codec} {fps} · {bitrate} · {timing} · {rtt} · {route}")
 }
 
 /// Formats compact live telemetry for diagnostics and status reporting:
@@ -1936,7 +2026,7 @@ mod tests {
     }
 
     #[test]
-    fn floating_orb_drag_threshold_clamping_and_edge_snapping() {
+    fn floating_orb_drag_free_parking_clamping_and_persistence_round_trip() {
         // Movement <= 5px is treated as a click; > 5px initiates drag
         assert!(!OverlayState::is_drag_distance(0, 0));
         assert!(!OverlayState::is_drag_distance(5, 0));
@@ -1944,49 +2034,100 @@ mod tests {
         assert!(OverlayState::is_drag_distance(4, 4));
         assert!(OverlayState::is_drag_distance(6, 0));
 
+        // Default position (`None, None`) is top-left safe margin `(12, 12)`
         let mut state = OverlayState::new(false);
-        assert_eq!(state.dock_side, OrbDockSide::Left);
+        assert_eq!(state.orb_x_bps, None);
+        assert_eq!(state.orb_y_bps, None);
         assert_eq!(
             state.resolved_orb_rect(1280, 720, 96),
             PixelRect::new(12, 12, 46, 46)
         );
+        assert_eq!(
+            state.orb_rect(1280, 720, 96),
+            PixelRect::new(12, 12, 46, 46)
+        );
 
-        // Dragging past horizontal midpoint snaps to Right edge on release
+        // Dragging to the middle of the viewport parks freely (NO edge snapping!)
         state.toggle_expanded();
-        state.drag_orb_to(900, 180, 1280, 720, 96);
+        state.drag_orb_to(600, 300, 1280, 720, 96);
         assert!(state.orb_dragging);
         assert!(!state.expanded, "dragging collapses an open menu");
         assert_eq!(
             state.resolved_orb_rect(1280, 720, 96),
-            PixelRect::new(900, 180, 934, 214)
-        );
-        state.finish_orb_drag(1280, 720, 96);
-        assert!(!state.orb_dragging);
-        assert_eq!(state.dock_side, OrbDockSide::Right);
-        assert_eq!(
-            state.resolved_orb_rect(1280, 720, 96),
-            PixelRect::new(1280 - 12 - 34, 180, 1280 - 12, 214)
+            PixelRect::new(600, 300, 634, 334)
         );
 
-        // Dragging outside window bounds clamps cleanly and snaps back to Left edge
+        // External persisted prefs must NOT overwrite orb position while actively dragging
+        let stale_prefs = ViewerPrefs {
+            osd_enabled: true,
+            orb_x_bps: Some(0),
+            orb_y_bps: Some(0),
+            ..ViewerPrefs::default()
+        };
+        state.apply_persisted_prefs(&stale_prefs);
+        assert!(state.osd_enabled);
+        assert_eq!(
+            state.resolved_orb_rect(1280, 720, 96),
+            PixelRect::new(600, 300, 634, 334)
+        );
+
+        let patch = state.finish_orb_drag(1280, 720, 96);
+        assert!(!state.orb_dragging);
+        let ViewerPrefsPatch::OrbPosition { x_bps, y_bps } = patch else {
+            panic!("expected OrbPosition patch, got {patch:?}");
+        };
+        assert_eq!(state.orb_x_bps, Some(x_bps));
+        assert_eq!(state.orb_y_bps, Some(y_bps));
+        assert_eq!(
+            state.resolved_orb_rect(1280, 720, 96),
+            PixelRect::new(600, 300, 634, 334)
+        );
+
+        // Persisting into ViewerPrefs and rebuilding OverlayState restores the exact free position
+        let mut prefs = ViewerPrefs::default();
+        patch.apply(&mut prefs);
+        ViewerPrefsPatch::OsdEnabled(true).apply(&mut prefs);
+        let restored = OverlayState::from_prefs(&prefs);
+        assert!(restored.osd_enabled);
+        assert_eq!(restored.orb_x_bps, Some(x_bps));
+        assert_eq!(restored.orb_y_bps, Some(y_bps));
+        assert_eq!(
+            restored.resolved_orb_rect(1280, 720, 96),
+            PixelRect::new(600, 300, 634, 334)
+        );
+        // Resizing the window keeps the orb proportionally centered and inside safe bounds
+        let resized = restored.resolved_orb_rect(1920, 1080, 96);
+        assert!(resized.left >= 12 && resized.right <= 1920 - 12);
+        assert!(resized.top >= 12 && resized.bottom <= 1080 - 12);
+        assert!(resized.left > 800 && resized.left < 1000);
+
+        // Dragging outside window bounds clamps cleanly to safe margins on release
         state.drag_orb_to(-50, 9999, 1280, 720, 96);
         let during = state.resolved_orb_rect(1280, 720, 96);
         assert_eq!(during.left, 0);
         assert_eq!(during.bottom, 720);
-        state.finish_orb_drag(1280, 720, 96);
-        assert_eq!(state.dock_side, OrbDockSide::Left);
-        let snapped = state.resolved_orb_rect(1280, 720, 96);
-        assert_eq!(snapped, PixelRect::new(12, 720 - 12 - 34, 46, 720 - 12));
+        let clamped_patch = state.finish_orb_drag(1280, 720, 96);
+        assert_eq!(
+            clamped_patch,
+            ViewerPrefsPatch::OrbPosition {
+                x_bps: 0,
+                y_bps: 10_000,
+            }
+        );
+        let parked = state.resolved_orb_rect(1280, 720, 96);
+        assert_eq!(parked, PixelRect::new(12, 720 - 12 - 34, 46, 720 - 12));
     }
 
     #[test]
-    fn osd_is_click_through_independent_and_dodges_upper_right_orb() {
+    fn osd_is_click_through_independent_formats_encode_decode_and_dodges_top_right_orb() {
         let mut state = OverlayState::new(false);
         let status = ViewerStatus {
             phase: ViewerPhase::Live,
             codec: Some(Codec::Av1),
             fps: 60,
             kbps: 10_200,
+            encode_us: Some(2_100),
+            decode_present_us: Some(1_400),
             decode_present_ms: Some(2),
             route: Some(MemberPathKind::Direct),
             rtt_ms: Some(12),
@@ -1995,6 +2136,12 @@ mod tests {
 
         // Disabled by default
         assert!(OsdLayout::build(&state, 1280, 720, 96, &status, Codec::Av1).is_none());
+
+        // ToggleOsd produces a persisted OsdEnabled patch
+        assert_eq!(
+            overlay_hit_patch(ViewerPrefs::default(), OverlayHit::ToggleOsd),
+            Some(ViewerPrefsPatch::OsdEnabled(true))
+        );
 
         // Ctrl+Alt+Shift+S toggles OSD and consumes autorepeat + key-up locally
         let mut local_osd_key = false;
@@ -2020,11 +2167,36 @@ mod tests {
             OsdHotkeyDecision::Forward
         );
 
-        // Enabled with left-docked orb -> TopRight corner, exact text format
+        // Enabled with default top-left orb -> TopRight corner, exact 1-decimal encode+decode format
         let osd_tr = OsdLayout::build(&state, 1280, 720, 96, &status, Codec::Av1).expect("osd");
         assert_eq!(osd_tr.corner, OsdCorner::TopRight);
-        assert_eq!(osd_tr.text, "● AV1 60fps · 10.2M · 解2ms · RTT 12ms · 直连");
+        assert_eq!(
+            osd_tr.text,
+            "● AV1 60fps · 10.2M · 编2.1/解1.4ms · RTT 12ms · 直连"
+        );
         assert!(osd_tr.rect.right <= 1280 - 12 && osd_tr.rect.top == 12);
+
+        // Without encode_us -> decode_present_us 1-decimal format
+        let decode_only = ViewerStatus {
+            encode_us: None,
+            ..status.clone()
+        };
+        assert_eq!(
+            format_osd_strip(&decode_only, Codec::Av1),
+            "● AV1 60fps · 10.2M · 解1.4ms · RTT 12ms · 直连"
+        );
+
+        // Without encode_us or decode_present_us -> falls back to integer decode_present_ms
+        let ms_fallback = ViewerStatus {
+            encode_us: None,
+            decode_present_us: None,
+            decode_present_ms: Some(2),
+            ..status.clone()
+        };
+        assert_eq!(
+            format_osd_strip(&ms_fallback, Codec::Av1),
+            "● AV1 60fps · 10.2M · 解2ms · RTT 12ms · 直连"
+        );
 
         // Click-through guarantee: hit_test_client never swallows points inside OSD
         let collapsed = OverlayLayout::build(
@@ -2066,22 +2238,39 @@ mod tests {
         assert!(OsdLayout::build(&state, 1280, 720, 96, &status, Codec::Av1).is_some());
         state.set_hide_floating_button(false);
 
-        // Dock orb on right edge in upper half -> OSD dodges to TopLeft!
-        state.drag_orb_to(1200, 24, 1280, 720, 96);
+        // Park orb in center or mid-right below OSD -> OSD stays TopRight
+        state.drag_orb_to(600, 300, 1280, 720, 96);
         state.finish_orb_drag(1280, 720, 96);
-        assert_eq!(state.dock_side, OrbDockSide::Right);
+        assert_eq!(
+            OsdLayout::build(&state, 1280, 720, 96, &status, Codec::Av1)
+                .expect("osd")
+                .corner,
+            OsdCorner::TopRight
+        );
+        state.drag_orb_to(1200, 180, 1280, 720, 96);
+        state.finish_orb_drag(1280, 720, 96);
+        assert_eq!(
+            OsdLayout::build(&state, 1280, 720, 96, &status, Codec::Av1)
+                .expect("osd")
+                .corner,
+            OsdCorner::TopRight
+        );
+
+        // Park orb overlapping top-right OSD zone -> OSD dodges to TopLeft!
+        state.drag_orb_to(1180, 20, 1280, 720, 96);
+        state.finish_orb_drag(1280, 720, 96);
         let osd_tl = OsdLayout::build(&state, 1280, 720, 96, &status, Codec::Av1).expect("osd");
         assert_eq!(osd_tl.corner, OsdCorner::TopLeft);
         assert_eq!(osd_tl.rect.left, 12);
         assert_eq!(osd_tl.rect.top, 12);
 
-        // Dock orb on right edge in lower half -> OSD returns to TopRight!
+        // Park orb in bottom-right -> OSD returns to TopRight!
         state.drag_orb_to(1200, 560, 1280, 720, 96);
         state.finish_orb_drag(1280, 720, 96);
         let osd_back = OsdLayout::build(&state, 1280, 720, 96, &status, Codec::Av1).expect("osd");
         assert_eq!(osd_back.corner, OsdCorner::TopRight);
 
-        // Relay route label
+        // Relay route label with encode + decode
         let relay_status = ViewerStatus {
             route: Some(MemberPathKind::Relay),
             rtt_ms: Some(42),
@@ -2089,8 +2278,71 @@ mod tests {
         };
         assert_eq!(
             format_osd_strip(&relay_status, Codec::Hevc),
-            "● AV1 60fps · 10.2M · 解2ms · RTT 42ms · 中继"
+            "● AV1 60fps · 10.2M · 编2.1/解1.4ms · RTT 42ms · 中继"
         );
+    }
+
+    #[test]
+    fn free_orb_quadrant_menu_expansion_never_clips_viewport() {
+        let prefs = ViewerPrefs::default();
+        let status = ViewerStatus {
+            phase: ViewerPhase::Live,
+            codec: Some(Codec::Av1),
+            fps: 60,
+            kbps: 10_000,
+            route: Some(MemberPathKind::Direct),
+            rtt_ms: Some(10),
+            ..Default::default()
+        };
+        let (w, h, dpi) = (1280, 720, 96);
+
+        // (orb_x, orb_y, expect_menu_right_of_orb_left, expect_menu_below_orb)
+        for (ox, oy, expand_right, expand_below) in [
+            (20, 20, true, true),       // top-left quadrant
+            (1220, 20, false, true),    // top-right quadrant
+            (20, 660, true, false),     // bottom-left quadrant
+            (1220, 660, false, false),  // bottom-right quadrant
+            (500, 250, true, true),     // center-left upper
+            (780, 480, false, false),   // center-right lower
+        ] {
+            let mut state = OverlayState::new(false);
+            state.drag_orb_to(ox, oy, w, h, dpi);
+            state.finish_orb_drag(w, h, dpi);
+            state.toggle_expanded();
+
+            let layout = OverlayLayout::build(&state, w, h, dpi, prefs, &status, "LAPTOP", None)
+                .expect("expanded layout");
+            let menu = layout.menu_rect.expect("menu rect");
+            let orb = layout.orb_rect;
+
+            // Entire popup stays strictly inside viewport
+            assert!(
+                layout.offset_x >= 0
+                    && layout.offset_x + layout.width <= w
+                    && layout.offset_y >= 0
+                    && layout.offset_y + layout.height <= h,
+                "overflow at orb ({ox},{oy}): x={} w={} y={} h={}",
+                layout.offset_x,
+                layout.width,
+                layout.offset_y,
+                layout.height
+            );
+            if expand_right {
+                assert_eq!(menu.left, orb.left, "left-half orb expands menu rightward");
+            } else {
+                assert_eq!(menu.right, orb.right, "right-half orb expands menu leftward");
+            }
+            if expand_below {
+                assert!(menu.top > orb.bottom, "upper-half orb expands menu below");
+            } else {
+                assert!(menu.bottom < orb.top, "lower-half orb expands menu above");
+            }
+            for btn in &layout.buttons {
+                let cx = (btn.rect.left + btn.rect.right) / 2;
+                let cy = (btn.rect.top + btn.rect.bottom) / 2;
+                assert_eq!(layout.hit_test(cx, cy), Some(btn.hit));
+            }
+        }
     }
 
     #[test]

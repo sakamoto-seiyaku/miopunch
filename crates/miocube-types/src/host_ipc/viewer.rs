@@ -110,6 +110,9 @@ pub enum UserViewerServerMessage {
         kind: Option<MemberPathKind>,
         rtt_ms: Option<u64>,
     },
+    HostTelemetry {
+        encode_us: u64,
+    },
     Closed {
         reason: Option<String>,
     },

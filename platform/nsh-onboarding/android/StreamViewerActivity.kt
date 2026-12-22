@@ -80,11 +80,12 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
     private var liveKbps = 0L
     private var liveRttMs = -1L
     private var livePathKind = 0
+    private var liveEncodeUs = -1L
     private var activeDisplayId = 0
     private var displays: List<HostDisplay> = emptyList()
     private var lastDisplaysJson = ""
     private var lastRenderedFps = 0
-    private var lastDecodePresentMs = -1L
+    private var lastDecodePresentUs = -1L
     private var peer = ""
     private lateinit var peerId: String
     // Fixed by the Rust session, not by a display label or changing media capabilities.
@@ -104,6 +105,13 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
     private var touching = false
     private var cursorVisible = true
     private var predicting = false
+    private var rawCursorBitmap: android.graphics.Bitmap? = null
+    private var rawCursorWidth = 0
+    private var rawCursorHeight = 0
+    private var rawHotspotX = 0
+    private var rawHotspotY = 0
+    private var scaledCursorWidth = -2
+    private var scaledCursorHeight = -2
     private var hotspotX = 0
     private var hotspotY = 0
     private var cursorX = 0.5
@@ -221,8 +229,8 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
             HostDisplay(
                 id = obj.optInt("id", i + 1),
                 name = obj.optString("name", ""),
-                width = obj.optInt("w", 0),
-                height = obj.optInt("h", 0),
+                width = obj.optInt("width", obj.optInt("w", 0)),
+                height = obj.optInt("height", obj.optInt("h", 0)),
                 hz = obj.optInt("hz", 0),
                 primary = obj.optBoolean("primary", false),
                 active = obj.optBoolean("active", false)
@@ -236,7 +244,8 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
             codec = codecLabel(activeCodecId()),
             fps = lastRenderedFps,
             kbps = liveKbps,
-            decodePresentMs = lastDecodePresentMs,
+            encodeUs = liveEncodeUs,
+            decodePresentUs = lastDecodePresentUs,
             rtt = liveRttMs,
             path = livePathKind
         )
@@ -249,6 +258,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
         supportedCodecsMask = newMask
 
         var prefsChanged = false
+        var activeDisplayChanged = false
         val tel = nativeTelemetry(handle)
         if (tel != null && tel.size >= 12) {
             liveKbps = tel[0]
@@ -257,6 +267,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
             val nextDisp = tel[3].toInt()
             if (nextDisp != activeDisplayId) {
                 activeDisplayId = nextDisp
+                activeDisplayChanged = true
                 prefsChanged = true
             }
             val nextCodec = tel[5].toInt()
@@ -289,6 +300,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
                 cfrEnabled = nextCfr
                 prefsChanged = true
             }
+            liveEncodeUs = if (tel.size >= 13) tel[12] else -1L
         }
 
         val json = nativeDisplaysJson(handle)
@@ -299,6 +311,13 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
             displays = parseDisplays(json)
             if (displays.size <= 1 && hud.page == StreamMenuPage.Displays) {
                 hud.goBack()
+            }
+        }
+
+        if (displaysChanged || activeDisplayChanged) {
+            applyCursorScale()
+            if (predicting && cursorVisible && cursor.visibility == View.VISIBLE) {
+                showCursor()
             }
         }
 
@@ -369,17 +388,17 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
                 else syncTelemetry(forceRefresh = true)
             },
             onCursor = ::updateCursor,
-            onPresented = { epoch, decodePresentMs ->
+            onPresented = { epoch, decodePresentUs ->
                 val first = displayedEpoch != epoch
                 displayedEpoch = epoch
-                lastDecodePresentMs = decodePresentMs
+                lastDecodePresentUs = decodePresentUs
                 if (first) resumeControl()
                 renderedFrames++
             },
             onSyncLost = {
                 displayedEpoch = 0
                 renderedFrames = 0
-                lastDecodePresentMs = -1L
+                lastDecodePresentUs = -1L
                 releaseAllInputs()
             },
             onEnded = { message ->
@@ -583,6 +602,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
                         activeDisplayId = d.id
                         displays = displays.map { it.copy(active = it.id == d.id) }
                         nativeSelectDisplay(handle, d.id)
+                        applyCursorScale()
                         refresh()
                         notice("已切至 ${d.shortName}")
                     }
@@ -759,6 +779,10 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
             screen.scaleY = zoom
             screen.translationX = x.coerceIn(-mx, mx)
             screen.translationY = y.coerceIn(-my, my)
+            applyCursorScale()
+            if (predicting && cursorVisible && cursor.visibility == View.VISIBLE) {
+                showCursor()
+            }
         }
         val scale = android.view.ScaleGestureDetector(this, object : android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: android.view.ScaleGestureDetector): Boolean {
@@ -797,6 +821,10 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
             params.width = rect.width
             params.height = rect.height
             screen.layoutParams = params
+        }
+        applyCursorScale(rect.width, rect.height)
+        if (predicting && cursorVisible && cursor.visibility == View.VISIBLE) {
+            screen.post { if (predicting && cursorVisible) showCursor() }
         }
     }
 
@@ -837,15 +865,84 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
         if (!visible) cursor.visibility = View.GONE else if (predicting) showCursor()
     }
 
-    private fun installCursor(bitmap: android.graphics.Bitmap?, x: Int, y: Int) {
-        cursor.text = if (bitmap == null) "↖" else ""
-        cursor.background = bitmap?.let { android.graphics.drawable.BitmapDrawable(resources, it) }
-        cursor.layoutParams = cursor.layoutParams.apply {
-            width = bitmap?.width ?: -2
-            height = bitmap?.height ?: -2
+    private fun hostCursorReferenceSize(): Pair<Int, Int> {
+        val disp = activeDisplay()
+        if (disp != null && disp.width > 0 && disp.height > 0) {
+            return disp.width to disp.height
         }
-        hotspotX = if (bitmap == null) 0 else x
-        hotspotY = if (bitmap == null) 0 else y
+        return videoWidth to videoHeight
+    }
+
+    private fun applyCursorScale(
+        surfaceW: Int = screen.width.takeIf { it > 1 } ?: screen.layoutParams?.width?.takeIf { it > 1 } ?: 0,
+        surfaceH: Int = screen.height.takeIf { it > 1 } ?: screen.layoutParams?.height?.takeIf { it > 1 } ?: 0
+    ) {
+        if (rawCursorBitmap == null || rawCursorWidth <= 0 || rawCursorHeight <= 0) {
+            if (scaledCursorWidth != -2 || scaledCursorHeight != -2) {
+                scaledCursorWidth = -2
+                scaledCursorHeight = -2
+                cursor.layoutParams = cursor.layoutParams.apply {
+                    width = -2
+                    height = -2
+                }
+            }
+            hotspotX = 0
+            hotspotY = 0
+            return
+        }
+
+        val (hostW, hostH) = hostCursorReferenceSize()
+        val renderedW = surfaceW * screen.scaleX
+        val renderedH = surfaceH * screen.scaleY
+        val sideways = rotation == 90 || rotation == 270
+        val videoAlongHostW = if (sideways) renderedH else renderedW
+        val videoAlongHostH = if (sideways) renderedW else renderedH
+
+        val maxSrc = maxOf(rawCursorWidth, rawCursorHeight)
+        val effectiveScale = if (hostW > 0 && hostH > 0 && videoAlongHostW > 0f && videoAlongHostH > 0f) {
+            val rawScale = minOf(videoAlongHostW / hostW.toFloat(), videoAlongHostH / hostH.toFloat())
+            if (kotlin.math.abs(rawScale - 1f) < 0.03f) {
+                1f
+            } else {
+                val minScale = minOf(maxSrc, 16).toFloat() / maxSrc.toFloat()
+                val maxScale = 256f / maxSrc.toFloat()
+                rawScale.coerceIn(minScale, maxScale)
+            }
+        } else {
+            1f
+        }
+
+        val dstW = (rawCursorWidth * effectiveScale).roundToInt().coerceIn(1, 256)
+        val dstH = (rawCursorHeight * effectiveScale).roundToInt().coerceIn(1, 256)
+        if (dstW != scaledCursorWidth || dstH != scaledCursorHeight) {
+            scaledCursorWidth = dstW
+            scaledCursorHeight = dstH
+            cursor.layoutParams = cursor.layoutParams.apply {
+                width = dstW
+                height = dstH
+            }
+        }
+        hotspotX = (rawHotspotX * (dstW.toFloat() / rawCursorWidth.toFloat()))
+            .roundToInt()
+            .coerceIn(0, dstW - 1)
+        hotspotY = (rawHotspotY * (dstH.toFloat() / rawCursorHeight.toFloat()))
+            .roundToInt()
+            .coerceIn(0, dstH - 1)
+    }
+
+    private fun installCursor(bitmap: android.graphics.Bitmap?, x: Int, y: Int) {
+        rawCursorBitmap = bitmap
+        rawCursorWidth = bitmap?.width ?: 0
+        rawCursorHeight = bitmap?.height ?: 0
+        rawHotspotX = if (bitmap == null) 0 else x
+        rawHotspotY = if (bitmap == null) 0 else y
+        cursor.text = if (bitmap == null) "↖" else ""
+        cursor.background = bitmap?.let {
+            android.graphics.drawable.BitmapDrawable(resources, it).apply {
+                setFilterBitmap(true)
+            }
+        }
+        applyCursorScale()
     }
 
     private fun showCursor() {
@@ -854,6 +951,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
         if (!cursorVisible) return
         pendingCursor?.invoke()
         pendingCursor = null
+        applyCursorScale()
         val u = when (rotation) { 90 -> 1 - cursorY; 180 -> 1 - cursorX; 270 -> cursorY; else -> cursorX }
         val v = when (rotation) { 90 -> cursorX; 180 -> 1 - cursorY; 270 -> 1 - cursorX; else -> cursorY }
         cursor.x = screen.x + ((u - 0.5) * screen.scaleX + 0.5).toFloat() * screen.width - hotspotX
@@ -1313,7 +1411,7 @@ private const val CODEC_AV1 = 3
 private const val MAX_FRAME_BYTES = 4 * 1024 * 1024
 
 private fun interface FramePresented {
-    fun onPresented(epoch: Long, decodePresentMs: Long)
+    fun onPresented(epoch: Long, decodePresentUs: Long)
 }
 
 /**
@@ -1634,10 +1732,11 @@ private class StreamDecoder(
         val pts = maxOf(meta[2], lastPts + 1)
         lastPts = pts
         val now = SystemClock.elapsedRealtime()
+        val nowNs = SystemClock.elapsedRealtimeNanos()
         if (!current.surface.isValid) return
         synchronized(surfaceGate) {
             if (!isCurrentLocked(current) || configuredGeneration != current.generation) return
-            pending.queued(pts, epoch, meta[1], now)
+            pending.queued(pts, epoch, meta[1], now, nowNs)
         }
         active.queueInputBuffer(input, 0, length.toInt(), pts, if (randomAccess) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
         synchronized(surfaceGate) { surfaceGate.notifyAll() }
@@ -1772,8 +1871,8 @@ private class StreamDecoder(
     private fun presented(current: Target, source: MediaCodec, pts: Long) {
         val shownEpoch: Long
         val shownSequence: Long
-        val decodePresentMs: Long
-        val now = SystemClock.elapsedRealtime()
+        val decodePresentUs: Long
+        val nowNs = SystemClock.elapsedRealtimeNanos()
         synchronized(surfaceGate) {
             if (!isCurrentLocked(current) || configuredGeneration != current.generation || renderCodec !== source) return
             // Guard against dropped, duplicate, or stale callbacks, including callbacks after a codec reset.
@@ -1781,11 +1880,11 @@ private class StreamDecoder(
             if (slot < 0) return
             shownEpoch = pending.epochs[slot]
             shownSequence = pending.sequences[slot]
-            decodePresentMs = (now - pending.queuedAt[slot]).coerceAtLeast(0L)
+            decodePresentUs = ((nowNs - pending.queuedAtNs[slot]) / 1000L).coerceAtLeast(0L)
             hasPresentedFrame = true
         }
         viewer.nativePresented(handle, shownEpoch, shownSequence)
-        onPresented.onPresented(shownEpoch, decodePresentMs)
+        onPresented.onPresented(shownEpoch, decodePresentUs)
     }
 
     private fun checkOutputProgress(current: Target) {
@@ -1925,16 +2024,18 @@ private class PendingFrames {
     val epochs = LongArray(pts.size)
     val sequences = LongArray(pts.size)
     val queuedAt = LongArray(pts.size)
+    val queuedAtNs = LongArray(pts.size)
     private val states = ByteArray(pts.size)
     private var next = 0
 
     fun clear() { states.fill(0) }
 
-    fun queued(time: Long, epoch: Long, sequence: Long, now: Long) {
+    fun queued(time: Long, epoch: Long, sequence: Long, now: Long, nowNs: Long) {
         pts[next] = time
         epochs[next] = epoch
         sequences[next] = sequence
         queuedAt[next] = now
+        queuedAtNs[next] = nowNs
         states[next] = 1
         next = (next + 1) % pts.size
     }

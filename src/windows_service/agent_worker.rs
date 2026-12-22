@@ -246,6 +246,14 @@ impl AgentDesktopEvents {
             })
     }
 
+    pub fn send_stream_host_telemetry(&self, stream_id: u64, encode_us: u64) -> bool {
+        self.egress
+            .send_p0_control(ControlMessage::StreamHostTelemetry {
+                stream_id,
+                encode_us,
+            })
+    }
+
     pub fn send_stream_audio_state(
         &self,
         stream_id: u64,
@@ -2674,6 +2682,10 @@ mod windows_backend {
                                     HostControlItem::Cursor(cursor) => {
                                         let _ = forward_events
                                             .send_cursor_update(stream_id, &cursor);
+                                    }
+                                    HostControlItem::Telemetry { encode_us } => {
+                                        let _ = forward_events
+                                            .send_stream_host_telemetry(stream_id, encode_us);
                                     }
                                 }
                             }

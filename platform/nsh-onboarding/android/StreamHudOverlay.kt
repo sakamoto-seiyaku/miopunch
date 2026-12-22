@@ -141,10 +141,12 @@ private object HudPalette {
     val green = 0xFF30D158.toInt()
     val amber = 0xFFFF9F0A.toInt()
     val red = 0xFFFF453A.toInt()
-    val osdBg = 0x9E0C0D10.toInt()
-    val osdBorder = 0x14FFFFFF
-    val osdCodec = 0xFF7CC0FF.toInt()
-    val osdSep = 0x33FFFFFF
+    val osdBg = 0x9012141A.toInt()
+    val osdBorder = 0x44FFFFFF
+    val osdText = 0xFFF8F9FC.toInt()
+    val osdCodec = 0xFF8ECEFF.toInt()
+    val osdSep = 0x55FFFFFF
+    val osdShadow = 0x91000000.toInt()
     val rowPress = 0x1AFFFFFF
     val dangerPress = 0x22FF453A
     val segTrack = 0x0FFFFFFF
@@ -203,7 +205,7 @@ private class MioOrbView(context: Context) : View(context) {
                 outline.setOval(0, 0, view.width, view.height)
             }
         }
-        contentDescription = "MioCube 串流菜单，点击展开，拖动贴边，长按切换快捷条"
+        contentDescription = "MioCube 串流菜单，点击展开，拖动移动位置，长按切换快捷条"
     }
 
     private fun ensureShader(w: Int, h: Int) {
@@ -314,9 +316,9 @@ internal class StreamHudOverlay(
     private val orbSize = context.streamDp(38)
     private val edgeMargin = context.streamDp(4)
 
-    // Orb docked position state (defaults to top-left matching Windows & stream-redesign.html)
-    private var orbOnRight = prefs.getBoolean(PREF_ORB_RIGHT, false)
-    private var orbYRatio = prefs.getFloat(PREF_ORB_Y, 0f).coerceIn(0f, 1f)
+    // Free-floating orb position state (normalized 0..1 inside safe area; defaults to top-left)
+    private var orbXRatio = prefs.getFloat(PREF_ORB_X, 0f).let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f }
+    private var orbYRatio = prefs.getFloat(PREF_ORB_Y, 0f).let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f }
     private var draggingOrb = false
 
     // Live header telemetry state (updated in-place without tearing down menu views)
@@ -331,7 +333,7 @@ internal class StreamHudOverlay(
         private set
     val isRoot get() = page == StreamMenuPage.Root
 
-    // Independent click-through performance OSD strip (top-right, auto-avoids top-right orb)
+    // Independent click-through performance OSD strip (top-right, auto-avoids overlapping orb)
     private val osdView = TextView(context).apply {
         visibility = View.GONE
         isClickable = false
@@ -342,7 +344,9 @@ internal class StreamHudOverlay(
         textSize = 10.5f
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
-        setTextColor(HudPalette.text1)
+        setTextColor(HudPalette.osdText)
+        val shadowPx = maxOf(1f, resources.displayMetrics.density)
+        setShadowLayer(shadowPx, 0f, shadowPx, HudPalette.osdShadow)
         setPadding(context.streamDp(8), context.streamDp(3), context.streamDp(8), context.streamDp(3))
         background = GradientDrawable().apply {
             setColor(HudPalette.osdBg)
@@ -418,6 +422,11 @@ internal class StreamHudOverlay(
         menuCard.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             if (expanded) positionMenu()
         }
+        osdView.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+            if (r - l != oldR - oldL || b - t != oldB - oldT) {
+                osdView.post { updateOsdPlacement() }
+            }
+        }
     }
 
     private fun setupOrbGestures() {
@@ -481,11 +490,7 @@ internal class StreamHudOverlay(
                         val maxY = (parent.height - parent.paddingBottom - orbSize - edgeMargin).coerceAtLeast(parent.paddingTop + edgeMargin).toFloat()
                         orb.x = (startX + dx).coerceIn(minX, maxX)
                         orb.y = (startY + dy).coerceIn(minY, maxY)
-                        val midX = parent.paddingLeft + (parent.width - parent.paddingLeft - parent.paddingRight) / 2f
-                        updateOsdPlacement(
-                            previewRight = (orb.x + orbSize / 2f) >= midX,
-                            previewRelY = orb.y - parent.paddingTop
-                        )
+                        updateOsdPlacement(previewOrbX = orb.x, previewOrbY = orb.y)
                         if (expanded) positionMenu()
                     }
                 }
@@ -496,15 +501,18 @@ internal class StreamHudOverlay(
                         if (draggingOrb) {
                             draggingOrb = false
                             orb.dragging = false
-                            val safeW = (parent.width - parent.paddingLeft - parent.paddingRight).coerceAtLeast(orbSize)
-                            val safeH = (parent.height - parent.paddingTop - parent.paddingBottom - orbSize - edgeMargin * 2).coerceAtLeast(0)
-                            val midX = parent.paddingLeft + safeW / 2f
-                            orbOnRight = (orb.x + orbSize / 2f) >= midX
-                            orbYRatio = if (safeH > 0) {
-                                ((orb.y - (parent.paddingTop + edgeMargin)) / safeH).coerceIn(0f, 1f)
-                            } else 0f
+                            val minX = (parent.paddingLeft + edgeMargin).toFloat()
+                            val maxX = (parent.width - parent.paddingRight - orbSize - edgeMargin).coerceAtLeast(parent.paddingLeft + edgeMargin).toFloat()
+                            val minY = (parent.paddingTop + edgeMargin).toFloat()
+                            val maxY = (parent.height - parent.paddingBottom - orbSize - edgeMargin).coerceAtLeast(parent.paddingTop + edgeMargin).toFloat()
+                            val clampedX = orb.x.coerceIn(minX, maxX)
+                            val clampedY = orb.y.coerceIn(minY, maxY)
+                            val spanX = (maxX - minX).coerceAtLeast(0f)
+                            val spanY = (maxY - minY).coerceAtLeast(0f)
+                            orbXRatio = if (spanX > 0f) ((clampedX - minX) / spanX).coerceIn(0f, 1f) else 0f
+                            orbYRatio = if (spanY > 0f) ((clampedY - minY) / spanY).coerceIn(0f, 1f) else 0f
                             prefs.edit()
-                                .putBoolean(PREF_ORB_RIGHT, orbOnRight)
+                                .putFloat(PREF_ORB_X, orbXRatio)
                                 .putFloat(PREF_ORB_Y, orbYRatio)
                                 .apply()
                             applyOrbPosition(animate = true)
@@ -527,7 +535,7 @@ internal class StreamHudOverlay(
         val maxX = (parent.width - parent.paddingRight - orbSize - edgeMargin).coerceAtLeast(parent.paddingLeft + edgeMargin).toFloat()
         val minY = (parent.paddingTop + edgeMargin).toFloat()
         val maxY = (parent.height - parent.paddingBottom - orbSize - edgeMargin).coerceAtLeast(parent.paddingTop + edgeMargin).toFloat()
-        val x = if (orbOnRight) maxX else minX
+        val x = minX + (maxX - minX) * orbXRatio
         val y = minY + (maxY - minY) * orbYRatio
         return x to y
     }
@@ -556,10 +564,39 @@ internal class StreamHudOverlay(
     }
 
     private fun updateOsdPlacement(
-        previewRight: Boolean = orbOnRight,
-        previewRelY: Float = targetOrbXY().second - parent.paddingTop
+        previewOrbX: Float? = null,
+        previewOrbY: Float? = null
     ) {
-        val shouldAvoidLeft = previewRight && previewRelY < context.streamDp(60)
+        val sw = (parent.width - parent.paddingLeft - parent.paddingRight).coerceAtLeast(0)
+        val sh = (parent.height - parent.paddingTop - parent.paddingBottom).coerceAtLeast(0)
+        if (sw <= 0 || sh <= 0) return
+        val (orbX, orbY) = if (previewOrbX != null && previewOrbY != null) {
+            previewOrbX to previewOrbY
+        } else {
+            targetOrbXY()
+        }
+        val relOrbLeft = orbX - parent.paddingLeft
+        val relOrbTop = orbY - parent.paddingTop
+        val relOrbRight = relOrbLeft + orbSize
+        val relOrbBottom = relOrbTop + orbSize
+
+        val gap = context.streamDp(12).toFloat()
+        val osdW = osdView.width.takeIf { it > 0 }?.toFloat()
+            ?: osdView.measuredWidth.takeIf { it > 0 }?.toFloat()
+            ?: context.streamDp(220).toFloat()
+        val osdH = osdView.height.takeIf { it > 0 }?.toFloat()
+            ?: osdView.measuredHeight.takeIf { it > 0 }?.toFloat()
+            ?: context.streamDp(24).toFloat()
+        val osdRight = (sw - edgeMargin).toFloat()
+        val osdLeft = (osdRight - osdW).coerceAtLeast(edgeMargin.toFloat())
+        val osdTop = edgeMargin.toFloat()
+        val osdBottom = osdTop + osdH
+
+        val shouldAvoidLeft = relOrbRight + gap > osdLeft &&
+            relOrbLeft - gap < osdRight &&
+            relOrbBottom + gap > osdTop &&
+            relOrbTop - gap < osdBottom
+
         if (shouldAvoidLeft == osdAvoidLeft) return
         osdAvoidLeft = shouldAvoidLeft
         val lp = osdView.layoutParams as FrameLayout.LayoutParams
@@ -593,24 +630,33 @@ internal class StreamHudOverlay(
         val (orbX, orbY) = if (draggingOrb) (orb.x to orb.y) else targetOrbXY()
         val relOrbX = orbX - parent.paddingLeft
         val relOrbY = orbY - parent.paddingTop
-        val onRight = if (draggingOrb) {
-            (orbX + orbSize / 2f) >= (parent.paddingLeft + (parent.width - parent.paddingLeft - parent.paddingRight) / 2f)
-        } else orbOnRight
+        val inRightHalf = (relOrbX + orbSize / 2f) >= sw / 2f
+        val maxMenuX = (sw - desiredW - margin).coerceAtLeast(margin).toFloat()
+        val rightExpandX = relOrbX
+        val leftExpandX = relOrbX + orbSize - desiredW
 
-        val x = if (onRight) {
-            (relOrbX + orbSize - desiredW).coerceIn(margin.toFloat(), (sw - desiredW - margin).coerceAtLeast(margin).toFloat())
-        } else {
-            relOrbX.coerceIn(margin.toFloat(), (sw - desiredW - margin).coerceAtLeast(margin).toFloat())
+        val x = when {
+            inRightHalf && leftExpandX >= margin -> leftExpandX.coerceIn(margin.toFloat(), maxMenuX)
+            !inRightHalf && rightExpandX + desiredW <= sw - margin -> rightExpandX.coerceIn(margin.toFloat(), maxMenuX)
+            rightExpandX + desiredW <= sw - margin -> rightExpandX.coerceIn(margin.toFloat(), maxMenuX)
+            leftExpandX >= margin -> leftExpandX.coerceIn(margin.toFloat(), maxMenuX)
+            else -> (if (inRightHalf) leftExpandX else rightExpandX).coerceIn(margin.toFloat(), maxMenuX)
         }
 
         val cardH = menuCard.measuredHeight.takeIf { it > 0 } ?: minOf(maxBodyH + headerH, sh - margin * 2)
         val gap = context.streamDp(8)
         val belowY = relOrbY + orbSize + gap
         val aboveY = relOrbY - gap - cardH
+        val maxMenuY = (sh - cardH - margin).coerceAtLeast(margin).toFloat()
         val y = when {
             belowY + cardH <= sh - margin -> belowY
             aboveY >= margin -> aboveY
-            else -> (sh - cardH - margin).coerceAtLeast(margin).toFloat()
+            else -> {
+                val spaceBelow = (sh - margin) - belowY
+                val spaceAbove = relOrbY - gap - margin
+                if (spaceAbove > spaceBelow) aboveY.coerceIn(margin.toFloat(), maxMenuY)
+                else belowY.coerceIn(margin.toFloat(), maxMenuY)
+            }
         }
         menuCard.x = x
         menuCard.y = y
@@ -651,7 +697,8 @@ internal class StreamHudOverlay(
         codec: String,
         fps: Int,
         kbps: Long,
-        decodePresentMs: Long,
+        encodeUs: Long,
+        decodePresentUs: Long,
         rtt: Long,
         path: Int
     ) {
@@ -659,7 +706,8 @@ internal class StreamHudOverlay(
             if (osdView.visibility != View.GONE) osdView.visibility = View.GONE
             return
         }
-        if (osdView.visibility != View.VISIBLE) osdView.visibility = View.VISIBLE
+        val becameVisible = osdView.visibility != View.VISIBLE
+        if (becameVisible) osdView.visibility = View.VISIBLE
         val dotColor = when (path) {
             1 -> HudPalette.green
             2 -> HudPalette.amber
@@ -670,7 +718,16 @@ internal class StreamHudOverlay(
             kbps > 0 -> "${kbps}k"
             else -> "0.0M"
         }
-        val decodeText = if (decodePresentMs >= 0) "解${decodePresentMs}ms" else "解--ms"
+        val decodePart = if (decodePresentUs >= 0) {
+            String.format(Locale.US, "解%.1fms", decodePresentUs / 1000.0)
+        } else {
+            "解--ms"
+        }
+        val timingText = if (encodeUs >= 0) {
+            String.format(Locale.US, "编%.1f/%s", encodeUs / 1000.0, decodePart)
+        } else {
+            decodePart
+        }
         val rttText = if (rtt >= 0) "${rtt}ms" else "--"
         val pathText = when (path) {
             1 -> "直连"
@@ -688,19 +745,22 @@ internal class StreamHudOverlay(
         }
         appendColored("● ", dotColor)
         appendColored(codec.ifBlank { "—" }, HudPalette.osdCodec, bold = true)
-        appendColored(" ${fps}fps", HudPalette.text1)
+        appendColored(" ${fps}fps", HudPalette.osdText)
         appendColored(" · ", HudPalette.osdSep)
-        appendColored(bwText, HudPalette.text1)
+        appendColored(bwText, HudPalette.osdText)
         appendColored(" · ", HudPalette.osdSep)
-        appendColored(decodeText, HudPalette.text1)
+        appendColored(timingText, HudPalette.osdText)
         appendColored(" · ", HudPalette.osdSep)
         appendColored("RTT ", HudPalette.text2)
-        appendColored(rttText, HudPalette.text1)
+        appendColored(rttText, HudPalette.osdText)
         if (pathText.isNotEmpty()) {
             appendColored(" · ", HudPalette.osdSep)
-            appendColored(pathText, HudPalette.text1)
+            appendColored(pathText, HudPalette.osdText)
         }
         osdView.text = sb
+        if (becameVisible) {
+            osdView.post { updateOsdPlacement() }
+        }
     }
 
     fun navigate(target: StreamMenuPage) {
@@ -1161,8 +1221,8 @@ internal class StreamHudOverlay(
     }
 
     private companion object {
-        const val PREF_ORB_RIGHT = "orb.v2.right"
-        const val PREF_ORB_Y = "orb.v2.yRatio"
+        const val PREF_ORB_X = "orb.v3.xRatio"
+        const val PREF_ORB_Y = "orb.v3.yRatio"
         const val ORB_IDLE_ALPHA = 0.52f
     }
 }

@@ -762,6 +762,15 @@ pub struct ViewerPrefs {
     /// Host-side preference: mute host local playback while a viewer is connected (`true` by default).
     #[serde(default = "default_host_mute_enabled")]
     pub host_mute_enabled: bool,
+    /// Whether the click-through performance OSD is visible (`false` by default).
+    #[serde(default)]
+    pub osd_enabled: bool,
+    /// Free-floating orb X position as normalized basis points (`0..=10000`, `None` = default top-left).
+    #[serde(default)]
+    pub orb_x_bps: Option<u16>,
+    /// Free-floating orb Y position as normalized basis points (`0..=10000`, `None` = default top-left).
+    #[serde(default)]
+    pub orb_y_bps: Option<u16>,
 }
 
 impl Default for ViewerPrefs {
@@ -780,13 +789,33 @@ impl Default for ViewerPrefs {
             audio_enabled: true,
             audio_volume_percent: 100,
             host_mute_enabled: true,
+            osd_enabled: false,
+            orb_x_bps: None,
+            orb_y_bps: None,
         }
     }
 }
 
 impl ViewerPrefs {
+    pub fn clamp_orb_bps(bps: u16) -> u16 {
+        bps.min(10_000)
+    }
+
+    pub fn ratio_to_orb_bps(ratio: f32) -> u16 {
+        if !ratio.is_finite() {
+            return 0;
+        }
+        (ratio.clamp(0.0, 1.0) * 10_000.0).round() as u16
+    }
+
+    pub fn orb_bps_to_ratio(bps: u16) -> f32 {
+        f32::from(Self::clamp_orb_bps(bps)) / 10_000.0
+    }
+
     pub fn normalized(mut self) -> Self {
         self.audio_volume_percent = clamp_audio_volume_percent(self.audio_volume_percent);
+        self.orb_x_bps = self.orb_x_bps.map(Self::clamp_orb_bps);
+        self.orb_y_bps = self.orb_y_bps.map(Self::clamp_orb_bps);
         self
     }
 
@@ -850,6 +879,8 @@ pub enum ViewerPrefsPatch {
     AudioEnabled(bool),
     AudioVolumePercent(u8),
     HostMuteEnabled(bool),
+    OsdEnabled(bool),
+    OrbPosition { x_bps: u16, y_bps: u16 },
 }
 
 impl ViewerPrefsPatch {
@@ -870,6 +901,11 @@ impl ViewerPrefsPatch {
                 prefs.audio_volume_percent = clamp_audio_volume_percent(percent);
             }
             Self::HostMuteEnabled(enabled) => prefs.host_mute_enabled = enabled,
+            Self::OsdEnabled(enabled) => prefs.osd_enabled = enabled,
+            Self::OrbPosition { x_bps, y_bps } => {
+                prefs.orb_x_bps = Some(ViewerPrefs::clamp_orb_bps(x_bps));
+                prefs.orb_y_bps = Some(ViewerPrefs::clamp_orb_bps(y_bps));
+            }
         }
     }
 }
@@ -935,6 +971,8 @@ pub struct ViewerStatus {
     pub decoder_name: Option<String>,
     pub fps: usize,
     pub kbps: usize,
+    pub encode_us: Option<u64>,
+    pub decode_present_us: Option<u64>,
     pub decode_present_ms: Option<u64>,
     pub route: Option<MemberPathKind>,
     pub rtt_ms: Option<u64>,
@@ -985,6 +1023,8 @@ impl Default for ViewerStatus {
             decoder_name: None,
             fps: 0,
             kbps: 0,
+            encode_us: None,
+            decode_present_us: None,
             decode_present_ms: None,
             route: None,
             rtt_ms: None,
@@ -1259,5 +1299,31 @@ mod tests {
             label.as_str()
         );
         assert_eq!(serde_json::from_str::<EncoderLabel>(&text).unwrap(), label);
+    }
+
+    #[test]
+    fn viewer_prefs_patch_applies_osd_and_clamps_orb_position_bps() {
+        let mut prefs = ViewerPrefs::default();
+        assert!(!prefs.osd_enabled);
+        assert_eq!(prefs.orb_x_bps, None);
+        assert_eq!(prefs.orb_y_bps, None);
+
+        ViewerPrefsPatch::OsdEnabled(true).apply(&mut prefs);
+        ViewerPrefsPatch::OrbPosition {
+            x_bps: 3_456,
+            y_bps: 15_000,
+        }
+        .apply(&mut prefs);
+        assert!(prefs.osd_enabled);
+        assert_eq!(prefs.orb_x_bps, Some(3_456));
+        assert_eq!(prefs.orb_y_bps, Some(10_000));
+
+        let json = serde_json::to_string(&prefs).unwrap();
+        let decoded: ViewerPrefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.normalized(), prefs);
+        assert_eq!(ViewerPrefs::ratio_to_orb_bps(0.25), 2_500);
+        assert_eq!(ViewerPrefs::ratio_to_orb_bps(-0.5), 0);
+        assert_eq!(ViewerPrefs::ratio_to_orb_bps(1.5), 10_000);
+        assert!((ViewerPrefs::orb_bps_to_ratio(2_500) - 0.25).abs() < 1e-6);
     }
 }

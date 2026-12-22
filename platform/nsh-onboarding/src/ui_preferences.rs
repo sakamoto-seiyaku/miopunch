@@ -176,13 +176,8 @@ impl UiPreferencesStore {
     }
 
     pub fn for_current_user() -> Option<Self> {
-        let path = nsh_core::element::data_dir().map(|dir| dir.join(FILE_NAME));
-        #[cfg(windows)]
-        let path = path.or_else(default_user_prefs_path);
-        #[cfg(target_os = "android")]
-        let path =
-            path.or_else(|| crate::android_bridge::app_data_dir().map(|d| d.join(FILE_NAME)));
-        path.map(Self::new)
+        let dir = user_writable_prefs_dir(nsh_core::element::data_dir().as_deref());
+        dir.map(|d| Self::new(d.join(FILE_NAME)))
     }
 
     pub fn load(&self) -> UiPreferences {
@@ -234,14 +229,128 @@ impl UiPreferencesStore {
     }
 }
 
+/// Resolves the UI user's standard local preferences directory. Call from the
+/// interactive host, never from the service or desktop agent.
+#[cfg(windows)]
+pub fn default_user_prefs_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join("AppData").join("Local"))
+        })
+        .or_else(|| {
+            std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        })
+        .map(|path| path.join(crate::APP_ID))
+}
+
 /// Resolves the UI user's standard local preferences file. Call from the
 /// interactive host, never from the service or desktop agent.
 #[cfg(windows)]
 pub fn default_user_prefs_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .map(|path| path.join(crate::APP_ID).join(FILE_NAME))
+    default_user_prefs_dir().map(|path| path.join(FILE_NAME))
+}
+
+/// Returns a directory writable by the current interactive UI user.
+///
+/// On Windows, `--data-dir` may point to the hardened machine service directory
+/// (`C:\ProgramData\MioCube`, writable only by `SYSTEM` and `Administrators`).
+/// Detect protected machine directories and redirect user-scoped preferences
+/// (`ui-preferences.json`, `desktop-stream-viewer-prefs.json`) into the user's
+/// `%LOCALAPPDATA%\org.miocube.onboarding` directory instead.
+pub fn user_writable_prefs_dir(candidate: Option<&Path>) -> Option<PathBuf> {
+    let candidate = candidate.filter(|dir| !dir.as_os_str().is_empty());
+    #[cfg(windows)]
+    {
+        if let Some(dir) = candidate
+            && !is_protected_windows_machine_dir(dir)
+        {
+            return Some(dir.to_path_buf());
+        }
+        if let Some(dir) = default_user_prefs_dir() {
+            return Some(dir);
+        }
+        return candidate.map(Path::to_path_buf);
+    }
+    #[cfg(target_os = "android")]
+    {
+        return candidate
+            .map(Path::to_path_buf)
+            .or_else(|| crate::android_bridge::app_data_dir().map(Path::to_path_buf));
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
+    {
+        candidate.map(Path::to_path_buf)
+    }
+}
+
+fn normalize_windows_path_for_prefix(raw: &str) -> String {
+    let replaced = raw.replace('/', "\\");
+    let stripped = if let Some(rest) = replaced
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| replaced.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = replaced.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        replaced
+    };
+
+    let bytes = stripped.as_bytes();
+    let (prefix, tail) = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        (
+            format!("{}:", (bytes[0] as char).to_ascii_lowercase()),
+            &stripped[2..],
+        )
+    } else {
+        (String::new(), stripped.as_str())
+    };
+
+    let mut stack: Vec<String> = Vec::new();
+    for seg in tail.split('\\') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop();
+            continue;
+        }
+        stack.push(seg.to_ascii_lowercase());
+    }
+
+    if prefix.is_empty() {
+        stack.join("\\")
+    } else if stack.is_empty() {
+        format!("{prefix}\\")
+    } else {
+        format!("{prefix}\\{}", stack.join("\\"))
+    }
+}
+
+/// Checks whether `dir` lives inside Windows `%ProgramData%` (or `C:\ProgramData`),
+/// which holds machine-level service data protected against non-admin writes.
+pub fn is_protected_windows_machine_dir(dir: &Path) -> bool {
+    let normalized = normalize_windows_path_for_prefix(&dir.to_string_lossy());
+    if normalized.is_empty() {
+        return false;
+    }
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        let pd_norm = normalize_windows_path_for_prefix(&pd.to_string_lossy());
+        let pd_norm = pd_norm.trim_end_matches('\\');
+        if !pd_norm.is_empty()
+            && (normalized == pd_norm || normalized.starts_with(&format!("{pd_norm}\\")))
+        {
+            return true;
+        }
+    }
+    normalized == "c:\\programdata" || normalized.starts_with("c:\\programdata\\")
 }
 
 #[cfg(test)]
@@ -423,5 +532,36 @@ pub(crate) mod tests {
             "mesh_bookmarks": "invalid"
         }));
         assert!(malformed.mesh_bookmarks.is_empty());
+    }
+
+    #[test]
+    fn detects_protected_windows_programdata_directories() {
+        assert!(is_protected_windows_machine_dir(Path::new(
+            r"C:\ProgramData\MioCube"
+        )));
+        assert!(is_protected_windows_machine_dir(Path::new(
+            r"\\?\C:\ProgramData\MioCube"
+        )));
+        assert!(is_protected_windows_machine_dir(Path::new(
+            r"C:\\ProgramData\\MioCube"
+        )));
+        assert!(is_protected_windows_machine_dir(Path::new(
+            r"C:\Users\..\ProgramData\MioCube"
+        )));
+        assert!(is_protected_windows_machine_dir(Path::new(
+            "c:/programdata/miocube/node"
+        )));
+        assert!(is_protected_windows_machine_dir(Path::new(
+            r"C:\ProgramData"
+        )));
+        assert!(!is_protected_windows_machine_dir(Path::new(
+            r"C:\ProgramData\..\Users\stati\AppData\Local"
+        )));
+        assert!(!is_protected_windows_machine_dir(Path::new(
+            r"C:\Users\stati\AppData\Local\org.miocube.onboarding"
+        )));
+        assert!(!is_protected_windows_machine_dir(Path::new(
+            "/home/js/.config/miocube"
+        )));
     }
 }

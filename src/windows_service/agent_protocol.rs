@@ -968,6 +968,7 @@ fn p0_coalescing_key(frame: &IpcFrame) -> Option<(u8, u64)> {
             ControlMessage::DesktopInputCapture { .. } => Some((8, 0)),
             ControlMessage::StreamHostMuteChanged { .. } => Some((9, 0)),
             ControlMessage::StreamAudioExcludePid { .. } => Some((10, 0)),
+            ControlMessage::StreamHostTelemetry { stream_id, .. } => Some((11, *stream_id)),
             _ => None,
         },
         _ => None,

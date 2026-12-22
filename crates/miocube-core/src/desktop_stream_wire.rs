@@ -397,6 +397,11 @@ pub enum HostControl<Shape = serde_json::Value> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
+    /// Periodic smoothed host encode latency telemetry (microseconds).
+    HostTelemetry {
+        #[serde(with = "decimal")]
+        encode_us: u64,
+    },
     Error {
         issue: StreamIssue,
         detail: String,
