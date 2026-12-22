@@ -124,7 +124,6 @@ const QR: QrCallbacks = QrCallbacks {
 pub(crate) struct Ui {
     worker: &'static Worker,
     scope: node::NodeEpoch,
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
     owner: Owner,
     state: Signal<Snapshot>,
     message: Signal<String>,
@@ -148,7 +147,11 @@ pub(crate) struct Ui {
     pub(crate) mesh_l1_guide_dismissed: Signal<bool>,
     pub(crate) mesh_rules_open_request: Signal<Option<Option<miocube_types::VerifyingKeyId>>>,
     preferred_terminal: Signal<String>,
+    pub(crate) hidden_daily_cards: Signal<std::collections::BTreeSet<node::AclService>>,
+    pending_hide_disable: Signal<std::collections::BTreeSet<node::AclService>>,
     toast_message: Signal<Option<String>>,
+    toast_undo: Signal<Option<(node::AclService, bool)>>,
+    toast_gen: Signal<u64>,
     preferences: Signal<Option<ui_preferences::UiPreferencesStore>>,
     #[cfg(windows)]
     external_share: Signal<Option<PendingExternalShare>>,
@@ -256,6 +259,12 @@ pub(crate) enum Overlay {
     RemoteDesktopOpts,
     ClipboardOpts,
     NotifOpts(NotifSheetPage),
+    FilesOpts,
+    DailyCardsCustomize,
+    ConfirmHideDailyCard {
+        service: node::AclService,
+        reason: &'static str,
+    },
     DeviceSheet { id: String, governance: bool },
     SendFile { peer: Option<String> },
     DevNewTerminal { peer: String },
@@ -342,7 +351,6 @@ impl Ui {
         Self {
             worker,
             scope: snapshot.scope,
-            #[cfg(any(windows, test, not(feature = "host-runtime")))]
             owner: Owner::current(),
             confirm_entry: signal(confirms_entry(&snapshot.stage)),
             state: signal(snapshot),
@@ -353,6 +361,7 @@ impl Ui {
             detail_tab: signal(DeviceDetailTab::default()),
             devices_home: DevicesHomeState {
                 width: signal(element::window().width.0),
+                height: signal(element::window().height.0),
                 search: signal(String::new()),
                 scroll_offset: signal(Default::default()),
             },
@@ -370,7 +379,11 @@ impl Ui {
             mesh_l1_guide_dismissed: signal(false),
             mesh_rules_open_request: signal(None),
             preferred_terminal: signal("system".to_owned()),
+            hidden_daily_cards: signal(std::collections::BTreeSet::new()),
+            pending_hide_disable: signal(std::collections::BTreeSet::new()),
             toast_message: signal(None),
+            toast_undo: signal(None),
+            toast_gen: signal(0),
             preferences: signal(None),
             #[cfg(windows)]
             external_share: signal(None),
@@ -472,6 +485,7 @@ impl Ui {
             self.sync_stream_issue_toast(issue_at, issue);
             let scope = next.scope;
             self.state.set(next);
+            self.sync_hidden_daily_cards_with_snapshot();
             Self { scope, ..self }.route_deep_link();
             #[cfg(windows)]
             {
@@ -679,6 +693,7 @@ impl Ui {
     #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
     fn screen_region(self) -> AnyElement {
         self.watch_stream_issues();
+        self.watch_daily_card_ghosts();
         let p = UiPalette::light();
         let gallery = computed(move || self.shows_onboarding());
         #[cfg(target_os = "android")]
@@ -939,6 +954,7 @@ impl Ui {
 
     fn workbench(self) -> AnyElement {
         self.watch_stream_issues();
+        self.watch_daily_card_ghosts();
         let p = UiPalette::light();
         let never_gallery = computed(|| false);
         #[cfg(target_os = "android")]
@@ -1036,13 +1052,40 @@ impl Ui {
                                     .text_size(px(12.5))
                                     .text_color(p.terminal_text),
                             )
+                            .child(dynamic(move || {
+                                let has_toast = self
+                                    .toast_message
+                                    .get()
+                                    .is_some_and(|m| !m.trim().is_empty());
+                                if !has_toast {
+                                    return None;
+                                }
+                                self.toast_undo.get().map(|(service, prev_enabled)| {
+                                    button()
+                                        .accessibility_label(Some(SharedString::from("撤销隐藏卡片")))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(6.0))
+                                        .bg(Color::TRANSPARENT)
+                                        .hover(|s| s.bg(Color::rgba(255, 255, 255, 24)))
+                                        .on_press(move || {
+                                            self.undo_hide_daily_card(service, prev_enabled);
+                                        })
+                                        .child(
+                                            text("撤销")
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.accent),
+                                        )
+                                })
+                            }))
                             .child(
                                 button()
                                     .accessibility_label(Some(SharedString::from("关闭提示")))
                                     .px(px(4.0))
                                     .bg(Color::TRANSPARENT)
                                     .on_press(move || {
-                                        self.toast_message.set(None);
+                                        self.clear_toast();
                                         self.message.set(String::new());
                                     })
                                     .child(text("×").text_size(px(13.0)).text_color(p.terminal_muted)),
@@ -1263,6 +1306,46 @@ impl Ui {
                 .into_element()
         });
 
+        let hidden_cards_pill = dynamic(move || {
+            if in_onboarding.get() || self.route.with(Route::root) != Route::Devices {
+                return None;
+            }
+            let hidden_count = self.hidden_daily_cards_count();
+            if hidden_count == 0 {
+                return None;
+            }
+            let compact_pill = self.devices_home.width.get() < 560.0;
+            let pill_text = if compact_pill {
+                format!("隐 {hidden_count}")
+            } else {
+                format!("已隐藏 {hidden_count} 项")
+            };
+            Some(
+                button()
+                    .accessibility_label(Some(SharedString::from("管理已隐藏的首页协作卡片")))
+                    .flex_row()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(5.0))
+                    .px(px(if compact_pill { 8.0 } else { 10.0 }))
+                    .py(px(4.0))
+                    .rounded_full()
+                    .bg(p.bg_subtle)
+                    .border_1()
+                    .border_color(p.border)
+                    .hover(|s| s.bg(p.bg_hover))
+                    .on_press(move || {
+                        self.overlay.set(Some(Overlay::DailyCardsCustomize));
+                    })
+                    .child(
+                        text(pill_text)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_2),
+                    ),
+            )
+        });
+
         let lens_switcher = dynamic(move || {
             if in_onboarding.get() {
                 return view().into_element();
@@ -1446,14 +1529,17 @@ impl Ui {
                 view()
                     .flex_row()
                     .items_center()
-                    .gap(px(10.0))
+                    .min_w(px(0.0))
+                    .gap(px(8.0))
                     .child(
                         text(move || top_title.get())
                             .text_size(px(15.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_1),
+                            .text_color(p.text_1)
+                            .truncate(),
                     )
-                    .child(status_slot),
+                    .child(status_slot)
+                    .child(hidden_cards_pill),
             )
             .child(
                 view()
@@ -1592,6 +1678,7 @@ impl Ui {
             }))
             .child(dynamic(move || {
                 self.toast_message.get().map(|msg| {
+                    let undo = self.toast_undo.get();
                     view()
                         .flex_row()
                         .items_center()
@@ -1604,10 +1691,28 @@ impl Ui {
                         .border_1()
                         .border_color(p.terminal_border)
                         .child(text(msg).text_size(px(12.0)).text_color(p.terminal_text))
+                        .child(undo.map(|(service, prev_enabled)| {
+                            button()
+                                .accessibility_label(Some(SharedString::from("撤销隐藏卡片")))
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(Color::TRANSPARENT)
+                                .hover(|s| s.bg(Color::rgba(255, 255, 255, 24)))
+                                .on_press(move || {
+                                    self.undo_hide_daily_card(service, prev_enabled);
+                                })
+                                .child(
+                                    text("撤销")
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.accent),
+                                )
+                        }))
                         .child(
                             button()
                                 .bg(Color::TRANSPARENT)
-                                .on_press(move || self.toast_message.set(None))
+                                .on_press(move || self.clear_toast())
                                 .child(text("✕").text_size(px(11.0)).text_color(p.text_3)),
                         )
                 })
@@ -1766,6 +1871,13 @@ impl Ui {
             Overlay::RemoteDesktopOpts => daily_sheets_v4::render_remote_desktop_sheet(self, p),
             Overlay::ClipboardOpts => daily_sheets_v4::render_clip_sheet(self, p),
             Overlay::NotifOpts(page) => daily_sheets_v4::render_notif_sheet(self, page, p),
+            Overlay::FilesOpts => daily_sheets_v4::render_files_sheet(self, p),
+            Overlay::DailyCardsCustomize => {
+                daily_sheets_v4::render_daily_cards_customize_sheet(self, p)
+            }
+            Overlay::ConfirmHideDailyCard { service, reason } => {
+                daily_sheets_v4::render_confirm_hide_sheet(self, service, reason, p)
+            }
             Overlay::DeviceSheet { id, governance } => {
                 daily_sheets_v4::render_device_sheet(self, id, governance, p)
             }
@@ -1831,15 +1943,333 @@ impl Ui {
             self.mesh_l1_guide_dismissed
                 .set(prefs.mesh_l1_guide_dismissed);
             self.preferred_terminal.set(prefs.preferred_terminal);
+            self.hidden_daily_cards.set(prefs.hidden_daily_cards);
             self.preferences.set(Some(store));
             self.set_muted_until_ms(prefs.notif_muted_until_ms);
+            self.sync_hidden_daily_cards_with_snapshot();
         } else {
             self.developer_debug.set(debug_env);
         }
     }
 
+    fn clear_toast(self) {
+        self.toast_gen.update(|g| *g = g.wrapping_add(1));
+        self.toast_message.set(None);
+        self.toast_undo.set(None);
+    }
+
     fn show_toast(self, message: String) {
+        self.toast_gen.update(|g| *g = g.wrapping_add(1));
+        self.toast_undo.set(None);
         self.toast_message.set(Some(message));
+    }
+
+    fn show_undo_toast(self, message: String, service: node::AclService, prev_enabled: bool) {
+        let mut toast_seq = 0u64;
+        self.toast_gen.update(|g| {
+            *g = g.wrapping_add(1);
+            toast_seq = *g;
+        });
+        self.toast_undo.set(Some((service, prev_enabled)));
+        self.toast_message.set(Some(message));
+        self.owner.run(|| {
+            let _ = element::set_timeout(std::time::Duration::from_secs(4), move || {
+                if self.toast_gen.get_untracked() == toast_seq {
+                    self.clear_toast();
+                }
+            });
+        });
+    }
+
+    pub(crate) fn daily_service_enabled(self, service: node::AclService) -> bool {
+        let notif_suspended = self.notifications.suspended.get();
+        self.state
+            .with(|s| daily_service_enabled_in(s, notif_suspended, service))
+    }
+
+    pub(crate) fn daily_service_enabled_untracked(self, service: node::AclService) -> bool {
+        let notif_suspended = self.notifications.suspended.get_untracked();
+        self.state
+            .with_untracked(|s| daily_service_enabled_in(s, notif_suspended, service))
+    }
+
+    pub(crate) fn is_daily_card_hidden(self, service: node::AclService) -> bool {
+        let pref_hidden = self.hidden_daily_cards.with(|set| set.contains(&service));
+        if !pref_hidden {
+            return false;
+        }
+        let pending_disable = self
+            .pending_hide_disable
+            .with(|set| set.contains(&service));
+        pending_disable || !self.daily_service_enabled(service)
+    }
+
+    pub(crate) fn hidden_daily_cards_count(self) -> usize {
+        daily_cards_for_platform()
+            .iter()
+            .filter(|&&svc| self.is_daily_card_hidden(svc))
+            .count()
+    }
+
+    pub(crate) fn set_daily_service_enabled(self, service: node::AclService, enabled: bool) {
+        if enabled {
+            self.pending_hide_disable.update(|set| {
+                set.remove(&service);
+            });
+            if self.hidden_daily_cards.with_untracked(|s| s.contains(&service)) {
+                self.hidden_daily_cards.update(|set| {
+                    set.remove(&service);
+                });
+                if self.preferences.with_untracked(Option::is_some) {
+                    let next = self.hidden_daily_cards.get_untracked();
+                    self.save_preference(|prefs| prefs.hidden_daily_cards = next);
+                }
+            }
+        }
+        match service {
+            node::AclService::DesktopInput => {
+                #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                self.send(Action::DesktopInput(desktop_input::Action::Enable(enabled)));
+                #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+                self.send(Action::SetLocalServiceEnabled {
+                    service: node::AclService::DesktopInput,
+                    enabled,
+                });
+            }
+            node::AclService::DesktopStream => {
+                #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                self.send(Action::DesktopStream(desktop_stream::Action::HostEnabled(
+                    enabled,
+                )));
+                #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+                self.send(Action::SetLocalServiceEnabled {
+                    service: node::AclService::DesktopStream,
+                    enabled,
+                });
+            }
+            node::AclService::Clipboard => {
+                self.send(Action::ClipboardEnabled(enabled));
+            }
+            node::AclService::Notifications => {
+                if enabled {
+                    self.notifications.suspended.set(false);
+                    self.send(Action::SetLocalServiceEnabled {
+                        service: node::AclService::Notifications,
+                        enabled: true,
+                    });
+                    self.refresh_notifications(None);
+                } else {
+                    self.suspend_notifications();
+                    self.send(Action::SetLocalServiceEnabled {
+                        service: node::AclService::Notifications,
+                        enabled: false,
+                    });
+                }
+            }
+            node::AclService::Files => {
+                self.send(Action::SetLocalServiceEnabled {
+                    service: node::AclService::Files,
+                    enabled,
+                });
+            }
+            other => {
+                self.send(Action::SetLocalServiceEnabled {
+                    service: other,
+                    enabled,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn daily_card_active_session_reason(
+        self,
+        service: node::AclService,
+    ) -> Option<&'static str> {
+        self.state.with_untracked(|s| match service {
+            node::AclService::DesktopInput => {
+                #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                {
+                    let st = s.desktop_input.status();
+                    if st.controlling.is_some() || st.controlled_by.is_some() {
+                        return Some("当前正在跨屏控制键鼠，停用并隐藏会立即中断本次控制。");
+                    }
+                }
+                None
+            }
+            node::AclService::DesktopStream => {
+                #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                if s.desktop_stream.host_active_viewer().is_some() {
+                    return Some("其他设备正在观看本机桌面，停用并隐藏会立即断开该观看会话。");
+                }
+                None
+            }
+            node::AclService::Files => {
+                #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+                if s.files.active_transfer_count() > 0 || s.files.inbound_offer().is_some() {
+                    return Some("当前存在进行中或待确认的文件传输，停用并隐藏会停止接收新文件。");
+                }
+                None
+            }
+            _ => None,
+        })
+    }
+
+    pub(crate) fn request_hide_daily_card(self, service: node::AclService) {
+        if let Some(reason) = self.daily_card_active_session_reason(service) {
+            self.overlay
+                .set(Some(Overlay::ConfirmHideDailyCard { service, reason }));
+        } else {
+            self.hide_daily_card(service);
+        }
+    }
+
+    pub(crate) fn hide_daily_card(self, service: node::AclService) {
+        if !daily_cards_for_platform().contains(&service) {
+            return;
+        }
+        let was_enabled = self.daily_service_enabled_untracked(service);
+        if was_enabled {
+            self.pending_hide_disable.update(|set| {
+                set.insert(service);
+            });
+            self.set_daily_service_enabled(service, false);
+            self.owner.run(|| {
+                let _ = element::set_timeout(std::time::Duration::from_secs(8), move || {
+                    let mut expired = false;
+                    self.pending_hide_disable.update(|set| {
+                        expired = set.remove(&service);
+                    });
+                    if expired {
+                        self.sync_hidden_daily_cards_with_snapshot();
+                    }
+                });
+            });
+        }
+        let mut changed = false;
+        self.hidden_daily_cards.update(|set| {
+            changed = set.insert(service);
+        });
+        if changed && self.preferences.with_untracked(Option::is_some) {
+            let next = self.hidden_daily_cards.get_untracked();
+            self.save_preference(|prefs| prefs.hidden_daily_cards = next);
+        }
+        let should_close_overlay = matches!(
+            self.overlay.get_untracked(),
+            Some(
+                Overlay::DeskMat
+                    | Overlay::RemoteDesktopOpts
+                    | Overlay::ClipboardOpts
+                    | Overlay::NotifOpts(_)
+                    | Overlay::FilesOpts
+                    | Overlay::ConfirmHideDailyCard { .. }
+            )
+        );
+        if should_close_overlay {
+            self.close_overlay();
+        }
+        let label = daily_card_label(service);
+        self.show_undo_toast(format!("已停用并隐藏「{label}」"), service, was_enabled);
+    }
+
+    pub(crate) fn restore_daily_card_fail_closed(self, service: node::AclService) {
+        self.pending_hide_disable.update(|set| {
+            set.remove(&service);
+        });
+        let mut changed = false;
+        self.hidden_daily_cards.update(|set| {
+            changed = set.remove(&service);
+        });
+        if changed && self.preferences.with_untracked(Option::is_some) {
+            let next = self.hidden_daily_cards.get_untracked();
+            self.save_preference(|prefs| prefs.hidden_daily_cards = next);
+        }
+        if self
+            .toast_undo
+            .with_untracked(|u| u.is_some_and(|(svc, _)| svc == service))
+        {
+            self.clear_toast();
+        }
+    }
+
+    fn undo_hide_daily_card(self, service: node::AclService, prev_enabled: bool) {
+        self.restore_daily_card_fail_closed(service);
+        if prev_enabled {
+            self.set_daily_service_enabled(service, true);
+        }
+        self.clear_toast();
+    }
+
+    fn sync_hidden_daily_cards_with_snapshot(self) {
+        let pending_now = self.pending_hide_disable.get_untracked();
+        if !pending_now.is_empty() {
+            let confirmed_off: Vec<node::AclService> = self.state.with_untracked(|s| {
+                pending_now
+                    .iter()
+                    .copied()
+                    .filter(|&svc| !daily_service_backend_enabled_in(s, svc))
+                    .collect()
+            });
+            if !confirmed_off.is_empty() {
+                self.pending_hide_disable.update(|set| {
+                    for svc in &confirmed_off {
+                        set.remove(svc);
+                    }
+                });
+            }
+        }
+        let hidden_now = self.hidden_daily_cards.get_untracked();
+        if hidden_now.is_empty() {
+            return;
+        }
+        let still_pending = self.pending_hide_disable.get_untracked();
+        let notif_suspended = self.notifications.suspended.get_untracked();
+        let re_enabled: Vec<node::AclService> = self.state.with_untracked(|s| {
+            hidden_now
+                .iter()
+                .copied()
+                .filter(|svc| !still_pending.contains(svc))
+                .filter(|&svc| {
+                    if svc == node::AclService::Notifications {
+                        daily_service_backend_enabled_in(s, svc)
+                            || !notif_suspended
+                                && daily_service_enabled_in(s, notif_suspended, svc)
+                    } else {
+                        daily_service_enabled_in(s, notif_suspended, svc)
+                    }
+                })
+                .collect()
+        });
+        if re_enabled.is_empty() {
+            return;
+        }
+        if re_enabled.contains(&node::AclService::Notifications) {
+            self.notifications.suspended.set(false);
+        }
+        self.hidden_daily_cards.update(|set| {
+            for svc in &re_enabled {
+                set.remove(svc);
+            }
+        });
+        if self.preferences.with_untracked(Option::is_some) {
+            let next = self.hidden_daily_cards.get_untracked();
+            self.save_preference(|prefs| prefs.hidden_daily_cards = next);
+        }
+    }
+
+    fn watch_daily_card_ghosts(self) {
+        effect(move || {
+            let notif_suspended = self.notifications.suspended.get();
+            let _ = self.state.with(|s| {
+                (
+                    daily_service_enabled_in(s, notif_suspended, node::AclService::DesktopInput),
+                    daily_service_enabled_in(s, notif_suspended, node::AclService::DesktopStream),
+                    daily_service_enabled_in(s, notif_suspended, node::AclService::Clipboard),
+                    daily_service_enabled_in(s, notif_suspended, node::AclService::Notifications),
+                    daily_service_enabled_in(s, notif_suspended, node::AclService::Files),
+                )
+            });
+            self.sync_hidden_daily_cards_with_snapshot();
+        });
     }
 
     fn sync_stream_issue_toast(
@@ -2017,6 +2447,112 @@ impl Ui {
     }
 }
 
+pub(crate) fn daily_cards_for_platform() -> &'static [node::AclService] {
+    #[cfg(target_os = "android")]
+    {
+        &[
+            node::AclService::DesktopStream,
+            node::AclService::Clipboard,
+            node::AclService::Notifications,
+            node::AclService::Files,
+        ]
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        &[
+            node::AclService::DesktopInput,
+            node::AclService::DesktopStream,
+            node::AclService::Clipboard,
+            node::AclService::Notifications,
+            node::AclService::Files,
+        ]
+    }
+}
+
+pub(crate) fn daily_card_label(service: node::AclService) -> &'static str {
+    match service {
+        node::AclService::DesktopInput => "共享键鼠",
+        node::AclService::DesktopStream => "远程桌面",
+        node::AclService::Clipboard => "通用剪贴板",
+        node::AclService::Notifications => "跨设备通知",
+        node::AclService::Files => "接收文件",
+        other => other.as_str(),
+    }
+}
+
+fn daily_service_backend_enabled_in(snapshot: &Snapshot, service: node::AclService) -> bool {
+    if service == node::AclService::Notifications {
+        return snapshot
+            .host_features
+            .as_ref()
+            .and_then(|f| f.local_acl.as_ref())
+            .and_then(|acl| {
+                acl.services
+                    .iter()
+                    .find(|r| r.service == node::AclService::Notifications)
+            })
+            .is_some_and(|r| r.enabled);
+    }
+    daily_service_enabled_in(snapshot, false, service)
+}
+
+pub(crate) fn daily_service_enabled_in(
+    snapshot: &Snapshot,
+    notif_suspended: bool,
+    service: node::AclService,
+) -> bool {
+    let acl_row = snapshot
+        .host_features
+        .as_ref()
+        .and_then(|f| f.local_acl.as_ref())
+        .and_then(|acl| acl.services.iter().find(|r| r.service == service));
+    match service {
+        node::AclService::DesktopInput => {
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            {
+                snapshot.desktop_input.status().enabled
+            }
+            #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+            {
+                acl_row.map(|r| r.enabled).unwrap_or(false)
+            }
+        }
+        node::AclService::DesktopStream => {
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            {
+                acl_row
+                    .map(|r| r.enabled)
+                    .unwrap_or_else(|| snapshot.desktop_stream.host_enabled_state())
+            }
+            #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+            {
+                acl_row.map(|r| r.enabled).unwrap_or(false)
+            }
+        }
+        node::AclService::Clipboard => snapshot
+            .clipboard
+            .as_ref()
+            .map(|c| c.enabled())
+            .unwrap_or(false),
+        node::AclService::Notifications => {
+            acl_row.map(|r| r.enabled).unwrap_or(true) && !notif_suspended
+        }
+        node::AclService::Files => {
+            #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+            {
+                acl_row
+                    .map(|r| r.enabled)
+                    .unwrap_or_else(|| snapshot.files.receiving_enabled())
+            }
+            #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
+            {
+                acl_row.map(|r| r.enabled).unwrap_or(false)
+            }
+        }
+        _ => acl_row.map(|r| r.enabled).unwrap_or(false),
+    }
+}
+
 fn snapshot_stream_issue(
     snapshot: &Snapshot,
 ) -> (
@@ -2173,7 +2709,11 @@ pub fn App(_props: AppProps) -> impl IntoElement {
     #[cfg(target_os = "android")]
     ui.mount_back_navigation(_props.view_id, android_bridge::back_availability_changed);
     ui_kit::apply_v3_theme(false);
-    effect(move || ui.devices_home.width.set(element::window().width.0));
+    effect(move || {
+        let win = element::window();
+        ui.devices_home.width.set(win.width.0);
+        ui.devices_home.height.set(win.height.0);
+    });
     #[cfg(all(windows, feature = "host-runtime"))]
     if let Err(error) = windows_share::start_receiver(ui.worker) {
         ui.message.set(error);

@@ -38,20 +38,11 @@ use crate::{
     },
 };
 
-#[cfg(all(
-    not(target_os = "android"),
-    any(windows, test, not(feature = "host-runtime")),
-    feature = "host-runtime"
-))]
-use miocube_native::native_client::FileReceiveFolder;
-#[cfg(all(not(target_os = "android"), not(feature = "host-runtime")))]
-use miocube_types::host_ipc::FileReceiveFolderDto as FileReceiveFolder;
-
 /// Render the single-layer Settings Sheet for the active subpage.
 pub(crate) fn render(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyElement {
     let title = match page {
         SettingsSheetPage::Root => "设置",
-        SettingsSheetPage::LocalServices => "本机共享与权限",
+        SettingsSheetPage::LocalServices => "开发与私网本机服务",
         SettingsSheetPage::Relay | SettingsSheetPage::RelayFromDiag => "网络中继",
         SettingsSheetPage::Backup => "安全、备份与退出网络",
         SettingsSheetPage::Advanced => "进阶能力与调试",
@@ -59,7 +50,7 @@ pub(crate) fn render(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyElemen
 
     let back: Option<(String, Rc<dyn Fn()>)> = match page {
         SettingsSheetPage::Root => None,
-        SettingsSheetPage::Relay => Some((
+        SettingsSheetPage::LocalServices | SettingsSheetPage::Relay => Some((
             "进阶能力与调试".to_owned(),
             Rc::new(move || ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Advanced)))),
         )),
@@ -87,14 +78,13 @@ pub(crate) fn render(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyElemen
 }
 
 // ---------------------------------------------------------------------------
-// Subpage 1: Root (1 card × 5 rows + subtle Advanced entry at bottom)
+// Subpage 1: Root (1 card × 3 rows + subtle Advanced entry at bottom)
 // ---------------------------------------------------------------------------
 
 fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
     let state = ui.state;
     let editing_name = signal(false);
     let name_draft = signal(String::new());
-    let chosen_folder_label = signal(None::<String>);
 
     let display_name = computed(move || {
         state.with(|s| {
@@ -107,31 +97,6 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
         })
     });
     let has_alias = computed(move || state.with(|s| s.has_device_alias));
-
-    let enabled_services_text = computed(move || {
-        let dev_enabled = ui.dev_lens_enabled.get();
-        state.with(|s| {
-            let Some(acl) = s
-                .host_features
-                .as_ref()
-                .and_then(|f| f.local_acl.as_ref())
-            else {
-                return "查看服务权限".to_owned();
-            };
-            if dev_enabled {
-                let enabled = acl.services.iter().filter(|entry| entry.enabled).count();
-                let total = acl.services.len().max(9);
-                format!("已开启 {enabled} / {total} 项")
-            } else {
-                let enabled = acl
-                    .services
-                    .iter()
-                    .filter(|entry| is_daily_service(entry.service) && entry.enabled)
-                    .count();
-                format!("已开启 {enabled} / 5 项")
-            }
-        })
-    });
 
     let advanced_summary_text = computed(move || {
         let mut active = Vec::new();
@@ -260,57 +225,10 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
             },
         ));
 
-    // Row 2: File save location
-    let row_folder = receive_folder_row(ui, chosen_folder_label, p);
-
-    // Row 3: Close to tray (desktop) / auto-start on boot (Android)
+    // Row 2: Close to tray (desktop) / auto-start on boot (Android)
     let row_tray = tray_or_boot_row(ui, p);
 
-    // Row 4: Local services & permissions (subtitle adapts cleanly when Dev is off)
-    let row_services = button()
-        .accessibility_label(Some(SharedString::from("本机共享与权限")))
-        .w_full()
-        .bg(Color::TRANSPARENT)
-        .hover(|s| s.bg(p.bg_hover))
-        .on_press(move || ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::LocalServices))))
-        .child(
-            apple_list_row(p, true)
-                .w_full()
-                .child(
-                    view()
-                        .flex_col()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .gap(px(2.0))
-                        .child(row_title("本机共享与权限", p))
-                        .child(
-                            text(move || {
-                                if ui.dev_lens_enabled.get() {
-                                    "管理日常协作与远程开发服务放行"
-                                } else {
-                                    "远程桌面、键鼠、剪贴板、文件与通知"
-                                }
-                            })
-                            .text_size(px(12.0))
-                            .text_color(p.text_2),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            text(move || enabled_services_text.get())
-                                .text_size(px(12.0))
-                                .text_color(p.text_3),
-                        )
-                        .child(text("›").text_size(px(16.0)).text_color(p.text_3)),
-                ),
-        );
-
-    // Row 5: Security, backup & leave network
+    // Row 3: Security, backup & leave network
     let row_backup = nav_row(
         "安全、备份与退出网络",
         Some("加密备份、离线恢复卡校验与退出当前网络"),
@@ -359,135 +277,11 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
         .child(
             apple_group_card(p)
                 .child(row_name)
-                .child(row_folder)
                 .child(row_tray)
-                .child(row_services)
                 .child(row_backup),
         )
         .child(advanced_entry)
         .into_element()
-}
-
-fn receive_folder_row(ui: Ui, chosen_folder_label: Signal<Option<String>>, p: UiPalette) -> View {
-    #[cfg(all(
-        not(target_os = "android"),
-        any(windows, test, not(feature = "host-runtime"))
-    ))]
-    {
-        let subtitle = computed(move || {
-            if let Some(path) = chosen_folder_label.get() {
-                return path;
-            }
-            ui.state.with(|s| {
-                if let Some(offer) = s.files.inbound_offer()
-                    && let Some(dest) = offer.save_destination
-                {
-                    return dest;
-                }
-                "系统下载目录".to_owned()
-            })
-        });
-        let owner = ui.owner;
-        let on_change_folder = move || {
-            owner.run(|| {
-                spawn(async move {
-                    let dialog = OpenDialog::folders().title("选择文件保存位置");
-                    match pick_paths(dialog).await {
-                        Ok(Some(paths)) => {
-                            if let Some(path) = paths.into_iter().next() {
-                                let label = crate::shell_path(&path).display().to_string();
-                                let _ = chosen_folder_label.try_set(Some(label));
-                                ui.send(Action::Files(crate::shares::Action::SetReceiveFolder(
-                                    chosen_directory(path),
-                                )));
-                                ui.show_toast("已更新文件保存位置".to_owned());
-                            }
-                        }
-                        Ok(None) => (),
-                        Err(error) => {
-                            ui.message.set(format!(
-                                "无法打开文件夹选择窗口：{}",
-                                crate::sanitize_diagnostic_text(&error.to_string())
-                            ));
-                        }
-                    }
-                });
-            });
-        };
-        apple_list_row(p, true)
-            .child(
-                view()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .gap(px(2.0))
-                    .child(row_title("文件保存位置", p))
-                    .child(
-                        text(move || subtitle.get())
-                            .text_size(px(12.0))
-                            .text_color(p.text_2),
-                    ),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(when(
-                        move || chosen_folder_label.with(Option::is_some),
-                        move || {
-                            action_button_xs("恢复默认", ButtonVariant::Ghost, p, move || {
-                                chosen_folder_label.set(None);
-                                ui.send(Action::Files(crate::shares::Action::SetReceiveFolder(
-                                    FileReceiveFolder::SystemDownloads,
-                                )));
-                                ui.show_toast("已恢复系统下载目录".to_owned());
-                            })
-                        },
-                    ))
-                    .child(action_button_xs(
-                        "更改…",
-                        ButtonVariant::Secondary,
-                        p,
-                        on_change_folder,
-                    )),
-            )
-    }
-
-    #[cfg(not(all(
-        not(target_os = "android"),
-        any(windows, test, not(feature = "host-runtime"))
-    )))]
-    {
-        let _ = (ui, chosen_folder_label);
-        apple_list_row(p, true).child(
-            view()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.0))
-                .gap(px(2.0))
-                .child(row_title("文件保存位置", p))
-                .child(
-                    text("由当前宿主系统下载目录管理")
-                        .text_size(px(12.0))
-                        .text_color(p.text_2),
-                ),
-        )
-    }
-}
-
-#[cfg(all(
-    not(target_os = "android"),
-    any(windows, test, not(feature = "host-runtime")),
-    feature = "host-runtime"
-))]
-fn chosen_directory(path: PathBuf) -> FileReceiveFolder {
-    FileReceiveFolder::ChosenDirectory(path)
-}
-
-#[cfg(all(not(target_os = "android"), not(feature = "host-runtime")))]
-fn chosen_directory(path: PathBuf) -> FileReceiveFolder {
-    FileReceiveFolder::ChosenDirectory { path }
 }
 
 fn tray_or_boot_row(ui: Ui, p: UiPalette) -> View {
@@ -740,43 +534,43 @@ fn local_services_page(ui: Ui, p: UiPalette) -> AnyElement {
 
     let expanded_limit_service: Signal<Option<AclService>> = signal(None);
 
-    let daily_order: &'static [AclService] =
-        &[DesktopStream, DesktopInput, Clipboard, Files, Notifications];
     let dev_order: &'static [AclService] = &[TcpForward, UdpForward, Terminal, Web];
 
     view()
         .flex_col()
         .gap(px(14.0))
         .child(
-            text(move || {
-                if ui.dev_lens_enabled.get() {
-                    "日常协作服务开启即对同网正式成员自动可用，可单独限制某台设备；开发服务按白名单放行。"
-                } else {
-                    "总开关开启即对同网设备自动可用，可按需单独限制某台设备。"
-                }
+            text(move || match (ui.dev_lens_enabled.get(), ui.mesh_lens_enabled.get()) {
+                (true, true) => "日常协作能力请在首页对应卡片直接管理；本页用于管理远程开发白名单与虚拟私网入站规则。",
+                (true, false) => "日常协作能力请在首页对应卡片直接管理；本页用于管理远程开发服务的本机白名单放行。",
+                (false, true) => "日常协作能力请在首页对应卡片直接管理；本页用于管理本机的虚拟私网入站规则。",
+                (false, false) => "日常协作能力请在首页对应卡片直接管理。",
             })
             .text_size(px(12.5))
             .text_color(p.text_2),
         )
         .child(when(
-            move || services.with(Vec::is_empty),
+            move || !ui.dev_lens_enabled.get() && !ui.mesh_lens_enabled.get(),
             move || {
                 inline_note(
-                    "等待宿主同步本机共享服务列表…",
+                    "尚未开启「远程开发」或「虚拟私网」模式；可在上一页按需开启。",
                     Tone::Neutral,
                     p,
                 )
             },
         ))
-        .child(service_group_section(
-            "日常协作服务",
-            daily_order,
-            ui,
-            services,
-            peers,
-            live,
-            expanded_limit_service,
-            p,
+        .child(when(
+            move || {
+                (ui.dev_lens_enabled.get() || ui.mesh_lens_enabled.get())
+                    && services.with(Vec::is_empty)
+            },
+            move || {
+                inline_note(
+                    "正在同步本机服务列表…",
+                    Tone::Neutral,
+                    p,
+                )
+            },
         ))
         .child(when(
             move || ui.dev_lens_enabled.get(),
@@ -2641,14 +2435,34 @@ fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
                         )),
                 ),
         )
-        .child(apple_group_card(p).child(nav_row(
-            "网络中继",
-            Some("直连受限时自动回落中继与成员协助转发"),
-            move || relay_summary_text.get(),
-            false,
-            move || ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Relay))),
-            p,
-        )))
+        .child(
+            apple_group_card(p)
+                .child(nav_row(
+                    "网络中继",
+                    Some("直连受限时自动回落中继与成员协助转发"),
+                    move || relay_summary_text.get(),
+                    false,
+                    move || ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Relay))),
+                    p,
+                ))
+                .child(when(
+                    move || ui.dev_lens_enabled.get() || ui.mesh_lens_enabled.get(),
+                    move || {
+                        nav_row(
+                            "开发与私网本机服务权限",
+                            Some("管理远程开发服务白名单与虚拟私网入站规则"),
+                            || "查看".to_owned(),
+                            true,
+                            move || {
+                                ui.overlay.set(Some(Overlay::Settings(
+                                    SettingsSheetPage::LocalServices,
+                                )));
+                            },
+                            p,
+                        )
+                    },
+                )),
+        )
         .into_element()
 }
 

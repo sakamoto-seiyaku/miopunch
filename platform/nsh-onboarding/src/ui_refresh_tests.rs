@@ -1402,20 +1402,18 @@ fn product_navigation_reaches_service_and_peer_tools_without_debug() {
     find_accessible_view(&clip, "启用通用剪贴板");
     press(&mut core, find_accessible_view(&clip, "关闭"));
 
+    let files_opts = press(&mut core, find_press_node(&home, "接收文件"));
+    assert_no_developer_ui(&files_opts);
+    find_accessible_view(&files_opts, "允许接收文件");
+    press(&mut core, find_accessible_view(&files_opts, "关闭"));
+
     let settings = press(&mut core, find_accessible_view(&home, "设置"));
     assert_no_developer_ui(&settings);
-    let services = press(&mut core, find_accessible_view(&settings, "本机共享与权限"));
-    assert_no_developer_ui(&services);
-    for label in [
-        "桌面串流开关",
-        "跨屏键鼠开关",
-        "剪贴板同步开关",
-        "文件接收开关",
-    ] {
-        find_accessible_view(&services, label);
-    }
-    let settings_root = press(&mut core, find_accessible_view(&services, "返回 设置"));
-    let advanced = press(&mut core, find_accessible_view(&settings_root, "进阶能力与调试"));
+    assert!(!settings.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "本机共享与权限" || text.text == "文件保存位置"
+    )));
+    let advanced = press(&mut core, find_accessible_view(&settings, "进阶能力与调试"));
     let relay = press(&mut core, find_accessible_view(&advanced, "网络中继"));
     assert_no_developer_ui(&relay);
     find_accessible_view(&relay, "允许本机临时协助转发");
@@ -1611,11 +1609,10 @@ fn ready_screen_keeps_unchanged_controls_during_refresh() {
         "device refresh deleted unchanged controls"
     );
     let settings = press(&mut core, settings_btn);
-    let local = press(&mut core, find_accessible_view(&settings, "本机共享与权限"));
-    assert!(local.iter().any(|item| {
-        matches!(item, MountItem::Text { text, .. } if text.text.contains("对同网设备自动可用"))
+    assert!(settings.iter().any(|item| {
+        matches!(item, MountItem::Text { text, .. } if text.text == "安全、备份与退出网络")
     }));
-    press(&mut core, find_accessible_view(&local, "关闭"));
+    press(&mut core, find_accessible_view(&settings, "关闭"));
     let desk = press(&mut core, desk_btn);
     assert!(desk.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text == "共享键鼠 · 多屏刚体桌垫")
@@ -2776,7 +2773,7 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     assert!(core.component_event(settings_btn, EventKind::Press, &EventPayload::None));
     let on_sheet = core.commit().expect("opened settings sheet");
     assert!(on_sheet.items.iter().any(|item| matches!(
-        item, MountItem::Text { text, .. } if text.text == "本机共享与权限"
+        item, MountItem::Text { text, .. } if text.text == "安全、备份与退出网络"
     )));
     assert!(
         !on_sheet
@@ -8485,22 +8482,30 @@ fn ordinary_daily_mode_hides_dev_and_mesh_leaks_and_opens_remote_desktop_sheet()
     find_accessible_view(&rd, "别人看我桌面时自动静音本机扬声器");
     press(&mut core, find_accessible_view(&rd, "关闭"));
 
-    // 2. Settings root shows / 5 daily count and omits P2P Relay / genesis wording; LocalServices hides Dev & Mesh groups.
+    // 2. Settings root is slimmed to 3 rows (no duplicate local services or file folder row) and omits P2P Relay / genesis wording.
     let settings = press(&mut core, find_accessible_view(&home, "设置"));
     assert!(settings.iter().any(|item| matches!(
         item,
-        MountItem::Text { text, .. } if text.text.contains("/ 5 项")
+        MountItem::Text { text, .. } if text.text == "本机名称"
+    )));
+    assert!(settings.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "安全、备份与退出网络"
     )));
     assert!(!settings.iter().any(|item| matches!(
         item,
-        MountItem::Text { text, .. } if text.text.contains("P2P 中继服务器") || text.text.contains("持有创世凭证")
+        MountItem::Text { text, .. }
+            if text.text == "本机共享与权限"
+                || text.text == "文件保存位置"
+                || text.text.contains("P2P 中继服务器")
+                || text.text.contains("持有创世凭证")
     )));
-    let services = press(&mut core, find_accessible_view(&settings, "本机共享与权限"));
-    assert!(!services.iter().any(|item| matches!(
+    let advanced = press(&mut core, find_accessible_view(&settings, "进阶能力与调试"));
+    assert!(!advanced.iter().any(|item| matches!(
         item,
-        MountItem::Text { text, .. } if text.text == "远程开发服务" || text.text.contains("虚拟私网入站")
+        MountItem::Text { text, .. } if text.text == "开发与私网本机服务权限"
     )));
-    press(&mut core, find_accessible_view(&services, "关闭"));
+    press(&mut core, find_accessible_view(&advanced, "关闭"));
 
     // 3. Device sheet hides Dev & Mesh leaks when both lenses are off while keeping governance untouched.
     let expanded = press(&mut core, find_press_node(&home, "当前离线 (1 台) · Remote"));
@@ -8572,14 +8577,15 @@ fn dev_only_and_mesh_only_lenses_reveal_only_their_own_sections() {
     core.mount_root(&element::Root::of::<DevOnlyWorkbench>());
     let home = core.commit().unwrap().items;
     let settings = press(&mut core, find_accessible_view(&home, "设置"));
-    let services = press(&mut core, find_accessible_view(&settings, "本机共享与权限"));
+    let advanced = press(&mut core, find_accessible_view(&settings, "进阶能力与调试"));
+    let services = press(&mut core, find_accessible_view(&advanced, "开发与私网本机服务权限"));
     assert!(services.iter().any(|item| matches!(
         item,
         MountItem::Text { text, .. } if text.text == "远程开发服务"
     )));
     assert!(!services.iter().any(|item| matches!(
         item,
-        MountItem::Text { text, .. } if text.text.contains("虚拟私网入站")
+        MountItem::Text { text, .. } if text.text == "日常协作服务" || text.text.contains("虚拟私网入站")
     )));
     press(&mut core, find_accessible_view(&services, "关闭"));
     let expanded = press(&mut core, find_press_node(&home, "当前离线 (1 台) · Remote"));
@@ -8605,10 +8611,11 @@ fn dev_only_and_mesh_only_lenses_reveal_only_their_own_sections() {
     core.mount_root(&element::Root::of::<MeshOnlyWorkbench>());
     let home = core.commit().unwrap().items;
     let settings = press(&mut core, find_accessible_view(&home, "设置"));
-    let services = press(&mut core, find_accessible_view(&settings, "本机共享与权限"));
+    let advanced = press(&mut core, find_accessible_view(&settings, "进阶能力与调试"));
+    let services = press(&mut core, find_accessible_view(&advanced, "开发与私网本机服务权限"));
     assert!(!services.iter().any(|item| matches!(
         item,
-        MountItem::Text { text, .. } if text.text == "远程开发服务"
+        MountItem::Text { text, .. } if text.text == "日常协作服务" || text.text == "远程开发服务"
     )));
     assert!(services.iter().any(|item| matches!(
         item,
@@ -8659,7 +8666,8 @@ fn enabling_dev_or_mesh_lens_reveals_matching_settings_and_device_sheet_sections
     let home = core.commit().unwrap().items;
 
     let settings = press(&mut core, find_accessible_view(&home, "设置"));
-    let services = press(&mut core, find_accessible_view(&settings, "本机共享与权限"));
+    let advanced = press(&mut core, find_accessible_view(&settings, "进阶能力与调试"));
+    let services = press(&mut core, find_accessible_view(&advanced, "开发与私网本机服务权限"));
     assert!(services.iter().any(|item| matches!(
         item,
         MountItem::Text { text, .. } if text.text == "远程开发服务"
@@ -8684,4 +8692,462 @@ fn enabling_dev_or_mesh_lens_reveals_matching_settings_and_device_sheet_sections
         item,
         MountItem::Text { text, .. } if text.text == "端口转发"
     )));
+}
+
+#[test]
+fn daily_grid_columns_and_density_hysteresis_match_spec() {
+    use crate::daily_lens_v4::{daily_grid_columns, next_compact_density};
+
+    // Ultra-wide >= 1320
+    assert_eq!(daily_grid_columns(1400.0, 5), 5);
+    assert_eq!(daily_grid_columns(1400.0, 4), 4);
+    assert_eq!(daily_grid_columns(1400.0, 3), 3);
+    assert_eq!(daily_grid_columns(1400.0, 2), 2);
+    assert_eq!(daily_grid_columns(1400.0, 1), 1);
+
+    // Standard 900..1320
+    assert_eq!(daily_grid_columns(1120.0, 5), 3);
+    assert_eq!(daily_grid_columns(1120.0, 4), 4);
+    assert_eq!(daily_grid_columns(1120.0, 3), 3);
+    assert_eq!(daily_grid_columns(1120.0, 2), 2);
+    assert_eq!(daily_grid_columns(1120.0, 1), 1);
+
+    // Mid-narrow 760..900
+    assert_eq!(daily_grid_columns(820.0, 5), 3);
+    assert_eq!(daily_grid_columns(820.0, 4), 2);
+    assert_eq!(daily_grid_columns(820.0, 3), 3);
+    assert_eq!(daily_grid_columns(820.0, 2), 2);
+
+    // Narrow 560..760
+    assert_eq!(daily_grid_columns(680.0, 5), 2);
+    assert_eq!(daily_grid_columns(680.0, 4), 2);
+    assert_eq!(daily_grid_columns(680.0, 3), 2);
+    assert_eq!(daily_grid_columns(680.0, 2), 2);
+    assert_eq!(daily_grid_columns(680.0, 1), 1);
+
+    // Mobile < 560
+    for n in 0..=5 {
+        assert_eq!(daily_grid_columns(390.0, n), 1);
+    }
+
+    // Desktop height hysteresis: <740 compact, >=760 spacious, 740..760 holds previous
+    assert!(next_compact_density(1120.0, 739.0, false));
+    assert!(next_compact_density(1120.0, 750.0, true));
+    assert!(!next_compact_density(1120.0, 750.0, false));
+    assert!(!next_compact_density(1120.0, 760.0, true));
+
+    // Mobile (<560) locks compact regardless of height (immune to soft keyboard resize)
+    assert!(next_compact_density(390.0, 900.0, false));
+    assert!(next_compact_density(390.0, 420.0, false));
+}
+
+#[test]
+fn daily_five_cards_hide_undo_recall_and_zero_ghost_invariants() {
+    #[component]
+    fn FiveCardsWorkbench() -> impl IntoElement {
+        let ui = product_ui();
+        ui.state.update(|s| {
+            if let Some(acl) = s
+                .host_features
+                .as_mut()
+                .and_then(|f| f.local_acl.as_mut())
+            {
+                for row in &mut acl.services {
+                    if row.service == node::AclService::Files {
+                        row.enabled = false;
+                    }
+                }
+            }
+            s.files = shares::Snapshot::for_test(false, vec![], vec![], vec![], Default::default());
+        });
+        view()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(ui.screen_region())
+            .child(
+                view()
+                    .accessible(true)
+                    .label("__test_external_enable_files")
+                    .on_press(move || {
+                        let mut external = ui.state.get_untracked();
+                        if let Some(acl) = external
+                            .host_features
+                            .as_mut()
+                            .and_then(|f| f.local_acl.as_mut())
+                        {
+                            for row in &mut acl.services {
+                                if row.service == node::AclService::Files {
+                                    row.enabled = true;
+                                }
+                            }
+                        }
+                        ui.apply_snapshot(external);
+                    }),
+            )
+            .child(
+                view()
+                    .accessible(true)
+                    .label("__test_hide_all_five")
+                    .on_press(move || {
+                        let mut all_off = ui.state.get_untracked();
+                        if let Some(acl) = all_off
+                            .host_features
+                            .as_mut()
+                            .and_then(|f| f.local_acl.as_mut())
+                        {
+                            for row in &mut acl.services {
+                                row.enabled = false;
+                            }
+                        }
+                        all_off.clipboard = None;
+                        all_off.files = shares::Snapshot::for_test(
+                            false,
+                            vec![],
+                            vec![],
+                            vec![],
+                            Default::default(),
+                        );
+                        ui.apply_snapshot(all_off);
+                        ui.notifications.suspended.set(true);
+                        for &svc in crate::daily_cards_for_platform() {
+                            ui.hide_daily_card(svc);
+                        }
+                    }),
+            )
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(1120.), Points(860.)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<FiveCardsWorkbench>());
+    let home = core.commit().unwrap().items;
+
+    // 1. All 5 cards render on home, zero section headers, zero hidden pill in topbar.
+    for title in ["共享键鼠", "远程桌面", "通用剪贴板", "跨设备通知", "接收文件"] {
+        assert!(
+            home.iter()
+                .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == title)),
+            "missing daily card: {title}"
+        );
+    }
+    assert!(!home.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "本机共享" || text.text.starts_with("已隐藏 ")
+    )));
+
+    // 2. Disabled card stays in place and shows inline "· 隐藏" while keeping "选项 ›".
+    let hide_files_btn = find_accessible_view(&home, "隐藏接收文件卡片");
+    let after_hide = press(&mut core, hide_files_btn);
+    assert!(after_hide.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "已隐藏 1 项"
+    )));
+    assert!(after_hide.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text.contains("已停用并隐藏「接收文件」")
+    )));
+    assert!(!after_hide.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "接收文件"
+    )));
+
+    // 3. Clicking Undo in toast restores card and clears topbar hidden pill.
+    let after_undo = press(&mut core, find_accessible_view(&after_hide, "撤销隐藏卡片"));
+    assert!(after_undo.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "接收文件"
+    )));
+    assert!(!after_undo.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text.starts_with("已隐藏 ")
+    )));
+
+    // 4. Hide again, then recall via topbar pill -> Fail-Closed (returns OFF).
+    let hidden_again = press(&mut core, find_accessible_view(&after_undo, "隐藏接收文件卡片"));
+    let customize = press(
+        &mut core,
+        find_accessible_view(&hidden_again, "管理已隐藏的首页协作卡片"),
+    );
+    assert!(customize.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "首页协作卡片"
+    )));
+    let after_recall = press(&mut core, find_accessible_view(&customize, "在首页显示接收文件"));
+    assert!(
+        after_recall.iter().any(|item| matches!(
+            item,
+            MountItem::Text { text, .. } if text.text == "首页显示 · 已关闭"
+        )),
+        "recalling a hidden card must stay Fail-Closed (OFF)"
+    );
+    let external_enable_btn = find_accessible_view(&home, "__test_external_enable_files");
+    let hide_all_btn = find_accessible_view(&home, "__test_hide_all_five");
+    let hide_files_after_recall = find_accessible_view(&after_recall, "隐藏接收文件卡片");
+    let _back_home = press(&mut core, find_accessible_view(&customize, "关闭"));
+
+    // 5. Zero-ghost invariant: external enable clears hidden state automatically.
+    let hidden_for_ghost = press(&mut core, hide_files_after_recall);
+    assert!(hidden_for_ghost.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "已隐藏 1 项"
+    )));
+    let after_external = press(&mut core, external_enable_btn);
+    assert!(
+        !after_external.iter().any(|item| matches!(
+            item,
+            MountItem::Text { text, .. } if text.text.starts_with("已隐藏 ")
+        )),
+        "enabled => !hidden must auto-clear hidden state"
+    );
+    assert!(after_external.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "接收文件"
+    )));
+
+    // 6. Hiding all 5 cards collapses the grid to 0 and keeps topbar pill at 5.
+    let zero_cards = press(&mut core, hide_all_btn);
+    assert!(zero_cards.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "已隐藏 5 项"
+    )));
+    for title in ["共享键鼠", "远程桌面", "通用剪贴板", "跨设备通知", "接收文件"] {
+        assert!(
+            !zero_cards
+                .iter()
+                .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == title)),
+            "all hidden cards should collapse grid: {title}"
+        );
+    }
+}
+
+#[test]
+fn active_session_hide_shows_confirm_sheet_before_disabling() {
+    #[component]
+    fn ActiveFileTransferWorkbench() -> impl IntoElement {
+        let ui = product_ui();
+        let incoming = make_file_task(
+            "active-file-1",
+            "receive",
+            "remote-device",
+            "deck.pdf",
+            false,
+            FileState::AwaitingApproval,
+            0,
+            1024,
+            None,
+            None,
+        );
+        ui.state.update(|s| {
+            if let Some(acl) = s
+                .host_features
+                .as_mut()
+                .and_then(|f| f.local_acl.as_mut())
+            {
+                for row in &mut acl.services {
+                    if row.service == node::AclService::Files {
+                        row.enabled = true;
+                    }
+                }
+            }
+            s.files = shares::Snapshot::for_test(
+                true,
+                vec![],
+                vec![],
+                vec![incoming],
+                Default::default(),
+            );
+        });
+        view()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .child(ui.screen_region())
+            .child(
+                view()
+                    .accessible(true)
+                    .label("__test_stale_on_snapshot")
+                    .on_press(move || {
+                        let stale = ui.state.get_untracked();
+                        ui.apply_snapshot(stale);
+                    }),
+            )
+            .child(
+                view()
+                    .accessible(true)
+                    .label("__test_confirm_off_snapshot")
+                    .on_press(move || {
+                        let mut off = ui.state.get_untracked();
+                        if let Some(acl) = off
+                            .host_features
+                            .as_mut()
+                            .and_then(|f| f.local_acl.as_mut())
+                        {
+                            for row in &mut acl.services {
+                                if row.service == node::AclService::Files {
+                                    row.enabled = false;
+                                }
+                            }
+                        }
+                        off.files = shares::Snapshot::for_test(
+                            false,
+                            vec![],
+                            vec![],
+                            vec![],
+                            Default::default(),
+                        );
+                        ui.apply_snapshot(off);
+                    }),
+            )
+            .child(
+                view()
+                    .accessible(true)
+                    .label("__test_external_re_enable_files")
+                    .on_press(move || {
+                        let mut on = ui.state.get_untracked();
+                        if let Some(acl) = on
+                            .host_features
+                            .as_mut()
+                            .and_then(|f| f.local_acl.as_mut())
+                        {
+                            for row in &mut acl.services {
+                                if row.service == node::AclService::Files {
+                                    row.enabled = true;
+                                }
+                            }
+                        }
+                        ui.apply_snapshot(on);
+                    }),
+            )
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(1120.), Points(860.)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<ActiveFileTransferWorkbench>());
+    let home = core.commit().unwrap().items;
+    let stale_btn = find_accessible_view(&home, "__test_stale_on_snapshot");
+    let confirm_off_btn = find_accessible_view(&home, "__test_confirm_off_snapshot");
+    let external_on_btn = find_accessible_view(&home, "__test_external_re_enable_files");
+
+    // Inbound file offer must render exclusively in Live Pill, not in top priority_strip.
+    assert!(!home.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text.contains("确认接收后将保存到本机默认接收目录")
+    )));
+    assert!(home.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text.contains("deck.pdf")
+    )));
+    find_accessible_view(&home, "拒收");
+    find_accessible_view(&home, "接收");
+
+    // Requesting hide while an active/pending transfer exists opens confirmation sheet first.
+    let files_sheet = press(&mut core, find_press_node(&home, "接收文件"));
+    let confirm = press(
+        &mut core,
+        find_accessible_view(&files_sheet, "停用并从首页隐藏接收文件"),
+    );
+    assert!(confirm.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text == "停用并隐藏「接收文件」？"
+    )));
+    assert!(
+        !confirm.iter().any(|item| matches!(
+            item,
+            MountItem::Text { text, .. } if text.text.starts_with("已隐藏 ")
+        )),
+        "must not hide before confirmation"
+    );
+
+    // Confirming immediately hides the card, shows topbar pill & undo toast even while backend snapshot is still ON.
+    let confirmed = press(&mut core, find_press_node(&confirm, "仍停用并隐藏"));
+    assert!(confirmed.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text.contains("已停用并隐藏「接收文件」")
+    )));
+    assert!(
+        confirmed.iter().any(|item| matches!(
+            item,
+            MountItem::Text { text, .. } if text.text == "已隐藏 1 项"
+        )),
+        "hiding an ON card must immediately update topbar pill"
+    );
+    assert!(
+        !confirmed.iter().any(|item| matches!(
+            item,
+            MountItem::Text { text, .. } if text.text == "接收文件"
+        )),
+        "hiding an ON card must immediately remove card from home"
+    );
+
+    // An intermediate stale snapshot with enabled=true must NOT wipe the pending hide or repaint cards.
+    assert!(core.component_event(stale_btn, EventKind::Press, &EventPayload::None));
+    let after_stale = core.commit();
+    assert!(
+        after_stale.as_ref().is_none_or(|c| !c.items.iter().any(|item| matches!(
+            item,
+            MountItem::Text { text, .. } if text.text == "接收文件"
+        ))),
+        "stale ON snapshot must not revert in-flight hide"
+    );
+
+    // Once backend confirms disabled=false, card stays hidden; a later external enable=true auto-clears hidden (zero-ghost).
+    assert!(core.component_event(confirm_off_btn, EventKind::Press, &EventPayload::None));
+    let _ = core.commit();
+    let after_re_enable = press(&mut core, external_on_btn);
+    assert!(
+        after_re_enable.iter().any(|item| matches!(
+            item,
+            MountItem::Text { text, .. } if text.text == "接收文件"
+        )),
+        "external enable after disable confirmation must restore card automatically"
+    );
+}
+
+#[test]
+fn files_opts_sheet_displays_persisted_receive_folder() {
+    #[component]
+    fn CustomFolderWorkbench() -> impl IntoElement {
+        let ui = product_ui();
+        ui.state.update(|s| {
+            if let Some(acl) = s
+                .host_features
+                .as_mut()
+                .and_then(|f| f.local_acl.as_mut())
+            {
+                for row in &mut acl.services {
+                    if row.service == node::AclService::Files {
+                        row.enabled = true;
+                    }
+                }
+            }
+            let mut files =
+                shares::Snapshot::for_test(true, vec![], vec![], vec![], Default::default());
+            files.set_test_receive_folder(
+                miocube_native::native_client::FileReceiveFolder::ChosenDirectory(
+                    std::path::PathBuf::from("/tmp/MioArchive"),
+                ),
+                std::path::PathBuf::from("/tmp/MioArchive"),
+            );
+            s.files = files;
+        });
+        ui.screen_region()
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(1120.), Points(860.)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<CustomFolderWorkbench>());
+    let home = core.commit().unwrap().items;
+    assert!(home.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text.contains("存至 MioArchive")
+    )));
+
+    let sheet = press(&mut core, find_press_node(&home, "接收文件"));
+    assert!(sheet.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. } if text.text.contains("/tmp/MioArchive")
+    )));
+    find_press_node(&sheet, "打开目录");
+    find_press_node(&sheet, "恢复默认");
+    find_press_node(&sheet, "更改…");
 }

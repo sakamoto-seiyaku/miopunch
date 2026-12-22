@@ -48,6 +48,8 @@ pub struct DevicesCallbacks {
 pub struct DevicesHomeState {
     /// Logical window width, not physical pixels.
     pub width: Signal<f32>,
+    /// Logical window height, not physical pixels.
+    pub height: Signal<f32>,
     pub search: Signal<String>,
     pub scroll_offset: Signal<Point<Points>>,
 }

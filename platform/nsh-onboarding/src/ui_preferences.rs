@@ -1,11 +1,14 @@
 //! Preferences owned by the UI user's profile, independent of the node.
 
 use std::{
+    collections::BTreeSet,
     fs, io,
     io::Write,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
 };
+
+use miocube_types::host_ipc::AclService;
 
 const FILE_NAME: &str = "ui-preferences.json";
 static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
@@ -76,6 +79,7 @@ pub struct UiPreferences {
     pub notif_muted_until_ms: Option<u64>,
     pub mesh_bookmarks: Vec<MeshSiteBookmark>,
     pub mesh_l1_guide_dismissed: bool,
+    pub hidden_daily_cards: BTreeSet<AclService>,
 }
 
 impl Default for UiPreferences {
@@ -92,12 +96,31 @@ impl Default for UiPreferences {
             notif_muted_until_ms: None,
             mesh_bookmarks: Vec::new(),
             mesh_l1_guide_dismissed: false,
+            hidden_daily_cards: BTreeSet::new(),
         }
+    }
+}
+
+fn parse_daily_card_service(raw: &str) -> Option<AclService> {
+    match raw {
+        "desktop_input" => Some(AclService::DesktopInput),
+        "desktop_stream" => Some(AclService::DesktopStream),
+        "clipboard" => Some(AclService::Clipboard),
+        "notifications" => Some(AclService::Notifications),
+        "files" => Some(AclService::Files),
+        _ => None,
     }
 }
 
 impl UiPreferences {
     pub fn to_json(&self) -> serde_json::Value {
+        let hidden_daily_cards: Vec<&'static str> = self
+            .hidden_daily_cards
+            .iter()
+            .copied()
+            .filter(|svc| parse_daily_card_service(svc.as_str()).is_some())
+            .map(AclService::as_str)
+            .collect();
         serde_json::json!({
             "close_to_tray": self.close_to_tray,
             "developer_debug": self.developer_debug,
@@ -110,6 +133,7 @@ impl UiPreferences {
             "notif_muted_until_ms": self.notif_muted_until_ms,
             "mesh_bookmarks": self.mesh_bookmarks.iter().map(MeshSiteBookmark::to_json).collect::<Vec<_>>(),
             "mesh_l1_guide_dismissed": self.mesh_l1_guide_dismissed,
+            "hidden_daily_cards": hidden_daily_cards,
         })
     }
 
@@ -131,6 +155,16 @@ impl UiPreferences {
                     .iter()
                     .filter_map(MeshSiteBookmark::from_json)
                     .collect()
+            })
+            .unwrap_or_default();
+        let hidden_daily_cards = value["hidden_daily_cards"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .filter_map(parse_daily_card_service)
+                    .collect::<BTreeSet<_>>()
             })
             .unwrap_or_default();
         Self {
@@ -160,6 +194,7 @@ impl UiPreferences {
             mesh_l1_guide_dismissed: value["mesh_l1_guide_dismissed"]
                 .as_bool()
                 .unwrap_or(defaults.mesh_l1_guide_dismissed),
+            hidden_daily_cards,
         }
     }
 }
@@ -563,5 +598,40 @@ pub(crate) mod tests {
         assert!(!is_protected_windows_machine_dir(Path::new(
             "/home/js/.config/miocube"
         )));
+    }
+
+    #[test]
+    fn hidden_daily_cards_round_trip_and_filter_non_daily_entries() {
+        let mut hidden = BTreeSet::new();
+        hidden.insert(AclService::Clipboard);
+        hidden.insert(AclService::Files);
+        hidden.insert(AclService::TcpForward); // non-daily must be dropped on encode
+        let prefs = UiPreferences {
+            hidden_daily_cards: hidden,
+            ..Default::default()
+        };
+        let encoded = prefs.to_json();
+        assert_eq!(
+            encoded["hidden_daily_cards"],
+            serde_json::json!(["files", "clipboard"])
+        );
+        let decoded = UiPreferences::from_json(&encoded);
+        assert_eq!(
+            decoded.hidden_daily_cards,
+            BTreeSet::from([AclService::Clipboard, AclService::Files])
+        );
+
+        let dirty = UiPreferences::from_json(&serde_json::json!({
+            "hidden_daily_cards": ["desktop_input", "tcp_forward", "unknown", 123, "notifications"]
+        }));
+        assert_eq!(
+            dirty.hidden_daily_cards,
+            BTreeSet::from([AclService::DesktopInput, AclService::Notifications])
+        );
+
+        let malformed = UiPreferences::from_json(&serde_json::json!({
+            "hidden_daily_cards": "files"
+        }));
+        assert!(malformed.hidden_daily_cards.is_empty());
     }
 }

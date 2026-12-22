@@ -20,7 +20,7 @@ use nsh_core::{
 };
 
 use crate::{
-    AddDeviceSheetPage, Overlay, SettingsSheetPage, Ui,
+    AddDeviceSheetPage, Overlay, Route, SettingsSheetPage, Ui,
     devices_v3::device_connection,
     diagnostics::{self, Summary},
     node::{
@@ -1845,10 +1845,16 @@ fn add_device_more_invites(ui: Ui, p: UiPalette) -> AnyElement {
                 .child(dynamic(move || {
                     let choices = available_guest_services.get();
                     if choices.is_empty() {
-                        let empty_hint = if ui.dev_lens_enabled.get() {
+                        let dev_on = ui.dev_lens_enabled.get();
+                        let empty_hint = if dev_on {
                             "当前没有已开启且支持临时访客的单向服务（文件 / 剪贴板 / 端口转发 / Web / 终端）。"
                         } else {
-                            "当前没有已开启且支持临时访客的单向服务（文件 / 剪贴板）。"
+                            "当前没有已开启且支持临时访客的单向服务（接收文件 / 通用剪贴板）。"
+                        };
+                        let action_label = if dev_on {
+                            "前往开启本机服务 ›"
+                        } else {
+                            "返回首页开启接收文件或剪贴板 ›"
                         };
                         return view()
                             .flex_col()
@@ -1856,13 +1862,17 @@ fn add_device_more_invites(ui: Ui, p: UiPalette) -> AnyElement {
                             .child(inline_note(empty_hint, Tone::Neutral, p))
                             .child(
                                 action_button_xs(
-                                    "前往开启本机共享服务 ›",
+                                    action_label,
                                     ButtonVariant::Secondary,
                                     p,
                                     move || {
-                                        ui.overlay.set(Some(Overlay::Settings(
-                                            SettingsSheetPage::LocalServices,
-                                        )));
+                                        if dev_on {
+                                            ui.overlay.set(Some(Overlay::Settings(
+                                                SettingsSheetPage::LocalServices,
+                                            )));
+                                        } else {
+                                            ui.navigate(Route::Devices);
+                                        }
                                     },
                                 )
                                 .self_start(),
@@ -2524,9 +2534,69 @@ fn transfer_queue_drawer(ui: Ui, drawer_open: Signal<bool>, p: UiPalette) -> Any
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_1),
                 )
-                .child(action_button_xs("收起", ButtonVariant::Ghost, p, move || {
-                    drawer_open.set(false);
-                })),
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child({
+                            #[cfg(all(
+                                not(target_os = "android"),
+                                not(target_arch = "wasm32"),
+                                any(windows, test, not(feature = "host-runtime"))
+                            ))]
+                            {
+                                let folder_info = computed(move || {
+                                    ui.state.with(|s| s.files.receive_folder_info())
+                                });
+                                let owner = ui.owner;
+                                when(
+                                    move || folder_info.with(Option::is_some),
+                                    move || {
+                                        action_button_xs(
+                                            "打开目录",
+                                            ButtonVariant::Secondary,
+                                            p,
+                                            move || {
+                                                if let Some((_, path)) =
+                                                    folder_info.get_untracked()
+                                                {
+                                                    let target = crate::shell_path(&path);
+                                                    owner.run(|| {
+                                                        spawn(async move {
+                                                            if let Err(err) =
+                                                                nsh_core::element::open_path(target)
+                                                                    .await
+                                                            {
+                                                                ui.message.set(format!(
+                                                                    "无法打开保存目录：{}",
+                                                                    crate::sanitize_diagnostic_text(
+                                                                        &err.to_string()
+                                                                    )
+                                                                ));
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                            },
+                                        )
+                                    },
+                                )
+                                .into_element()
+                            }
+                            #[cfg(not(all(
+                                not(target_os = "android"),
+                                not(target_arch = "wasm32"),
+                                any(windows, test, not(feature = "host-runtime"))
+                            )))]
+                            {
+                                view().into_element()
+                            }
+                        })
+                        .child(action_button_xs("收起", ButtonVariant::Ghost, p, move || {
+                            drawer_open.set(false);
+                        })),
+                ),
         )
         .child(
             scroll()

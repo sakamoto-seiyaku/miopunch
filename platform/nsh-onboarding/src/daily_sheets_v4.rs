@@ -7,6 +7,11 @@
 //! - `render_send_file_sheet`: 480px quick file send sheet (pick/drop & direct send, auto-closes to bottom live-activity capsule)
 
 use std::rc::Rc;
+#[cfg(all(
+    not(target_os = "android"),
+    any(windows, test, not(feature = "host-runtime"))
+))]
+use std::path::PathBuf;
 
 use miocube_types::{
     NodeId, VerifyingKeyId,
@@ -19,11 +24,28 @@ use miocube_types::{
     },
 };
 use nsh_base::button;
+#[cfg(all(
+    not(target_os = "android"),
+    any(windows, test, not(feature = "host-runtime"))
+))]
+use nsh_core::{
+    element::pick_paths,
+    file_dialog::OpenDialog,
+};
 use nsh_core::{
     Color,
     element::{AnyElement, dynamic, each, set_clipboard, set_interval, when},
     prelude::*,
 };
+
+#[cfg(all(
+    not(target_os = "android"),
+    any(windows, test, not(feature = "host-runtime")),
+    feature = "host-runtime"
+))]
+use miocube_native::native_client::FileReceiveFolder;
+#[cfg(all(not(target_os = "android"), not(feature = "host-runtime")))]
+use miocube_types::host_ipc::FileReceiveFolderDto as FileReceiveFolder;
 
 #[cfg(all(
     feature = "host-runtime",
@@ -42,7 +64,6 @@ use nsh_core::{
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 use tokio::sync::oneshot;
 
-#[cfg(any(windows, test, not(feature = "host-runtime")))]
 use crate::ui_icons::{UiIcon, icon_view};
 use crate::{
     NotifSheetPage, Overlay, Route, Ui,
@@ -53,6 +74,59 @@ use crate::{
         inline_note, ios_switch,
     },
 };
+
+#[cfg(all(
+    not(target_os = "android"),
+    any(windows, test, not(feature = "host-runtime")),
+    feature = "host-runtime"
+))]
+fn chosen_directory(path: PathBuf) -> FileReceiveFolder {
+    FileReceiveFolder::ChosenDirectory(path)
+}
+
+#[cfg(all(not(target_os = "android"), not(feature = "host-runtime")))]
+fn chosen_directory(path: PathBuf) -> FileReceiveFolder {
+    FileReceiveFolder::ChosenDirectory { path }
+}
+
+fn hide_daily_card_footer(ui: Ui, service: AclService, p: UiPalette) -> View {
+    let label = crate::daily_card_label(service);
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .pt(px(8.0))
+        .border_t_1()
+        .border_t_color(p.border)
+        .child(
+            text("不需要此能力时可停用并从首页收起，随时可通过顶栏找回")
+                .text_size(px(11.5))
+                .text_color(p.text_3)
+                .flex_1(),
+        )
+        .child(
+            button()
+                .accessibility_label(Some(SharedString::from(format!(
+                    "停用并从首页隐藏{label}"
+                ))))
+                .flex_shrink_0()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .bg(p.bg_subtle)
+                .border_1()
+                .border_color(p.border)
+                .hover(|s| s.bg(p.red_soft).border_color(p.red_border))
+                .on_press(move || ui.request_hide_daily_card(service))
+                .child(
+                    text("停用并从首页隐藏")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.red_ink),
+                ),
+        )
+}
 
 fn section_label(label: impl Into<String>, p: UiPalette) -> Text {
     text(label.into())
@@ -1040,6 +1114,7 @@ pub(crate) fn render_desk_mat_sheet(ui: Ui, p: UiPalette) -> AnyElement {
             .child(desk_canvas)
             .child(undocked_tray)
             .child(footer)
+            .child(hide_daily_card_footer(ui, AclService::DesktopInput, p))
             .into_element()
     }
 
@@ -1055,6 +1130,7 @@ pub(crate) fn render_desk_mat_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                     )),
                 ),
             )
+            .child(hide_daily_card_footer(ui, AclService::DesktopInput, p))
             .into_element()
     }
 }
@@ -1127,15 +1203,7 @@ pub(crate) fn render_remote_desktop_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                     !supported || !live,
                     false,
                     move |next| {
-                        #[cfg(any(windows, test, not(feature = "host-runtime")))]
-                        ui.send(Action::DesktopStream(
-                            crate::desktop_stream::Action::HostEnabled(next),
-                        ));
-                        #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
-                        ui.send(Action::SetLocalServiceEnabled {
-                            service: AclService::DesktopStream,
-                            enabled: next,
-                        });
+                        ui.set_daily_service_enabled(AclService::DesktopStream, next);
                     },
                     p,
                 )
@@ -1224,7 +1292,10 @@ pub(crate) fn render_remote_desktop_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                                         #[cfg(any(windows, test, not(feature = "host-runtime")))]
                                         _ => s.desktop_stream.host_allowed(&peer_check),
                                         #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
-                                        _ => false,
+                                        _ => {
+                                            let _ = &peer_check;
+                                            false
+                                        }
                                     }
                                 })
                             });
@@ -1284,6 +1355,7 @@ pub(crate) fn render_remote_desktop_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                         })),
                 ),
         )
+        .child(hide_daily_card_footer(ui, AclService::DesktopStream, p))
         .into_element()
 }
 
@@ -1335,7 +1407,9 @@ pub(crate) fn render_clip_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                             move || enabled,
                             !present,
                             false,
-                            move |next| ui.send(Action::ClipboardEnabled(next)),
+                            move |next| {
+                                ui.set_daily_service_enabled(AclService::Clipboard, next);
+                            },
                             p,
                         )
                     })),
@@ -1445,6 +1519,7 @@ pub(crate) fn render_clip_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                 .text_color(p.text_3)
                 .px(px(2.0)),
         )
+        .child(hide_daily_card_footer(ui, AclService::Clipboard, p))
         .into_element()
 }
 
@@ -1680,6 +1755,7 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
                 .child(core_opts)
                 // Deduplicated host-backed provide switch, app blocklist & receive hidden-app controls
                 .child(ui.notification_app_and_provider_controls(p))
+                .child(hide_daily_card_footer(ui, AclService::Notifications, p))
                 .into_element()
         }
         NotifSheetPage::Recent => {
@@ -1737,6 +1813,449 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
             .into_element()
         }
     }
+}
+
+// ============================================================================
+// 3b. Receive Files Options Sheet (480px)
+// ============================================================================
+
+pub(crate) fn render_files_sheet(ui: Ui, p: UiPalette) -> AnyElement {
+    let close = move || ui.close_overlay();
+    let files_supported = computed(move || {
+        ui.state.with(|s| {
+            let acl_row = s
+                .host_features
+                .as_ref()
+                .and_then(|f| f.local_acl.as_ref())
+                .and_then(|acl| acl.services.iter().find(|r| r.service == AclService::Files));
+            let supported = acl_row.map(|r| r.supported).unwrap_or(true);
+            let live = crate::devices_v3::host_ready(s) && !s.network_paused;
+            (supported, live)
+        })
+    });
+    let files_enabled = computed(move || ui.daily_service_enabled(AclService::Files));
+    let remote_peers = computed(move || {
+        ui.state.with(|s| {
+            s.devices
+                .iter()
+                .filter(|d| !d.own)
+                .map(|d| d.id.clone())
+                .collect::<Vec<_>>()
+        })
+    });
+
+    let folder_row: View = {
+        #[cfg(all(
+            not(target_os = "android"),
+            not(target_arch = "wasm32"),
+            any(windows, test, not(feature = "host-runtime"))
+        ))]
+        {
+            let folder_info = computed(move || ui.state.with(|s| s.files.receive_folder_info()));
+            let folder_err = computed(move || ui.state.with(|s| s.files.receive_folder_error()));
+            let owner = ui.owner;
+            let on_change = move || {
+                owner.run(|| {
+                    spawn(async move {
+                        let dialog = OpenDialog::folders().title("选择文件保存位置");
+                        match pick_paths(dialog).await {
+                            Ok(Some(paths)) => {
+                                if let Some(path) = paths.into_iter().next() {
+                                    ui.send(Action::Files(crate::shares::Action::SetReceiveFolder(
+                                        chosen_directory(path),
+                                    )));
+                                    ui.show_toast("已更新文件保存位置".to_owned());
+                                }
+                            }
+                            Ok(None) => (),
+                            Err(error) => {
+                                ui.message.set(format!(
+                                    "无法打开文件夹选择窗口：{}",
+                                    crate::sanitize_diagnostic_text(&error.to_string())
+                                ));
+                            }
+                        }
+                    });
+                });
+            };
+            let on_open = move || {
+                if let Some((_, path)) = folder_info.get_untracked() {
+                    let target = crate::shell_path(&path);
+                    owner.run(|| {
+                        spawn(async move {
+                            if let Err(err) = nsh_core::element::open_path(target).await {
+                                ui.message.set(format!(
+                                    "无法打开保存目录：{}",
+                                    crate::sanitize_diagnostic_text(&err.to_string())
+                                ));
+                            }
+                        });
+                    });
+                }
+            };
+            apple_list_row(p, true)
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            text("文件保存位置")
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_1),
+                        )
+                        .child(
+                            text(move || match folder_info.get() {
+                                Some((true, path)) => crate::shell_path(&path).display().to_string(),
+                                Some((false, path)) => format!(
+                                    "系统下载目录（{}）",
+                                    crate::shell_path(&path).display()
+                                ),
+                                None => folder_err
+                                    .get()
+                                    .map(|e| format!("读取失败：{}", crate::sanitize_diagnostic_text(&e)))
+                                    .unwrap_or_else(|| "系统下载目录".to_owned()),
+                            })
+                            .text_size(px(11.5))
+                            .text_color(p.text_3)
+                            .truncate(),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(when(
+                            move || folder_info.with(Option::is_some),
+                            move || {
+                                action_button_xs("打开目录", ButtonVariant::Ghost, p, on_open)
+                            },
+                        ))
+                        .child(when(
+                            move || folder_info.with(|v| matches!(v, Some((true, _)))),
+                            move || {
+                                action_button_xs("恢复默认", ButtonVariant::Ghost, p, move || {
+                                    ui.send(Action::Files(
+                                        crate::shares::Action::SetReceiveFolder(
+                                            FileReceiveFolder::SystemDownloads,
+                                        ),
+                                    ));
+                                    ui.show_toast("已恢复系统下载目录".to_owned());
+                                })
+                            },
+                        ))
+                        .child(action_button_xs(
+                            "更改…",
+                            ButtonVariant::Secondary,
+                            p,
+                            on_change,
+                        )),
+                )
+        }
+        #[cfg(not(all(
+            not(target_os = "android"),
+            not(target_arch = "wasm32"),
+            any(windows, test, not(feature = "host-runtime"))
+        )))]
+        {
+            apple_list_row(p, true).child(row_title_desc(
+                "文件保存位置",
+                "由当前系统下载目录管理",
+                p,
+            ))
+        }
+    };
+
+    let main_card = apple_group_card(p)
+        .child(
+            apple_list_row(p, false)
+                .child(row_title_desc(
+                    "允许接收文件",
+                    "开启后，同网正式成员可向本机发送文件，收件前会由你确认",
+                    p,
+                ))
+                .child(dynamic(move || {
+                    let (supported, live) = files_supported.get();
+                    ios_switch(
+                        Some(SharedString::from("允许接收文件")),
+                        move || files_enabled.get(),
+                        !supported || !live,
+                        false,
+                        move |next| ui.set_daily_service_enabled(AclService::Files, next),
+                        p,
+                    )
+                })),
+        )
+        .child(folder_row);
+
+    apple_sheet("接收文件选项", 480.0, None, close, p)
+        .child(main_card)
+        .child(
+            view()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_label("按设备放行 / 禁止", p))
+                .child(
+                    apple_group_card(p)
+                        .child(when(
+                            move || remote_peers.with(Vec::is_empty),
+                            move || {
+                                apple_list_row(p, false).child(
+                                    text("暂无其他设备，添加设备后可在此单独限制发件。")
+                                        .text_size(px(12.5))
+                                        .text_color(p.text_3),
+                                )
+                            },
+                        ))
+                        .child(each(remote_peers, String::clone, move |peer_sig, idx| {
+                            let peer_id = peer_sig.get_untracked();
+                            let peer_node_id = peer_id.parse::<NodeId>().ok();
+                            let peer_check = peer_id.clone();
+                            let name = computed(move || {
+                                peer_sig.with(|id| {
+                                    ui.state.with(|s| crate::peer_label(&s.devices, id))
+                                })
+                            });
+                            let allowed = computed(move || {
+                                ui.state.with(|s| {
+                                    let row = s
+                                        .host_features
+                                        .as_ref()
+                                        .and_then(|f| f.local_acl.as_ref())
+                                        .and_then(|acl| {
+                                            acl.services
+                                                .iter()
+                                                .find(|r| r.service == AclService::Files)
+                                        });
+                                    match (row, peer_node_id) {
+                                        (Some(r), Some(node_id)) => {
+                                            crate::settings_sheet_v4::acl_peer_allowed(
+                                                r.members_default_allow,
+                                                &r.peer_rules,
+                                                &node_id,
+                                            )
+                                        }
+                                        #[cfg(any(
+                                            windows,
+                                            target_os = "android",
+                                            test,
+                                            not(feature = "host-runtime")
+                                        ))]
+                                        _ => s.files.allowed_peers.contains(&peer_check),
+                                        #[cfg(not(any(
+                                            windows,
+                                            target_os = "android",
+                                            test,
+                                            not(feature = "host-runtime")
+                                        )))]
+                                        _ => {
+                                            let _ = &peer_check;
+                                            false
+                                        }
+                                    }
+                                })
+                            });
+                            let peer_disabled = computed(move || {
+                                let (supported, live) = files_supported.get();
+                                !supported || !live || !files_enabled.get() || peer_node_id.is_none()
+                            });
+                            apple_list_row(p, false)
+                                .border_t(move || px(if idx.get() == 0 { 0.0 } else { 1.0 }))
+                                .border_t_color(p.border)
+                                .child(
+                                    view()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(
+                                            text(move || name.get())
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_1),
+                                        )
+                                        .child(
+                                            text(move || {
+                                                if !files_enabled.get() {
+                                                    "本机总开关已关"
+                                                } else if allowed.get() {
+                                                    "允许向本机发送文件"
+                                                } else {
+                                                    "已禁止向本机发送文件"
+                                                }
+                                            })
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_3),
+                                        ),
+                                )
+                                .child(dynamic(move || {
+                                    let disabled = peer_disabled.get();
+                                    let a11y = SharedString::from(format!(
+                                        "切换 {} 接收文件放行",
+                                        name.get()
+                                    ));
+                                    ios_switch(
+                                        Some(a11y),
+                                        move || allowed.get(),
+                                        disabled,
+                                        false,
+                                        move |next| {
+                                            if let Some(nid) = peer_node_id {
+                                                ui.send(Action::SetLocalServicePeerRule {
+                                                    service: AclService::Files,
+                                                    peer: nid,
+                                                    allowed: next,
+                                                });
+                                            }
+                                        },
+                                        p,
+                                    )
+                                }))
+                        })),
+                ),
+        )
+        .child(hide_daily_card_footer(ui, AclService::Files, p))
+        .into_element()
+}
+
+// ============================================================================
+// 3c. Daily Cards Customize & Active-Session Confirm Hide Sheets
+// ============================================================================
+
+fn daily_card_icon(service: AclService) -> UiIcon {
+    match service {
+        AclService::DesktopInput => UiIcon::CrossScreen,
+        AclService::DesktopStream => UiIcon::Monitor,
+        AclService::Clipboard => UiIcon::Clipboard,
+        AclService::Notifications => UiIcon::Bell,
+        AclService::Files => UiIcon::File,
+        _ => UiIcon::Devices,
+    }
+}
+
+pub(crate) fn render_daily_cards_customize_sheet(ui: Ui, p: UiPalette) -> AnyElement {
+    let close = move || ui.close_overlay();
+    let mut list = apple_group_card(p);
+    for (idx, &service) in crate::daily_cards_for_platform().iter().enumerate() {
+        let label = crate::daily_card_label(service);
+        let icon = daily_card_icon(service);
+        let visible = computed(move || !ui.is_daily_card_hidden(service));
+        let enabled = computed(move || ui.daily_service_enabled(service));
+        list = list.child(
+            apple_list_row(p, idx > 0)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            view()
+                                .size(px(28.0))
+                                .rounded(px(8.0))
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .bg(move || {
+                                    if visible.get() && enabled.get() {
+                                        p.accent
+                                    } else {
+                                        p.bg_subtle
+                                    }
+                                })
+                                .child(dynamic(move || {
+                                    let fg = if visible.get() && enabled.get() {
+                                        Color::rgba(255, 255, 255, 255)
+                                    } else {
+                                        p.text_2
+                                    };
+                                    icon_view(icon, 14.0, fg)
+                                })),
+                        )
+                        .child(
+                            view()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(
+                                    text(label)
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_1),
+                                )
+                                .child(
+                                    text(move || {
+                                        if !visible.get() {
+                                            "已停用并隐藏"
+                                        } else if enabled.get() {
+                                            "首页显示 · 运行中"
+                                        } else {
+                                            "首页显示 · 已关闭"
+                                        }
+                                    })
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_3),
+                                ),
+                        ),
+                )
+                .child(ios_switch(
+                    Some(SharedString::from(format!("在首页显示{label}"))),
+                    move || visible.get(),
+                    false,
+                    false,
+                    move |show| {
+                        if show {
+                            ui.restore_daily_card_fail_closed(service);
+                        } else {
+                            ui.request_hide_daily_card(service);
+                        }
+                    },
+                    p,
+                )),
+        );
+    }
+
+    apple_sheet("首页协作卡片", 440.0, None, close, p)
+        .child(
+            text("隐藏卡片会同步停用对应能力；重新放回首页时默认保持已关闭，由你按需开启。")
+                .text_size(px(12.5))
+                .text_color(p.text_2),
+        )
+        .child(list)
+        .into_element()
+}
+
+pub(crate) fn render_confirm_hide_sheet(
+    ui: Ui,
+    service: AclService,
+    reason: &'static str,
+    p: UiPalette,
+) -> AnyElement {
+    let close = move || ui.close_overlay();
+    let label = crate::daily_card_label(service);
+    apple_sheet(format!("停用并隐藏「{label}」？"), 380.0, None, close, p)
+        .child(inline_note(reason, Tone::Amber, p))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .child(action_button_sm("取消", ButtonVariant::Secondary, p, close))
+                .child(action_button_sm(
+                    "仍停用并隐藏",
+                    ButtonVariant::Danger,
+                    p,
+                    move || ui.hide_daily_card(service),
+                )),
+        )
+        .into_element()
 }
 
 // ============================================================================
@@ -2350,11 +2869,12 @@ fn render_device_root_subpage(
         );
     }
 
-    // Honest per-device file receive ACL
+    // Honest per-device file receive ACL (enabled on desktop and Android)
     #[cfg(any(
         windows,
+        target_os = "android",
         test,
-        all(not(target_os = "android"), not(feature = "host-runtime"))
+        not(feature = "host-runtime")
     ))]
     {
         let files_check_id = id_files_acl.clone();
@@ -2400,7 +2920,7 @@ fn render_device_root_subpage(
                             text(move || {
                                 let (supported, local_enabled, _) = files_inbound.get();
                                 if !supported {
-                                    "当前宿主不支持文件接收"
+                                    "当前设备不支持文件接收"
                                 } else if !local_enabled {
                                     "本机总开关已关"
                                 } else {
@@ -2420,22 +2940,19 @@ fn render_device_root_subpage(
                         !supported || !local_enabled,
                         false,
                         move |next| {
-                            ui.send(Action::Files(crate::shares::Action::Access(
-                                peer_for_toggle.clone(),
-                                next,
-                            )));
+                            if let Ok(peer) = peer_for_toggle.parse::<NodeId>() {
+                                ui.send(Action::SetLocalServicePeerRule {
+                                    service: AclService::Files,
+                                    peer,
+                                    allowed: next,
+                                });
+                            }
                         },
                         p,
                     )
                 })),
         );
     }
-    #[cfg(not(any(
-        windows,
-        test,
-        all(not(target_os = "android"), not(feature = "host-runtime"))
-    )))]
-    let _ = &id_files_acl;
 
     // Cross-device Notifications per-peer subtractive switch
     {

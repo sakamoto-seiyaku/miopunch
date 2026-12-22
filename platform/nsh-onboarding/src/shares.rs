@@ -169,6 +169,25 @@ impl Snapshot {
         self.receiving
     }
 
+    #[cfg(any(all(not(target_os = "android"), not(target_arch = "wasm32")), test))]
+    pub(crate) fn receive_folder_info(&self) -> Option<(bool, PathBuf)> {
+        self.receive_folder
+            .as_ref()
+            .and_then(|res| res.as_ref().ok())
+            .map(|(kind, path)| {
+                let is_custom = !matches!(kind, FileReceiveFolder::SystemDownloads);
+                (is_custom, path.clone())
+            })
+    }
+
+    #[cfg(any(all(not(target_os = "android"), not(target_arch = "wasm32")), test))]
+    pub(crate) fn receive_folder_error(&self) -> Option<String> {
+        self.receive_folder
+            .as_ref()
+            .and_then(|res| res.as_ref().err())
+            .cloned()
+    }
+
     pub(crate) fn active_transfer_count(&self) -> usize {
         all_tasks(&self.tasks, &self.shares)
             .filter(|task| progress_tone(task.state) == ProgressTone::Running)
@@ -280,6 +299,11 @@ impl Snapshot {
         };
         snapshot.sync_error_from(&Self::default());
         snapshot
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_receive_folder(&mut self, folder: FileReceiveFolder, path: PathBuf) {
+        self.receive_folder = Some(Ok((folder, path)));
     }
 
     #[cfg(all(test, windows))]

@@ -1,16 +1,9 @@
-//! Scheme E2 Daily Lens (1:1 aligned with scheme-3-full.html):
-//! - Conditional priority ribbons: pending join approval (full grouped NodeId + approve/reject),
-//!   inbound file offer, and network-paused amber ribbon (click to resume)
-//! - Symmetric 4-up slim Continuity control bar (3-up on Android without KVM):
-//!   Shared Mouse/Keyboard (green switch + `编排 ›`),
-//!   Remote Desktop (blue switch + `选项 ›`),
-//!   Universal Clipboard (blue switch + `选项 ›`),
-//!   Cross-Device Notifications (green switch + `选项 ›`)
-//! - Apple Home Hardware Gallery of remote online desktop devices:
-//!   156px dark-bezel gradient screen stage (1-click Parsec stream), meta row (name + IP pill + subtractive exception chips),
-//!   full-width `[↑ 发文件]` + optional Dev `[终端]` + `[•••]` actions, Windows file drag-and-drop overlay
-//! - 60px compact bars for headless servers (`DesktopStream.supported == Some(false)`)
-//! - Collapsed single-line capsule for offline devices (`当前离线 (N 台) ▾`) with keyed `each(...)` expansion
+//! Scheme E2 Daily Lens:
+//! - Conditional priority ribbons: pending join approval (full grouped NodeId + approve/reject)
+//!   and network-paused amber ribbon (click to resume); inbound file offers live exclusively in Live Pill
+//! - Homogeneous white daily collaboration cards (5 on desktop, 4 on Android without KVM) with
+//!   width × count × height-density adaptation and hide/recall lifecycle (zero section headers)
+//! - Apple Home Hardware Gallery of remote online desktop devices (untouched)
 
 use miocube_types::{
     NodeId,
@@ -28,7 +21,6 @@ use nsh_core::{
 
 use crate::{
     AddDeviceSheetPage, NotifSheetPage, Overlay, Route, Ui,
-    devices_v3::InboundFileOffer,
     node::{Action, Device, PendingRequest, Snapshot},
     terminal_launch::{self, LaunchOutcome},
     ui_icons::{UiIcon, icon_view},
@@ -189,15 +181,106 @@ fn preview_policy_label(policy: Preview) -> &'static str {
     }
 }
 
-fn format_bytes_short(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else if bytes < 1024 * 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DailyCardDensity {
+    DesktopSpacious,
+    DesktopCompact,
+    MobileCompact,
+}
+
+impl DailyCardDensity {
+    fn min_h(self) -> f32 {
+        match self {
+            Self::DesktopSpacious => 76.0,
+            Self::DesktopCompact => 58.0,
+            Self::MobileCompact => 54.0,
+        }
+    }
+
+    fn px_pad(self) -> f32 {
+        match self {
+            Self::DesktopSpacious => 14.0,
+            Self::DesktopCompact | Self::MobileCompact => 12.0,
+        }
+    }
+
+    fn py_pad(self) -> f32 {
+        match self {
+            Self::DesktopSpacious => 11.0,
+            Self::DesktopCompact => 8.0,
+            Self::MobileCompact => 7.0,
+        }
+    }
+
+    fn row_gap(self) -> f32 {
+        match self {
+            Self::DesktopSpacious => 8.0,
+            Self::DesktopCompact => 4.0,
+            Self::MobileCompact => 3.0,
+        }
+    }
+
+    fn icon_box(self) -> f32 {
+        match self {
+            Self::DesktopSpacious => 26.0,
+            Self::DesktopCompact | Self::MobileCompact => 24.0,
+        }
+    }
+
+    fn icon_size(self) -> f32 {
+        match self {
+            Self::DesktopSpacious => 14.0,
+            Self::DesktopCompact | Self::MobileCompact => 13.0,
+        }
+    }
+}
+
+/// Pure width × visible-card-count grid column rule for daily white cards.
+pub(crate) fn daily_grid_columns(width: f32, visible_count: usize) -> u16 {
+    if visible_count == 0 || width < 560.0 {
+        return 1;
+    }
+    if width < 760.0 {
+        return visible_count.min(2) as u16;
+    }
+    if width < 900.0 {
+        return match visible_count {
+            5.. => 3,
+            4 => 2,
+            n => n as u16,
+        };
+    }
+    if width < 1320.0 {
+        return if visible_count >= 5 {
+            3
+        } else {
+            visible_count as u16
+        };
+    }
+    visible_count.min(5) as u16
+}
+
+/// Pure height-density rule with 20px hysteresis on desktop and mobile lock (`width < 560`).
+pub(crate) fn next_compact_density(width: f32, height: f32, prev_compact: bool) -> bool {
+    if width < 560.0 {
+        return true;
+    }
+    if height < 740.0 {
+        true
+    } else if height >= 760.0 {
+        false
     } else {
-        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+        prev_compact
+    }
+}
+
+fn grid_columns_template(cols: u16) -> SharedString {
+    match cols {
+        5 => SharedString::from("1fr 1fr 1fr 1fr 1fr"),
+        4 => SharedString::from("1fr 1fr 1fr 1fr"),
+        3 => SharedString::from("1fr 1fr 1fr"),
+        2 => SharedString::from("1fr 1fr"),
+        _ => SharedString::from("1fr"),
     }
 }
 
@@ -361,12 +444,6 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
             }
         })
     });
-    let inbound: Memo<Option<InboundFileOffer>> = computed(move || {
-        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
-        return ui.state.with(|s| s.files.inbound_offer());
-        #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
-        None
-    });
     let paused = computed(move || ui.state.with(|s| s.network_paused));
 
     let device_cols = computed(move || {
@@ -381,49 +458,91 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
     });
     let padding_x = move || px(if ui.devices_home.width.get() < 780.0 { 14.0 } else { 20.0 });
 
+    let visible_daily_cards = computed(move || {
+        crate::daily_cards_for_platform()
+            .iter()
+            .copied()
+            .filter(|&svc| !ui.is_daily_card_hidden(svc))
+            .collect::<Vec<_>>()
+    });
+    let desktop_compact = signal({
+        let w = ui.devices_home.width.get_untracked();
+        let h = ui.devices_home.height.get_untracked();
+        if w >= 560.0 {
+            next_compact_density(w, h, false)
+        } else {
+            false
+        }
+    });
     #[cfg(not(target_os = "android"))]
-    let continuity_bar = view()
-        .grid()
-        .grid_template_columns(move || {
+    nsh_core::prelude::effect(move || {
+        let w = ui.devices_home.width.get();
+        if w < 560.0 {
+            // Do not pollute desktop hysteresis state while temporarily narrow.
+            return;
+        }
+        let h = ui.devices_home.height.get();
+        let prev = desktop_compact.get_untracked();
+        let next = next_compact_density(w, h, prev);
+        if next != prev {
+            desktop_compact.set(next);
+        }
+    });
+    let card_density = computed(move || {
+        #[cfg(target_os = "android")]
+        {
+            let _ = desktop_compact.get();
+            DailyCardDensity::MobileCompact
+        }
+        #[cfg(not(target_os = "android"))]
+        {
             let w = ui.devices_home.width.get();
-            SharedString::from(if w >= 900.0 {
-                "1fr 1fr 1fr 1fr"
-            } else if w >= 520.0 {
-                "1fr 1fr"
+            if w < 560.0 {
+                DailyCardDensity::MobileCompact
+            } else if desktop_compact.get() {
+                DailyCardDensity::DesktopCompact
             } else {
-                "1fr"
-            })
-        })
-        .gap(px(12.0))
-        .child(kvm_tile(ui, paused, p))
-        .child(remote_desktop_tile(ui, paused, p))
-        .child(clipboard_tile(ui, paused, p))
-        .child(notifications_tile(ui, paused, p));
-
-    #[cfg(target_os = "android")]
-    let continuity_bar = view()
-        .grid()
-        .grid_template_columns(move || {
-            let w = ui.devices_home.width.get();
-            SharedString::from(if w >= 720.0 {
-                "1fr 1fr 1fr"
-            } else if w >= 360.0 {
-                "1fr 1fr"
-            } else {
-                "1fr"
-            })
-        })
-        .gap(px(10.0))
-        .child(clipboard_tile(ui, paused, p))
-        .child(notifications_tile(ui, paused, p))
-        .child(remote_desktop_tile(ui, paused, p).col_span(move || {
-            let w = ui.devices_home.width.get();
-            if (360.0..720.0).contains(&w) {
-                2u16
-            } else {
-                1u16
+                DailyCardDensity::DesktopSpacious
             }
-        }));
+        }
+    });
+
+    // Quantize layout geometry into a Memo so 1px window resizes never unmount cards or timers.
+    let grid_layout = computed(move || {
+        let cards = visible_daily_cards.get();
+        let count = cards.len();
+        let w = ui.devices_home.width.get();
+        let cols = daily_grid_columns(w, count);
+        let density = card_density.get();
+        #[cfg(target_os = "android")]
+        let single_desktop_cap = false;
+        #[cfg(not(target_os = "android"))]
+        let single_desktop_cap = count == 1 && w >= 560.0;
+        (cards, cols, density, single_desktop_cap)
+    });
+
+    let continuity_bar = dynamic(move || {
+        let (cards, cols, density, single_desktop_cap) = grid_layout.get();
+        if cards.is_empty() {
+            return None;
+        }
+        let gap = match density {
+            DailyCardDensity::MobileCompact => 7.0,
+            DailyCardDensity::DesktopCompact => 10.0,
+            DailyCardDensity::DesktopSpacious => 12.0,
+        };
+        let mut grid = view()
+            .grid()
+            .grid_template_columns(grid_columns_template(cols))
+            .gap(px(gap));
+        if single_desktop_cap {
+            grid = grid.max_w(px(360.0));
+        }
+        for svc in cards {
+            grid = grid.child(render_daily_card(ui, svc, paused, density, p));
+        }
+        Some(grid)
+    });
 
     scroll()
         .flex_1()
@@ -434,13 +553,25 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
         .child(
             view()
                 .flex_col()
-                .gap(px(18.0))
+                .gap(move || {
+                    px(match card_density.get() {
+                        DailyCardDensity::DesktopSpacious => 18.0,
+                        DailyCardDensity::DesktopCompact => 14.0,
+                        DailyCardDensity::MobileCompact => 12.0,
+                    })
+                })
                 .px(padding_x)
-                .pt(px(18.0))
-                .pb(px(88.0))
-                // 1. Conditional Priority Ribbons (Join approvals, Inbound file offer, Network paused)
-                .child(priority_strip(ui, requests, inbound, paused, p))
-                // 2. Symmetric 4-Up Slim Continuity Control Bar (3-Up on Android without KVM)
+                .pt(move || {
+                    px(match card_density.get() {
+                        DailyCardDensity::DesktopSpacious => 16.0,
+                        DailyCardDensity::DesktopCompact => 12.0,
+                        DailyCardDensity::MobileCompact => 10.0,
+                    })
+                })
+                .pb(px(104.0))
+                // 1. Conditional Priority Ribbons (Join approvals, Network paused)
+                .child(priority_strip(ui, requests, paused, p))
+                // 2. Homogeneous Daily Collaboration Cards (5 on desktop, 4 on Android; 0px when all hidden)
                 .child(continuity_bar)
                 // 3. Hardware Device Gallery + Headless Bars + Collapsed Offline Bar
                 .child(
@@ -522,294 +653,178 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
 fn priority_strip(
     ui: Ui,
     requests: Memo<Vec<PendingRequest>>,
-    inbound: Memo<Option<InboundFileOffer>>,
     paused: Memo<bool>,
     p: UiPalette,
-) -> View {
-    let has_any = computed(move || {
-        paused.get()
-            || requests.with(|r| !r.is_empty())
-            || inbound.with(Option::is_some)
-    });
-    view()
-        .flex_col()
-        .gap(move || px(if has_any.get() { 10.0 } else { 0.0 }))
-        .child(each(
-            requests,
-            |r| (r.applicant.clone(), r.id.clone()),
-            move |req, _| {
-                let initial = req.get_untracked();
-                let app_accept = initial.applicant.clone();
-                let id_accept = initial.id.clone();
-                let app_reject = initial.applicant.clone();
-                let id_reject = initial.id.clone();
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(14.0))
-                    .bg(p.banner_blue_bg)
-                    .border_1()
-                    .border_color(p.accent_border)
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(10.0))
-                            .flex_1()
-                            .min_w(px(200.0))
-                            .child(icon_view(UiIcon::Devices, 18.0, p.accent))
-                            .child(
-                                view()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        text(move || {
-                                            req.with(|r| {
-                                                let who = r
-                                                    .display_name
-                                                    .clone()
-                                                    .unwrap_or_else(|| {
-                                                        crate::short_id(&r.applicant).to_owned()
-                                                    });
-                                                format!("新设备申请加入 · {who}")
-                                            })
-                                        })
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.note_blue_ink),
-                                    )
-                                    .child(
-                                        text(move || {
-                                            req.with(|r| {
-                                                format!(
-                                                    "节点 ID：{}",
-                                                    grouped_node_id(&r.applicant)
-                                                )
-                                            })
-                                        })
-                                        .font_family("Consolas, monospace")
-                                        .text_size(px(11.5))
-                                        .text_color(p.text_2),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(action_button_sm(
-                                "拒绝",
-                                ButtonVariant::Secondary,
-                                p,
-                                move || {
-                                    ui.send(Action::Decide(
-                                        app_reject.clone(),
-                                        id_reject.clone(),
-                                        false,
-                                    ));
-                                },
-                            ))
-                            .child(action_button_sm(
-                                "批准加入",
-                                ButtonVariant::Primary,
-                                p,
-                                move || {
-                                    ui.send(Action::Decide(
-                                        app_accept.clone(),
-                                        id_accept.clone(),
-                                        true,
-                                    ));
-                                },
-                            )),
-                    )
-            },
-        ))
-        .child(dynamic(move || {
-            inbound.get().map(|offer| {
-                let peer_name = ui
-                    .state
-                    .with_untracked(|s| crate::peer_label(&s.devices, &offer.peer_id));
-                let size_str = format_bytes_short(offer.size_bytes);
-                let task_accept = offer.task_id.clone();
-                let task_reject = offer.task_id.clone();
-                let peer_open = offer.peer_id.clone();
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(14.0))
-                    .bg(p.green_soft)
-                    .border_1()
-                    .border_color(p.green_border)
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(9.0))
-                            .child(icon_view(UiIcon::File, 17.0, p.green_ink))
-                            .child(
-                                view()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        text(format!(
-                                            "{peer_name} 发来文件：{}（{size_str}）",
-                                            offer.name
-                                        ))
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.green_ink),
-                                    )
-                                    .child(
-                                        text("确认接收后将保存到本机默认接收目录。")
-                                            .text_size(px(11.5))
-                                            .text_color(p.text_2),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(action_button_sm(
-                                "拒绝",
-                                ButtonVariant::Secondary,
-                                p,
-                                move || {
-                                    #[cfg(any(
-                                        windows,
-                                        target_os = "android",
-                                        test,
-                                        not(feature = "host-runtime")
-                                    ))]
-                                    ui.send(Action::Files(crate::shares::Action::Decide {
-                                        task: task_reject.clone(),
-                                        approve: false,
-                                    }));
-                                    #[cfg(not(any(
-                                        windows,
-                                        target_os = "android",
-                                        test,
-                                        not(feature = "host-runtime")
-                                    )))]
-                                    let _ = &task_reject;
-                                },
-                            ))
-                            .child(action_button_sm(
-                                "接收",
-                                ButtonVariant::Primary,
-                                p,
-                                move || {
-                                    #[cfg(any(
-                                        windows,
-                                        target_os = "android",
-                                        test,
-                                        not(feature = "host-runtime")
-                                    ))]
-                                    ui.send(Action::Files(crate::shares::Action::Decide {
-                                        task: task_accept.clone(),
-                                        approve: true,
-                                    }));
-                                    #[cfg(not(any(
-                                        windows,
-                                        target_os = "android",
-                                        test,
-                                        not(feature = "host-runtime")
-                                    )))]
-                                    let _ = &task_accept;
-                                },
-                            ))
-                            .child(action_button_sm(
-                                "详情 ›",
-                                ButtonVariant::Ghost,
-                                p,
-                                move || {
-                                    #[cfg(any(
-                                        windows,
-                                        target_os = "android",
-                                        test,
-                                        not(feature = "host-runtime")
-                                    ))]
-                                    ui.open_files(Some(peer_open.clone()));
-                                    #[cfg(not(any(
-                                        windows,
-                                        target_os = "android",
-                                        test,
-                                        not(feature = "host-runtime")
-                                    )))]
-                                    let _ = &peer_open;
-                                },
-                            )),
-                    )
-            })
-        }))
-        .child(when(paused, move || {
+) -> AnyElement {
+    let has_any = computed(move || paused.get() || requests.with(|r| !r.is_empty()));
+    dynamic(move || {
+        if !has_any.get() {
+            return None;
+        }
+        Some(
             view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .px(px(14.0))
-                .py(px(10.0))
-                .rounded(px(14.0))
-                .bg(p.amber_soft)
-                .border_1()
-                .border_color(p.amber_border)
-                .child(
+                .flex_col()
+                .gap(px(10.0))
+                .child(each(
+                    requests,
+                    |r| (r.applicant.clone(), r.id.clone()),
+                    move |req, _| {
+                        let initial = req.get_untracked();
+                        let app_accept = initial.applicant.clone();
+                        let id_accept = initial.id.clone();
+                        let app_reject = initial.applicant.clone();
+                        let id_reject = initial.id.clone();
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .rounded(px(14.0))
+                            .bg(p.banner_blue_bg)
+                            .border_1()
+                            .border_color(p.accent_border)
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .flex_1()
+                                    .min_w(px(200.0))
+                                    .child(icon_view(UiIcon::Devices, 18.0, p.accent))
+                                    .child(
+                                        view()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                text(move || {
+                                                    req.with(|r| {
+                                                        let who = r
+                                                            .display_name
+                                                            .clone()
+                                                            .unwrap_or_else(|| {
+                                                                crate::short_id(&r.applicant)
+                                                                    .to_owned()
+                                                            });
+                                                        format!("新设备申请加入 · {who}")
+                                                    })
+                                                })
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.note_blue_ink),
+                                            )
+                                            .child(
+                                                text(move || {
+                                                    req.with(|r| {
+                                                        format!(
+                                                            "节点 ID：{}",
+                                                            grouped_node_id(&r.applicant)
+                                                        )
+                                                    })
+                                                })
+                                                .font_family("Consolas, monospace")
+                                                .text_size(px(11.5))
+                                                .text_color(p.text_2),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(action_button_sm(
+                                        "拒绝",
+                                        ButtonVariant::Secondary,
+                                        p,
+                                        move || {
+                                            ui.send(Action::Decide(
+                                                app_reject.clone(),
+                                                id_reject.clone(),
+                                                false,
+                                            ));
+                                        },
+                                    ))
+                                    .child(action_button_sm(
+                                        "批准加入",
+                                        ButtonVariant::Primary,
+                                        p,
+                                        move || {
+                                            ui.send(Action::Decide(
+                                                app_accept.clone(),
+                                                id_accept.clone(),
+                                                true,
+                                            ));
+                                        },
+                                    )),
+                            )
+                    },
+                ))
+                .child(when(paused, move || {
                     view()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
-                        .gap(px(9.0))
-                        .child(icon_view(UiIcon::Pause, 16.0, p.amber_ink))
+                        .justify_between()
+                        .gap(px(12.0))
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .rounded(px(14.0))
+                        .bg(p.amber_soft)
+                        .border_1()
+                        .border_color(p.amber_border)
                         .child(
-                            text("同步已暂停 · 键鼠、剪贴板与通知暂时不会在设备间互通")
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.amber_ink),
-                        ),
-                )
-                .child(action_button_sm(
-                    "恢复同步",
-                    ButtonVariant::Primary,
-                    p,
-                    move || ui.send(Action::ResumeNetwork),
-                ))
-        }))
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(9.0))
+                                .child(icon_view(UiIcon::Pause, 16.0, p.amber_ink))
+                                .child(
+                                    text("同步已暂停 · 键鼠、剪贴板与通知暂时不会在设备间互通")
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.amber_ink),
+                                ),
+                        )
+                        .child(action_button_sm(
+                            "恢复同步",
+                            ButtonVariant::Primary,
+                            p,
+                            move || ui.send(Action::ResumeNetwork),
+                        ))
+                })),
+        )
+    })
+    .into_element()
 }
 
-fn bento_icon_box(icon: UiIcon, active: bool, soft: bool, p: UiPalette) -> View {
-    let (bg, stroke) = if active && soft {
-        (Color::rgba(0, 122, 255, 34), p.accent)
-    } else if active {
+fn bento_icon_box(
+    icon: UiIcon,
+    active: bool,
+    density: DailyCardDensity,
+    p: UiPalette,
+) -> View {
+    let (bg, stroke) = if active {
         (p.accent, Color::rgba(255, 255, 255, 255))
     } else {
         (rgb(0xf0f1f5).to_packed(), p.text_2)
     };
     view()
-        .size(px(26.0))
+        .size(px(density.icon_box()))
         .rounded(px(8.0))
         .flex_shrink_0()
         .items_center()
         .justify_center()
         .bg(bg)
-        .child(icon_view(icon, 14.0, stroke))
+        .child(icon_view(icon, density.icon_size(), stroke))
 }
 
 fn bento_footer_link(label: &'static str, p: UiPalette, on_press: impl Fn() + 'static) -> AnyElement {
     button()
         .accessibility_label(Some(SharedString::from(label)))
+        .flex_shrink_0()
         .px(px(5.0))
         .py(px(2.0))
         .rounded(px(6.0))
@@ -825,8 +840,101 @@ fn bento_footer_link(label: &'static str, p: UiPalette, on_press: impl Fn() + 's
         .into_element()
 }
 
+fn daily_tile_shell(density: DailyCardDensity, paused: Memo<bool>, p: UiPalette) -> View {
+    view()
+        .flex_col()
+        .justify_between()
+        .min_w(px(0.0))
+        .min_h(px(density.min_h()))
+        .gap(px(density.row_gap()))
+        .px(px(density.px_pad()))
+        .py(px(density.py_pad()))
+        .rounded(px(16.0))
+        .bg(p.bg_card)
+        .border_1()
+        .border_color(p.border)
+        .shadow([card_shadow()])
+        .opacity(move || if paused.get() { 0.62_f32 } else { 1.0_f32 })
+}
+
+fn daily_tile_footer(
+    ui: Ui,
+    service: AclService,
+    paused: Memo<bool>,
+    subtitle: impl Fn() -> String + 'static,
+    show_hide_action: impl Fn() -> bool + Copy + 'static,
+    link_label: &'static str,
+    on_link: impl Fn() + 'static,
+    p: UiPalette,
+) -> View {
+    let label_for_a11y = crate::daily_card_label(service);
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .min_w(px(0.0))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    text(subtitle)
+                        .text_size(px(11.5))
+                        .text_color(p.text_3)
+                        .truncate()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0),
+                )
+                .child(when(
+                    move || !paused.get() && show_hide_action(),
+                    move || {
+                        button()
+                            .accessibility_label(Some(SharedString::from(format!(
+                                "隐藏{label_for_a11y}卡片"
+                            ))))
+                            .flex_shrink_0()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(5.0))
+                            .bg(Color::TRANSPARENT)
+                            .hover(|s| s.bg(p.bg_hover))
+                            .on_press(move || ui.request_hide_daily_card(service))
+                            .child(
+                                text("· 隐藏")
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_3),
+                            )
+                    },
+                )),
+        )
+        .child(bento_footer_link(link_label, p, on_link))
+}
+
+fn render_daily_card(
+    ui: Ui,
+    service: AclService,
+    paused: Memo<bool>,
+    density: DailyCardDensity,
+    p: UiPalette,
+) -> AnyElement {
+    match service {
+        #[cfg(not(target_os = "android"))]
+        AclService::DesktopInput => kvm_tile(ui, paused, density, p).into_element(),
+        AclService::DesktopStream => remote_desktop_tile(ui, paused, density, p).into_element(),
+        AclService::Clipboard => clipboard_tile(ui, paused, density, p).into_element(),
+        AclService::Notifications => notifications_tile(ui, paused, density, p).into_element(),
+        AclService::Files => files_tile(ui, paused, density, p).into_element(),
+        _ => view().into_element(),
+    }
+}
+
 #[cfg(not(target_os = "android"))]
-fn kvm_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
+fn kvm_tile(ui: Ui, paused: Memo<bool>, density: DailyCardDensity, p: UiPalette) -> View {
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     {
         let kvm = computed(move || {
@@ -847,19 +955,7 @@ fn kvm_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
             })
         });
         let active_on = computed(move || !paused.get() && kvm.with(|v| v.1));
-        view()
-            .flex_col()
-            .justify_between()
-            .min_h(px(76.0))
-            .gap(px(8.0))
-            .px(px(13.0))
-            .py(px(11.0))
-            .rounded(px(16.0))
-            .bg(p.bg_card)
-            .border_1()
-            .border_color(p.border)
-            .shadow([card_shadow()])
-            .opacity(move || if paused.get() { 0.62_f32 } else { 1.0_f32 })
+        daily_tile_shell(density, paused, p)
             .child(
                 view()
                     .flex_row()
@@ -876,7 +972,7 @@ fn kvm_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                             .bg(Color::TRANSPARENT)
                             .on_press(move || ui.overlay.set(Some(Overlay::DeskMat)))
                             .child(dynamic(move || {
-                                bento_icon_box(UiIcon::CrossScreen, active_on.get(), false, p)
+                                bento_icon_box(UiIcon::CrossScreen, active_on.get(), density, p)
                             }))
                             .child(
                                 text("共享键鼠")
@@ -895,73 +991,52 @@ fn kvm_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                             disabled,
                             false,
                             move |next| {
-                                ui.send(Action::DesktopInput(
-                                    crate::desktop_input::Action::Enable(next),
-                                ));
+                                ui.set_daily_service_enabled(AclService::DesktopInput, next);
                             },
                             p,
                         )
                     })),
             )
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        text(move || {
-                            if paused.get() {
-                                return "已暂停".to_owned();
-                            }
-                            let (_, enabled, controlling, controlled_by, docked, denied) = kvm.get();
-                            if let Some(peer) = controlled_by {
-                                let name = ui
-                                    .state
-                                    .with_untracked(|s| crate::peer_label(&s.devices, &peer));
-                                format!("正被 {name} 控制")
-                            } else if let Some(peer) = controlling {
-                                let name = ui
-                                    .state
-                                    .with_untracked(|s| crate::peer_label(&s.devices, &peer));
-                                format!("光标在 {name}")
-                            } else if !enabled {
-                                "已关闭 · 点右侧开启".to_owned()
-                            } else if docked > 0 && denied > 0 {
-                                format!("已排齐 {docked} 台 · 排除 {denied} 台")
-                            } else if docked > 0 {
-                                format!("已排齐 {docked} 台 · 滑边跨屏")
-                            } else if denied > 0 {
-                                format!("同网互通 · 已排除 {denied} 台")
-                            } else {
-                                "已开启 · 点击编排屏幕".to_owned()
-                            }
-                        })
-                        .text_size(px(11.5))
-                        .text_color(p.text_3)
-                        .truncate()
-                        .flex_1(),
-                    )
-                    .child(bento_footer_link("编排 ›", p, move || {
-                        ui.overlay.set(Some(Overlay::DeskMat));
-                    })),
-            )
+            .child(daily_tile_footer(
+                ui,
+                AclService::DesktopInput,
+                paused,
+                move || {
+                    if paused.get() {
+                        return "已暂停".to_owned();
+                    }
+                    let (_, enabled, controlling, controlled_by, docked, denied) = kvm.get();
+                    if let Some(peer) = controlled_by {
+                        let name = ui
+                            .state
+                            .with_untracked(|s| crate::peer_label(&s.devices, &peer));
+                        format!("正被 {name} 控制")
+                    } else if let Some(peer) = controlling {
+                        let name = ui
+                            .state
+                            .with_untracked(|s| crate::peer_label(&s.devices, &peer));
+                        format!("光标在 {name}")
+                    } else if !enabled {
+                        "已关闭".to_owned()
+                    } else if docked > 0 && denied > 0 {
+                        format!("已排齐 {docked} 台 · 排除 {denied} 台")
+                    } else if docked > 0 {
+                        format!("已排齐 {docked} 台 · 滑边跨屏")
+                    } else if denied > 0 {
+                        format!("同网互通 · 已排除 {denied} 台")
+                    } else {
+                        "已开启 · 点击编排屏幕".to_owned()
+                    }
+                },
+                move || !kvm.with(|v| v.1),
+                "编排 ›",
+                move || ui.overlay.set(Some(Overlay::DeskMat)),
+                p,
+            ))
     }
     #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
     {
-        view()
-            .flex_col()
-            .justify_between()
-            .min_h(px(76.0))
-            .gap(px(8.0))
-            .px(px(13.0))
-            .py(px(11.0))
-            .rounded(px(16.0))
-            .bg(p.bg_card)
-            .border_1()
-            .border_color(p.border)
-            .shadow([card_shadow()])
-            .opacity(move || if paused.get() { 0.62_f32 } else { 1.0_f32 })
+        daily_tile_shell(density, paused, p)
             .child(
                 view()
                     .flex_row()
@@ -975,7 +1050,7 @@ fn kvm_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                             .gap(px(8.0))
                             .flex_1()
                             .min_w(px(0.0))
-                            .child(bento_icon_box(UiIcon::CrossScreen, false, false, p))
+                            .child(bento_icon_box(UiIcon::CrossScreen, false, density, p))
                             .child(
                                 text("共享键鼠")
                                     .text_size(px(13.5))
@@ -993,27 +1068,25 @@ fn kvm_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                         p,
                     )),
             )
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        text("当前平台暂不支持")
-                            .text_size(px(11.5))
-                            .text_color(p.text_3)
-                            .truncate()
-                            .flex_1(),
-                    )
-                    .child(bento_footer_link("编排 ›", p, move || {
-                        ui.overlay.set(Some(Overlay::DeskMat));
-                    })),
-            )
+            .child(daily_tile_footer(
+                ui,
+                AclService::DesktopInput,
+                paused,
+                || "当前平台暂不支持".to_owned(),
+                || true,
+                "编排 ›",
+                move || ui.overlay.set(Some(Overlay::DeskMat)),
+                p,
+            ))
     }
 }
 
-fn remote_desktop_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
+fn remote_desktop_tile(
+    ui: Ui,
+    paused: Memo<bool>,
+    density: DailyCardDensity,
+    p: UiPalette,
+) -> View {
     let stream_info = computed(move || {
         ui.state.with(|s| {
             let acl_row = s
@@ -1045,19 +1118,7 @@ fn remote_desktop_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
     });
     let active_on = computed(move || !paused.get() && stream_info.with(|v| v.1));
 
-    view()
-        .flex_col()
-        .justify_between()
-        .min_h(px(76.0))
-        .gap(px(8.0))
-        .px(px(13.0))
-        .py(px(11.0))
-        .rounded(px(16.0))
-        .bg(p.bg_card)
-        .border_1()
-        .border_color(p.border)
-        .shadow([card_shadow()])
-        .opacity(move || if paused.get() { 0.62_f32 } else { 1.0_f32 })
+    daily_tile_shell(density, paused, p)
         .child(
             view()
                 .flex_row()
@@ -1076,7 +1137,7 @@ fn remote_desktop_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                             ui.overlay.set(Some(Overlay::RemoteDesktopOpts));
                         })
                         .child(dynamic(move || {
-                            bento_icon_box(UiIcon::Monitor, active_on.get(), false, p)
+                            bento_icon_box(UiIcon::Monitor, active_on.get(), density, p)
                         }))
                         .child(
                             text("远程桌面")
@@ -1095,56 +1156,41 @@ fn remote_desktop_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                         disabled,
                         false,
                         move |next| {
-                            #[cfg(any(windows, test, not(feature = "host-runtime")))]
-                            ui.send(Action::DesktopStream(
-                                crate::desktop_stream::Action::HostEnabled(next),
-                            ));
-                            #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
-                            ui.send(Action::SetLocalServiceEnabled {
-                                service: AclService::DesktopStream,
-                                enabled: next,
-                            });
+                            ui.set_daily_service_enabled(AclService::DesktopStream, next);
                         },
                         p,
                     )
                 })),
         )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .child(
-                    text(move || {
-                        if paused.get() {
-                            return "已暂停".to_owned();
-                        }
-                        let (supported, enabled, viewer, denied) = stream_info.get();
-                        if !supported {
-                            "当前平台暂不支持".to_owned()
-                        } else if let Some(who) = viewer {
-                            format!("{who} 正在观看")
-                        } else if !enabled {
-                            "已关闭 · 点右侧开启".to_owned()
-                        } else if denied > 0 {
-                            format!("同网可连 · 已排除 {denied} 台")
-                        } else {
-                            "已开启 · 同网成员可连".to_owned()
-                        }
-                    })
-                    .text_size(px(11.5))
-                    .text_color(p.text_3)
-                    .truncate()
-                    .flex_1(),
-                )
-                .child(bento_footer_link("选项 ›", p, move || {
-                    ui.overlay.set(Some(Overlay::RemoteDesktopOpts));
-                })),
-        )
+        .child(daily_tile_footer(
+            ui,
+            AclService::DesktopStream,
+            paused,
+            move || {
+                if paused.get() {
+                    return "已暂停".to_owned();
+                }
+                let (supported, enabled, viewer, denied) = stream_info.get();
+                if !supported {
+                    "当前平台暂不支持".to_owned()
+                } else if let Some(who) = viewer {
+                    format!("{who} 正在观看")
+                } else if !enabled {
+                    "已关闭".to_owned()
+                } else if denied > 0 {
+                    format!("同网可连 · 已排除 {denied} 台")
+                } else {
+                    "已开启 · 同网成员可连".to_owned()
+                }
+            },
+            move || !stream_info.with(|v| v.1),
+            "选项 ›",
+            move || ui.overlay.set(Some(Overlay::RemoteDesktopOpts)),
+            p,
+        ))
 }
 
-fn clipboard_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
+fn clipboard_tile(ui: Ui, paused: Memo<bool>, density: DailyCardDensity, p: UiPalette) -> View {
     let clip = computed(move || {
         ui.state.with(|s| {
             let denied = local_service_denied_count(s, AclService::Clipboard);
@@ -1166,19 +1212,7 @@ fn clipboard_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
     });
     let active_on = computed(move || !paused.get() && clip.with(|v| v.1));
 
-    view()
-        .flex_col()
-        .justify_between()
-        .min_h(px(76.0))
-        .gap(px(8.0))
-        .px(px(13.0))
-        .py(px(11.0))
-        .rounded(px(16.0))
-        .bg(p.bg_card)
-        .border_1()
-        .border_color(p.border)
-        .shadow([card_shadow()])
-        .opacity(move || if paused.get() { 0.62_f32 } else { 1.0_f32 })
+    daily_tile_shell(density, paused, p)
         .child(
             view()
                 .flex_row()
@@ -1195,7 +1229,7 @@ fn clipboard_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                         .bg(Color::TRANSPARENT)
                         .on_press(move || ui.overlay.set(Some(Overlay::ClipboardOpts)))
                         .child(dynamic(move || {
-                            bento_icon_box(UiIcon::Clipboard, active_on.get(), false, p)
+                            bento_icon_box(UiIcon::Clipboard, active_on.get(), density, p)
                         }))
                         .child(
                             text("通用剪贴板")
@@ -1213,50 +1247,48 @@ fn clipboard_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                         move || active_on.get(),
                         disabled,
                         false,
-                        move |next| ui.send(Action::ClipboardEnabled(next)),
+                        move |next| ui.set_daily_service_enabled(AclService::Clipboard, next),
                         p,
                     )
                 })),
         )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .child(
-                    text(move || {
-                        if paused.get() {
-                            return "已暂停".to_owned();
-                        }
-                        let (present, enabled, allowed, default_allow, denied) = clip.get();
-                        if !present {
-                            "暂不可用".to_owned()
-                        } else if !enabled {
-                            "已关闭 · 点右侧开启".to_owned()
-                        } else if denied > 0 {
-                            format!("同网互通 · 已排除 {denied} 台")
-                        } else if default_allow || allowed > 0 {
-                            "文本、图片与文件接力".to_owned()
-                        } else {
-                            "已开启 · 点选项管理设备".to_owned()
-                        }
-                    })
-                    .text_size(px(11.5))
-                    .text_color(p.text_3)
-                    .truncate()
-                    .flex_1(),
-                )
-                .child(bento_footer_link("选项 ›", p, move || {
-                    ui.overlay.set(Some(Overlay::ClipboardOpts));
-                })),
-        )
+        .child(daily_tile_footer(
+            ui,
+            AclService::Clipboard,
+            paused,
+            move || {
+                if paused.get() {
+                    return "已暂停".to_owned();
+                }
+                let (present, enabled, allowed, default_allow, denied) = clip.get();
+                if !present {
+                    "暂不可用".to_owned()
+                } else if !enabled {
+                    "已关闭".to_owned()
+                } else if denied > 0 {
+                    format!("同网互通 · 已排除 {denied} 台")
+                } else if default_allow || allowed > 0 {
+                    "文本、图片与文件接力".to_owned()
+                } else {
+                    "已开启 · 点选项管理设备".to_owned()
+                }
+            },
+            move || !clip.with(|v| v.1),
+            "选项 ›",
+            move || ui.overlay.set(Some(Overlay::ClipboardOpts)),
+            p,
+        ))
 }
 
-fn notifications_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
+fn notifications_tile(
+    ui: Ui,
+    paused: Memo<bool>,
+    density: DailyCardDensity,
+    p: UiPalette,
+) -> View {
     let active = computed(move || ui.state.with(crate::notifications_v3::active));
-    let notif_on =
-        computed(move || !paused.get() && active.get() && !ui.notifications.suspended.get());
+    let notif_configured = computed(move || ui.daily_service_enabled(AclService::Notifications));
+    let notif_on = computed(move || !paused.get() && active.get() && notif_configured.get());
     let unread = computed(move || ui.notification_badge_count());
     let denied_cnt = computed(move || {
         ui.state
@@ -1267,19 +1299,7 @@ fn notifications_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
         mute_tick.update(|n| *n = n.wrapping_add(1));
     });
 
-    view()
-        .flex_col()
-        .justify_between()
-        .min_h(px(76.0))
-        .gap(px(8.0))
-        .px(px(13.0))
-        .py(px(11.0))
-        .rounded(px(16.0))
-        .bg(p.bg_card)
-        .border_1()
-        .border_color(p.border)
-        .shadow([card_shadow()])
-        .opacity(move || if paused.get() { 0.62_f32 } else { 1.0_f32 })
+    daily_tile_shell(density, paused, p)
         .child(
             view()
                 .flex_row()
@@ -1299,7 +1319,7 @@ fn notifications_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                                 .set(Some(Overlay::NotifOpts(NotifSheetPage::Root)));
                         })
                         .child(dynamic(move || {
-                            bento_icon_box(UiIcon::Bell, notif_on.get(), false, p)
+                            bento_icon_box(UiIcon::Bell, notif_on.get(), density, p)
                         }))
                         .child(
                             text("跨设备通知")
@@ -1317,60 +1337,154 @@ fn notifications_tile(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
                         disabled,
                         false,
                         move |next| {
-                            if next {
-                                ui.notifications.suspended.set(false);
-                                ui.refresh_notifications(None);
-                            } else {
-                                ui.suspend_notifications();
-                            }
+                            ui.set_daily_service_enabled(AclService::Notifications, next);
                         },
                         p,
                     )
                 })),
         )
+        .child(daily_tile_footer(
+            ui,
+            AclService::Notifications,
+            paused,
+            move || {
+                if paused.get() {
+                    return "已暂停".to_owned();
+                }
+                if !active.get() {
+                    return "待联机 · 上线后就绪".to_owned();
+                }
+                if !notif_configured.get() {
+                    return "已关闭".to_owned();
+                }
+                let _ = mute_tick.get();
+                if ui.is_muted_now() {
+                    let mins = ui.muted_remaining_minutes();
+                    return format!("静音 · 剩 {mins} 分钟");
+                }
+                let preview = preview_policy_label(ui.notifications.preview.get());
+                let count = unread.get();
+                let denied = denied_cnt.get();
+                if count > 0 {
+                    format!("{count} 条待处理 · {preview}")
+                } else if denied > 0 {
+                    format!("{preview} · 排除 {denied} 台")
+                } else {
+                    preview.to_owned()
+                }
+            },
+            move || active.get() && !notif_configured.get(),
+            "选项 ›",
+            move || {
+                ui.overlay
+                    .set(Some(Overlay::NotifOpts(NotifSheetPage::Root)));
+            },
+            p,
+        ))
+}
+
+fn files_tile(ui: Ui, paused: Memo<bool>, density: DailyCardDensity, p: UiPalette) -> View {
+    let files_info = computed(move || {
+        ui.state.with(|s| {
+            let acl_row = s
+                .host_features
+                .as_ref()
+                .and_then(|f| f.local_acl.as_ref())
+                .and_then(|acl| acl.services.iter().find(|r| r.service == AclService::Files));
+            let supported = acl_row.map(|r| r.supported).unwrap_or(true);
+            let enabled = crate::daily_service_enabled_in(s, false, AclService::Files);
+            let denied = local_service_denied_count(s, AclService::Files);
+            #[cfg(all(
+                not(target_os = "android"),
+                not(target_arch = "wasm32"),
+                any(windows, test, not(feature = "host-runtime"))
+            ))]
+            let folder_label = match s.files.receive_folder_info() {
+                Some((true, path)) => {
+                    let display = crate::shell_path(&path);
+                    display
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| display.display().to_string())
+                }
+                _ => "下载".to_owned(),
+            };
+            #[cfg(not(all(
+                not(target_os = "android"),
+                not(target_arch = "wasm32"),
+                any(windows, test, not(feature = "host-runtime"))
+            )))]
+            let folder_label = "系统下载".to_owned();
+            (supported, enabled, denied, folder_label)
+        })
+    });
+    let active_on = computed(move || !paused.get() && files_info.with(|v| v.1));
+
+    daily_tile_shell(density, paused, p)
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .child(
-                    text(move || {
-                        if paused.get() {
-                            return "已暂停".to_owned();
-                        }
-                        if !active.get() {
-                            return "待联机 · 上线后就绪".to_owned();
-                        }
-                        if ui.notifications.suspended.get() {
-                            return "已关闭 · 点右侧开启".to_owned();
-                        }
-                        let _ = mute_tick.get();
-                        if ui.is_muted_now() {
-                            let mins = ui.muted_remaining_minutes();
-                            return format!("静音 · 剩 {mins} 分钟");
-                        }
-                        let preview = preview_policy_label(ui.notifications.preview.get());
-                        let count = unread.get();
-                        let denied = denied_cnt.get();
-                        if count > 0 {
-                            format!("{count} 条待处理 · {preview}")
-                        } else if denied > 0 {
-                            format!("{preview} · 排除 {denied} 台")
-                        } else {
-                            preview.to_owned()
-                        }
-                    })
-                    .text_size(px(11.5))
-                    .text_color(p.text_3)
-                    .truncate()
-                    .flex_1(),
+                    button()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .bg(Color::TRANSPARENT)
+                        .on_press(move || ui.overlay.set(Some(Overlay::FilesOpts)))
+                        .child(dynamic(move || {
+                            bento_icon_box(UiIcon::File, active_on.get(), density, p)
+                        }))
+                        .child(
+                            text("接收文件")
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_1)
+                                .truncate(),
+                        ),
                 )
-                .child(bento_footer_link("选项 ›", p, move || {
-                    ui.overlay
-                        .set(Some(Overlay::NotifOpts(NotifSheetPage::Root)));
+                .child(dynamic(move || {
+                    let (supported, ..) = files_info.get();
+                    let disabled = paused.get() || !supported;
+                    ios_switch(
+                        Some(SharedString::from("开关接收文件")),
+                        move || active_on.get(),
+                        disabled,
+                        false,
+                        move |next| ui.set_daily_service_enabled(AclService::Files, next),
+                        p,
+                    )
                 })),
         )
+        .child(daily_tile_footer(
+            ui,
+            AclService::Files,
+            paused,
+            move || {
+                if paused.get() {
+                    return "已暂停".to_owned();
+                }
+                let (supported, enabled, denied, folder) = files_info.get();
+                if !supported {
+                    "当前平台暂不支持".to_owned()
+                } else if !enabled {
+                    "已关闭".to_owned()
+                } else if denied > 0 {
+                    format!("存至 {folder} · 排除 {denied} 台")
+                } else {
+                    format!("存至 {folder}")
+                }
+            },
+            move || !files_info.with(|v| v.1),
+            "选项 ›",
+            move || ui.overlay.set(Some(Overlay::FilesOpts)),
+            p,
+        ))
 }
 
 fn screen_thumb_view(
