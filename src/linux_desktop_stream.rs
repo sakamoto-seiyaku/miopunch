@@ -253,7 +253,7 @@ impl CapturePlan {
     fn new(settings: StreamSettings, source: (u32, u32)) -> io::Result<Self> {
         if settings.codec != Codec::H264
             || settings.display_id.is_some_and(|id| id != 1)
-            || settings.host_display_mode != crate::desktop_stream::HostDisplayMode::KeepHost
+            || settings.host_display_mode == crate::desktop_stream::HostDisplayMode::UseClient
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,

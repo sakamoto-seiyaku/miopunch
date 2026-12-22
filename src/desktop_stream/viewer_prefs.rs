@@ -254,6 +254,8 @@ mod tests {
             osd_enabled: true,
             orb_x_bps: Some(2_500),
             orb_y_bps: Some(7_500),
+            custom_max_fps: Some(160),
+            custom_max_bitrate_mbps: Some(150),
         };
         save_viewer_prefs(&first, dir.path()).expect("save first prefs");
         assert_eq!(ViewerPrefs::load(dir.path()), first);
@@ -275,6 +277,8 @@ mod tests {
             osd_enabled: false,
             orb_x_bps: None,
             orb_y_bps: None,
+            custom_max_fps: None,
+            custom_max_bitrate_mbps: None,
         };
         save_viewer_prefs(&second, dir.path()).expect("overwrite prefs atomically");
         assert_eq!(ViewerPrefs::load(dir.path()), second);

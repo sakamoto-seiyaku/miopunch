@@ -126,30 +126,77 @@ pub struct DisplayTopology {
     pub mode_notice: Option<String>,
 }
 
-/// Host display mode, independent from `EncodeResolutionCap`.
+/// Supported custom upper frame-rate presets configured in Remote Desktop options.
+pub const CUSTOM_MAX_FPS_PRESETS: [u16; 4] = [144, 160, 165, 240];
+pub const MIN_CUSTOM_MAX_FPS: u16 = 121;
+pub const MAX_CUSTOM_MAX_FPS: u16 = 240;
+
+/// Supported custom upper bitrate presets (Mbps) configured in Remote Desktop options.
+pub const CUSTOM_MAX_BITRATE_PRESETS_MBPS: [u16; 4] = [80, 100, 150, 200];
+pub const MIN_CUSTOM_MAX_BITRATE_MBPS: u16 = 51;
+pub const MAX_CUSTOM_MAX_BITRATE_MBPS: u16 = 200;
+
+pub fn normalize_custom_max_fps(fps: Option<u16>) -> Option<u16> {
+    fps.filter(|&v| (MIN_CUSTOM_MAX_FPS..=MAX_CUSTOM_MAX_FPS).contains(&v))
+}
+
+pub fn normalize_custom_max_bitrate_mbps(mbps: Option<u16>) -> Option<u16> {
+    mbps.filter(|&v| (MIN_CUSTOM_MAX_BITRATE_MBPS..=MAX_CUSTOM_MAX_BITRATE_MBPS).contains(&v))
+}
+
+/// Host display mode, supporting keeping the host native mode, matching the
+/// viewer monitor, or requesting a specific target host display resolution
+/// (falling back to GPU encode scaling when mode switching is unavailable).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HostDisplayMode {
-    /// Keep the host's physical resolution; only GPU-scale the encode.
+    /// Keep the host's physical resolution; only GPU-scale the encode if capped.
     #[default]
     KeepHost,
     /// Switch the captured host display to the closest mode not larger than the
     /// viewer window's physical monitor.
     UseClient,
+    /// Switch the captured host display to 2560×1440 (2K), or fall back to 1440p encode cap.
+    P1440,
+    /// Switch the captured host display to 1920×1080 (1080p), or fall back to 1080p encode cap.
+    P1080,
+    /// Switch the captured host display to 1280×720 (720p), or fall back to 720p encode cap.
+    P720,
 }
 
 impl HostDisplayMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::KeepHost => "保持主机",
-            Self::UseClient => "跟随观看端",
+            Self::UseClient => "匹配本机",
+            Self::P1440 => "2K",
+            Self::P1080 => "1080p",
+            Self::P720 => "720p",
+        }
+    }
+
+    pub fn target_dimensions(self) -> Option<(u32, u32)> {
+        match self {
+            Self::KeepHost | Self::UseClient => None,
+            Self::P1440 => Some((2560, 1440)),
+            Self::P1080 => Some((1920, 1080)),
+            Self::P720 => Some((1280, 720)),
+        }
+    }
+
+    pub fn fallback_encode_cap(self) -> EncodeResolutionCap {
+        match self {
+            Self::KeepHost | Self::UseClient => EncodeResolutionCap::Original,
+            Self::P1440 => EncodeResolutionCap::P1440,
+            Self::P1080 => EncodeResolutionCap::P1080,
+            Self::P720 => EncodeResolutionCap::P720,
         }
     }
 
     pub fn toggled(self) -> Self {
         match self {
             Self::KeepHost => Self::UseClient,
-            Self::UseClient => Self::KeepHost,
+            Self::UseClient | Self::P1440 | Self::P1080 | Self::P720 => Self::KeepHost,
         }
     }
 }
@@ -184,13 +231,40 @@ impl EncodeResolutionCap {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetFps {
     Fps30,
     #[default]
     Fps60,
     Fps120,
+    Custom(u16),
+}
+
+impl PartialEq for TargetFps {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_u16() == other.as_u16()
+    }
+}
+
+impl Eq for TargetFps {}
+
+impl std::hash::Hash for TargetFps {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_u16().hash(state);
+    }
+}
+
+impl Ord for TargetFps {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_u16().cmp(&other.as_u16())
+    }
+}
+
+impl PartialOrd for TargetFps {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl TargetFps {
@@ -199,6 +273,7 @@ impl TargetFps {
             Self::Fps30 => 30,
             Self::Fps60 => 60,
             Self::Fps120 => 120,
+            Self::Custom(fps) => fps.clamp(MIN_CUSTOM_MAX_FPS, MAX_CUSTOM_MAX_FPS),
         }
     }
 
@@ -211,12 +286,21 @@ impl TargetFps {
             30 => Some(Self::Fps30),
             60 => Some(Self::Fps60),
             120 => Some(Self::Fps120),
+            MIN_CUSTOM_MAX_FPS..=MAX_CUSTOM_MAX_FPS => Some(Self::Custom(fps)),
             _ => None,
+        }
+    }
+
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::Custom(fps) => Self::Custom(fps.clamp(MIN_CUSTOM_MAX_FPS, MAX_CUSTOM_MAX_FPS)),
+            other => other,
         }
     }
 
     pub fn step_down(self) -> Option<Self> {
         match self {
+            Self::Custom(_) => Some(Self::Fps120),
             Self::Fps120 => Some(Self::Fps60),
             Self::Fps60 => Some(Self::Fps30),
             Self::Fps30 => None,
@@ -227,12 +311,24 @@ impl TargetFps {
         match self {
             Self::Fps30 => Some(Self::Fps60),
             Self::Fps60 => Some(Self::Fps120),
-            Self::Fps120 => None,
+            Self::Fps120 | Self::Custom(_) => None,
+        }
+    }
+
+    pub fn step_up_toward(self, ceiling: Self) -> Option<Self> {
+        let ceiling = ceiling.normalized();
+        if self >= ceiling {
+            return None;
+        }
+        match self {
+            Self::Fps30 => Some(Self::Fps60.min(ceiling)),
+            Self::Fps60 => Some(Self::Fps120.min(ceiling)),
+            Self::Fps120 | Self::Custom(_) => Some(ceiling),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MaxBitrate {
     Auto,
@@ -243,9 +339,33 @@ pub enum MaxBitrate {
     Mbps20,
     Mbps30,
     Mbps50,
+    CustomMbps(u16),
+}
+
+impl PartialEq for MaxBitrate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cap_kbps() == other.cap_kbps()
+    }
+}
+
+impl Eq for MaxBitrate {}
+
+impl std::hash::Hash for MaxBitrate {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.cap_kbps().hash(state);
+    }
 }
 
 impl MaxBitrate {
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::CustomMbps(mbps) => {
+                Self::CustomMbps(mbps.clamp(MIN_CUSTOM_MAX_BITRATE_MBPS, MAX_CUSTOM_MAX_BITRATE_MBPS))
+            }
+            other => other,
+        }
+    }
+
     pub fn cap_kbps(self) -> Option<u32> {
         match self {
             Self::Auto => None,
@@ -255,6 +375,10 @@ impl MaxBitrate {
             Self::Mbps20 => Some(20_000),
             Self::Mbps30 => Some(30_000),
             Self::Mbps50 => Some(50_000),
+            Self::CustomMbps(mbps) => Some(
+                u32::from(mbps.clamp(MIN_CUSTOM_MAX_BITRATE_MBPS, MAX_CUSTOM_MAX_BITRATE_MBPS))
+                    * 1_000,
+            ),
         }
     }
 }
@@ -771,6 +895,14 @@ pub struct ViewerPrefs {
     /// Free-floating orb Y position as normalized basis points (`0..=10000`, `None` = default top-left).
     #[serde(default)]
     pub orb_y_bps: Option<u16>,
+    /// Optional user-configured custom upper FPS tier (`121..=240`). When `None`,
+    /// the floating orb stays compact and never shows a custom FPS slot.
+    #[serde(default)]
+    pub custom_max_fps: Option<u16>,
+    /// Optional user-configured custom upper bitrate tier in Mbps (`51..=200`). When `None`,
+    /// the floating orb stays compact and never shows a custom bitrate slot.
+    #[serde(default)]
+    pub custom_max_bitrate_mbps: Option<u16>,
 }
 
 impl Default for ViewerPrefs {
@@ -792,6 +924,8 @@ impl Default for ViewerPrefs {
             osd_enabled: false,
             orb_x_bps: None,
             orb_y_bps: None,
+            custom_max_fps: None,
+            custom_max_bitrate_mbps: None,
         }
     }
 }
@@ -816,6 +950,19 @@ impl ViewerPrefs {
         self.audio_volume_percent = clamp_audio_volume_percent(self.audio_volume_percent);
         self.orb_x_bps = self.orb_x_bps.map(Self::clamp_orb_bps);
         self.orb_y_bps = self.orb_y_bps.map(Self::clamp_orb_bps);
+        self.custom_max_fps = normalize_custom_max_fps(self.custom_max_fps);
+        self.custom_max_bitrate_mbps =
+            normalize_custom_max_bitrate_mbps(self.custom_max_bitrate_mbps);
+        self.target_fps = match (self.target_fps, self.custom_max_fps) {
+            (TargetFps::Custom(_), Some(custom)) => TargetFps::Custom(custom),
+            (TargetFps::Custom(_), None) => TargetFps::Fps120,
+            (other, _) => other.normalized(),
+        };
+        self.max_bitrate = match (self.max_bitrate, self.custom_max_bitrate_mbps) {
+            (MaxBitrate::CustomMbps(_), Some(custom)) => MaxBitrate::CustomMbps(custom),
+            (MaxBitrate::CustomMbps(_), None) => MaxBitrate::Mbps50,
+            (other, _) => other.normalized(),
+        };
         self
     }
 
@@ -881,6 +1028,11 @@ pub enum ViewerPrefsPatch {
     HostMuteEnabled(bool),
     OsdEnabled(bool),
     OrbPosition { x_bps: u16, y_bps: u16 },
+    /// Atomically selects the unified resolution choice (`host_display_mode` +
+    /// corresponding fallback `resolution_cap`).
+    UnifiedResolution(HostDisplayMode),
+    CustomMaxFps(Option<u16>),
+    CustomMaxBitrateMbps(Option<u16>),
 }
 
 impl ViewerPrefsPatch {
@@ -888,9 +1040,25 @@ impl ViewerPrefsPatch {
         match self {
             Self::Codec(codec) => prefs.codec = codec,
             Self::ResolutionCap(cap) => prefs.resolution_cap = cap,
-            Self::TargetFps(fps) => prefs.target_fps = fps,
-            Self::MaxBitrate(bitrate) => prefs.max_bitrate = bitrate,
+            Self::TargetFps(fps) => {
+                prefs.target_fps = match (fps, prefs.custom_max_fps) {
+                    (TargetFps::Custom(_), Some(custom)) => TargetFps::Custom(custom),
+                    (TargetFps::Custom(_), None) => TargetFps::Fps120,
+                    (other, _) => other.normalized(),
+                };
+            }
+            Self::MaxBitrate(bitrate) => {
+                prefs.max_bitrate = match (bitrate, prefs.custom_max_bitrate_mbps) {
+                    (MaxBitrate::CustomMbps(_), Some(custom)) => MaxBitrate::CustomMbps(custom),
+                    (MaxBitrate::CustomMbps(_), None) => MaxBitrate::Mbps50,
+                    (other, _) => other.normalized(),
+                };
+            }
             Self::HostDisplayMode(mode) => prefs.host_display_mode = mode,
+            Self::UnifiedResolution(mode) => {
+                prefs.host_display_mode = mode;
+                prefs.resolution_cap = mode.fallback_encode_cap();
+            }
             Self::DisplayId(id) => prefs.display_id = id,
             Self::Vsync(vsync) => prefs.vsync = vsync,
             Self::HideFloatingButton(hide) => prefs.hide_floating_button = hide,
@@ -905,6 +1073,24 @@ impl ViewerPrefsPatch {
             Self::OrbPosition { x_bps, y_bps } => {
                 prefs.orb_x_bps = Some(ViewerPrefs::clamp_orb_bps(x_bps));
                 prefs.orb_y_bps = Some(ViewerPrefs::clamp_orb_bps(y_bps));
+            }
+            Self::CustomMaxFps(fps) => {
+                prefs.custom_max_fps = normalize_custom_max_fps(fps);
+                if matches!(prefs.target_fps, TargetFps::Custom(_)) {
+                    prefs.target_fps = prefs
+                        .custom_max_fps
+                        .map(TargetFps::Custom)
+                        .unwrap_or(TargetFps::Fps120);
+                }
+            }
+            Self::CustomMaxBitrateMbps(mbps) => {
+                prefs.custom_max_bitrate_mbps = normalize_custom_max_bitrate_mbps(mbps);
+                if matches!(prefs.max_bitrate, MaxBitrate::CustomMbps(_)) {
+                    prefs.max_bitrate = prefs
+                        .custom_max_bitrate_mbps
+                        .map(MaxBitrate::CustomMbps)
+                        .unwrap_or(MaxBitrate::Mbps50);
+                }
             }
         }
     }
@@ -1010,6 +1196,10 @@ pub struct ViewerStatus {
     pub ctrl_alt_del_feedback: Option<CtrlAltDelFeedback>,
     /// Hardware codecs advertised as supported by the connected host (empty when unknown).
     pub supported_codecs: Vec<Codec>,
+    /// Active encoded video stream width reported by `HostReady` / `EpochReset`.
+    pub stream_width: Option<u32>,
+    /// Active encoded video stream height reported by `HostReady` / `EpochReset`.
+    pub stream_height: Option<u32>,
 }
 
 impl Default for ViewerStatus {
@@ -1045,6 +1235,8 @@ impl Default for ViewerStatus {
             audio_volume_percent: 100,
             ctrl_alt_del_feedback: None,
             supported_codecs: Vec::new(),
+            stream_width: None,
+            stream_height: None,
         }
     }
 }
@@ -1325,5 +1517,73 @@ mod tests {
         assert_eq!(ViewerPrefs::ratio_to_orb_bps(-0.5), 0);
         assert_eq!(ViewerPrefs::ratio_to_orb_bps(1.5), 10_000);
         assert!((ViewerPrefs::orb_bps_to_ratio(2_500) - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn custom_upper_tiers_normalize_fallback_and_unified_resolution_sync() {
+        let mut prefs = ViewerPrefs::default();
+        assert_eq!(prefs.custom_max_fps, None);
+        assert_eq!(prefs.custom_max_bitrate_mbps, None);
+
+        // Selecting custom tiers without configured upper bounds falls back to standard maxima.
+        ViewerPrefsPatch::TargetFps(TargetFps::Custom(160)).apply(&mut prefs);
+        ViewerPrefsPatch::MaxBitrate(MaxBitrate::CustomMbps(150)).apply(&mut prefs);
+        assert_eq!(prefs.target_fps, TargetFps::Fps120);
+        assert_eq!(prefs.max_bitrate, MaxBitrate::Mbps50);
+
+        // Configuring custom upper bounds enables selecting them without auto-overwriting current tier.
+        ViewerPrefsPatch::CustomMaxFps(Some(160)).apply(&mut prefs);
+        ViewerPrefsPatch::CustomMaxBitrateMbps(Some(150)).apply(&mut prefs);
+        assert_eq!(prefs.custom_max_fps, Some(160));
+        assert_eq!(prefs.custom_max_bitrate_mbps, Some(150));
+        assert_eq!(prefs.target_fps, TargetFps::Fps120);
+        assert_eq!(prefs.max_bitrate, MaxBitrate::Mbps50);
+
+        ViewerPrefsPatch::TargetFps(TargetFps::Custom(160)).apply(&mut prefs);
+        ViewerPrefsPatch::MaxBitrate(MaxBitrate::CustomMbps(150)).apply(&mut prefs);
+        assert_eq!(prefs.target_fps, TargetFps::Custom(160));
+        assert_eq!(prefs.max_bitrate, MaxBitrate::CustomMbps(150));
+
+        // Updating custom value while selected tracks the new value; clearing falls back safely.
+        ViewerPrefsPatch::CustomMaxFps(Some(240)).apply(&mut prefs);
+        ViewerPrefsPatch::CustomMaxBitrateMbps(Some(200)).apply(&mut prefs);
+        assert_eq!(prefs.target_fps, TargetFps::Custom(240));
+        assert_eq!(prefs.max_bitrate, MaxBitrate::CustomMbps(200));
+
+        ViewerPrefsPatch::CustomMaxFps(None).apply(&mut prefs);
+        ViewerPrefsPatch::CustomMaxBitrateMbps(None).apply(&mut prefs);
+        assert_eq!(prefs.target_fps, TargetFps::Fps120);
+        assert_eq!(prefs.max_bitrate, MaxBitrate::Mbps50);
+
+        // Unified resolution aligns host_display_mode and fallback resolution_cap atomically.
+        ViewerPrefsPatch::UnifiedResolution(HostDisplayMode::P1080).apply(&mut prefs);
+        assert_eq!(prefs.host_display_mode, HostDisplayMode::P1080);
+        assert_eq!(prefs.resolution_cap, EncodeResolutionCap::P1080);
+        ViewerPrefsPatch::UnifiedResolution(HostDisplayMode::UseClient).apply(&mut prefs);
+        assert_eq!(prefs.host_display_mode, HostDisplayMode::UseClient);
+        assert_eq!(prefs.resolution_cap, EncodeResolutionCap::Original);
+
+        // Ordering, PartialEq/Ord consistency & step_up_toward for custom FPS.
+        assert!(TargetFps::Fps120 < TargetFps::Custom(160));
+        assert_eq!(TargetFps::Custom(100), TargetFps::Custom(121));
+        assert_eq!(
+            TargetFps::Custom(100).cmp(&TargetFps::Custom(121)),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(TargetFps::Custom(160).step_down(), Some(TargetFps::Fps120));
+        assert_eq!(
+            TargetFps::Fps120.step_up_toward(TargetFps::Custom(160)),
+            Some(TargetFps::Custom(160))
+        );
+        assert_eq!(
+            TargetFps::Custom(144).step_up_toward(TargetFps::Custom(240)),
+            Some(TargetFps::Custom(240))
+        );
+        assert_eq!(
+            TargetFps::Custom(160).step_up_toward(TargetFps::Custom(160)),
+            None
+        );
+        assert_eq!(MaxBitrate::CustomMbps(150).cap_kbps(), Some(150_000));
+        assert_eq!(MaxBitrate::CustomMbps(10), MaxBitrate::CustomMbps(51));
     }
 }

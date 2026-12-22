@@ -34,6 +34,12 @@ impl PlaybackStatus {
         self.0.lock().unwrap().status.encode_us = Some(encode_us);
     }
 
+    pub fn set_stream_size(&self, width: u32, height: u32) {
+        let mut state = self.0.lock().unwrap();
+        state.status.stream_width = (width > 0).then_some(width);
+        state.status.stream_height = (height > 0).then_some(height);
+    }
+
     pub fn audio_capture_kind(&self) -> super::AudioCaptureKind {
         self.0.lock().unwrap().status.audio_state.capture_kind()
     }
@@ -155,6 +161,16 @@ impl PlaybackStatus {
             } else {
                 state.status.decode_present_ms
             },
+            stream_width: if reset_session {
+                None
+            } else {
+                state.status.stream_width
+            },
+            stream_height: if reset_session {
+                None
+            } else {
+                state.status.stream_height
+            },
             audio_enabled: state.status.audio_enabled,
             audio_volume_percent: state.status.audio_volume_percent,
             ..Default::default()
@@ -226,12 +242,19 @@ impl PlaybackStatus {
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub(super) fn ready(&self, codec: Codec, encoder_name: Option<String>) {
+    pub(super) fn ready(
+        &self,
+        codec: Codec,
+        encoder_name: Option<String>,
+        stream_size: (u32, u32),
+    ) {
         let mut state = self.0.lock().unwrap();
         state.status.phase = ViewerPhase::WaitingForKeyframe;
         state.status.codec = Some(codec);
         state.status.encoder = Some(codec);
         state.status.encoder_name = encoder_name;
+        state.status.stream_width = (stream_size.0 > 0).then_some(stream_size.0);
+        state.status.stream_height = (stream_size.1 > 0).then_some(stream_size.1);
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -249,7 +272,12 @@ impl PlaybackStatus {
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub(super) fn epoch_ready(&self, codec: Codec, encoder_name: Option<String>) {
+    pub(super) fn epoch_ready(
+        &self,
+        codec: Codec,
+        encoder_name: Option<String>,
+        stream_size: (u32, u32),
+    ) {
         let mut state = self.0.lock().unwrap();
         let codec_changed = state.status.codec != Some(codec);
         if codec_changed || state.status.phase == ViewerPhase::Switching {
@@ -267,6 +295,8 @@ impl PlaybackStatus {
         state.status.codec = Some(codec);
         state.status.encoder = Some(codec);
         state.status.encoder_name = encoder_name;
+        state.status.stream_width = (stream_size.0 > 0).then_some(stream_size.0);
+        state.status.stream_height = (stream_size.1 > 0).then_some(stream_size.1);
     }
 
     #[cfg(windows)]
@@ -363,5 +393,32 @@ mod tests {
 
         status.transition(ViewerPhase::Closed, None, None);
         assert!(status.snapshot().ctrl_alt_del_feedback.is_none());
+    }
+
+    #[test]
+    fn stream_size_updates_on_ready_and_epoch_ready_and_clears_on_closed() {
+        let status = PlaybackStatus::default();
+        assert_eq!(status.snapshot().stream_width, None);
+        assert_eq!(status.snapshot().stream_height, None);
+
+        status.ready(Codec::Av1, Some("av1_nvenc".into()), (2560, 1440));
+        let snap = status.snapshot();
+        assert_eq!(snap.stream_width, Some(2560));
+        assert_eq!(snap.stream_height, Some(1440));
+
+        status.epoch_ready(Codec::Hevc, Some("hevc_nvenc".into()), (1920, 1080));
+        let snap = status.snapshot();
+        assert_eq!(snap.stream_width, Some(1920));
+        assert_eq!(snap.stream_height, Some(1080));
+
+        status.transition(ViewerPhase::Reconnecting, Some(Codec::Hevc), None);
+        let snap = status.snapshot();
+        assert_eq!(snap.stream_width, Some(1920));
+        assert_eq!(snap.stream_height, Some(1080));
+
+        status.transition(ViewerPhase::Closed, None, None);
+        let snap = status.snapshot();
+        assert_eq!(snap.stream_width, None);
+        assert_eq!(snap.stream_height, None);
     }
 }

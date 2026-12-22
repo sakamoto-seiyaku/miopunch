@@ -637,39 +637,61 @@ impl DisplayHost {
         }
     }
 
+    fn set_notice(&mut self, notice: Option<String>) -> DisplayTopology {
+        self.notice = notice;
+        self.topology.mode_notice = self.notice.clone();
+        self.topology.clone()
+    }
+
     /// Applies the host display mode request to `device`. Returns whether the
     /// monitor's resolution changed (capture must be reopened).
     fn apply_mode(&mut self, device: &str, settings: &StreamSettings) -> bool {
         let Some(controller) = self.controller.as_mut() else {
-            self.notice = (settings.host_display_mode == HostDisplayMode::UseClient)
-                .then(|| "主机未配置显示模式还原记录，保持主机分辨率".to_owned());
+            self.notice = match settings.host_display_mode {
+                HostDisplayMode::KeepHost => None,
+                HostDisplayMode::UseClient => {
+                    Some("主机未配置显示模式还原记录，已保持主机分辨率".to_owned())
+                }
+                HostDisplayMode::P1440 | HostDisplayMode::P1080 | HostDisplayMode::P720 => {
+                    Some(format!(
+                        "主机未配置显示模式还原记录，无法切换为 {}，已保持主机分辨率并降级为编码缩放",
+                        settings.host_display_mode.label()
+                    ))
+                }
+            };
             return false;
         };
         let mut controller = controller.lock().unwrap_or_else(|e| e.into_inner());
-        match (settings.host_display_mode, settings.client_monitor_size) {
-            (HostDisplayMode::UseClient, Some(size)) => {
-                let outcome = controller.apply_client_size(device, size);
-                if outcome.notice.is_some() {
-                    self.notice = outcome.notice;
-                } else if controller.changed_device().is_none() {
-                    self.notice = None;
+        let target_request = match (settings.host_display_mode, settings.client_monitor_size) {
+            (HostDisplayMode::UseClient, Some(size)) => Some((size, "匹配本机")),
+            (mode @ (HostDisplayMode::P1440 | HostDisplayMode::P1080 | HostDisplayMode::P720), _) => {
+                mode.target_dimensions().map(|target| (target, mode.label()))
+            }
+            (HostDisplayMode::UseClient, None) | (HostDisplayMode::KeepHost, _) => None,
+        };
+        if let Some((target, label)) = target_request {
+            let outcome = controller.apply_target_size(device, target, label);
+            if outcome.notice.is_some() {
+                self.notice = outcome.notice;
+            } else {
+                // Target already matches the active display mode; clear any stale
+                // failure/rollback notice from a previous attempt.
+                self.notice = None;
+            }
+            outcome.changed
+        } else {
+            let pending = controller.has_pending_recovery();
+            let previous = controller.changed_device().map(str::to_owned);
+            self.notice = match controller.restore() {
+                Ok(()) => (settings.host_display_mode == HostDisplayMode::UseClient)
+                    .then(|| "观看端未提供显示器分辨率，保持主机分辨率".to_owned()),
+                Err(error) => {
+                    eprintln!("MioCube host display mode restoration incomplete: {error}");
+                    Some(format!("主机分辨率还原未完成：{error}"))
                 }
-                outcome.changed
-            }
-            (HostDisplayMode::UseClient, None) | (HostDisplayMode::KeepHost, _) => {
-                let pending = controller.has_pending_recovery();
-                let previous = controller.changed_device().map(str::to_owned);
-                self.notice = match controller.restore() {
-                    Ok(()) => (settings.host_display_mode == HostDisplayMode::UseClient)
-                        .then(|| "观看端未提供显示器分辨率，保持主机分辨率".to_owned()),
-                    Err(error) => {
-                        eprintln!("MioCube host display mode restoration incomplete: {error}");
-                        Some(format!("主机分辨率还原未完成：{error}"))
-                    }
-                };
-                // Reopen capture even if only journal cleanup failed after the change.
-                pending || previous.as_deref() != controller.changed_device()
-            }
+            };
+            // Reopen capture even if only journal cleanup failed after the change.
+            pending || previous.as_deref() != controller.changed_device()
         }
     }
 
@@ -1470,7 +1492,7 @@ where
                                 }
                                 Err(_) => {}
                             }
-                            let (new_desktop, topology) = match displays.open(
+                            let (new_desktop, mut topology) = match displays.open(
                                 request,
                                 &applied_settings,
                                 &worker_cancel,
@@ -1519,12 +1541,18 @@ where
                                     continue;
                                 }
                                 Err(error) if applied_settings.codec != active_codec => {
+                                    let failed_codec = applied_settings.codec;
                                     eprintln!(
                                         "MioCube host codec switch to {} during display reopen failed ({error}); falling back to {}",
-                                        applied_settings.codec.label(),
+                                        failed_codec.label(),
                                         active_codec.label(),
                                     );
                                     applied_settings.codec = active_codec;
+                                    topology = displays.set_notice(Some(format!(
+                                        "编码器不支持 {}，已回退保持 {}",
+                                        failed_codec.label(),
+                                        active_codec.label(),
+                                    )));
                                     match open_validated(
                                         open_capture(&desktop)?,
                                         active_codec,
@@ -1699,6 +1727,19 @@ where
                                             active_bitrate_kbps,
                                             active_fps,
                                         );
+                                        let rollback_notice = format!(
+                                            "编码器切换失败（{} {}×{} @{}fps），已回滚保持 {} {}×{} @{}fps",
+                                            updated.codec.label(),
+                                            next_w,
+                                            next_h,
+                                            next_fps.as_u32(),
+                                            active_codec.label(),
+                                            active_width,
+                                            active_height,
+                                            active_fps.as_u32(),
+                                        );
+                                        let rollback_topology =
+                                            displays.set_notice(Some(rollback_notice));
                                         if updated.codec != active_codec
                                             && let Some(existing) = encoder.as_ref()
                                             && let Ok((rollback_capture, _)) = qualify_capture(
@@ -1709,14 +1750,16 @@ where
                                                 existing.hardware_session(),
                                             )
                                         {
+                                            pending_displays = None;
                                             let prev = pending_reconfigure.take();
                                             pending_reconfigure = Some(PendingReconfigure {
                                                 capture: rollback_capture,
-                                                topology: prev
-                                                    .as_ref()
-                                                    .and_then(|p| p.topology.clone()),
+                                                topology: Some(rollback_topology),
                                                 target: prev.and_then(|p| p.target),
                                             });
+                                            next = now;
+                                        } else {
+                                            pending_displays = Some(rollback_topology);
                                         }
                                     }
                                 }
@@ -1834,6 +1877,12 @@ where
                                                 active_bitrate_kbps,
                                                 active_fps,
                                             );
+                                            let rollback_notice = format!(
+                                                "码率上限切换失败（{} Mbps），已保持当前码率",
+                                                (next_kbps + 500) / 1_000,
+                                            );
+                                            pending_displays =
+                                                Some(displays.set_notice(Some(rollback_notice)));
                                         }
                                     }
                                 }
@@ -2973,5 +3022,39 @@ mod tests {
         );
         assert!(matches!(recoverable, ReconfigureOutcome::Recoverable(_)));
         assert_eq!(active, Some(20u32));
+    }
+
+    #[test]
+    fn display_host_without_controller_reports_honest_notice_for_mode_requests() {
+        let mut host = DisplayHost::new(None);
+        let mut settings = StreamSettings::with_codec(Codec::H264);
+
+        settings.host_display_mode = HostDisplayMode::KeepHost;
+        assert!(!host.apply_mode(r"\\.\DISPLAY1", &settings));
+        assert_eq!(host.notice, None);
+
+        settings.host_display_mode = HostDisplayMode::UseClient;
+        assert!(!host.apply_mode(r"\\.\DISPLAY1", &settings));
+        assert!(
+            host.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("保持主机分辨率"))
+        );
+
+        for mode in [
+            HostDisplayMode::P1440,
+            HostDisplayMode::P1080,
+            HostDisplayMode::P720,
+        ] {
+            settings.host_display_mode = mode;
+            assert!(!host.apply_mode(r"\\.\DISPLAY1", &settings));
+            let notice = host.notice.as_deref().expect("preset fallback notice");
+            assert!(notice.contains(mode.label()), "{notice}");
+            assert!(notice.contains("降级为编码缩放"), "{notice}");
+        }
+
+        let topology = host.set_notice(Some("编码器切换失败".to_owned()));
+        assert_eq!(topology.mode_notice.as_deref(), Some("编码器切换失败"));
+        assert_eq!(host.topology.mode_notice.as_deref(), Some("编码器切换失败"));
     }
 }

@@ -244,30 +244,15 @@ impl ActiveViewerInput {
 
 fn proxy_open_failure_to_client_error(err: UserViewerOpenFailure) -> ClientError {
     match err.issue {
-        Some(StreamIssue::Denied) => Box::new(super::RemoteIssue(
-            StreamIssue::Denied,
-            "desktop stream denied",
-        )),
-        Some(StreamIssue::Busy) => {
-            Box::new(super::RemoteIssue(StreamIssue::Busy, "desktop stream busy"))
-        }
         Some(StreamIssue::Interrupted) => {
             Box::new(io::Error::new(io::ErrorKind::ConnectionReset, err.message))
         }
-        Some(StreamIssue::Hardware) => Box::new(super::RemoteIssue(
-            StreamIssue::Hardware,
-            "desktop stream hardware unavailable",
-        )),
-        Some(StreamIssue::InvalidMedia) => Box::new(super::RemoteIssue(
-            StreamIssue::InvalidMedia,
-            "invalid desktop stream media",
-        )),
-        _ => Box::new(io::Error::new(
-            if err.retryable {
-                io::ErrorKind::ConnectionReset
-            } else {
-                io::ErrorKind::Other
-            },
+        Some(StreamIssue::Connection) | None if err.retryable => {
+            Box::new(io::Error::new(io::ErrorKind::ConnectionReset, err.message))
+        }
+        Some(issue) => Box::new(crate::desktop_stream::issue_to_io(issue, err.message)),
+        None => Box::new(crate::desktop_stream::issue_to_io(
+            StreamIssue::Connection,
             err.message,
         )),
     }
@@ -841,7 +826,11 @@ async fn play<P: WindowsVideoPresenter>(
         };
 
         if product {
-            status.ready(negotiated_codec, viewer.encoder_name().map(str::to_owned));
+            status.ready(
+                negotiated_codec,
+                viewer.encoder_name().map(str::to_owned),
+                viewer.frame_size(),
+            );
         }
         status.displays(viewer.displays().clone());
         status.set_supported_codecs(viewer.supported_codecs().to_vec());
@@ -2276,7 +2265,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     receive_epoch = media_epoch;
                     latest_epoch.store(media_epoch, Ordering::Release);
                     if product {
-                        status.epoch_ready(next_codec, encoder_name);
+                        status.epoch_ready(next_codec, encoder_name, (width, height));
                     }
                     active_codec_tx.send_replace(next_codec);
                     if !receive_mailbox.push_reset_with_rotation(
@@ -3742,7 +3731,7 @@ mod tests {
     fn sticky_presented_flag_survives_in_session_switching_phase() {
         let status = PlaybackStatus::default();
         let presented_any = AtomicBool::new(false);
-        status.ready(Codec::H264, None);
+        status.ready(Codec::H264, None, (1920, 1080));
         status.presented(std::time::Instant::now());
         presented_any.store(true, Ordering::Release);
         assert_eq!(status.snapshot().phase, ViewerPhase::Live);
@@ -3946,5 +3935,52 @@ mod tests {
             }
         );
         assert_eq!(consumer.settings.display_id, Some(2));
+    }
+
+    #[test]
+    fn proxy_open_failure_maps_non_retryable_and_typed_issues_without_false_retries() {
+        for (issue, retryable) in [
+            (StreamIssue::Denied, false),
+            (StreamIssue::Busy, true),
+            (StreamIssue::Hardware, false),
+            (StreamIssue::InvalidMedia, false),
+            (StreamIssue::NoDisplay, false),
+            (StreamIssue::HostFailed, false),
+            (StreamIssue::Window, false),
+            (StreamIssue::Connection, false),
+        ] {
+            let err = proxy_open_failure_to_client_error(UserViewerOpenFailure {
+                issue: Some(issue),
+                message: format!("detail:{issue:?}"),
+                retryable,
+            });
+            assert_eq!(stream_issue_from_error(&err), issue, "{issue:?}");
+            assert!(!retry_open(&err), "must not retry {issue:?}");
+            assert!(err.to_string().contains(&format!("detail:{issue:?}")));
+        }
+
+        let unknown_terminal = proxy_open_failure_to_client_error(UserViewerOpenFailure {
+            issue: None,
+            message: "terminal pipe error".into(),
+            retryable: false,
+        });
+        assert_eq!(
+            stream_issue_from_error(&unknown_terminal),
+            StreamIssue::Connection
+        );
+        assert!(!retry_open(&unknown_terminal));
+
+        for (issue, retryable) in [
+            (Some(StreamIssue::Interrupted), true),
+            (Some(StreamIssue::Connection), true),
+            (None, true),
+        ] {
+            let err = proxy_open_failure_to_client_error(UserViewerOpenFailure {
+                issue,
+                message: "transient".into(),
+                retryable,
+            });
+            assert!(retry_open(&err), "expected retryable for {issue:?}");
+        }
     }
 }

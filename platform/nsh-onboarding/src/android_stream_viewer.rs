@@ -178,6 +178,9 @@ mod transport {
         KeyframeReason, MaxBitrate, MouseButton, PresentationRetry, StreamSettings, TargetFps,
         TextCommit, VideoProfile, ViewerEvent, ViewerInputIntent, ViewerPrefs, ViewerPrefsStore,
     };
+    use miocube_types::desktop_stream::{
+        MAX_CUSTOM_MAX_BITRATE_MBPS, MIN_CUSTOM_MAX_BITRATE_MBPS, ViewerPrefsPatch,
+    };
     #[cfg(target_os = "android")]
     use miocube_native::desktop_stream::{
         InputReadiness, Rotation, TouchContact, TouchFrame, TouchPhase, TouchTool,
@@ -420,6 +423,10 @@ mod transport {
         touch: Option<TouchFrame>,
         supported_codecs: Vec<Codec>,
         displays: DisplayTopology,
+        stream_width: u32,
+        stream_height: u32,
+        custom_max_fps: Option<u16>,
+        custom_max_bitrate_mbps: Option<u16>,
         rtt_ms: Option<u64>,
         path_kind: i64,
         vsync: bool,
@@ -483,6 +490,9 @@ mod transport {
             MaxBitrate::Mbps20 => 4,
             MaxBitrate::Mbps30 => 5,
             MaxBitrate::Mbps50 => 6,
+            MaxBitrate::CustomMbps(mbps) => i64::from(
+                mbps.clamp(MIN_CUSTOM_MAX_BITRATE_MBPS, MAX_CUSTOM_MAX_BITRATE_MBPS),
+            ),
         }
     }
 
@@ -495,6 +505,11 @@ mod transport {
             4 => Some(MaxBitrate::Mbps20),
             5 => Some(MaxBitrate::Mbps30),
             6 => Some(MaxBitrate::Mbps50),
+            v if (i32::from(MIN_CUSTOM_MAX_BITRATE_MBPS)..=i32::from(MAX_CUSTOM_MAX_BITRATE_MBPS))
+                .contains(&v) =>
+            {
+                Some(MaxBitrate::CustomMbps(v as u16))
+            }
             _ => None,
         }
     }
@@ -503,6 +518,9 @@ mod transport {
         match mode {
             HostDisplayMode::KeepHost => 0,
             HostDisplayMode::UseClient => 1,
+            HostDisplayMode::P1440 => 2,
+            HostDisplayMode::P1080 => 3,
+            HostDisplayMode::P720 => 4,
         }
     }
 
@@ -510,6 +528,9 @@ mod transport {
         match value {
             0 => Some(HostDisplayMode::KeepHost),
             1 => Some(HostDisplayMode::UseClient),
+            2 => Some(HostDisplayMode::P1440),
+            3 => Some(HostDisplayMode::P1080),
+            4 => Some(HostDisplayMode::P720),
             _ => None,
         }
     }
@@ -536,8 +557,18 @@ mod transport {
     }
 
     #[cfg(target_os = "android")]
-    fn default_telemetry() -> [i64; 13] {
-        [0, -1, 0, 0, 0, 0, 60, 1080, 3, 0, 0, 0, -1]
+    fn default_telemetry() -> [i64; 17] {
+        [0, -1, 0, 0, 0, 0, 60, 1080, 3, 0, 0, 0, -1, 0, 0, 0, 0]
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn shared_android_prefs_store() -> Option<ViewerPrefsStore> {
+        static STORE: std::sync::OnceLock<ViewerPrefsStore> = std::sync::OnceLock::new();
+        if let Some(store) = STORE.get() {
+            return Some(store.clone());
+        }
+        let dir = android_bridge::app_data_dir()?;
+        Some(STORE.get_or_init(|| ViewerPrefsStore::open(dir.to_path_buf())).clone())
     }
 
     #[cfg(target_os = "android")]
@@ -545,7 +576,7 @@ mod transport {
         match android_bridge::app_data_dir() {
             Some(dir) => {
                 let existed = ViewerPrefs::path_in(dir).is_file();
-                (Some(ViewerPrefsStore::open(dir.to_path_buf())), existed)
+                (shared_android_prefs_store(), existed)
             }
             None => (None, false),
         }
@@ -588,9 +619,14 @@ mod transport {
         ) -> Self {
             let mut state = State::default();
             if let Some(store) = &prefs_store {
-                state.vsync = store.current().vsync;
+                let current = store.current();
+                state.vsync = current.vsync;
+                state.custom_max_fps = current.custom_max_fps;
+                state.custom_max_bitrate_mbps = current.custom_max_bitrate_mbps;
             }
             if let Some(format) = format {
+                state.stream_width = format.width;
+                state.stream_height = format.height;
                 state.mailbox.reset_video(format);
             }
             Self {
@@ -645,6 +681,8 @@ mod transport {
         }
 
         fn reset_media(&self, state: &mut State, format: VideoFormat) {
+            state.stream_width = format.width;
+            state.stream_height = format.height;
             state.mailbox.reset_video(format);
             if let Some(settings) = &mut state.settings {
                 if settings.codec != format.codec {
@@ -671,7 +709,7 @@ mod transport {
             supported_codecs_mask(&state.supported_codecs)
         }
 
-        pub(crate) fn telemetry_snapshot(&self) -> [i64; 13] {
+        pub(crate) fn telemetry_snapshot(&self) -> [i64; 17] {
             let mut state = self.state.lock().unwrap();
             let kbps = current_kbps(&mut state.bitrate_samples, Instant::now());
             let rtt_ms = state.rtt_ms.map(|ms| ms as i64).unwrap_or(-1);
@@ -708,6 +746,13 @@ mod transport {
                 NO_ENCODE_US => -1,
                 value => i64::try_from(value).unwrap_or(i64::MAX),
             };
+            let (custom_max_fps, custom_max_bitrate_mbps) = match &self.prefs_store {
+                Some(store) => {
+                    let current = store.current();
+                    (current.custom_max_fps, current.custom_max_bitrate_mbps)
+                }
+                None => (state.custom_max_fps, state.custom_max_bitrate_mbps),
+            };
             [
                 kbps,
                 rtt_ms,
@@ -722,7 +767,23 @@ mod transport {
                 i64::from(state.vsync),
                 cfr_bit,
                 encode_us,
+                i64::from(state.stream_width),
+                i64::from(state.stream_height),
+                custom_max_fps.map(i64::from).unwrap_or(0),
+                custom_max_bitrate_mbps.map(i64::from).unwrap_or(0),
             ]
+        }
+
+        pub(crate) fn mode_notice(&self) -> Option<String> {
+            self.state
+                .lock()
+                .unwrap()
+                .displays
+                .mode_notice
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
         }
 
         pub(crate) fn displays_json(&self) -> String {
@@ -800,13 +861,7 @@ mod transport {
             vsync: i32,
             cfr: i32,
         ) {
-            let mut persist_codec = None;
-            let mut persist_res_cap = None;
-            let mut persist_fps = None;
-            let mut persist_max_bitrate = None;
-            let mut persist_host_display_mode = None;
-            let mut persist_vsync = None;
-            let mut persist_cfr = None;
+            let mut patches: Vec<ViewerPrefsPatch> = Vec::new();
 
             {
                 let mut state = self.state.lock().unwrap();
@@ -816,10 +871,24 @@ mod transport {
                 if vsync != -1 {
                     let next_vsync = vsync != 0;
                     state.vsync = next_vsync;
-                    persist_vsync = Some(next_vsync);
+                    patches.push(ViewerPrefsPatch::Vsync(next_vsync));
                 }
-                if let Some(mut settings) = state.settings {
-                    let mut wire_changed = false;
+                if let Some(settings) = state.settings {
+                    let (custom_max_fps, custom_max_bitrate_mbps) = match &self.prefs_store {
+                        Some(store) => {
+                            let current = store.current();
+                            (current.custom_max_fps, current.custom_max_bitrate_mbps)
+                        }
+                        None => (state.custom_max_fps, state.custom_max_bitrate_mbps),
+                    };
+                    let mut effective = ViewerPrefs {
+                        custom_max_fps,
+                        custom_max_bitrate_mbps,
+                        vsync: state.vsync,
+                        ..ViewerPrefs::default()
+                    }
+                    .with_stream_settings(settings);
+
                     if codec != -1
                         && let Ok(wire) = u8::try_from(codec)
                         && let Some(next_codec) = Codec::from_wire(wire)
@@ -827,61 +896,44 @@ mod transport {
                         let allowed = state.supported_codecs.is_empty()
                             || state.supported_codecs.contains(&next_codec);
                         if allowed {
-                            persist_codec = Some(next_codec);
-                            if settings.codec != next_codec {
-                                settings.codec = next_codec;
-                                wire_changed = true;
-                            }
-                        }
-                    }
-                    if res_cap != -1
-                        && let Some(next_cap) = res_cap_from_i32(res_cap)
-                    {
-                        persist_res_cap = Some(next_cap);
-                        if settings.resolution_cap != next_cap {
-                            settings.resolution_cap = next_cap;
-                            wire_changed = true;
-                        }
-                    }
-                    if fps != -1
-                        && let Ok(fps_u16) = u16::try_from(fps)
-                        && let Some(next_fps) = TargetFps::from_u16(fps_u16)
-                    {
-                        persist_fps = Some(next_fps);
-                        if settings.target_fps != next_fps {
-                            settings.target_fps = next_fps;
-                            wire_changed = true;
-                        }
-                    }
-                    if max_bitrate != -1
-                        && let Some(next_bitrate) = max_bitrate_from_i32(max_bitrate)
-                    {
-                        persist_max_bitrate = Some(next_bitrate);
-                        if settings.max_bitrate != next_bitrate {
-                            settings.max_bitrate = next_bitrate;
-                            wire_changed = true;
+                            patches.push(ViewerPrefsPatch::Codec(next_codec));
                         }
                     }
                     if host_display_mode != -1
                         && let Some(next_mode) = host_display_mode_from_i32(host_display_mode)
                     {
-                        persist_host_display_mode = Some(next_mode);
-                        if settings.host_display_mode != next_mode {
-                            settings.host_display_mode = next_mode;
-                            wire_changed = true;
-                        }
+                        patches.push(ViewerPrefsPatch::UnifiedResolution(next_mode));
+                    }
+                    if res_cap != -1
+                        && let Some(next_cap) = res_cap_from_i32(res_cap)
+                    {
+                        patches.push(ViewerPrefsPatch::ResolutionCap(next_cap));
+                    }
+                    if fps != -1
+                        && let Ok(fps_u16) = u16::try_from(fps)
+                        && let Some(next_fps) = TargetFps::from_u16(fps_u16)
+                    {
+                        patches.push(ViewerPrefsPatch::TargetFps(next_fps));
+                    }
+                    if max_bitrate != -1
+                        && let Some(next_bitrate) = max_bitrate_from_i32(max_bitrate)
+                    {
+                        patches.push(ViewerPrefsPatch::MaxBitrate(next_bitrate));
                     }
                     if cfr != -1 {
-                        let next_cfr = cfr != 0;
-                        persist_cfr = Some(next_cfr);
-                        if settings.constant_fps != next_cfr {
-                            settings.constant_fps = next_cfr;
-                            wire_changed = true;
-                        }
+                        patches.push(ViewerPrefsPatch::ConstantFps(cfr != 0));
                     }
-                    if wire_changed {
-                        state.settings = Some(settings);
-                        state.update = Some(settings);
+
+                    for &patch in &patches {
+                        patch.apply(&mut effective);
+                    }
+                    let next_settings = StreamSettings {
+                        client_monitor_size: settings.client_monitor_size,
+                        ..effective.stream_settings()
+                    };
+                    if next_settings != settings {
+                        state.settings = Some(next_settings);
+                        state.update = Some(next_settings);
                         #[cfg(target_os = "android")]
                         {
                             state.audio_toggle = None;
@@ -891,37 +943,71 @@ mod transport {
                 }
             }
 
-            if persist_codec.is_some()
-                || persist_res_cap.is_some()
-                || persist_fps.is_some()
-                || persist_max_bitrate.is_some()
-                || persist_host_display_mode.is_some()
-                || persist_vsync.is_some()
-                || persist_cfr.is_some()
-            {
+            if !patches.is_empty() {
                 self.persist_prefs(move |prefs| {
-                    if let Some(c) = persist_codec {
-                        prefs.codec = c;
-                    }
-                    if let Some(cap) = persist_res_cap {
-                        prefs.resolution_cap = cap;
-                    }
-                    if let Some(f) = persist_fps {
-                        prefs.target_fps = f;
-                    }
-                    if let Some(b) = persist_max_bitrate {
-                        prefs.max_bitrate = b;
-                    }
-                    if let Some(m) = persist_host_display_mode {
-                        prefs.host_display_mode = m;
-                    }
-                    if let Some(v) = persist_vsync {
-                        prefs.vsync = v;
-                    }
-                    if let Some(c) = persist_cfr {
-                        prefs.constant_fps = c;
+                    for patch in patches {
+                        patch.apply(prefs);
                     }
                 });
+            }
+        }
+
+        fn sync_custom_bounds_from_prefs(&self, latest: ViewerPrefs) {
+            let latest = latest.normalized();
+            let mut state = self.state.lock().unwrap();
+            if state.terminal.is_some() {
+                return;
+            }
+            state.custom_max_fps = latest.custom_max_fps;
+            state.custom_max_bitrate_mbps = latest.custom_max_bitrate_mbps;
+            if let Some(settings) = state.settings {
+                let effective = ViewerPrefs {
+                    codec: settings.codec,
+                    resolution_cap: settings.resolution_cap,
+                    target_fps: settings.target_fps,
+                    max_bitrate: settings.max_bitrate,
+                    vsync: state.vsync,
+                    host_display_mode: settings.host_display_mode,
+                    display_id: settings.display_id,
+                    constant_fps: settings.constant_fps,
+                    audio_enabled: settings.audio_enabled,
+                    custom_max_fps: latest.custom_max_fps,
+                    custom_max_bitrate_mbps: latest.custom_max_bitrate_mbps,
+                    ..ViewerPrefs::default()
+                }
+                .normalized();
+                // Keep active stream settings within the updated custom bounds.
+                let next_settings = StreamSettings {
+                    client_monitor_size: settings.client_monitor_size,
+                    ..effective.stream_settings()
+                };
+                if next_settings != settings {
+                    state.settings = Some(next_settings);
+                    state.update = Some(next_settings);
+                    self.input_ready.notify_one();
+                }
+            }
+        }
+
+        #[cfg(target_os = "android")]
+        async fn watch_prefs_updates(&self) {
+            let Some(store) = self.prefs_store.as_ref() else {
+                pending::<()>().await;
+                return;
+            };
+            let mut rx = store.subscribe();
+            let mut seen_rev = rx.borrow().0;
+            loop {
+                if rx.changed().await.is_err() {
+                    pending::<()>().await;
+                    return;
+                }
+                let (rev, latest) = *rx.borrow_and_update();
+                if rev == seen_rev {
+                    continue;
+                }
+                seen_rev = rev;
+                self.sync_custom_bounds_from_prefs(latest);
             }
         }
 
@@ -1261,6 +1347,7 @@ mod transport {
                     result = self.read_video(&mut video) => End::Media(result),
                     _ = self.read_audio(&mut audio) => unreachable!(),
                     _ = self.poll_route(client, peer) => unreachable!(),
+                    _ = self.watch_prefs_updates() => unreachable!(),
                 };
                 match end {
                     End::Control(result) => {
@@ -1748,6 +1835,7 @@ mod transport {
         prefs: ViewerPrefs,
         has_persisted_prefs: bool,
     ) -> Option<(StreamSettings, Vec<Codec>, Vec<VideoProfile>)> {
+        let prefs = prefs.normalized();
         let base_profiles = offered_profiles(mask);
         let first = *base_profiles.first()?;
         let mut codecs = Vec::new();
@@ -1782,7 +1870,7 @@ mod transport {
             let is_high_tier = matches!(
                 prefs.resolution_cap,
                 EncodeResolutionCap::Original | EncodeResolutionCap::P1440
-            ) || prefs.target_fps == TargetFps::Fps120;
+            ) || matches!(prefs.target_fps, TargetFps::Fps120 | TargetFps::Custom(_));
             if base_profiles.contains(&desired) || (is_high_tier && device_supports_top_startup) {
                 profiles.push(desired);
             }
@@ -1834,6 +1922,8 @@ mod transport {
                 let mut state = session.state.lock().unwrap();
                 state.settings = Some(settings);
                 state.vsync = prefs.vsync;
+                state.custom_max_fps = prefs.custom_max_fps;
+                state.custom_max_bitrate_mbps = prefs.custom_max_bitrate_mbps;
             }
             let caps = ViewerCapabilities {
                 codecs,
@@ -2426,6 +2516,21 @@ mod transport {
                     .get(handle)
                     .map_or_else(|| "[]".to_owned(), |session| session.displays_json());
                 jni_string(env, json)
+            })
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "system" fn Java_org_miocube_onboarding_StreamViewerActivity_nativeModeNotice(
+            mut env: JNIEnv,
+            _: JObject,
+            handle: i64,
+        ) -> nsh::jni::sys::jstring {
+            jni_boundary(&mut env, std::ptr::null_mut(), |env| {
+                if let Some(notice) = SESSIONS.get(handle).and_then(|session| session.mode_notice())
+                {
+                    return jni_string(env, notice);
+                }
+                Ok(std::ptr::null_mut())
             })
         }
 
@@ -3045,6 +3150,7 @@ mod transport {
             }
 
             assert_eq!(session.supported_codecs_mask(), 3);
+            assert_eq!(session.mode_notice(), None);
             let tel = session.telemetry_snapshot();
             assert_eq!(tel[0], 10_000);
             assert_eq!(tel[1], 14);
@@ -3059,9 +3165,32 @@ mod transport {
             assert_eq!(tel[10], 0);
             assert_eq!(tel[11], 0);
             assert_eq!(tel[12], -1);
+            assert_eq!(tel[13], 1920);
+            assert_eq!(tel[14], 1080);
+            assert_eq!(tel[15], 0);
+            assert_eq!(tel[16], 0);
 
             session.record_host_telemetry(2_450);
             assert_eq!(session.telemetry_snapshot()[12], 2_450);
+
+            {
+                let mut state = session.state.lock().unwrap();
+                state.displays.mode_notice = Some(" 主机已回退 GPU 缩放 ".into());
+                session.reset_media(
+                    &mut state,
+                    VideoFormat {
+                        epoch: FORMAT.epoch + 1,
+                        codec: Codec::Hevc,
+                        width: 2560,
+                        height: 1440,
+                        ..FORMAT
+                    },
+                );
+            }
+            assert_eq!(session.mode_notice().as_deref(), Some("主机已回退 GPU 缩放"));
+            let tel_resized = session.telemetry_snapshot();
+            assert_eq!(tel_resized[13], 2560);
+            assert_eq!(tel_resized[14], 1440);
 
             let parsed: serde_json::Value =
                 serde_json::from_str(&session.displays_json()).unwrap();
@@ -3084,17 +3213,47 @@ mod transport {
                 Some(2)
             );
 
+            // Unified resolution patches update both host_display_mode and fallback resolution_cap.
+            session.patch_prefs(-1, -1, -1, -1, 2, -1, -1);
+            let tel_2k = session.telemetry_snapshot();
+            assert_eq!(tel_2k[9], 2);
+            assert_eq!(tel_2k[7], 1440);
+
+            session.patch_prefs(-1, -1, -1, -1, 4, -1, -1);
+            let tel_720 = session.telemetry_snapshot();
+            assert_eq!(tel_720[9], 4);
+            assert_eq!(tel_720[7], 720);
+
+            session.patch_prefs(-1, -1, -1, -1, 1, -1, -1);
+            let tel_client = session.telemetry_snapshot();
+            assert_eq!(tel_client[9], 1);
+            assert_eq!(tel_client[7], 2160);
+
             // Unsupported AV1 codec is ignored; valid patches apply cleanly.
-            session.patch_prefs(Codec::Av1 as i32, 1080, 120, 5, 1, 1, 1);
+            // Custom tiers fall back to standard maxima until custom bounds are configured.
+            session.patch_prefs(Codec::Av1 as i32, -1, 160, 150, 3, 1, 1);
             let tel2 = session.telemetry_snapshot();
             assert_eq!(tel2[5], Codec::Hevc as i64);
             assert_eq!(tel2[6], 120);
             assert_eq!(tel2[7], 1080);
-            assert_eq!(tel2[8], 5);
-            assert_eq!(tel2[9], 1);
+            assert_eq!(tel2[8], 6);
+            assert_eq!(tel2[9], 3);
             assert_eq!(tel2[10], 1);
             assert_eq!(tel2[11], 1);
             assert_eq!(tel2[12], 2_450);
+
+            // Once custom upper bounds are configured, custom FPS and bitrate apply cleanly.
+            {
+                let mut state = session.state.lock().unwrap();
+                state.custom_max_fps = Some(160);
+                state.custom_max_bitrate_mbps = Some(150);
+            }
+            session.patch_prefs(-1, -1, 160, 150, -1, -1, -1);
+            let tel3 = session.telemetry_snapshot();
+            assert_eq!(tel3[6], 160);
+            assert_eq!(tel3[8], 150);
+            assert_eq!(tel3[15], 160);
+            assert_eq!(tel3[16], 150);
 
             // Supported H264 codec patch applies cleanly.
             session.patch_prefs(Codec::H264 as i32, -1, -1, -1, -1, -1, -1);
@@ -3110,6 +3269,12 @@ mod transport {
             ));
             let _ = std::fs::remove_dir_all(&dir);
             let store = ViewerPrefsStore::open(dir.clone());
+            store
+                .apply_patch(ViewerPrefsPatch::CustomMaxFps(Some(160)))
+                .unwrap();
+            store
+                .apply_patch(ViewerPrefsPatch::CustomMaxBitrateMbps(Some(150)))
+                .unwrap();
             let session = AndroidStreamSession::new_with_prefs_store(
                 1,
                 Weak::new(),
@@ -3124,15 +3289,17 @@ mod transport {
                 state.supported_codecs = vec![Codec::H264, Codec::Hevc, Codec::Av1];
             }
 
-            session.patch_prefs(Codec::Hevc as i32, 1440, 120, 4, 1, 0, 1);
+            session.patch_prefs(Codec::Hevc as i32, -1, 160, 150, 2, 0, 1);
             session.select_display(2);
 
             let reloaded = ViewerPrefs::load(&dir);
             assert_eq!(reloaded.codec, Codec::Hevc);
             assert_eq!(reloaded.resolution_cap, EncodeResolutionCap::P1440);
-            assert_eq!(reloaded.target_fps, TargetFps::Fps120);
-            assert_eq!(reloaded.max_bitrate, MaxBitrate::Mbps20);
-            assert_eq!(reloaded.host_display_mode, HostDisplayMode::UseClient);
+            assert_eq!(reloaded.target_fps, TargetFps::Custom(160));
+            assert_eq!(reloaded.max_bitrate, MaxBitrate::CustomMbps(150));
+            assert_eq!(reloaded.host_display_mode, HostDisplayMode::P1440);
+            assert_eq!(reloaded.custom_max_fps, Some(160));
+            assert_eq!(reloaded.custom_max_bitrate_mbps, Some(150));
             assert_eq!(reloaded.display_id, Some(2));
             assert!(!reloaded.vsync);
             assert!(reloaded.constant_fps);
@@ -3144,9 +3311,9 @@ mod transport {
             assert!(codecs.contains(&Codec::H264));
             assert_eq!(settings.codec, Codec::Hevc);
             assert_eq!(settings.resolution_cap, EncodeResolutionCap::P1440);
-            assert_eq!(settings.target_fps, TargetFps::Fps120);
-            assert_eq!(settings.max_bitrate, MaxBitrate::Mbps20);
-            assert_eq!(settings.host_display_mode, HostDisplayMode::UseClient);
+            assert_eq!(settings.target_fps, TargetFps::Custom(160));
+            assert_eq!(settings.max_bitrate, MaxBitrate::CustomMbps(150));
+            assert_eq!(settings.host_display_mode, HostDisplayMode::P1440);
             assert_eq!(settings.display_id, Some(2));
             assert!(settings.constant_fps);
             assert_eq!(profiles[0], VideoProfile::from(settings));
@@ -3169,7 +3336,8 @@ mod transport {
                 .select_profile(|p| p.codec == Codec::H264)
                 .unwrap();
             assert_eq!(negotiated.codec, Codec::H264);
-            assert_eq!(negotiated.max_bitrate, MaxBitrate::Mbps20);
+            assert_eq!(negotiated.max_bitrate, MaxBitrate::CustomMbps(150));
+            assert_eq!(negotiated.host_display_mode, HostDisplayMode::P1440);
             assert_eq!(negotiated.display_id, Some(2));
             assert!(negotiated.constant_fps);
 
@@ -3180,19 +3348,52 @@ mod transport {
             let session2 = AndroidStreamSession::new_with_prefs_store(
                 2,
                 Weak::new(),
+                None,
+                ViewerInputIntent::Interactive,
+                Some(failing_store.clone()),
+                false,
+            );
+            {
+                let mut state = session2.state.lock().unwrap();
+                state.settings = Some(StreamSettings {
+                    target_fps: TargetFps::Custom(160),
+                    max_bitrate: MaxBitrate::CustomMbps(150),
+                    ..StreamSettings::default()
+                });
+                state.custom_max_fps = Some(160);
+                state.custom_max_bitrate_mbps = Some(150);
+            }
+            // Clearing custom upper bounds falls back active session settings immediately.
+            session2.sync_custom_bounds_from_prefs(ViewerPrefs {
+                custom_max_fps: None,
+                custom_max_bitrate_mbps: None,
+                ..ViewerPrefs::default()
+            });
+            {
+                let state = session2.state.lock().unwrap();
+                let updated = state.update.expect("custom bound removal queues settings update");
+                assert_eq!(updated.target_fps, TargetFps::Fps120);
+                assert_eq!(updated.max_bitrate, MaxBitrate::Mbps50);
+                assert_eq!(state.settings.unwrap().target_fps, TargetFps::Fps120);
+                assert_eq!(state.settings.unwrap().max_bitrate, MaxBitrate::Mbps50);
+            }
+            // Restore baseline for the rest of session2 test.
+            let session2 = AndroidStreamSession::new_with_prefs_store(
+                2,
+                Weak::new(),
                 Some(FORMAT),
                 ViewerInputIntent::Interactive,
                 Some(failing_store),
                 false,
             );
             session2.state.lock().unwrap().settings = Some(StreamSettings::with_codec(Codec::H264));
-            session2.patch_prefs(Codec::Hevc as i32, 720, 30, 2, 1, 0, 1);
+            session2.patch_prefs(Codec::Hevc as i32, -1, 30, 2, 4, 0, 1);
             let tel = session2.telemetry_snapshot();
             assert_eq!(tel[5], Codec::Hevc as i64);
             assert_eq!(tel[6], 30);
             assert_eq!(tel[7], 720);
             assert_eq!(tel[8], 2);
-            assert_eq!(tel[9], 1);
+            assert_eq!(tel[9], 4);
             assert_eq!(tel[10], 0);
             assert_eq!(tel[11], 1);
             assert_eq!(session2.initial_prefs().0, ViewerPrefs::default());

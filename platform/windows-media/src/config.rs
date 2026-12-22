@@ -17,8 +17,9 @@ pub const MIN_LONG_GOP_FRAMES: u32 = 1800;
 /// Minimum tight VBV buffer size in bits (256 kbits = 32 KiB) so low-bitrate /
 /// high-FPS streams retain enough headroom for IDR headers without collapsing.
 pub const MIN_VBV_BUFFER_BITS: u32 = 256_000;
-/// Upper bound for tight VBV buffer size in bits (16 Mbits = 2 MiB).
-pub const MAX_VBV_BUFFER_BITS: u32 = 16 * 1024 * 1024;
+/// Upper bound for tight VBV buffer size in bits (32 Mbits = 4 MiB) to support
+/// up to 200 Mbps LAN streaming without clamping VBV below ~2 frames.
+pub const MAX_VBV_BUFFER_BITS: u32 = 32 * 1024 * 1024;
 /// Safe minimum QP bound across H.264/HEVC/AV1 so flat/static desktop regions
 /// do not waste bits chasing imperceptible quantization noise.
 pub const DEFAULT_MIN_QP: u32 = 5;

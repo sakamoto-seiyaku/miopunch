@@ -1242,8 +1242,140 @@ pub(crate) fn render_remote_desktop_sheet(ui: Ui, p: UiPalette) -> AnyElement {
         );
     }
 
-    apple_sheet("远程桌面选项", 480.0, None, close, p)
-        .child(main_card)
+    #[allow(unused_mut)]
+    let mut sheet = apple_sheet("远程桌面选项", 480.0, None, close, p).child(main_card);
+
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+    {
+        use miocube_types::desktop_stream::{
+            CUSTOM_MAX_BITRATE_PRESETS_MBPS, CUSTOM_MAX_FPS_PRESETS, ViewerPrefsPatch,
+        };
+        let custom_max_fps = computed(move || {
+            ui.state
+                .with(|s| s.desktop_stream.prefs().custom_max_fps)
+        });
+        let custom_max_bitrate = computed(move || {
+            ui.state
+                .with(|s| s.desktop_stream.prefs().custom_max_bitrate_mbps)
+        });
+        sheet = sheet.child(
+            view()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_label("观看端自定义上限（可选）", p))
+                .child(
+                    apple_group_card(p)
+                        .child(
+                            apple_list_row(p, false)
+                                .flex_col()
+                                .items_stretch()
+                                .gap(px(8.0))
+                                .child(
+                                    view()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            text("自定义最高帧率")
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_1),
+                                        )
+                                        .child(
+                                            text("未设置时悬浮球保持默认 30/60/120；设定后仅多显示 1 个自定义档位")
+                                                .text_size(px(11.5))
+                                                .text_color(p.text_3),
+                                        ),
+                                )
+                                .child(dynamic(move || {
+                                    let cur = custom_max_fps.get();
+                                    let mut bar = apple_seg_bar(p).child(apple_seg_item(
+                                        "默认",
+                                        cur.is_none(),
+                                        move || {
+                                            ui.send(Action::DesktopStream(
+                                                crate::desktop_stream::Action::UpdatePrefs(
+                                                    ViewerPrefsPatch::CustomMaxFps(None),
+                                                ),
+                                            ));
+                                        },
+                                        p,
+                                    ));
+                                    for fps in CUSTOM_MAX_FPS_PRESETS {
+                                        bar = bar.child(apple_seg_item(
+                                            fps.to_string(),
+                                            cur == Some(fps),
+                                            move || {
+                                                ui.send(Action::DesktopStream(
+                                                    crate::desktop_stream::Action::UpdatePrefs(
+                                                        ViewerPrefsPatch::CustomMaxFps(Some(fps)),
+                                                    ),
+                                                ));
+                                            },
+                                            p,
+                                        ));
+                                    }
+                                    bar
+                                })),
+                        )
+                        .child(
+                            apple_list_row(p, true)
+                                .flex_col()
+                                .items_stretch()
+                                .gap(px(8.0))
+                                .child(
+                                    view()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            text("自定义最高码率")
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_1),
+                                        )
+                                        .child(
+                                            text("适合高带宽局域网；未设置时悬浮球保持默认档位")
+                                                .text_size(px(11.5))
+                                                .text_color(p.text_3),
+                                        ),
+                                )
+                                .child(dynamic(move || {
+                                    let cur = custom_max_bitrate.get();
+                                    let mut bar = apple_seg_bar(p).child(apple_seg_item(
+                                        "默认",
+                                        cur.is_none(),
+                                        move || {
+                                            ui.send(Action::DesktopStream(
+                                                crate::desktop_stream::Action::UpdatePrefs(
+                                                    ViewerPrefsPatch::CustomMaxBitrateMbps(None),
+                                                ),
+                                            ));
+                                        },
+                                        p,
+                                    ));
+                                    for mbps in CUSTOM_MAX_BITRATE_PRESETS_MBPS {
+                                        bar = bar.child(apple_seg_item(
+                                            format!("{mbps}M"),
+                                            cur == Some(mbps),
+                                            move || {
+                                                ui.send(Action::DesktopStream(
+                                                    crate::desktop_stream::Action::UpdatePrefs(
+                                                        ViewerPrefsPatch::CustomMaxBitrateMbps(
+                                                            Some(mbps),
+                                                        ),
+                                                    ),
+                                                ));
+                                            },
+                                            p,
+                                        ));
+                                    }
+                                    bar
+                                })),
+                        ),
+                ),
+        );
+    }
+
+    sheet
         .child(
             view()
                 .flex_col()

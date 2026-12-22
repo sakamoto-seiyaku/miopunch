@@ -605,7 +605,7 @@ pub fn chip_toggle_button(
     )
 }
 
-#[cfg(any(windows, test, not(feature = "host-runtime")))]
+#[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
 pub fn reactive_chip_toggle_button(
     label: impl Fn() -> SharedString + 'static,
     selected: impl Fn() -> bool + Copy + 'static,

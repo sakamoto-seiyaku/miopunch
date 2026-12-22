@@ -189,7 +189,7 @@ pub fn stream_issue_from_error(error: &ClientError) -> StreamIssue {
         })
 }
 
-fn stream_issue_from_io(error: &io::Error) -> StreamIssue {
+pub(crate) fn stream_issue_from_io(error: &io::Error) -> StreamIssue {
     if let Some(issue) = error
         .get_ref()
         .and_then(|error| error.downcast_ref::<RemoteIssue>())
@@ -201,6 +201,19 @@ fn stream_issue_from_io(error: &io::Error) -> StreamIssue {
         .and_then(|error| error.downcast_ref::<RemoteIssueOwned>())
     {
         return issue.0;
+    }
+    if let Some(inner) = error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<io::Error>())
+    {
+        return stream_issue_from_io(inner);
+    }
+    match classify_error(error) {
+        FlowEnd::AdmissionDenied => return StreamIssue::Denied,
+        FlowEnd::Lost | FlowEnd::Superseded | FlowEnd::ClosedStream | FlowEnd::Eof => {
+            return StreamIssue::Interrupted;
+        }
+        _ => {}
     }
     match error.kind() {
         io::ErrorKind::PermissionDenied => StreamIssue::Denied,
@@ -216,6 +229,46 @@ fn stream_issue_from_io(error: &io::Error) -> StreamIssue {
         | io::ErrorKind::Interrupted
         | io::ErrorKind::NotConnected => StreamIssue::Interrupted,
         _ => StreamIssue::Connection,
+    }
+}
+
+/// Extract a non-transient `StreamIssue` from an `io::Error` so the viewer
+/// proxy can preserve terminal host rejections (`Denied`, `Busy`, `HostFailed`,
+/// etc.) across Conn #2 without breaking auto-reconnect on transient drops.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn terminal_stream_issue_from_io(error: &io::Error) -> Option<StreamIssue> {
+    if let Some(issue) = error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<RemoteIssue>())
+        .map(|issue| issue.0)
+        .or_else(|| {
+            error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<RemoteIssueOwned>())
+                .map(|issue| issue.0)
+        })
+    {
+        return (issue != StreamIssue::Interrupted).then_some(issue);
+    }
+    if let Some(inner) = error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<io::Error>())
+    {
+        return terminal_stream_issue_from_io(inner);
+    }
+    match classify_error(error) {
+        FlowEnd::AdmissionDenied => return Some(StreamIssue::Denied),
+        FlowEnd::Lost | FlowEnd::Superseded | FlowEnd::ClosedStream | FlowEnd::Eof => {
+            return None;
+        }
+        _ => {}
+    }
+    match error.kind() {
+        io::ErrorKind::PermissionDenied => Some(StreamIssue::Denied),
+        io::ErrorKind::InvalidData => Some(StreamIssue::InvalidMedia),
+        io::ErrorKind::Unsupported => Some(StreamIssue::Hardware),
+        io::ErrorKind::NotFound => Some(StreamIssue::NoDisplay),
+        _ => None,
     }
 }
 
@@ -237,7 +290,7 @@ impl std::fmt::Display for RemoteIssueOwned {
 }
 impl std::error::Error for RemoteIssueOwned {}
 
-fn issue_to_io(issue: StreamIssue, detail: String) -> io::Error {
+pub(crate) fn issue_to_io(issue: StreamIssue, detail: String) -> io::Error {
     let kind = match issue {
         StreamIssue::Denied => io::ErrorKind::PermissionDenied,
         StreamIssue::Busy => io::ErrorKind::WouldBlock,
@@ -349,10 +402,13 @@ fn retry_open(error: &ClientError) -> bool {
 }
 
 #[cfg(any(windows, test))]
-fn interrupted(error: &io::Error) -> bool {
+pub(crate) fn interrupted(error: &io::Error) -> bool {
     let cause = error.get_ref();
-    if cause.is_some_and(|cause| cause.is::<RemoteIssue>() || cause.is::<RemoteIssueOwned>()) {
-        return false;
+    if let Some(remote) = cause.and_then(|cause| cause.downcast_ref::<RemoteIssue>()) {
+        return remote.0 == StreamIssue::Interrupted;
+    }
+    if let Some(remote) = cause.and_then(|cause| cause.downcast_ref::<RemoteIssueOwned>()) {
+        return remote.0 == StreamIssue::Interrupted;
     }
     if let Some(inner) = cause.and_then(|cause| cause.downcast_ref::<io::Error>()) {
         return interrupted(inner);
@@ -1604,12 +1660,12 @@ impl HostSession {
                             }
                             if let Some(host_display_mode) = host_display_mode {
                                 current_settings.host_display_mode = host_display_mode;
+                                current_settings.client_monitor_size = client_monitor_size;
+                            } else if let Some(client_monitor_size) = client_monitor_size {
+                                current_settings.client_monitor_size = Some(client_monitor_size);
                             }
                             if let Some(display_id) = display_id {
                                 current_settings.display_id = Some(display_id);
-                            }
-                            if let Some(client_monitor_size) = client_monitor_size {
-                                current_settings.client_monitor_size = Some(client_monitor_size);
                             }
                             if let Some(constant_fps) = constant_fps {
                                 current_settings.constant_fps = constant_fps;

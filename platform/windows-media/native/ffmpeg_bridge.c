@@ -920,7 +920,7 @@ static void configure_encoder_options(MioHwVendor vendor, int codec,
 static uint32_t clamp_tight_vbv_bits(uint32_t bitrate_kbps, uint32_t fps, uint32_t requested_vbv_bits)
 {
     const uint64_t min_vbv = 256000u;
-    const uint64_t max_vbv = 16u * 1024u * 1024u;
+    const uint64_t max_vbv = 32u * 1024u * 1024u;
     uint64_t vbv = requested_vbv_bits;
     if (vbv == 0) {
         uint64_t safe_fps = fps > 0 ? (uint64_t)fps : 60u;

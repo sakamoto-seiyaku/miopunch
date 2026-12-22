@@ -67,11 +67,15 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
 
     private var player: StreamAudioPlayer? = null
     private var audioFailed = false
-    private var resolution = 1080
     private var fps = 60
     private var selectedCodec = 0
     private var maxBitrateId = 3
-    private var hostDisplayMode = 0
+    private var hostDisplayMode = HOST_MODE_KEEP
+    private var customMaxFps = 0
+    private var customMaxBitrateMbps = 0
+    private var streamWidth = 0
+    private var streamHeight = 0
+    private var modeNotice = ""
     private var cfrEnabled = false
     private var osdEnabled = false
     private var autoRotateEnabled = false
@@ -172,6 +176,7 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
     private external fun nativeSupportedCodecs(handle: Long): Int
     private external fun nativeTelemetry(handle: Long): LongArray?
     private external fun nativeDisplaysJson(handle: Long): String?
+    private external fun nativeModeNotice(handle: Long): String?
     private external fun nativeSelectDisplay(handle: Long, displayId: Int)
     private external fun nativePatchPrefs(
         handle: Long,
@@ -199,14 +204,15 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
         else -> "—"
     }
 
-    private fun bitrateLabel(id: Int): String = when (id) {
-        0 -> "自动"
-        1 -> "3M"
-        2 -> "5M"
-        3 -> "10M"
-        4 -> "20M"
-        5 -> "30M"
-        6 -> "50M"
+    private fun bitrateLabel(id: Int): String = when {
+        id == 0 -> "自动"
+        id == 1 -> "3M"
+        id == 2 -> "5M"
+        id == 3 -> "10M"
+        id == 4 -> "20M"
+        id == 5 -> "30M"
+        id == 6 -> "50M"
+        id in MIN_CUSTOM_MAX_BITRATE_MBPS..MAX_CUSTOM_MAX_BITRATE_MBPS -> "${id}M"
         else -> "10M"
     }
 
@@ -239,9 +245,13 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
     }.getOrDefault(emptyList())
 
     private fun pushOsd() {
+        val osdWidth = if (streamWidth > 0 && streamHeight > 0) streamWidth else videoWidth
+        val osdHeight = if (streamWidth > 0 && streamHeight > 0) streamHeight else videoHeight
         hud.updateOsd(
             enabled = osdEnabled,
             codec = codecLabel(activeCodecId()),
+            streamWidth = osdWidth,
+            streamHeight = osdHeight,
             fps = lastRenderedFps,
             kbps = liveKbps,
             encodeUs = liveEncodeUs,
@@ -276,22 +286,21 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
                 prefsChanged = true
             }
             val nextFps = tel[6].toInt()
-            if (nextFps in listOf(30, 60, 120) && nextFps != fps) {
+            val validFps = nextFps == 30 || nextFps == 60 || nextFps == 120 ||
+                nextFps in MIN_CUSTOM_MAX_FPS..MAX_CUSTOM_MAX_FPS
+            if (validFps && nextFps != fps) {
                 fps = nextFps
                 prefsChanged = true
             }
-            val nextRes = tel[7].toInt()
-            if (nextRes in listOf(720, 1080, 1440, 2160) && nextRes != resolution) {
-                resolution = nextRes
-                prefsChanged = true
-            }
             val nextBr = tel[8].toInt()
-            if (nextBr in 0..6 && nextBr != maxBitrateId) {
+            val validBr = nextBr in 0..6 ||
+                nextBr in MIN_CUSTOM_MAX_BITRATE_MBPS..MAX_CUSTOM_MAX_BITRATE_MBPS
+            if (validBr && nextBr != maxBitrateId) {
                 maxBitrateId = nextBr
                 prefsChanged = true
             }
             val nextHostMode = tel[9].toInt()
-            if (nextHostMode in 0..1 && nextHostMode != hostDisplayMode) {
+            if (nextHostMode in HOST_MODE_KEEP..HOST_MODE_720P && nextHostMode != hostDisplayMode) {
                 hostDisplayMode = nextHostMode
                 prefsChanged = true
             }
@@ -301,6 +310,35 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
                 prefsChanged = true
             }
             liveEncodeUs = if (tel.size >= 13) tel[12] else -1L
+            if (tel.size >= 15) {
+                streamWidth = tel[13].toInt().coerceAtLeast(0)
+                streamHeight = tel[14].toInt().coerceAtLeast(0)
+            }
+            if (tel.size >= 16) {
+                val rawCustomFps = tel[15].toInt()
+                val nextCustomFps = if (rawCustomFps in MIN_CUSTOM_MAX_FPS..MAX_CUSTOM_MAX_FPS) rawCustomFps else 0
+                if (nextCustomFps != customMaxFps) {
+                    customMaxFps = nextCustomFps
+                    prefsChanged = true
+                }
+            }
+            if (tel.size >= 17) {
+                val rawCustomBr = tel[16].toInt()
+                val nextCustomBr = if (rawCustomBr in MIN_CUSTOM_MAX_BITRATE_MBPS..MAX_CUSTOM_MAX_BITRATE_MBPS) rawCustomBr else 0
+                if (nextCustomBr != customMaxBitrateMbps) {
+                    customMaxBitrateMbps = nextCustomBr
+                    prefsChanged = true
+                }
+            }
+        }
+
+        val nextModeNotice = nativeModeNotice(handle)?.trim().orEmpty()
+        if (nextModeNotice != modeNotice) {
+            modeNotice = nextModeNotice
+            prefsChanged = true
+            if (nextModeNotice.isNotEmpty()) {
+                hud.showModeNotice(nextModeNotice)
+            }
         }
 
         val json = nativeDisplaysJson(handle)
@@ -418,7 +456,6 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
 
     private fun negotiated(id: Long) {
         val flags = nativeCaps(id)
-        resolution = if (flags and 65536 != 0) 720 else 1080
         fps = if (flags and 131072 != 0) 30 else 60
         caps = StreamCaps(flags and 0x3fff)
         negotiatedOnce = true
@@ -631,20 +668,38 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
                         }
                     }
                 )
-                section("分辨率上限")
+                section("分辨率")
                 segmented(
-                    listOf("原画" to 2160, "1440p" to 1440, "1080p" to 1080, "720p" to 720).map { (label, cap) ->
-                        SegmentSpec(label, selected = resolution == cap) {
-                            resolution = cap
-                            nativePatchPrefs(handle, -1, cap, -1, -1, -1, -1, -1)
+                    listOf("保持主机" to HOST_MODE_KEEP, "匹配本机" to HOST_MODE_CLIENT).map { (label, m) ->
+                        SegmentSpec(label, selected = hostDisplayMode == m) {
+                            hostDisplayMode = m
+                            nativePatchPrefs(handle, -1, -1, -1, -1, m, -1, -1)
                             refresh()
                         }
                     }
                 )
-                section("目标帧率")
                 segmented(
-                    listOf(30, 60, 120).map { rate ->
-                        SegmentSpec("$rate FPS", selected = fps == rate) {
+                    listOf("2K" to HOST_MODE_1440P, "1080p" to HOST_MODE_1080P, "720p" to HOST_MODE_720P).map { (label, m) ->
+                        SegmentSpec(label, selected = hostDisplayMode == m) {
+                            hostDisplayMode = m
+                            nativePatchPrefs(handle, -1, -1, -1, -1, m, -1, -1)
+                            refresh()
+                        }
+                    }
+                )
+                if (modeNotice.isNotEmpty()) {
+                    noticeText(modeNotice)
+                }
+                section("目标帧率")
+                val customFps = customMaxFps.takeIf { it in MIN_CUSTOM_MAX_FPS..MAX_CUSTOM_MAX_FPS }
+                val fpsChoices = if (customFps != null) {
+                    listOf(30 to "30", 60 to "60", 120 to "120", customFps to "$customFps")
+                } else {
+                    listOf(30 to "30 FPS", 60 to "60 FPS", 120 to "120 FPS")
+                }
+                segmented(
+                    fpsChoices.map { (rate, label) ->
+                        SegmentSpec(label, selected = fps == rate) {
                             fps = rate
                             nativePatchPrefs(handle, -1, -1, rate, -1, -1, -1, -1)
                             refresh()
@@ -652,10 +707,16 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
                     }
                 )
                 section("码率上限")
+                val customBr = customMaxBitrateMbps.takeIf { it in MIN_CUSTOM_MAX_BITRATE_MBPS..MAX_CUSTOM_MAX_BITRATE_MBPS }
+                val secondBitrateRow = if (customBr != null) {
+                    listOf(4 to "20M", 5 to "30M", 6 to "50M", customBr to "${customBr}M")
+                } else {
+                    listOf(4 to "20M", 5 to "30M", 6 to "50M")
+                }
                 chips(
                     listOf(
                         listOf(0 to "自动", 1 to "3M", 2 to "5M", 3 to "10M"),
-                        listOf(4 to "20M", 5 to "30M", 6 to "50M")
+                        secondBitrateRow
                     ).map { row ->
                         row.map { (id, label) ->
                             SegmentSpec(label, selected = maxBitrateId == id) {
@@ -663,16 +724,6 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
                                 nativePatchPrefs(handle, -1, -1, -1, id, -1, -1, -1)
                                 refresh()
                             }
-                        }
-                    }
-                )
-                section("主机分辨率")
-                segmented(
-                    listOf("保持主机" to 0, "匹配本机" to 1).map { (label, m) ->
-                        SegmentSpec(label, selected = hostDisplayMode == m) {
-                            hostDisplayMode = m
-                            nativePatchPrefs(handle, -1, -1, -1, -1, m, -1, -1)
-                            refresh()
                         }
                     }
                 )
@@ -1229,6 +1280,17 @@ class StreamViewerActivity : Activity(), SurfaceHolder.Callback, android.hardwar
         private const val RELEASE = 10
         private const val RESUME = 11
         private const val AUDIO_RESET = 14
+
+        private const val HOST_MODE_KEEP = 0
+        private const val HOST_MODE_CLIENT = 1
+        private const val HOST_MODE_1440P = 2
+        private const val HOST_MODE_1080P = 3
+        private const val HOST_MODE_720P = 4
+
+        private const val MIN_CUSTOM_MAX_FPS = 121
+        private const val MAX_CUSTOM_MAX_FPS = 240
+        private const val MIN_CUSTOM_MAX_BITRATE_MBPS = 51
+        private const val MAX_CUSTOM_MAX_BITRATE_MBPS = 200
     }
 }
 

@@ -633,7 +633,7 @@ pub fn overlay_hit_patch(prefs: ViewerPrefs, hit: OverlayHit) -> Option<ViewerPr
         OverlayHit::ResolutionCap(cap) => Some(ViewerPrefsPatch::ResolutionCap(cap)),
         OverlayHit::TargetFps(fps) => Some(ViewerPrefsPatch::TargetFps(fps)),
         OverlayHit::MaxBitrate(bitrate) => Some(ViewerPrefsPatch::MaxBitrate(bitrate)),
-        OverlayHit::HostDisplayMode(mode) => Some(ViewerPrefsPatch::HostDisplayMode(mode)),
+        OverlayHit::HostDisplayMode(mode) => Some(ViewerPrefsPatch::UnifiedResolution(mode)),
         OverlayHit::ToggleVsync => Some(ViewerPrefsPatch::Vsync(!prefs.vsync)),
         OverlayHit::ToggleImmersiveKeys => {
             Some(ViewerPrefsPatch::ImmersiveKeys(!prefs.immersive_keys))
@@ -663,15 +663,15 @@ pub fn apply_overlay_hit(mut prefs: ViewerPrefs, hit: OverlayHit) -> OverlayActi
             OverlayAction::UpdatePrefs(prefs)
         }
         OverlayHit::TargetFps(fps) => {
-            prefs.target_fps = fps;
+            ViewerPrefsPatch::TargetFps(fps).apply(&mut prefs);
             OverlayAction::UpdatePrefs(prefs)
         }
         OverlayHit::MaxBitrate(bitrate) => {
-            prefs.max_bitrate = bitrate;
+            ViewerPrefsPatch::MaxBitrate(bitrate).apply(&mut prefs);
             OverlayAction::UpdatePrefs(prefs)
         }
         OverlayHit::HostDisplayMode(mode) => {
-            prefs.host_display_mode = mode;
+            ViewerPrefsPatch::UnifiedResolution(mode).apply(&mut prefs);
             OverlayAction::UpdatePrefs(prefs)
         }
         OverlayHit::Display(id) => OverlayAction::SelectDisplay(id),
@@ -740,6 +740,7 @@ pub enum LabelStyle {
     HeaderTitle,
     HeaderMeta,
     SectionTitle,
+    Notice,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1128,7 +1129,8 @@ fn build_menu_contents(
     separators.push(PixelRect::new(0, head_h - 1, menu_w, head_h));
 
     let mut y = head_h + pad_y;
-    let active_codec = status.codec.unwrap_or(prefs.codec);
+    let normalized_prefs = prefs.normalized();
+    let active_codec = status.codec.unwrap_or(normalized_prefs.codec);
 
     match page {
         OverlayMenuPage::Root => {
@@ -1178,8 +1180,8 @@ fn build_menu_contents(
             let quality_summary = format!(
                 "{} · {} · {}",
                 active_codec.label(),
-                prefs.target_fps.as_u16(),
-                bitrate_short_label(prefs.max_bitrate),
+                normalized_prefs.target_fps.as_u16(),
+                bitrate_short_label(normalized_prefs.max_bitrate),
             );
             buttons.push(OverlayButton {
                 hit: OverlayHit::OpenPage(OverlayMenuPage::Quality),
@@ -1369,64 +1371,74 @@ fn build_menu_contents(
             });
 
             let sec_h = scale(if compact { 15 } else { 18 });
+            let sec_gap = scale(if compact { 3 } else { 5 });
             let seg_h = scale(if compact { 24 } else { 30 });
             let seg_pad = scale(2);
             let seg_gap = scale(2);
             let seg_left = scale(12);
             let seg_right = (menu_w - scale(12)).max(seg_left + 1);
 
-            let mut add_section = |title: &str, cursor_y: &mut i32| {
-                labels.push(OverlayLabel {
-                    rect: PixelRect::new(scale(14), *cursor_y, menu_w - scale(12), *cursor_y + sec_h),
-                    text: title.to_owned(),
-                    style: LabelStyle::SectionTitle,
-                });
-                *cursor_y += sec_h + scale(2);
-            };
+            let add_section =
+                |labels: &mut Vec<OverlayLabel>, title: &str, cursor_y: &mut i32| {
+                    labels.push(OverlayLabel {
+                        rect: PixelRect::new(
+                            scale(14),
+                            *cursor_y,
+                            menu_w - scale(12),
+                            *cursor_y + sec_h,
+                        ),
+                        text: title.to_owned(),
+                        style: LabelStyle::SectionTitle,
+                    });
+                    *cursor_y += sec_h + scale(2);
+                };
 
             let mut add_segmented = |buttons: &mut Vec<OverlayButton>,
                                      items: &[(OverlayHit, &str, bool, bool)],
-                                     cursor_y: &mut i32| {
-                    let track = PixelRect::new(seg_left, *cursor_y, seg_right, *cursor_y + seg_h);
-                    segment_tracks.push(track);
-                    let count = items.len().max(1) as i32;
-                    let usable_w = (track.width() - seg_pad * 2 - seg_gap * (count - 1)).max(count);
-                    let mut x = track.left + seg_pad;
-                    for (idx, &(hit, label, selected, disabled)) in items.iter().enumerate() {
-                        let w = if idx + 1 == items.len() {
-                            (track.right - seg_pad - x).max(1)
-                        } else {
-                            (usable_w / count).max(1)
-                        };
-                        let tone = if disabled {
-                            ButtonTone::Disabled
-                        } else if selected {
-                            ButtonTone::Selected
-                        } else {
-                            ButtonTone::Normal
-                        };
-                        buttons.push(OverlayButton {
-                            hit,
-                            rect: PixelRect::new(
-                                x,
-                                track.top + seg_pad,
-                                x + w,
-                                track.bottom - seg_pad,
-                            ),
-                            label: label.to_owned(),
-                            secondary: None,
-                            tone,
-                            kind: ButtonKind::Segment,
-                            disabled,
-                            checked: selected && !disabled,
-                        });
-                        x += w + seg_gap;
-                    }
-                    *cursor_y += seg_h + scale(if compact { 3 } else { 5 });
-                };
+                                     cursor_y: &mut i32,
+                                     gap_after: i32| {
+                let track = PixelRect::new(seg_left, *cursor_y, seg_right, *cursor_y + seg_h);
+                segment_tracks.push(track);
+                let count = items.len().max(1) as i32;
+                let usable_w = (track.width() - seg_pad * 2 - seg_gap * (count - 1)).max(count);
+                let mut x = track.left + seg_pad;
+                for (idx, &(hit, label, selected, disabled)) in items.iter().enumerate() {
+                    let w = if idx + 1 == items.len() {
+                        (track.right - seg_pad - x).max(1)
+                    } else {
+                        (usable_w / count).max(1)
+                    };
+                    let tone = if disabled {
+                        ButtonTone::Disabled
+                    } else if selected {
+                        ButtonTone::Selected
+                    } else {
+                        ButtonTone::Normal
+                    };
+                    buttons.push(OverlayButton {
+                        hit,
+                        rect: PixelRect::new(
+                            x,
+                            track.top + seg_pad,
+                            x + w,
+                            track.bottom - seg_pad,
+                        ),
+                        label: label.to_owned(),
+                        secondary: None,
+                        tone,
+                        kind: ButtonKind::Segment,
+                        disabled,
+                        checked: selected && !disabled,
+                    });
+                    x += w + seg_gap;
+                }
+                *cursor_y += seg_h + gap_after;
+            };
+
+            let normalized_prefs = prefs.normalized();
 
             // 1) Video Codec (AV1 | HEVC | H.264) with `supported_codecs` disablement
-            add_section("视频编码", &mut y);
+            add_section(&mut labels, "视频编码", &mut y);
             let supported = &status.supported_codecs;
             let codec_items = [
                 (
@@ -1448,119 +1460,10 @@ fn build_menu_contents(
                     !is_codec_supported(Codec::H264, supported),
                 ),
             ];
-            add_segmented(&mut buttons, &codec_items, &mut y);
+            add_segmented(&mut buttons, &codec_items, &mut y, sec_gap);
 
-            // 2) Resolution Cap (原画 | 1440p | 1080p | 720p)
-            add_section("分辨率上限", &mut y);
-            add_segmented(
-                &mut buttons,
-                &[
-                    (
-                        OverlayHit::ResolutionCap(EncodeResolutionCap::Original),
-                        "原画",
-                        prefs.resolution_cap == EncodeResolutionCap::Original,
-                        false,
-                    ),
-                    (
-                        OverlayHit::ResolutionCap(EncodeResolutionCap::P1440),
-                        "1440p",
-                        prefs.resolution_cap == EncodeResolutionCap::P1440,
-                        false,
-                    ),
-                    (
-                        OverlayHit::ResolutionCap(EncodeResolutionCap::P1080),
-                        "1080p",
-                        prefs.resolution_cap == EncodeResolutionCap::P1080,
-                        false,
-                    ),
-                    (
-                        OverlayHit::ResolutionCap(EncodeResolutionCap::P720),
-                        "720p",
-                        prefs.resolution_cap == EncodeResolutionCap::P720,
-                        false,
-                    ),
-                ],
-                &mut y,
-            );
-
-            // 3) Target FPS (30 | 60 | 120)
-            add_section("目标帧率", &mut y);
-            add_segmented(
-                &mut buttons,
-                &[
-                    (
-                        OverlayHit::TargetFps(TargetFps::Fps30),
-                        "30 FPS",
-                        prefs.target_fps == TargetFps::Fps30,
-                        false,
-                    ),
-                    (
-                        OverlayHit::TargetFps(TargetFps::Fps60),
-                        "60 FPS",
-                        prefs.target_fps == TargetFps::Fps60,
-                        false,
-                    ),
-                    (
-                        OverlayHit::TargetFps(TargetFps::Fps120),
-                        "120 FPS",
-                        prefs.target_fps == TargetFps::Fps120,
-                        false,
-                    ),
-                ],
-                &mut y,
-            );
-
-            // 4) Max Bitrate chips (2 tidy rows: 自动/3M/5M/10M + 20M/30M/50M)
-            add_section("码率上限", &mut y);
-            let chip_h = scale(if compact { 21 } else { 25 });
-            let chip_gap = scale(4);
-            let bitrate_rows: [&[(MaxBitrate, &str)]; 2] = [
-                &[
-                    (MaxBitrate::Auto, "自动"),
-                    (MaxBitrate::Mbps3, "3M"),
-                    (MaxBitrate::Mbps5, "5M"),
-                    (MaxBitrate::Mbps10, "10M"),
-                ],
-                &[
-                    (MaxBitrate::Mbps20, "20M"),
-                    (MaxBitrate::Mbps30, "30M"),
-                    (MaxBitrate::Mbps50, "50M"),
-                ],
-            ];
-            for row in bitrate_rows {
-                let cols = 4;
-                let total_w = (seg_right - seg_left).max(cols);
-                let cell_w = ((total_w - chip_gap * (cols - 1)) / cols).max(1);
-                let mut cx = seg_left;
-                for (idx, &(bitrate, label)) in row.iter().enumerate() {
-                    let w = if idx + 1 == 4 {
-                        (seg_right - cx).max(1)
-                    } else {
-                        cell_w
-                    };
-                    let selected = prefs.max_bitrate == bitrate;
-                    buttons.push(OverlayButton {
-                        hit: OverlayHit::MaxBitrate(bitrate),
-                        rect: PixelRect::new(cx, y, cx + w, y + chip_h),
-                        label: label.to_owned(),
-                        secondary: None,
-                        tone: if selected {
-                            ButtonTone::Selected
-                        } else {
-                            ButtonTone::Normal
-                        },
-                        kind: ButtonKind::Chip,
-                        disabled: false,
-                        checked: selected,
-                    });
-                    cx += w + chip_gap;
-                }
-                y += chip_h + chip_gap;
-            }
-            y += scale(1);
-
-            // 5) Host Display Mode (保持主机 | 匹配本机)
-            add_section("主机分辨率", &mut y);
+            // 2) Unified Resolution (Row 1: 保持主机 | 匹配本机; Row 2: 2K | 1080p | 720p)
+            add_section(&mut labels, "分辨率", &mut y);
             add_segmented(
                 &mut buttons,
                 &[
@@ -1578,7 +1481,168 @@ fn build_menu_contents(
                     ),
                 ],
                 &mut y,
+                scale(3),
             );
+            let mode_notice = status
+                .displays
+                .mode_notice
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            add_segmented(
+                &mut buttons,
+                &[
+                    (
+                        OverlayHit::HostDisplayMode(HostDisplayMode::P1440),
+                        "2K",
+                        prefs.host_display_mode == HostDisplayMode::P1440,
+                        false,
+                    ),
+                    (
+                        OverlayHit::HostDisplayMode(HostDisplayMode::P1080),
+                        "1080p",
+                        prefs.host_display_mode == HostDisplayMode::P1080,
+                        false,
+                    ),
+                    (
+                        OverlayHit::HostDisplayMode(HostDisplayMode::P720),
+                        "720p",
+                        prefs.host_display_mode == HostDisplayMode::P720,
+                        false,
+                    ),
+                ],
+                &mut y,
+                if mode_notice.is_some() {
+                    scale(2)
+                } else {
+                    sec_gap
+                },
+            );
+            if let Some(notice) = mode_notice {
+                let notice_h = scale(if compact { 14 } else { 16 });
+                labels.push(OverlayLabel {
+                    rect: PixelRect::new(scale(14), y, menu_w - scale(12), y + notice_h),
+                    text: notice.to_owned(),
+                    style: LabelStyle::Notice,
+                });
+                y += notice_h + sec_gap;
+            }
+
+            // 3) Target FPS: 3 slots by default (30/60/120), or 4 slots when custom_max_fps is configured
+            add_section(&mut labels, "目标帧率", &mut y);
+            if let Some(custom_fps) = normalized_prefs.custom_max_fps {
+                let custom_label = custom_fps.to_string();
+                add_segmented(
+                    &mut buttons,
+                    &[
+                        (
+                            OverlayHit::TargetFps(TargetFps::Fps30),
+                            "30",
+                            normalized_prefs.target_fps == TargetFps::Fps30,
+                            false,
+                        ),
+                        (
+                            OverlayHit::TargetFps(TargetFps::Fps60),
+                            "60",
+                            normalized_prefs.target_fps == TargetFps::Fps60,
+                            false,
+                        ),
+                        (
+                            OverlayHit::TargetFps(TargetFps::Fps120),
+                            "120",
+                            normalized_prefs.target_fps == TargetFps::Fps120,
+                            false,
+                        ),
+                        (
+                            OverlayHit::TargetFps(TargetFps::Custom(custom_fps)),
+                            custom_label.as_str(),
+                            normalized_prefs.target_fps == TargetFps::Custom(custom_fps),
+                            false,
+                        ),
+                    ],
+                    &mut y,
+                    sec_gap,
+                );
+            } else {
+                add_segmented(
+                    &mut buttons,
+                    &[
+                        (
+                            OverlayHit::TargetFps(TargetFps::Fps30),
+                            "30 FPS",
+                            normalized_prefs.target_fps == TargetFps::Fps30,
+                            false,
+                        ),
+                        (
+                            OverlayHit::TargetFps(TargetFps::Fps60),
+                            "60 FPS",
+                            normalized_prefs.target_fps == TargetFps::Fps60,
+                            false,
+                        ),
+                        (
+                            OverlayHit::TargetFps(TargetFps::Fps120),
+                            "120 FPS",
+                            normalized_prefs.target_fps == TargetFps::Fps120,
+                            false,
+                        ),
+                    ],
+                    &mut y,
+                    sec_gap,
+                );
+            }
+
+            // 4) Max Bitrate chips (2 tidy rows: 自动/3M/5M/10M + 20M/30M/50M[/{custom}M])
+            add_section(&mut labels, "码率上限", &mut y);
+            let chip_h = scale(if compact { 21 } else { 25 });
+            let chip_gap = scale(4);
+            let row1 = [
+                (MaxBitrate::Auto, std::borrow::Cow::Borrowed("自动")),
+                (MaxBitrate::Mbps3, std::borrow::Cow::Borrowed("3M")),
+                (MaxBitrate::Mbps5, std::borrow::Cow::Borrowed("5M")),
+                (MaxBitrate::Mbps10, std::borrow::Cow::Borrowed("10M")),
+            ];
+            let mut row2 = vec![
+                (MaxBitrate::Mbps20, std::borrow::Cow::Borrowed("20M")),
+                (MaxBitrate::Mbps30, std::borrow::Cow::Borrowed("30M")),
+                (MaxBitrate::Mbps50, std::borrow::Cow::Borrowed("50M")),
+            ];
+            if let Some(mbps) = normalized_prefs.custom_max_bitrate_mbps {
+                row2.push((
+                    MaxBitrate::CustomMbps(mbps),
+                    std::borrow::Cow::Owned(format!("{mbps}M")),
+                ));
+            }
+            for row in [&row1[..], &row2[..]] {
+                let cols = 4;
+                let total_w = (seg_right - seg_left).max(cols);
+                let cell_w = ((total_w - chip_gap * (cols - 1)) / cols).max(1);
+                let mut cx = seg_left;
+                for (idx, (bitrate, label)) in row.iter().enumerate() {
+                    let w = if idx + 1 == 4 {
+                        (seg_right - cx).max(1)
+                    } else {
+                        cell_w
+                    };
+                    let selected = normalized_prefs.max_bitrate == *bitrate;
+                    buttons.push(OverlayButton {
+                        hit: OverlayHit::MaxBitrate(*bitrate),
+                        rect: PixelRect::new(cx, y, cx + w, y + chip_h),
+                        label: label.as_ref().to_owned(),
+                        secondary: None,
+                        tone: if selected {
+                            ButtonTone::Selected
+                        } else {
+                            ButtonTone::Normal
+                        },
+                        kind: ButtonKind::Chip,
+                        disabled: false,
+                        checked: selected,
+                    });
+                    cx += w + chip_gap;
+                }
+                y += chip_h + chip_gap;
+            }
+            y += scale(1);
 
             // Separator
             separators.push(PixelRect::new(
@@ -1589,7 +1653,7 @@ fn build_menu_contents(
             ));
             y += scale(5);
 
-            // 6) VSync switch
+            // 5) VSync switch
             buttons.push(OverlayButton {
                 hit: OverlayHit::ToggleVsync,
                 rect: PixelRect::new(inner_left, y, inner_right, y + row_h),
@@ -1631,15 +1695,16 @@ fn build_menu_contents(
     }
 }
 
-fn bitrate_short_label(bitrate: MaxBitrate) -> &'static str {
+fn bitrate_short_label(bitrate: MaxBitrate) -> std::borrow::Cow<'static, str> {
     match bitrate {
-        MaxBitrate::Auto => "自动",
-        MaxBitrate::Mbps3 => "3M",
-        MaxBitrate::Mbps5 => "5M",
-        MaxBitrate::Mbps10 => "10M",
-        MaxBitrate::Mbps20 => "20M",
-        MaxBitrate::Mbps30 => "30M",
-        MaxBitrate::Mbps50 => "50M",
+        MaxBitrate::Auto => std::borrow::Cow::Borrowed("自动"),
+        MaxBitrate::Mbps3 => std::borrow::Cow::Borrowed("3M"),
+        MaxBitrate::Mbps5 => std::borrow::Cow::Borrowed("5M"),
+        MaxBitrate::Mbps10 => std::borrow::Cow::Borrowed("10M"),
+        MaxBitrate::Mbps20 => std::borrow::Cow::Borrowed("20M"),
+        MaxBitrate::Mbps30 => std::borrow::Cow::Borrowed("30M"),
+        MaxBitrate::Mbps50 => std::borrow::Cow::Borrowed("50M"),
+        MaxBitrate::CustomMbps(mbps) => std::borrow::Cow::Owned(format!("{mbps}M")),
     }
 }
 
@@ -1709,10 +1774,16 @@ fn format_us_as_tenths_ms(us: u64) -> String {
 }
 
 /// Formats the independent single-line performance OSD strip:
-/// - With host encode telemetry: `● <Codec> <fps>fps · <Mbps>M · 编<enc>/解<dec>ms · RTT <ms>ms · 直连/中继`
-/// - Without host encode telemetry: `● <Codec> <fps>fps · <Mbps>M · 解<dec>ms · RTT <ms>ms · 直连/中继`
+/// - With encoded resolution + host encode telemetry:
+///   `● <Codec> <w>×<h> <fps>fps · <Mbps>M · 编<enc>/解<dec>ms · RTT <ms>ms · 直连/中继`
+/// - Without host encode telemetry:
+///   `● <Codec> [<w>×<h> ]<fps>fps · <Mbps>M · 解<dec>ms · RTT <ms>ms · 直连/中继`
 pub fn format_osd_strip(status: &ViewerStatus, fallback_codec: Codec) -> String {
     let codec = status.codec.unwrap_or(fallback_codec).label();
+    let resolution = match (status.stream_width, status.stream_height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => format!(" {w}×{h}"),
+        _ => String::new(),
+    };
     let fps = format!("{}fps", status.fps);
     let bitrate = if status.kbps >= 1000 {
         format!("{:.1}M", status.kbps as f64 / 1000.0)
@@ -1735,7 +1806,7 @@ pub fn format_osd_strip(status: &ViewerStatus, fallback_codec: Codec) -> String 
         None => "RTT --ms".to_owned(),
     };
     let route = format_route_label(status);
-    format!("● {codec} {fps} · {bitrate} · {timing} · {rtt} · {route}")
+    format!("● {codec}{resolution} {fps} · {bitrate} · {timing} · {rtt} · {route}")
 }
 
 /// Formats compact live telemetry for diagnostics and status reporting:
@@ -2557,10 +2628,11 @@ mod tests {
             OverlayHit::Codec(Codec::Av1),
             OverlayHit::Codec(Codec::Hevc),
             OverlayHit::Codec(Codec::H264),
-            OverlayHit::ResolutionCap(EncodeResolutionCap::Original),
-            OverlayHit::ResolutionCap(EncodeResolutionCap::P1440),
-            OverlayHit::ResolutionCap(EncodeResolutionCap::P1080),
-            OverlayHit::ResolutionCap(EncodeResolutionCap::P720),
+            OverlayHit::HostDisplayMode(HostDisplayMode::KeepHost),
+            OverlayHit::HostDisplayMode(HostDisplayMode::UseClient),
+            OverlayHit::HostDisplayMode(HostDisplayMode::P1440),
+            OverlayHit::HostDisplayMode(HostDisplayMode::P1080),
+            OverlayHit::HostDisplayMode(HostDisplayMode::P720),
             OverlayHit::TargetFps(TargetFps::Fps30),
             OverlayHit::TargetFps(TargetFps::Fps60),
             OverlayHit::TargetFps(TargetFps::Fps120),
@@ -2571,11 +2643,16 @@ mod tests {
             OverlayHit::MaxBitrate(MaxBitrate::Mbps20),
             OverlayHit::MaxBitrate(MaxBitrate::Mbps30),
             OverlayHit::MaxBitrate(MaxBitrate::Mbps50),
-            OverlayHit::HostDisplayMode(HostDisplayMode::KeepHost),
-            OverlayHit::HostDisplayMode(HostDisplayMode::UseClient),
             OverlayHit::ToggleVsync,
             OverlayHit::ToggleConstantFps,
         ];
+        assert!(
+            !all_open
+                .buttons
+                .iter()
+                .any(|b| matches!(b.hit, OverlayHit::ResolutionCap(_))),
+            "redundant ResolutionCap group must be removed in favor of unified Resolution"
+        );
         for hit in expected_hits {
             let btn = all_open
                 .buttons
@@ -2590,6 +2667,18 @@ mod tests {
         }
 
         // Verify preference mutations
+        assert_eq!(
+            overlay_hit_patch(prefs, OverlayHit::HostDisplayMode(HostDisplayMode::P1080)),
+            Some(ViewerPrefsPatch::UnifiedResolution(HostDisplayMode::P1080))
+        );
+        assert_eq!(
+            apply_overlay_hit(prefs, OverlayHit::HostDisplayMode(HostDisplayMode::P1080)),
+            OverlayAction::UpdatePrefs(ViewerPrefs {
+                host_display_mode: HostDisplayMode::P1080,
+                resolution_cap: EncodeResolutionCap::P1080,
+                ..prefs
+            })
+        );
         assert_eq!(
             apply_overlay_hit(prefs, OverlayHit::ToggleVsync),
             OverlayAction::UpdatePrefs(ViewerPrefs {
@@ -2828,6 +2917,238 @@ mod tests {
         assert!(!h264.disabled);
         assert_eq!(h264.tone, ButtonTone::Normal);
         assert!(!h264.checked);
+    }
+
+    #[test]
+    fn custom_upper_bounds_are_hidden_by_default_and_exposed_independently_when_configured() {
+        let mut state = OverlayState::new(false);
+        state.toggle_expanded();
+        state.set_menu_page(OverlayMenuPage::Quality);
+        let status = ViewerStatus::default();
+
+        // Default prefs: strictly 3 FPS buttons (30/60/120) and 7 bitrate chips, zero custom buttons.
+        let default_prefs = ViewerPrefs::default();
+        let default_layout = OverlayLayout::build(
+            &state,
+            1280,
+            720,
+            96,
+            default_prefs,
+            &status,
+            "LAPTOP",
+            None,
+        )
+        .expect("default quality subpage");
+        let default_fps_btns: Vec<_> = default_layout
+            .buttons
+            .iter()
+            .filter(|b| matches!(b.hit, OverlayHit::TargetFps(_)))
+            .collect();
+        assert_eq!(default_fps_btns.len(), 3);
+        assert_eq!(
+            default_fps_btns
+                .iter()
+                .map(|b| b.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["30 FPS", "60 FPS", "120 FPS"]
+        );
+        let default_bitrate_btns: Vec<_> = default_layout
+            .buttons
+            .iter()
+            .filter(|b| matches!(b.hit, OverlayHit::MaxBitrate(_)))
+            .collect();
+        assert_eq!(default_bitrate_btns.len(), 7);
+        assert!(
+            !default_bitrate_btns
+                .iter()
+                .any(|b| matches!(b.hit, OverlayHit::MaxBitrate(MaxBitrate::CustomMbps(_))))
+        );
+
+        // Configure only custom_max_fps -> 4 FPS slots, bitrate still 7 chips (independent!).
+        let fps_only_prefs = ViewerPrefs {
+            custom_max_fps: Some(160),
+            target_fps: TargetFps::Custom(160),
+            ..default_prefs
+        };
+        let fps_only_layout = OverlayLayout::build(
+            &state,
+            1280,
+            720,
+            96,
+            fps_only_prefs,
+            &status,
+            "LAPTOP",
+            None,
+        )
+        .expect("fps-only quality subpage");
+        let fps_btns: Vec<_> = fps_only_layout
+            .buttons
+            .iter()
+            .filter(|b| matches!(b.hit, OverlayHit::TargetFps(_)))
+            .collect();
+        assert_eq!(fps_btns.len(), 4);
+        assert_eq!(
+            fps_btns.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(),
+            vec!["30", "60", "120", "160"]
+        );
+        assert_eq!(fps_btns[3].hit, OverlayHit::TargetFps(TargetFps::Custom(160)));
+        assert!(fps_btns[3].checked);
+        assert_eq!(
+            fps_only_layout
+                .buttons
+                .iter()
+                .filter(|b| matches!(b.hit, OverlayHit::MaxBitrate(_)))
+                .count(),
+            7
+        );
+
+        // Configure only custom_max_bitrate_mbps -> 3 FPS slots, 8 bitrate chips filling row 2 col 4 with zero height growth!
+        let bitrate_only_prefs = ViewerPrefs {
+            custom_max_bitrate_mbps: Some(150),
+            max_bitrate: MaxBitrate::CustomMbps(150),
+            ..default_prefs
+        };
+        let bitrate_only_layout = OverlayLayout::build(
+            &state,
+            1280,
+            720,
+            96,
+            bitrate_only_prefs,
+            &status,
+            "LAPTOP",
+            None,
+        )
+        .expect("bitrate-only quality subpage");
+        assert_eq!(
+            bitrate_only_layout
+                .buttons
+                .iter()
+                .filter(|b| matches!(b.hit, OverlayHit::TargetFps(_)))
+                .count(),
+            3
+        );
+        let bitrate_btns: Vec<_> = bitrate_only_layout
+            .buttons
+            .iter()
+            .filter(|b| matches!(b.hit, OverlayHit::MaxBitrate(_)))
+            .collect();
+        assert_eq!(bitrate_btns.len(), 8);
+        let custom_chip = bitrate_btns.last().expect("custom bitrate chip");
+        assert_eq!(
+            custom_chip.hit,
+            OverlayHit::MaxBitrate(MaxBitrate::CustomMbps(150))
+        );
+        assert_eq!(custom_chip.label, "150M");
+        assert!(custom_chip.checked);
+        assert_eq!(
+            custom_chip.rect.top,
+            bitrate_btns[4].rect.top,
+            "custom bitrate chip occupies row 2 slot 4"
+        );
+        assert_eq!(
+            bitrate_only_layout.height, default_layout.height,
+            "adding custom bitrate chip must add zero vertical height"
+        );
+
+        // Both configured: Root summary renders custom FPS and bitrate cleanly.
+        let both_prefs = ViewerPrefs {
+            custom_max_fps: Some(160),
+            target_fps: TargetFps::Custom(160),
+            custom_max_bitrate_mbps: Some(150),
+            max_bitrate: MaxBitrate::CustomMbps(150),
+            ..default_prefs
+        };
+        state.set_menu_page(OverlayMenuPage::Root);
+        let root =
+            OverlayLayout::build(&state, 1280, 720, 96, both_prefs, &status, "LAPTOP", None)
+                .expect("root summary");
+        let quality_row = root
+            .buttons
+            .iter()
+            .find(|b| b.hit == OverlayHit::OpenPage(OverlayMenuPage::Quality))
+            .expect("quality row");
+        assert_eq!(quality_row.secondary.as_deref(), Some("AV1 · 160 · 150M"));
+    }
+
+    #[test]
+    fn unified_resolution_renders_five_modes_and_mode_notice_label() {
+        let mut state = OverlayState::new(false);
+        state.toggle_expanded();
+        state.set_menu_page(OverlayMenuPage::Quality);
+        let prefs = ViewerPrefs {
+            host_display_mode: HostDisplayMode::P1440,
+            resolution_cap: EncodeResolutionCap::P1440,
+            ..ViewerPrefs::default()
+        };
+        let status = ViewerStatus {
+            phase: ViewerPhase::Live,
+            displays: DisplayTopology {
+                displays: vec![test_display(1, 0, 0, true)],
+                active_display_id: Some(1),
+                mode_notice: Some("主机不支持 2K 切屏，已改用 1440p 编码缩放".into()),
+            },
+            ..Default::default()
+        };
+
+        let layout = OverlayLayout::build(&state, 1280, 720, 96, prefs, &status, "LAPTOP", Some(1))
+            .expect("quality with mode_notice");
+        let res_btns: Vec<_> = layout
+            .buttons
+            .iter()
+            .filter(|b| matches!(b.hit, OverlayHit::HostDisplayMode(_)))
+            .collect();
+        assert_eq!(res_btns.len(), 5);
+        assert_eq!(
+            res_btns.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(),
+            vec!["保持主机", "匹配本机", "2K", "1080p", "720p"]
+        );
+        // Row 1 (2 slots) sits above Row 2 (3 slots)
+        assert_eq!(res_btns[0].rect.top, res_btns[1].rect.top);
+        assert!(res_btns[2].rect.top > res_btns[0].rect.bottom);
+        assert_eq!(res_btns[2].rect.top, res_btns[3].rect.top);
+        assert_eq!(res_btns[3].rect.top, res_btns[4].rect.top);
+        assert!(res_btns[2].checked);
+
+        let notice = layout
+            .labels
+            .iter()
+            .find(|l| l.style == LabelStyle::Notice)
+            .expect("mode_notice label");
+        assert_eq!(notice.text, "主机不支持 2K 切屏，已改用 1440p 编码缩放");
+        assert!(
+            notice.rect.top >= res_btns[2].rect.bottom,
+            "mode_notice should sit directly below the resolution rows"
+        );
+        let fps_section = layout
+            .labels
+            .iter()
+            .find(|l| l.style == LabelStyle::SectionTitle && l.text == "目标帧率")
+            .expect("fps section");
+        assert!(
+            notice.rect.bottom <= fps_section.rect.top,
+            "mode_notice must not overlap the next section"
+        );
+    }
+
+    #[test]
+    fn osd_strip_includes_encoded_stream_resolution_when_present() {
+        let status = ViewerStatus {
+            phase: ViewerPhase::Live,
+            codec: Some(Codec::Av1),
+            stream_width: Some(2560),
+            stream_height: Some(1440),
+            fps: 120,
+            kbps: 18_400,
+            encode_us: Some(2_100),
+            decode_present_us: Some(1_400),
+            route: Some(MemberPathKind::Direct),
+            rtt_ms: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_osd_strip(&status, Codec::H264),
+            "● AV1 2560×1440 120fps · 18.4M · 编2.1/解1.4ms · RTT 1ms · 直连"
+        );
     }
 
     fn test_display(id: u32, x: i32, y: i32, primary: bool) -> DisplayDescriptor {

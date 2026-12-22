@@ -356,6 +356,37 @@ internal class StreamHudOverlay(
     }
     private var osdAvoidLeft = false
 
+    private val noticeToast = TextView(context).apply {
+        visibility = View.GONE
+        isClickable = false
+        isFocusable = false
+        isFocusableInTouchMode = false
+        isLongClickable = false
+        textSize = 11.5f
+        maxLines = 2
+        ellipsize = TextUtils.TruncateAt.END
+        gravity = Gravity.CENTER
+        setTextColor(HudPalette.osdText)
+        val shadowPx = maxOf(1f, resources.displayMetrics.density)
+        setShadowLayer(shadowPx, 0f, shadowPx, HudPalette.osdShadow)
+        setPadding(context.streamDp(12), context.streamDp(6), context.streamDp(12), context.streamDp(6))
+        background = GradientDrawable().apply {
+            setColor(HudPalette.osdBg)
+            setStroke(maxOf(1, context.streamDp(1)), HudPalette.osdBorder)
+            cornerRadius = context.streamDp(8).toFloat()
+        }
+    }
+    private val hideNoticeRunnable = Runnable {
+        noticeToast.animate()
+            .alpha(0f)
+            .setDuration(180L)
+            .withEndAction {
+                noticeToast.visibility = View.GONE
+                noticeToast.alpha = 1f
+            }
+            .start()
+    }
+
     // Transparent full-screen scrim; tapping outside closes the dropdown menu
     private val shade = FrameLayout(context).apply {
         visibility = View.GONE
@@ -403,6 +434,14 @@ internal class StreamHudOverlay(
             FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
                 topMargin = edgeMargin
                 marginEnd = edgeMargin
+            }
+        )
+        parent.addView(
+            noticeToast,
+            FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                topMargin = edgeMargin + context.streamDp(34)
+                marginStart = context.streamDp(16)
+                marginEnd = context.streamDp(16)
             }
         )
 
@@ -695,6 +734,8 @@ internal class StreamHudOverlay(
     fun updateOsd(
         enabled: Boolean,
         codec: String,
+        streamWidth: Int,
+        streamHeight: Int,
         fps: Int,
         kbps: Long,
         encodeUs: Long,
@@ -745,6 +786,9 @@ internal class StreamHudOverlay(
         }
         appendColored("● ", dotColor)
         appendColored(codec.ifBlank { "—" }, HudPalette.osdCodec, bold = true)
+        if (streamWidth > 0 && streamHeight > 0) {
+            appendColored(" ${streamWidth}×${streamHeight}", HudPalette.osdText)
+        }
         appendColored(" ${fps}fps", HudPalette.osdText)
         appendColored(" · ", HudPalette.osdSep)
         appendColored(bwText, HudPalette.osdText)
@@ -804,9 +848,21 @@ internal class StreamHudOverlay(
         onMenu(false)
     }
 
+    fun showModeNotice(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        main.removeCallbacks(hideNoticeRunnable)
+        noticeToast.animate().cancel()
+        noticeToast.text = trimmed
+        noticeToast.alpha = 1f
+        noticeToast.visibility = View.VISIBLE
+        main.postDelayed(hideNoticeRunnable, 4000L)
+    }
+
     fun destroy() {
         main.removeCallbacksAndMessages(null)
         orb.animate().cancel()
+        noticeToast.animate().cancel()
     }
 
     private fun buildHeader() {
@@ -887,6 +943,17 @@ internal class StreamHudOverlay(
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(HudPalette.text3)
             setPadding(context.streamDp(8), context.streamDp(6), context.streamDp(8), context.streamDp(3))
+        }, LinearLayout.LayoutParams(-1, -2))
+    }
+
+    fun noticeText(message: String) {
+        if (message.isBlank()) return
+        items.addView(TextView(context).apply {
+            text = message
+            textSize = 10.5f
+            setTextColor(HudPalette.amber)
+            setPadding(context.streamDp(8), context.streamDp(2), context.streamDp(8), context.streamDp(4))
+            setLineSpacing(context.streamDp(1).toFloat(), 1f)
         }, LinearLayout.LayoutParams(-1, -2))
     }
 

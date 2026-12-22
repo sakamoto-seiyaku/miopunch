@@ -9151,3 +9151,104 @@ fn files_opts_sheet_displays_persisted_receive_folder() {
     find_press_node(&sheet, "恢复默认");
     find_press_node(&sheet, "更改…");
 }
+
+#[test]
+fn remote_desktop_sheet_custom_upper_bounds_dispatch_patches_and_keep_settings_root_clean() {
+    use miocube_types::desktop_stream::ViewerPrefsPatch;
+
+    static ACTIONS: Mutex<Option<UnboundedReceiver<crate::node::Submission>>> = Mutex::new(None);
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+
+    #[component]
+    fn RemoteDesktopCustomCapsWorkbench() -> impl IntoElement {
+        let base_ui = product_ui();
+        let snapshot = base_ui.state.get_untracked();
+        let worker = WORKER.get_or_init(|| {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            *ACTIONS.lock().unwrap() = Some(receiver);
+            Worker {
+                sender,
+                state: Arc::new(Mutex::new(Snapshot::default())),
+                #[cfg(all(windows, feature = "host-runtime"))]
+                active_client: Default::default(),
+            }
+        });
+        let ui = Ui::new(worker, snapshot);
+        ui.screen_region()
+    }
+
+    let recv_patch = || -> ViewerPrefsPatch {
+        let action = ACTIONS
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("actions receiver")
+            .try_recv()
+            .expect("expected desktop stream prefs action")
+            .action;
+        match action {
+            Action::DesktopStream(desktop_stream::Action::UpdatePrefs(patch)) => patch,
+            other => panic!("unexpected action: {:?}", std::mem::discriminant(&other)),
+        }
+    };
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(1120.), Points(860.)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<RemoteDesktopCustomCapsWorkbench>());
+    let home = core.commit().unwrap().items;
+
+    // 1. Open Remote Desktop options sheet and verify custom upper bound controls exist.
+    let rd = press(&mut core, find_press_node(&home, "远程桌面"));
+    for label in [
+        "观看端自定义上限（可选）",
+        "自定义最高帧率",
+        "自定义最高码率",
+    ] {
+        assert!(
+            rd.iter()
+                .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == label)),
+            "missing label in remote desktop options sheet: {label}"
+        );
+    }
+
+    // 2. Click 160 FPS and 150M bitrate presets -> verify exact ViewerPrefsPatch dispatch.
+    let fps_160 = find_press_node(&rd, "160");
+    assert!(core.component_event(fps_160, EventKind::Press, &EventPayload::None));
+    assert_eq!(recv_patch(), ViewerPrefsPatch::CustomMaxFps(Some(160)));
+
+    let bitrate_150 = find_press_node(&rd, "150M");
+    assert!(core.component_event(bitrate_150, EventKind::Press, &EventPayload::None));
+    assert_eq!(
+        recv_patch(),
+        ViewerPrefsPatch::CustomMaxBitrateMbps(Some(150))
+    );
+
+    // 3. Click both "默认" buttons -> verify CustomMaxFps(None) and CustomMaxBitrateMbps(None).
+    let defaults = find_all_press_nodes(&rd, "默认");
+    assert_eq!(defaults.len(), 2, "expected two default buttons (fps + bitrate)");
+    assert!(core.component_event(defaults[0], EventKind::Press, &EventPayload::None));
+    assert_eq!(recv_patch(), ViewerPrefsPatch::CustomMaxFps(None));
+    assert!(core.component_event(defaults[1], EventKind::Press, &EventPayload::None));
+    assert_eq!(recv_patch(), ViewerPrefsPatch::CustomMaxBitrateMbps(None));
+
+    // 4. Close sheet and verify Settings root stays pure (3 rows, zero custom cap leak).
+    press(&mut core, find_accessible_view(&rd, "关闭"));
+    let settings = press(&mut core, find_accessible_view(&home, "设置"));
+    for expected in ["本机名称", "进阶能力与调试", "安全、备份与退出网络"] {
+        assert!(
+            settings.iter().any(
+                |item| matches!(item, MountItem::Text { text, .. } if text.text == expected)
+            ),
+            "missing settings root row: {expected}"
+        );
+    }
+    assert!(!settings.iter().any(|item| matches!(
+        item,
+        MountItem::Text { text, .. }
+            if text.text == "自定义最高帧率"
+                || text.text == "自定义最高码率"
+                || text.text == "观看端自定义上限（可选）"
+                || text.text == "本机共享与权限"
+                || text.text == "文件保存位置"
+    )));
+}

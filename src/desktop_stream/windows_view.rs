@@ -619,6 +619,7 @@ struct WindowState {
     video_hwnd: Cell<HWND>,
     overlay_hwnd: Cell<HWND>,
     osd_hwnd: Cell<HWND>,
+    notice_hwnd: Cell<HWND>,
     title: Vec<u16>,
     waiting_title: Vec<u16>,
     generation: Cell<u64>,
@@ -634,6 +635,10 @@ struct WindowState {
     overlay_last_telemetry: RefCell<String>,
     osd_visible: Cell<bool>,
     osd_last_key: RefCell<String>,
+    notice_visible: Cell<bool>,
+    notice_last_seen: RefCell<Option<String>>,
+    notice_active: RefCell<Option<(String, Instant)>>,
+    notice_last_key: RefCell<String>,
     orb_drag: Cell<Option<OrbDragState>>,
     local_osd_key: Cell<bool>,
     /// Optimistic display choice awaiting the host's confirmation.
@@ -760,6 +765,13 @@ impl WindowState {
             }
         }
         self.osd_visible.set(false);
+        let notice = self.notice_hwnd.get();
+        if !notice.is_null() {
+            unsafe {
+                ShowWindow(notice, SW_HIDE);
+            }
+        }
+        self.notice_visible.set(false);
         if !window.is_null() {
             unsafe {
                 ShowWindow(window, SW_HIDE);
@@ -1339,8 +1351,19 @@ impl WindowState {
         let telemetry = format_overlay_telemetry(&snapshot, prefs.codec);
         let active = self.effective_display(&snapshot.displays);
         let key = format!(
-            "{telemetry}\u{1}{:?}\u{1}{active:?}\u{1}{:?}",
-            snapshot.displays, snapshot.supported_codecs
+            "{telemetry}\u{1}{:?}\u{1}{active:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{}\u{1}{}\u{1}{}",
+            snapshot.displays,
+            snapshot.supported_codecs,
+            prefs.codec,
+            prefs.host_display_mode,
+            prefs.resolution_cap,
+            prefs.target_fps,
+            prefs.max_bitrate,
+            prefs.custom_max_fps,
+            prefs.custom_max_bitrate_mbps,
+            prefs.vsync,
+            prefs.constant_fps,
+            prefs.immersive_keys,
         );
         (snapshot, key, active)
     }
@@ -1566,11 +1589,125 @@ impl WindowState {
         }
     }
 
+    fn hide_notice(&self) {
+        let notice = self.notice_hwnd.get();
+        if !notice.is_null() && self.notice_visible.replace(false) {
+            unsafe {
+                ShowWindow(notice, SW_HIDE);
+            }
+        }
+        self.notice_last_key.borrow_mut().clear();
+    }
+
+    fn sync_mode_notice(&self, video: HWND, force_redraw: bool) {
+        const MODE_NOTICE_TOAST_DURATION: std::time::Duration = std::time::Duration::from_secs(4);
+        let notice_hwnd = self.notice_hwnd.get();
+        if notice_hwnd.is_null() || !self.show_overlay {
+            self.hide_notice();
+            return;
+        }
+        let snapshot = self.shared.playback.snapshot();
+        let current = snapshot
+            .displays
+            .mode_notice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        {
+            let mut last_seen = self.notice_last_seen.borrow_mut();
+            if *last_seen != current {
+                *last_seen = current.clone();
+                if let Some(text) = current {
+                    *self.notice_active.borrow_mut() =
+                        Some((text, Instant::now() + MODE_NOTICE_TOAST_DURATION));
+                } else {
+                    *self.notice_active.borrow_mut() = None;
+                }
+            }
+        }
+        let active_text = {
+            let mut active = self.notice_active.borrow_mut();
+            match active.as_ref() {
+                Some((text, until)) if Instant::now() < *until => Some(text.clone()),
+                Some(_) => {
+                    *active = None;
+                    None
+                }
+                None => None,
+            }
+        };
+        let Some(text) = active_text else {
+            self.hide_notice();
+            return;
+        };
+        if unsafe { IsWindowVisible(video) == 0 || IsIconic(video) != 0 } {
+            self.hide_notice();
+            return;
+        }
+        let mut client = RECT::default();
+        if unsafe { GetClientRect(video, &mut client) } == 0 {
+            self.hide_notice();
+            return;
+        }
+        let client_w = client.right - client.left;
+        let client_h = client.bottom - client.top;
+        if client_w <= 0 || client_h <= 0 {
+            self.hide_notice();
+            return;
+        }
+        let mut origin = POINT { x: 0, y: 0 };
+        if unsafe { ClientToScreen(video, &mut origin) } == 0 {
+            return;
+        }
+        let dpi = unsafe { GetDpiForWindow(video) };
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        let key = format!("{text}\u{1}{client_w}x{client_h}@{dpi}");
+        if !force_redraw && self.notice_visible.get() && *self.notice_last_key.borrow() == key {
+            let (dst_x, dst_y) = paint_notice_origin(origin, client_w, client_h, &text, dpi);
+            unsafe {
+                SetWindowPos(
+                    notice_hwnd,
+                    null_mut(),
+                    dst_x,
+                    dst_y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+            return;
+        }
+        paint_notice_layered(notice_hwnd, origin, client_w, client_h, &text, dpi);
+        *self.notice_last_key.borrow_mut() = key;
+        let was_visible = self.notice_visible.replace(true);
+        if !was_visible {
+            unsafe {
+                ShowWindow(notice_hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        let overlay_hwnd = self.overlay_hwnd.get();
+        if self.overlay_visible.get() && !overlay_hwnd.is_null() {
+            unsafe {
+                SetWindowPos(
+                    notice_hwnd,
+                    overlay_hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
     fn sync_overlay(&self, video: HWND, force_redraw: bool) {
         let overlay = self.overlay_hwnd.get();
         if overlay.is_null() || !self.show_overlay {
             self.hide_overlay();
             self.hide_osd();
+            self.hide_notice();
             return;
         }
         let visible = unsafe { IsWindowVisible(video) != 0 };
@@ -1582,8 +1719,9 @@ impl WindowState {
             st.set_owner_visibility(visible, minimized);
             *st
         };
-        // Always keep the independent click-through OSD synchronized even when the orb is hidden.
+        // Always keep the independent click-through OSD and mode-notice toast synchronized even when the orb is hidden.
         self.sync_osd(video, force_redraw);
+        self.sync_mode_notice(video, force_redraw);
 
         let display = state_copy.display();
         if display != OverlayDisplay::ExpandedBar {
@@ -1758,6 +1896,7 @@ fn run_window(
         video_hwnd: Cell::new(null_mut()),
         overlay_hwnd: Cell::new(null_mut()),
         osd_hwnd: Cell::new(null_mut()),
+        notice_hwnd: Cell::new(null_mut()),
         title,
         waiting_title,
         generation: Cell::new(0),
@@ -1773,6 +1912,10 @@ fn run_window(
         overlay_last_telemetry: RefCell::new(String::new()),
         osd_visible: Cell::new(false),
         osd_last_key: RefCell::new(String::new()),
+        notice_visible: Cell::new(false),
+        notice_last_seen: RefCell::new(None),
+        notice_active: RefCell::new(None),
+        notice_last_key: RefCell::new(String::new()),
         orb_drag: Cell::new(None),
         local_osd_key: Cell::new(false),
         pending_display: Cell::new(None),
@@ -1942,12 +2085,36 @@ fn run_window(
     }
     state.osd_hwnd.set(osd);
 
+    let notice = unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            osd_class.as_ptr(),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            window,
+            null_mut(),
+            instance,
+            state_ptr,
+        )
+    };
+    if !notice.is_null() {
+        state.notice_hwnd.set(notice);
+    }
+
     let result = if unsafe { SetTimer(window, 1, 250, None) } == 0 {
         let error = io::Error::last_os_error();
         let _ = started.send(Err(io::Error::other(error.to_string())));
+        state.notice_hwnd.set(null_mut());
         state.osd_hwnd.set(null_mut());
         state.overlay_hwnd.set(null_mut());
         unsafe {
+            if !notice.is_null() {
+                DestroyWindow(notice);
+            }
             DestroyWindow(osd);
             DestroyWindow(overlay);
             DestroyWindow(window);
@@ -2348,6 +2515,12 @@ unsafe fn window_proc_inner(window: HWND, message: u32, wparam: WPARAM, lparam: 
             if !osd.is_null() {
                 unsafe {
                     DestroyWindow(osd);
+                }
+            }
+            let notice = state.notice_hwnd.replace(null_mut());
+            if !notice.is_null() {
+                unsafe {
+                    DestroyWindow(notice);
                 }
             }
             {
@@ -3774,6 +3947,30 @@ fn paint_overlay_layered(
         }
         composite_text_mask(pixels, mask.pixels(), 110, 110, 118, 255);
 
+        // Pass C2: Resolution mode notice (soft amber #F5B951)
+        if layout
+            .labels
+            .iter()
+            .any(|l| l.style == LabelStyle::Notice)
+        {
+            mask.pixels_mut().fill(0);
+            select_font(mask.dc, font_sec);
+            for label in &layout.labels {
+                if label.style == LabelStyle::Notice {
+                    draw_text_line(
+                        mask.dc,
+                        label.rect,
+                        &label.text,
+                        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                }
+            }
+            unsafe {
+                GdiFlush();
+            }
+            composite_text_mask(pixels, mask.pixels(), 245, 185, 81, 240);
+        }
+
         // Pass D: Disabled (greyed-out unsupported codecs)
         let has_disabled = layout.buttons.iter().any(|b| b.disabled);
         if has_disabled {
@@ -4087,6 +4284,137 @@ fn paint_osd_layered(
     }
 }
 
+fn measure_notice_box(client_w: i32, client_h: i32, text: &str, dpi: u32) -> (i32, i32, i32, i32) {
+    let scale = (dpi.max(96) as f32) / 96.0;
+    let pad_x = (12.0 * scale).round() as i32;
+    let height = (28.0 * scale).round() as i32;
+    let margin = (10.0 * scale).round() as i32;
+    let max_w = (client_w - margin * 2).max((120.0 * scale).round() as i32);
+    let mut text_w = (text.chars().count() as f32 * 10.5 * scale).round() as i32;
+    if let Some(surface) = DibSurface::new(1, 1) {
+        let font = create_ui_font_weight((11.5 * scale).round() as i32, FW_MEDIUM as i32, false);
+        let old_font = if !font.is_null() {
+            unsafe { SelectObject(surface.dc, font) }
+        } else {
+            null_mut()
+        };
+        let measured = measure_text_width(surface.dc, text);
+        if measured > 0 {
+            text_w = measured + (6.0 * scale).round() as i32;
+        }
+        if !old_font.is_null() {
+            unsafe {
+                SelectObject(surface.dc, old_font);
+            }
+        }
+        if !font.is_null() {
+            unsafe {
+                DeleteObject(font);
+            }
+        }
+    }
+    let width = (text_w + pad_x * 2).clamp((120.0 * scale).round() as i32, max_w);
+    let local_x = ((client_w - width) / 2).max(margin);
+    let top_offset = (40.0 * scale).round() as i32;
+    let local_y = top_offset.min((client_h - height - margin).max(margin));
+    (local_x, local_y, width, height)
+}
+
+fn paint_notice_origin(
+    origin: POINT,
+    client_w: i32,
+    client_h: i32,
+    text: &str,
+    dpi: u32,
+) -> (i32, i32) {
+    let (local_x, local_y, _, _) = measure_notice_box(client_w, client_h, text, dpi);
+    (origin.x + local_x, origin.y + local_y)
+}
+
+fn paint_notice_layered(
+    notice_hwnd: HWND,
+    origin: POINT,
+    client_w: i32,
+    client_h: i32,
+    text: &str,
+    dpi: u32,
+) {
+    let (local_x, local_y, width, height) = measure_notice_box(client_w, client_h, text, dpi);
+    let dst_x = origin.x + local_x;
+    let dst_y = origin.y + local_y;
+    let Some(mut canvas) = DibSurface::new(width, height) else {
+        return;
+    };
+    let Some(mut mask) = DibSurface::new(width, height) else {
+        return;
+    };
+    let scale = (dpi.max(96) as f32) / 96.0;
+    let pixels = canvas.pixels_mut();
+    fill_rounded_rect(
+        pixels,
+        width,
+        height,
+        PixelRect::new(0, 0, width, height),
+        7.0 * scale,
+        (18, 20, 26, 176),
+        (255, 255, 255, 76),
+    );
+    let font = create_ui_font_weight((11.5 * scale).round() as i32, FW_MEDIUM as i32, false);
+    unsafe {
+        SetBkMode(mask.dc, TRANSPARENT as i32);
+        SetTextColor(mask.dc, 0x00FF_FFFF);
+    }
+    let old_font = if !font.is_null() {
+        unsafe { SelectObject(mask.dc, font) }
+    } else {
+        null_mut()
+    };
+    let pad_x = (12.0 * scale).round() as i32;
+    let text_rect = PixelRect::new(pad_x, 0, (width - pad_x).max(pad_x + 1), height);
+    draw_text_line(
+        mask.dc,
+        text_rect,
+        text,
+        DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    unsafe {
+        GdiFlush();
+    }
+    composite_text_mask_offset(pixels, width, height, mask.pixels(), 0, 1, 0, 0, 0, 150);
+    composite_text_mask(pixels, mask.pixels(), 248, 249, 252, 255);
+    if !old_font.is_null() {
+        unsafe {
+            SelectObject(mask.dc, old_font);
+        }
+    }
+    if !font.is_null() {
+        unsafe {
+            DeleteObject(font);
+        }
+    }
+    let screen_dc = unsafe { GetDC(null_mut()) };
+    if !screen_dc.is_null() {
+        let pt_dst = POINT { x: dst_x, y: dst_y };
+        let pt_src = POINT { x: 0, y: 0 };
+        let size = SIZE {
+            cx: width,
+            cy: height,
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            UpdateLayeredWindow(
+                notice_hwnd, screen_dc, &pt_dst, &size, canvas.dc, &pt_src, 0, &blend, ULW_ALPHA,
+            );
+            ReleaseDC(null_mut(), screen_dc);
+        }
+    }
+}
+
 /// Resolves the active host display's physical `(width, height)` for cursor
 /// scaling, falling back to primary / first display and finally to the latest
 /// presented video frame dimensions when topology is unavailable.
@@ -4231,6 +4559,7 @@ mod tests {
             video_hwnd: Cell::new(null_mut()),
             overlay_hwnd: Cell::new(null_mut()),
             osd_hwnd: Cell::new(null_mut()),
+            notice_hwnd: Cell::new(null_mut()),
             title: Vec::new(),
             waiting_title: Vec::new(),
             generation: Cell::new(3),
@@ -4246,6 +4575,10 @@ mod tests {
             overlay_last_telemetry: RefCell::new(String::new()),
             osd_visible: Cell::new(false),
             osd_last_key: RefCell::new(String::new()),
+            notice_visible: Cell::new(false),
+            notice_last_seen: RefCell::new(None),
+            notice_active: RefCell::new(None),
+            notice_last_key: RefCell::new(String::new()),
             orb_drag: Cell::new(None),
             local_osd_key: Cell::new(false),
             pending_display: Cell::new(None),
@@ -4292,6 +4625,7 @@ mod tests {
             video_hwnd: Cell::new(null_mut()),
             overlay_hwnd: Cell::new(null_mut()),
             osd_hwnd: Cell::new(null_mut()),
+            notice_hwnd: Cell::new(null_mut()),
             title: Vec::new(),
             waiting_title: Vec::new(),
             generation: Cell::new(1),
@@ -4307,6 +4641,10 @@ mod tests {
             overlay_last_telemetry: RefCell::new(String::new()),
             osd_visible: Cell::new(false),
             osd_last_key: RefCell::new(String::new()),
+            notice_visible: Cell::new(false),
+            notice_last_seen: RefCell::new(None),
+            notice_active: RefCell::new(None),
+            notice_last_key: RefCell::new(String::new()),
             orb_drag: Cell::new(None),
             local_osd_key: Cell::new(false),
             pending_display: Cell::new(None),
@@ -4448,6 +4786,7 @@ mod tests {
             video_hwnd: Cell::new(null_mut()),
             overlay_hwnd: Cell::new(null_mut()),
             osd_hwnd: Cell::new(null_mut()),
+            notice_hwnd: Cell::new(null_mut()),
             title: Vec::new(),
             waiting_title: Vec::new(),
             generation: Cell::new(1),
@@ -4463,6 +4802,10 @@ mod tests {
             overlay_last_telemetry: RefCell::new(String::new()),
             osd_visible: Cell::new(false),
             osd_last_key: RefCell::new(String::new()),
+            notice_visible: Cell::new(false),
+            notice_last_seen: RefCell::new(None),
+            notice_active: RefCell::new(None),
+            notice_last_key: RefCell::new(String::new()),
             orb_drag: Cell::new(None),
             local_osd_key: Cell::new(false),
             pending_display: Cell::new(None),
@@ -4605,6 +4948,7 @@ mod tests {
             video_hwnd: Cell::new(null_mut()),
             overlay_hwnd: Cell::new(null_mut()),
             osd_hwnd: Cell::new(null_mut()),
+            notice_hwnd: Cell::new(null_mut()),
             title: Vec::new(),
             waiting_title: Vec::new(),
             generation: Cell::new(1),
@@ -4620,6 +4964,10 @@ mod tests {
             overlay_last_telemetry: RefCell::new(String::new()),
             osd_visible: Cell::new(false),
             osd_last_key: RefCell::new(String::new()),
+            notice_visible: Cell::new(false),
+            notice_last_seen: RefCell::new(None),
+            notice_active: RefCell::new(None),
+            notice_last_key: RefCell::new(String::new()),
             orb_drag: Cell::new(None),
             local_osd_key: Cell::new(false),
             pending_display: Cell::new(None),

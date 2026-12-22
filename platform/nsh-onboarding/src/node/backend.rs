@@ -2748,6 +2748,11 @@ impl Controller {
 
     pub(super) async fn open(&mut self) -> Result<(), ClientError> {
         #[cfg(target_os = "android")]
+        if let Some(store) = crate::android_stream_viewer::shared_android_prefs_store() {
+            let prefs = store.current();
+            self.change(|state| state.desktop_stream.set_prefs(prefs));
+        }
+        #[cfg(target_os = "android")]
         tokio::spawn(super::read_android_boot(self.state.clone(), async {
             tokio::task::spawn_blocking(crate::android_bridge::auto_start_on_boot)
                 .await
@@ -3687,7 +3692,7 @@ impl Controller {
                     self.change(|state| commit.publish(state));
                 }
             }
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, target_os = "android", test))]
             Action::DesktopStream(action) => self.perform_stream(action).await?,
             #[cfg(any(windows, target_os = "android", test))]
             Action::StartPing(network, peer) => match &self.backend {
@@ -4339,7 +4344,7 @@ impl VirtualOutcome {
 }
 
 impl Controller {
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "android", test))]
     async fn perform_stream(
         &mut self,
         action: crate::desktop_stream::Action,
@@ -4352,6 +4357,7 @@ impl Controller {
             _ => None,
         };
         let result = self.apply_stream_action(action).await;
+        #[cfg(any(windows, test))]
         if let Some(enabled) = host_mute {
             self.change(|state| {
                 state
@@ -4359,6 +4365,8 @@ impl Controller {
                     .complete_host_mute(result.is_ok().then_some(enabled));
             });
         }
+        #[cfg(not(any(windows, test)))]
+        let _ = host_mute;
         result
     }
 
@@ -4472,7 +4480,30 @@ impl Controller {
         result
     }
 
-    #[cfg(all(test, not(windows)))]
+    #[cfg(target_os = "android")]
+    async fn apply_stream_action(
+        &mut self,
+        action: crate::desktop_stream::Action,
+    ) -> Result<(), ClientError> {
+        match action {
+            crate::desktop_stream::Action::UpdatePrefs(patch) => {
+                if let Some(store) = crate::android_stream_viewer::shared_android_prefs_store() {
+                    let (_, updated) = store.apply_patch_async(patch).await?;
+                    self.change(|state| state.desktop_stream.set_prefs(updated));
+                } else {
+                    self.change(|state| {
+                        let mut next = *state.desktop_stream.prefs();
+                        patch.apply(&mut next);
+                        state.desktop_stream.set_prefs(next);
+                    });
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(all(test, not(any(windows, target_os = "android"))))]
     async fn apply_stream_action(
         &mut self,
         action: crate::desktop_stream::Action,

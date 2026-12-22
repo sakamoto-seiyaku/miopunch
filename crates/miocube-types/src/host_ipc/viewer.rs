@@ -114,6 +114,9 @@ pub enum UserViewerServerMessage {
         encode_us: u64,
     },
     Closed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issue: Option<StreamIssue>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
 }

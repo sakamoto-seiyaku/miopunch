@@ -2785,7 +2785,10 @@ async fn viewer_track_controls_survive_inbox_pressure_and_close_waits_for_receip
         receipt_allowed.await.unwrap();
         write_json_frame_with_timeout(
             &mut server_io,
-            &UserViewerServerMessage::Closed { reason: None },
+            &UserViewerServerMessage::Closed {
+                issue: None,
+                reason: None,
+            },
             WRITE_TIMEOUT,
         )
         .await
@@ -2839,6 +2842,215 @@ async fn viewer_track_controls_survive_inbox_pressure_and_close_waits_for_receip
         io::ErrorKind::ConnectionReset
     );
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn viewer_closed_with_denied_issue_surfaces_non_interrupted_on_video_and_input_race() {
+    use crate::{
+        desktop_stream::{interrupted, stream_issue_from_error},
+        desktop_stream_wire::StreamIssue,
+        windows_service::{
+            ipc::{
+                ControlMessage, FrameReader, IPC_VERSION, PipeRole, WRITE_TIMEOUT,
+                write_control_with_timeout, write_json_frame_with_timeout,
+            },
+            user_protocol::{UserViewerClientMessage, UserViewerServerMessage},
+        },
+    };
+
+    let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+    let server = tokio::spawn(async move {
+        let mut reader = FrameReader::new();
+        assert!(matches!(
+            reader.read_control(&mut server_io).await.unwrap(),
+            ControlMessage::Hello {
+                role: PipeRole::UserViewer,
+                ..
+            }
+        ));
+        write_control_with_timeout(
+            &mut server_io,
+            &ControlMessage::Welcome {
+                service_name: "MioCubeViewerDeniedCloseTest".into(),
+                service_pid: std::process::id(),
+                active_console_session: Some(1),
+                protocol_version: IPC_VERSION,
+            },
+            WRITE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let open = reader.read_raw_frame(&mut server_io).await.unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<UserViewerClientMessage>(&open.1).unwrap(),
+            UserViewerClientMessage::Open { .. }
+        ));
+        let opened = super::user_protocol::ViewerOpened {
+            version: crate::desktop_stream::PROTOCOL_VERSION,
+            inputs: crate::desktop_stream::InputCapabilities::WINDOWS,
+            video_capture: crate::desktop_stream::VideoCaptureKind::Dxgi,
+            audio_capture: crate::desktop_stream::AudioCaptureKind::WindowsLoopback,
+            response: UserViewerServerMessage::Opened {
+                info: Box::new(UserViewerOpenInfo {
+                    rotation: crate::desktop_stream::Rotation::R0,
+                    session_id: 45,
+                    media_epoch: 1,
+                    audio_epoch: 1,
+                    audio_state: AudioHostState::Unavailable,
+                    host_muted: false,
+                    codec: Codec::H264,
+                    supported_codecs: Vec::new(),
+                    encoder_name: None,
+                    frame_size: (1920, 1080),
+                    displays: DisplayTopology::default(),
+                    initial_route: None,
+                }),
+            },
+        };
+        write_json_frame_with_timeout(&mut server_io, &opened, WRITE_TIMEOUT)
+            .await
+            .unwrap();
+        write_json_frame_with_timeout(
+            &mut server_io,
+            &UserViewerServerMessage::Closed {
+                issue: Some(StreamIssue::Denied),
+                reason: Some("desktop sharing is not available to this viewer".into()),
+            },
+            WRITE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    });
+
+    let viewer = UserViewerClient::open_stream(
+        client_io,
+        7105,
+        1,
+        SigningKey::generate().verifying_key().to_string(),
+        StreamSettings::default(),
+    )
+    .await
+    .unwrap();
+    let (mut video, mut input, _audio, _route) = viewer.into_parts();
+
+    // Exercise the exit race where `ProxyViewerInput::send()` observes channel
+    // closure BEFORE `ProxyViewerVideo::next_event()` is polled.
+    let input_err = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match input.send(ViewerEvent::KeepAlive).await {
+                Ok(()) => tokio::time::sleep(Duration::from_millis(5)).await,
+                Err(err) => break err,
+            }
+        }
+    })
+    .await
+    .expect("input channel must surface Denied close");
+    assert!(
+        !interrupted(&input_err),
+        "Denied close must not look interrupted on input race: {input_err}"
+    );
+    assert_eq!(
+        stream_issue_from_error(&ClientError::from(input_err)),
+        StreamIssue::Denied
+    );
+
+    let video_err = tokio::time::timeout(Duration::from_secs(2), video.next_event())
+        .await
+        .expect("video must surface Denied close")
+        .unwrap_err();
+    assert!(
+        !interrupted(&video_err),
+        "Denied close must not look interrupted on video: {video_err}"
+    );
+    assert_eq!(
+        stream_issue_from_error(&ClientError::from(video_err)),
+        StreamIssue::Denied
+    );
+
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn conn2_service_forwards_denied_issue_across_proxy_to_video_and_input() {
+    use crate::{
+        desktop_stream::{interrupted, issue_to_io, stream_issue_from_error},
+        desktop_stream_wire::StreamIssue,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().to_path_buf();
+    let config = ServiceConfig::new(Some("MioCubeViewerDeniedSvc".to_owned()), Some(data_dir.clone()))
+        .expect("service config");
+    let agent_hub = new_test_agent_hub();
+    let leases = LeaseRegistry::new();
+    let backend = MockControlBackend::new(Arc::clone(&agent_hub), data_dir);
+    let (opener, harness) = MockViewerOpener::with_session(None);
+    let hub = UserBridgeHub::new(
+        config,
+        agent_hub,
+        leases,
+        ServiceLinkLog::Inactive,
+        backend as Arc<dyn UserControlBackend>,
+        opener as Arc<dyn UserViewerSessionOpener>,
+    );
+
+    let cancel = CancellationToken::new();
+    let (ctrl_io, ctrl_task) = spawn_hub_connection(&hub, 5190, 1, cancel.clone());
+    let _ctrl_client = UserControlClient::connect_stream(ctrl_io, 5190, 1)
+        .await
+        .expect("Conn #1 connect");
+
+    let peer_vk = SigningKey::generate().verifying_key();
+    let (viewer_io, viewer_task) = spawn_hub_connection(&hub, 5190, 1, cancel.clone());
+    let viewer = UserViewerClient::open_stream(
+        viewer_io,
+        5190,
+        1,
+        peer_vk.to_string(),
+        StreamSettings::default(),
+    )
+    .await
+    .expect("Conn #2 open_stream");
+    let (mut video, mut input, _audio, _route) = viewer.into_parts();
+
+    harness
+        .video_tx
+        .send(Err(issue_to_io(
+            StreamIssue::Denied,
+            "desktop sharing is not available to this viewer".into(),
+        )))
+        .await
+        .expect("send remote Denied error");
+
+    let video_err = tokio::time::timeout(Duration::from_secs(2), video.next_event())
+        .await
+        .expect("video Denied timeout")
+        .unwrap_err();
+    assert!(!interrupted(&video_err), "{video_err}");
+    assert_eq!(
+        stream_issue_from_error(&ClientError::from(video_err)),
+        StreamIssue::Denied
+    );
+
+    let input_err = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match input.send(ViewerEvent::KeepAlive).await {
+                Ok(()) => tokio::time::sleep(Duration::from_millis(5)).await,
+                Err(err) => break err,
+            }
+        }
+    })
+    .await
+    .expect("input Denied timeout");
+    assert!(!interrupted(&input_err), "{input_err}");
+    assert_eq!(
+        stream_issue_from_error(&ClientError::from(input_err)),
+        StreamIssue::Denied
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), viewer_task).await;
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), ctrl_task).await;
 }
 
 #[tokio::test]

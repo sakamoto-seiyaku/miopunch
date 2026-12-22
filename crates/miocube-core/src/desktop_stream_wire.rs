@@ -36,7 +36,7 @@ pub const AUDIO_RESET_DEVICE_CHANGED: u32 = 0x23;
 /// needs more than the 4 KiB default: a 256 KiB shape is 342 KiB of base64
 /// plus the JSON envelope, below this 384 KiB bounded ceiling.
 pub const HOST_CONTROL_BYTES: usize = 384 * 1024;
-pub const MAX_MEDIA_FRAME_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_MEDIA_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub use miocube_types::desktop_stream::{
     AudioCaptureKind, AudioHostState, AudioResetReason, Codec, CtrlAltDelOutcome,
     DisplayDescriptor, DisplayTopology, EncodeResolutionCap, HostDisplayMode, InputCapabilities,

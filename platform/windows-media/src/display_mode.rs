@@ -357,6 +357,19 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
     /// Applies the closest host mode that fits the viewer's physical monitor.
     /// Any previously changed other display is restored FIRST.
     pub fn apply_client_size(&mut self, device_name: &str, client: (u32, u32)) -> ModeOutcome {
+        self.apply_target_size(device_name, client, "匹配本机")
+    }
+
+    /// Applies the closest host mode that fits `target` (adapting landscape
+    /// targets for portrait displays). Any previously changed other display is
+    /// restored FIRST, and the original mode of `device_name` is preserved across
+    /// consecutive target switches until `restore()`.
+    pub fn apply_target_size(
+        &mut self,
+        device_name: &str,
+        target: (u32, u32),
+        reason_label: &str,
+    ) -> ModeOutcome {
         if let Err(error) = self.sync_journal() {
             if matches!(self.journal, Journal::Unloaded) {
                 return ModeOutcome {
@@ -380,20 +393,30 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
         }
         let current = match self.backend.current(device_name) {
             Ok(record) => record,
-            Err(error) => return failed_notice(error),
+            Err(error) => return failed_notice(error, reason_label),
         };
         let supported = match self.backend.supported(device_name) {
             Ok(modes) => modes,
-            Err(error) => return failed_notice(error),
+            Err(error) => return failed_notice(error, reason_label),
         };
-        let recorded = self
+        let saved_original = self
             .saved
             .iter()
-            .any(|record| record.device_name == current.device_name);
-        match select_closest_mode(&supported, current.mode, client) {
+            .find(|record| record.device_name == current.device_name)
+            .cloned();
+        let recorded = saved_original.is_some();
+        let oriented = orient_target_for_mode(current.mode, target);
+        let reference_mode = DisplayMode {
+            width: current.mode.width,
+            height: current.mode.height,
+            refresh_hz: saved_original
+                .as_ref()
+                .map_or(current.mode.refresh_hz, |record| record.mode.refresh_hz),
+        };
+        match select_closest_mode(&supported, reference_mode, oriented) {
             ModeChoice::AlreadyMatches => {
-                // A failed startup restore may already match the client. Adopt
-                // the original without letting a later tick undo this request.
+                // A failed startup restore may already match the requested size.
+                // Adopt the original without letting a later tick undo this request.
                 if recorded {
                     self.session = SessionMode::Following(current.device_name);
                 }
@@ -415,15 +438,42 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
                 } else {
                     current.mode
                 };
+                let notice = if is_client_match_label(reason_label) {
+                    format!(
+                        "主机不支持 {}×{}，已保持主机分辨率 {}×{}",
+                        oriented.0, oriented.1, shown.width, shown.height
+                    )
+                } else {
+                    format!(
+                        "主机不支持 {}×{}（{}），已保持主机分辨率 {}×{} 并降级为编码缩放",
+                        oriented.0, oriented.1, reason_label, shown.width, shown.height
+                    )
+                };
                 ModeOutcome {
                     changed: undone,
-                    notice: Some(format!(
-                        "主机显示器没有不大于观看端 {}×{} 的分辨率，保持主机分辨率 {}×{}",
-                        client.0, client.1, shown.width, shown.height
-                    )),
+                    notice: Some(notice),
                 }
             }
             ModeChoice::Change(mode) => {
+                if let Some(original) = saved_original.as_ref()
+                    && mode == original.mode
+                {
+                    return match self.restore() {
+                        Ok(()) => ModeOutcome {
+                            changed: true,
+                            notice: Some(format!(
+                                "主机分辨率已还原为原始 {}×{} @{}Hz",
+                                original.mode.width,
+                                original.mode.height,
+                                original.mode.refresh_hz
+                            )),
+                        },
+                        Err(error) => ModeOutcome {
+                            changed: !self.saved.iter().any(|r| r.device_name == device_name),
+                            notice: Some(format!("主机分辨率还原未完成：{error}")),
+                        },
+                    };
+                }
                 if !recorded {
                     // Persist the original BEFORE touching the display.
                     self.saved.push(current);
@@ -440,12 +490,25 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
                 match self.backend.apply(device_name, mode) {
                     Ok(()) => {
                         self.session = SessionMode::Following(device_name.to_owned());
+                        let notice = if reason_label.is_empty() {
+                            format!(
+                                "主机分辨率已切换为 {}×{} @{}Hz",
+                                mode.width, mode.height, mode.refresh_hz
+                            )
+                        } else {
+                            format!(
+                                "主机分辨率已切换为 {}×{} @{}Hz（{} {}×{}）",
+                                mode.width,
+                                mode.height,
+                                mode.refresh_hz,
+                                reason_label,
+                                oriented.0,
+                                oriented.1
+                            )
+                        };
                         ModeOutcome {
                             changed: true,
-                            notice: Some(format!(
-                                "主机分辨率已切换为 {}×{} @{}Hz（观看端 {}×{}）",
-                                mode.width, mode.height, mode.refresh_hz, client.0, client.1
-                            )),
+                            notice: Some(notice),
                         }
                     }
                     Err(error) => {
@@ -461,7 +524,7 @@ impl<B: DisplayModeBackend> DisplayModeController<B> {
                                 };
                             }
                         }
-                        failed_notice(error)
+                        failed_notice(error, reason_label)
                     }
                 }
             }
@@ -497,10 +560,27 @@ impl<B: DisplayModeBackend> Drop for DisplayModeController<B> {
     }
 }
 
-fn failed_notice(error: DisplayModeError) -> ModeOutcome {
+fn orient_target_for_mode(current: DisplayMode, target: (u32, u32)) -> (u32, u32) {
+    if current.height > current.width && target.0 > target.1 {
+        (target.1, target.0)
+    } else {
+        target
+    }
+}
+
+fn is_client_match_label(reason_label: &str) -> bool {
+    reason_label.is_empty() || reason_label == "匹配本机" || reason_label == "观看端"
+}
+
+fn failed_notice(error: DisplayModeError, reason_label: &str) -> ModeOutcome {
+    let notice = if is_client_match_label(reason_label) {
+        format!("无法切换主机分辨率，保持主机分辨率：{error}")
+    } else {
+        format!("无法切换主机分辨率（{error}），已保持主机分辨率并降级为编码缩放")
+    };
     ModeOutcome {
         changed: false,
-        notice: Some(format!("无法切换主机分辨率，保持主机分辨率：{error}")),
+        notice: Some(notice),
     }
 }
 
@@ -1311,5 +1391,107 @@ mod tests {
         controller.restore().unwrap();
         assert_eq!(fake.mode_of("D1"), mode(3840, 2160, 60));
         assert!(store.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn consecutive_target_switches_preserve_original_and_restore_to_4k() {
+        let supported = vec![
+            mode(3840, 2160, 144),
+            mode(3840, 2160, 60),
+            mode(2560, 1440, 144),
+            mode(2560, 1440, 60),
+            mode(1920, 1080, 144),
+            mode(1920, 1080, 60),
+            mode(1280, 720, 60),
+        ];
+        let fake = Fake::with(&[("D1", mode(3840, 2160, 144))], supported);
+        let store = temp_store("consecutive-targets");
+        let mut controller = DisplayModeController::new(fake.clone(), store.clone());
+
+        let to_1440 = controller.apply_target_size("D1", (2560, 1440), "2K");
+        assert!(to_1440.changed);
+        assert!(to_1440.notice.unwrap().contains("2560×1440 @144Hz"));
+        assert_eq!(fake.mode_of("D1"), mode(2560, 1440, 144));
+        assert_eq!(store.load().unwrap()[0].mode, mode(3840, 2160, 144));
+
+        let to_1080 = controller.apply_target_size("D1", (1920, 1080), "1080p");
+        assert!(to_1080.changed);
+        assert!(to_1080.notice.unwrap().contains("1920×1080 @144Hz"));
+        assert_eq!(fake.mode_of("D1"), mode(1920, 1080, 144));
+        // Journal must retain the original 4K mode across consecutive switches.
+        assert_eq!(store.load().unwrap().len(), 1);
+        assert_eq!(store.load().unwrap()[0].mode, mode(3840, 2160, 144));
+
+        // Dropping to 720p@60 then back to 1080p keeps preferring the original 144Hz.
+        assert!(controller.apply_target_size("D1", (1280, 720), "720p").changed);
+        assert_eq!(fake.mode_of("D1"), mode(1280, 720, 60));
+        assert!(controller.apply_target_size("D1", (1920, 1080), "1080p").changed);
+        assert_eq!(fake.mode_of("D1"), mode(1920, 1080, 144));
+
+        controller.restore().unwrap();
+        assert_eq!(fake.mode_of("D1"), mode(3840, 2160, 144));
+        assert!(store.load().unwrap().is_empty());
+        assert_eq!(controller.changed_device(), None);
+    }
+
+    #[test]
+    fn portrait_display_rotates_landscape_target_automatically() {
+        let supported = vec![
+            mode(2160, 3840, 60),
+            mode(1440, 2560, 60),
+            mode(1080, 1920, 60),
+            mode(1080, 1920, 144),
+        ];
+        let fake = Fake::with(&[("D1", mode(2160, 3840, 60))], supported);
+        let store = temp_store("portrait-rotate");
+        let mut controller = DisplayModeController::new(fake.clone(), store.clone());
+
+        let outcome = controller.apply_target_size("D1", (1920, 1080), "1080p");
+        assert!(outcome.changed);
+        let notice = outcome.notice.unwrap();
+        assert!(notice.contains("1080×1920 @60Hz"), "{notice}");
+        assert_eq!(fake.mode_of("D1"), mode(1080, 1920, 60));
+        assert_eq!(store.load().unwrap()[0].mode, mode(2160, 3840, 60));
+
+        controller.restore().unwrap();
+        assert_eq!(fake.mode_of("D1"), mode(2160, 3840, 60));
+        assert!(store.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn preset_target_without_supported_mode_falls_back_with_encode_scaling_notice() {
+        let supported = vec![mode(3840, 2160, 60), mode(2560, 1440, 60)];
+        let fake = Fake::with(&[("D1", mode(3840, 2160, 60))], supported);
+        let store = temp_store("preset-no-match");
+        let mut controller = DisplayModeController::new(fake.clone(), store.clone());
+
+        let outcome = controller.apply_target_size("D1", (1920, 1080), "1080p");
+        assert!(!outcome.changed);
+        let notice = outcome.notice.unwrap();
+        assert!(notice.contains("1920×1080"), "{notice}");
+        assert!(notice.contains("降级为编码缩放"), "{notice}");
+        assert_eq!(fake.mode_of("D1"), mode(3840, 2160, 60));
+        assert!(store.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn switching_back_to_saved_original_resolution_restores_and_clears_journal() {
+        let supported = vec![mode(1920, 1080, 144), mode(1280, 720, 144)];
+        let fake = Fake::with(&[("D1", mode(1920, 1080, 144))], supported);
+        let store = temp_store("restore-original-target");
+        let mut controller = DisplayModeController::new(fake.clone(), store.clone());
+
+        let first = controller.apply_target_size("D1", (1280, 720), "720p");
+        assert!(first.changed);
+        assert_eq!(fake.mode_of("D1"), mode(1280, 720, 144));
+        assert_eq!(store.load().unwrap().len(), 1);
+
+        // Requesting the original 1080p mode restores cleanly and deletes the journal.
+        let back = controller.apply_target_size("D1", (1920, 1080), "1080p");
+        assert!(back.changed);
+        assert_eq!(fake.mode_of("D1"), mode(1920, 1080, 144));
+        assert!(store.load().unwrap().is_empty());
+        assert_eq!(controller.changed_device(), None);
+        assert!(back.notice.unwrap().contains("已还原为原始"));
     }
 }

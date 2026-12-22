@@ -366,7 +366,7 @@ pub struct Snapshot {
     pub external_share: u64,
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     pub(crate) desktop_input: crate::desktop_input::ViewState,
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     pub(crate) desktop_stream: crate::desktop_stream::ViewState,
     #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     pub(crate) links: crate::links::Snapshot,
@@ -385,6 +385,7 @@ impl Snapshot {
             *self = Self {
                 auto_start_on_boot: self.auto_start_on_boot.take(),
                 auto_start_write_error: self.auto_start_write_error.take(),
+                desktop_stream: self.desktop_stream.clone(),
                 ..Self::default()
             };
         }
@@ -796,7 +797,7 @@ pub enum Action {
     ),
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     DesktopInput(crate::desktop_input::Action),
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     DesktopStream(crate::desktop_stream::Action),
     #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     StartPing(NetworkAnchor, EndpointId),
@@ -985,7 +986,7 @@ impl Command for Action {
                 crate::desktop_input::Action::Enable(_)
                 | crate::desktop_input::Action::Permit { .. },
             ) => Local(AclService::DesktopInput),
-            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
             Self::DesktopStream(
                 crate::desktop_stream::Action::HostEnabled(_)
                 | crate::desktop_stream::Action::Access(..)

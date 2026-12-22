@@ -10,7 +10,8 @@ mod daily_lens_v4;
 mod daily_sheets_v4;
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 mod desktop_input;
-#[cfg(any(windows, test, not(feature = "host-runtime")))]
+#[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+#[cfg_attr(target_os = "android", allow(dead_code))]
 mod desktop_stream;
 mod dev_lens_v4;
 mod device_detail_v3;
@@ -2627,7 +2628,7 @@ fn short_id(value: &str) -> &str {
     value.get(..12).unwrap_or(value)
 }
 
-#[cfg(any(windows, test, not(feature = "host-runtime")))]
+#[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
 fn name_and_short_id(id: &str, name: Option<&str>) -> String {
     let short = short_id(id);
     match name.filter(|name| *name != short) {

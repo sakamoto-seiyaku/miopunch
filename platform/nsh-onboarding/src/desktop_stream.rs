@@ -61,14 +61,15 @@ fn preference_chip(
 }
 
 fn option_chip(
-    label: &'static str,
+    label: impl Into<String>,
     selected: impl Fn() -> bool + 'static,
     action: impl Fn() + Copy + 'static,
 ) -> AnyElement {
+    let label = label.into();
     preference_chip(
         move || {
             let selected = selected();
-            (selected_label(label, selected), selected)
+            (selected_label(&label, selected), selected)
         },
         action,
     )
@@ -234,6 +235,11 @@ impl ViewState {
 
     pub(crate) fn prefs(&self) -> &ViewerPrefs {
         &self.prefs
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn set_prefs(&mut self, prefs: ViewerPrefs) {
+        self.prefs = prefs.normalized();
     }
 
     pub(crate) fn host_enabled_state(&self) -> bool {
@@ -469,23 +475,25 @@ fn resolution_label(cap: EncodeResolutionCap) -> &'static str {
     }
 }
 
-fn fps_label(fps: TargetFps) -> &'static str {
+fn fps_label(fps: TargetFps) -> String {
     match fps {
-        TargetFps::Fps30 => "30 FPS",
-        TargetFps::Fps60 => "60 FPS",
-        TargetFps::Fps120 => "120 FPS",
+        TargetFps::Fps30 => "30 FPS".to_owned(),
+        TargetFps::Fps60 => "60 FPS".to_owned(),
+        TargetFps::Fps120 => "120 FPS".to_owned(),
+        TargetFps::Custom(v) => format!("{v} FPS"),
     }
 }
 
-fn bitrate_label(bitrate: MaxBitrate) -> &'static str {
+fn bitrate_label(bitrate: MaxBitrate) -> String {
     match bitrate {
-        MaxBitrate::Auto => "自动",
-        MaxBitrate::Mbps3 => "3 Mbps",
-        MaxBitrate::Mbps5 => "5 Mbps",
-        MaxBitrate::Mbps10 => "10 Mbps",
-        MaxBitrate::Mbps20 => "20 Mbps",
-        MaxBitrate::Mbps30 => "30 Mbps",
-        MaxBitrate::Mbps50 => "50 Mbps",
+        MaxBitrate::Auto => "自动".to_owned(),
+        MaxBitrate::Mbps3 => "3 Mbps".to_owned(),
+        MaxBitrate::Mbps5 => "5 Mbps".to_owned(),
+        MaxBitrate::Mbps10 => "10 Mbps".to_owned(),
+        MaxBitrate::Mbps20 => "20 Mbps".to_owned(),
+        MaxBitrate::Mbps30 => "30 Mbps".to_owned(),
+        MaxBitrate::Mbps50 => "50 Mbps".to_owned(),
+        MaxBitrate::CustomMbps(mbps) => format!("{mbps} Mbps"),
     }
 }
 
@@ -1961,7 +1969,7 @@ mod tests {
             "1080p · 已选",
             "30 FPS · 已选",
             "20 Mbps · 已选",
-            "跟随观看端 · 已选",
+            "匹配本机 · 已选",
             "垂直同步 · 已开启",
             "隐藏悬浮按钮 · 已关闭",
         ] {

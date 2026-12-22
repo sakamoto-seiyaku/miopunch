@@ -4,7 +4,7 @@
 //! Pure, deterministic state machine with zero OS dependencies:
 //! - Intersects the policy budget (2 Mbps to the negotiated ceiling) with encoder limits.
 //! - Fast step-down on media backlog/reset, RTT inflation, or packet loss.
-//! - Drops effective FPS (`120 -> 60 -> 30`) only after bitrate hits the feasible floor.
+//! - Drops effective FPS (`Custom -> 120 -> 60 -> 30`) only after bitrate hits the feasible floor.
 //! - Smooth, conservative step-up recovery only after sustained healthy steady state.
 //! - Enforces hysteresis (`>= 20%` delta) and cooldown (`>= 1.8 s`) for encoder
 //!   reopen (AMD AMF), plus conservative rate-limiting for in-place bitrate updates
@@ -24,12 +24,12 @@ pub const LOSS_BURST_PACKETS: u64 = 4;
 pub const SUSTAINED_INTERVALS: u32 = 2;
 
 pub const MIN_BITRATE_KBPS: u32 = 2_000;
-pub const MAX_BITRATE_KBPS: u32 = 50_000;
+pub const MAX_BITRATE_KBPS: u32 = 200_000;
 
 /// Minimum tight VBV buffer size in bits (256 kbits = 32 KiB).
 pub const MIN_VBV_BUFFER_BITS: u32 = 256_000;
-/// Maximum tight VBV buffer size in bits (16 Mbits = 2 MiB).
-pub const MAX_VBV_BUFFER_BITS: u32 = 16 * 1024 * 1024;
+/// Maximum tight VBV buffer size in bits (32 Mbits = 4 MiB).
+pub const MAX_VBV_BUFFER_BITS: u32 = 32 * 1024 * 1024;
 
 /// Minimum relative bitrate change required before triggering an AMD AMF
 /// same-device encoder reopen (`>= 20%`).
@@ -97,6 +97,12 @@ pub fn effective_ceiling_kbps(
         TargetFps::Fps30 => (u64::from(base) * 3 / 4) as u32,
         TargetFps::Fps60 => base,
         TargetFps::Fps120 => (u64::from(base) * 5 / 4) as u32,
+        TargetFps::Custom(_) => {
+            // Smoothly scale Auto ceiling from 1.25x at 120 FPS up to 1.50x at 240 FPS.
+            let fps = u64::from(settings.target_fps.as_u16());
+            let scaled = u64::from(base).saturating_mul(480 + fps) / 480;
+            u32::try_from(scaled).unwrap_or(MAX_BITRATE_KBPS)
+        }
     };
     fps_scaled.clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
 }
@@ -184,17 +190,18 @@ impl CongestionRateController {
         now: Instant,
     ) -> Self {
         let ceiling_kbps = effective_ceiling_kbps(settings, width, height, route);
+        let fps_limit = settings.target_fps.normalized();
         Self {
             settings,
             route,
             path_id: None,
             ceiling_kbps,
             floor_kbps: MIN_BITRATE_KBPS,
-            fps_limit: settings.target_fps,
+            fps_limit,
             target_bitrate_kbps: ceiling_kbps,
-            effective_fps: settings.target_fps,
+            effective_fps: fps_limit,
             applied_bitrate_kbps: ceiling_kbps,
-            applied_fps: settings.target_fps,
+            applied_fps: fps_limit,
             baseline_rtt_ms: None,
             plateau: None,
             last_observation: None,
@@ -251,8 +258,9 @@ impl CongestionRateController {
         self.route = route;
         self.ceiling_kbps = effective_ceiling_kbps(settings, width, height, route);
         self.floor_kbps = MIN_BITRATE_KBPS;
-        self.fps_limit = settings.target_fps;
-        self.effective_fps = settings.target_fps;
+        let fps_limit = settings.target_fps.normalized();
+        self.fps_limit = fps_limit;
+        self.effective_fps = fps_limit;
         if max_bitrate_changed || self.ceiling_kbps != old_ceiling {
             self.target_bitrate_kbps = self.ceiling_kbps;
         } else {
@@ -283,7 +291,7 @@ impl CongestionRateController {
         if ceiling < floor {
             return None;
         }
-        let fps_limit = settings.target_fps.min(max_fps);
+        let fps_limit = settings.target_fps.normalized().min(max_fps.normalized());
         self.effective_fps = if settings.target_fps != self.settings.target_fps
             || self.effective_fps == self.fps_limit
         {
@@ -609,12 +617,10 @@ impl CongestionRateController {
     }
 
     fn step_up_recovery(&mut self, now: Instant) {
-        if self.effective_fps < self.fps_limit {
-            if let Some(higher_fps) = self.effective_fps.step_up() {
-                self.effective_fps = higher_fps.min(self.fps_limit);
-                self.healthy_since = Some(now);
-                return;
-            }
+        if let Some(higher_fps) = self.effective_fps.step_up_toward(self.fps_limit) {
+            self.effective_fps = higher_fps;
+            self.healthy_since = Some(now);
+            return;
         }
         if self.target_bitrate_kbps < self.ceiling_kbps {
             let scaled = ((f64::from(self.target_bitrate_kbps)) * STEP_UP_FACTOR).ceil() as u32;
@@ -1283,5 +1289,100 @@ mod tests {
                 assert_eq!(switched.effective_fps(), TargetFps::Fps120);
             }
         }
+    }
+
+    #[test]
+    fn custom_bitrate_ceiling_up_to_200_mbps_and_vbv_buffer_bounds() {
+        let mut settings = constant_settings();
+        settings.max_bitrate = MaxBitrate::CustomMbps(150);
+        assert_eq!(
+            effective_ceiling_kbps(settings, 3840, 2160, Some(MemberPathKind::Direct)),
+            150_000
+        );
+        settings.max_bitrate = MaxBitrate::CustomMbps(200);
+        assert_eq!(
+            effective_ceiling_kbps(settings, 3840, 2160, Some(MemberPathKind::Direct)),
+            200_000
+        );
+        // Above MAX_CUSTOM_MAX_BITRATE_MBPS stays clamped at 200 Mbps.
+        settings.max_bitrate = MaxBitrate::CustomMbps(250);
+        assert_eq!(
+            effective_ceiling_kbps(settings, 3840, 2160, Some(MemberPathKind::Direct)),
+            MAX_BITRATE_KBPS
+        );
+
+        // Tight ~2-frame VBV calculation and 32 Mbit ceiling clamp.
+        assert_eq!(tight_vbv_buffer_bits(150_000, 60), 5_000_000);
+        assert_eq!(tight_vbv_buffer_bits(200_000, 60), 6_666_666);
+        assert_eq!(tight_vbv_buffer_bits(200_000, 10), MAX_VBV_BUFFER_BITS);
+
+        // Auto mode with custom high FPS scales monotonically above 120 FPS and stays <= 200 Mbps.
+        settings.max_bitrate = MaxBitrate::Auto;
+        settings.codec = Codec::Av1;
+        settings.target_fps = TargetFps::Fps120;
+        let av1_120 = effective_ceiling_kbps(settings, 3840, 2160, Some(MemberPathKind::Direct));
+        settings.target_fps = TargetFps::Custom(160);
+        let av1_160 = effective_ceiling_kbps(settings, 3840, 2160, Some(MemberPathKind::Direct));
+        settings.target_fps = TargetFps::Custom(240);
+        let av1_240 = effective_ceiling_kbps(settings, 3840, 2160, Some(MemberPathKind::Direct));
+        assert!(av1_120 < av1_160);
+        assert!(av1_160 < av1_240);
+        assert!(av1_240 <= MAX_BITRATE_KBPS);
+    }
+
+    #[test]
+    fn custom_160_fps_steps_down_at_floor_and_recovers_back_to_custom_160() {
+        let t0 = Instant::now();
+        let settings = StreamSettings {
+            codec: Codec::Hevc,
+            resolution_cap: EncodeResolutionCap::Original,
+            target_fps: TargetFps::Custom(160),
+            max_bitrate: MaxBitrate::Mbps10,
+            host_display_mode: crate::desktop_stream_wire::HostDisplayMode::KeepHost,
+            display_id: None,
+            client_monitor_size: None,
+            constant_fps: false,
+            audio_enabled: true,
+        };
+        let mut rc =
+            CongestionRateController::new(settings, 2560, 1440, Some(MemberPathKind::Direct), t0);
+        assert_eq!(rc.effective_fps(), TargetFps::Custom(160));
+        assert_eq!(rc.target_bitrate_kbps(), 10_000);
+
+        let mut t = t0;
+        while rc.target_bitrate_kbps() > MIN_BITRATE_KBPS {
+            t += STEP_DOWN_DEBOUNCE + Duration::from_millis(50);
+            rc.on_backlog_reset(t);
+            assert_eq!(rc.effective_fps(), TargetFps::Custom(160));
+        }
+        assert_eq!(rc.target_bitrate_kbps(), MIN_BITRATE_KBPS);
+
+        // Step down FPS: Custom(160) -> 120 -> 60 -> 30.
+        for expected in [TargetFps::Fps120, TargetFps::Fps60, TargetFps::Fps30] {
+            t += STEP_DOWN_DEBOUNCE + Duration::from_millis(50);
+            rc.on_backlog_reset(t);
+            assert_eq!(rc.effective_fps(), expected);
+        }
+
+        // Seed healthy state, then verify smooth step-up: 30 -> 60 -> 120 -> Custom(160).
+        t += Duration::from_millis(500);
+        rc.on_transport_sample(t, sample(10, 0));
+        assert_eq!(rc.effective_fps(), TargetFps::Fps30);
+
+        for expected in [
+            TargetFps::Fps60,
+            TargetFps::Fps120,
+            TargetFps::Custom(160),
+        ] {
+            t += RECOVERY_STEADY_DURATION;
+            rc.on_transport_sample(t, sample(10, 0));
+            assert_eq!(rc.effective_fps(), expected);
+        }
+
+        // Once FPS reaches Custom(160), further healthy intervals recover bitrate.
+        t += RECOVERY_STEADY_DURATION;
+        rc.on_transport_sample(t, sample(10, 0));
+        assert_eq!(rc.effective_fps(), TargetFps::Custom(160));
+        assert!(rc.target_bitrate_kbps() > MIN_BITRATE_KBPS);
     }
 }

@@ -6155,70 +6155,70 @@ impl UserBridgeHub {
         let upstream_egress = egress.clone();
         let upstream_kf_notify = Arc::clone(&keyframe_needed);
         let mut upstream_task: Option<
-            tokio::task::JoinHandle<(Box<dyn ProxiedViewerInput>, HeldControls, Option<String>)>,
+            tokio::task::JoinHandle<(Box<dyn ProxiedViewerInput>, HeldControls, ViewerCloseNotice)>,
         > = Some(tokio::spawn(async move {
             let mut input = input;
             let mut shadow_held = HeldControls::default();
-            let err_reason = loop {
+            let close_notice = loop {
                 tokio::select! {
                     biased;
-                    _ = upstream_cancel.cancelled() => break None,
+                    _ = upstream_cancel.cancelled() => break ViewerCloseNotice::default(),
                     _ = upstream_kf_notify.notified() => {
                         let epoch = upstream_egress.current_media_epoch();
                         let kf_res = tokio::select! {
                             biased;
-                            _ = upstream_cancel.cancelled() => break None,
+                            _ = upstream_cancel.cancelled() => break ViewerCloseNotice::default(),
                             res = input.request_keyframe(epoch, KeyframeReason::SequenceGap) => res,
                         };
                         if let Err(err) = kf_res {
-                            break Some(err.to_string());
+                            break ViewerCloseNotice::from_io(&err);
                         }
                     }
                     changed = up_keyframe_rx.changed() => {
-                        if changed.is_err() { break None; }
+                        if changed.is_err() { break ViewerCloseNotice::default(); }
                         let request = *up_keyframe_rx.borrow_and_update();
                         if let Some((media_epoch, reason)) = request {
                             let res = tokio::select! {
                                 biased;
-                                _ = upstream_cancel.cancelled() => break None,
+                                _ = upstream_cancel.cancelled() => break ViewerCloseNotice::default(),
                                 res = input.request_keyframe(media_epoch, reason) => res,
                             };
                             if let Err(err) = res {
-                                break Some(err.to_string());
+                                break ViewerCloseNotice::from_io(&err);
                             }
                         }
                     }
                     cmd = up_rx.recv() => {
-                        let Some(cmd) = cmd else { break None };
+                        let Some(cmd) = cmd else { break ViewerCloseNotice::default() };
                         match cmd.take() {
                             UpstreamViewerCmd::UpdateSettings(settings) => {
                                 let res = tokio::select! {
                                     biased;
-                                    _ = upstream_cancel.cancelled() => break None,
+                                    _ = upstream_cancel.cancelled() => break ViewerCloseNotice::default(),
                                     res = input.update_settings(settings) => res,
                                 };
                                 if let Err(err) = res {
-                                    break Some(err.to_string());
+                                    break ViewerCloseNotice::from_io(&err);
                                 }
                             }
                             UpstreamViewerCmd::SetAudioEnabled(enabled) => {
                                 let res = tokio::select! {
                                     biased;
-                                    _ = upstream_cancel.cancelled() => break None,
+                                    _ = upstream_cancel.cancelled() => break ViewerCloseNotice::default(),
                                     res = input.set_audio_enabled(enabled) => res,
                                 };
                                 if let Err(err) = res {
-                                    break Some(err.to_string());
+                                    break ViewerCloseNotice::from_io(&err);
                                 }
                             }
                             UpstreamViewerCmd::RequestKeyframe(media_epoch, reason) => {
                                 let res = tokio::select! {
                                     biased;
-                                    _ = upstream_cancel.cancelled() => break None,
+                                    _ = upstream_cancel.cancelled() => break ViewerCloseNotice::default(),
                                     res = input.request_keyframe(media_epoch, reason) => res,
                                 };
                                 if let Err(err) = res {
-                                    break Some(err.to_string());
+                                    break ViewerCloseNotice::from_io(&err);
                                 }
                             }
                             UpstreamViewerCmd::Input(generation, event) => {
@@ -6229,7 +6229,7 @@ impl UserBridgeHub {
                                     ViewerEvent::ReleaseInput => {
                                         let res = tokio::select! {
                                             biased;
-                                            _ = upstream_cancel.cancelled() => break None,
+                                            _ = upstream_cancel.cancelled() => break ViewerCloseNotice::default(),
                                             res = input.send(ViewerEvent::ReleaseInput) => res,
                                         };
                                         match res {
@@ -6237,7 +6237,7 @@ impl UserBridgeHub {
                                                 // Clear shadow state ONLY after ReleaseInput succeeds.
                                                 shadow_held = HeldControls::default();
                                             }
-                                            Err(err) => break Some(err.to_string()),
+                                            Err(err) => break ViewerCloseNotice::from_io(&err),
                                         }
                                     }
                                     ViewerEvent::SendCtrlAltDel => {
@@ -6254,15 +6254,15 @@ impl UserBridgeHub {
                                             }
                                         }
                                         if upstream_cancel.is_cancelled() {
-                                            break None;
+                                            break ViewerCloseNotice::default();
                                         }
                                         let res = tokio::select! {
                                             biased;
-                                            _ = upstream_cancel.cancelled() => break None,
+                                            _ = upstream_cancel.cancelled() => break ViewerCloseNotice::default(),
                                             res = input.send(ViewerEvent::SendCtrlAltDel) => res,
                                         };
                                         if let Err(err) = res {
-                                            break Some(err.to_string());
+                                            break ViewerCloseNotice::from_io(&err);
                                         }
                                     }
                                     other => {
@@ -6279,7 +6279,7 @@ impl UserBridgeHub {
                                         }
                                         let res = tokio::select! {
                                             biased;
-                                            _ = upstream_cancel.cancelled() => break None,
+                                            _ = upstream_cancel.cancelled() => break ViewerCloseNotice::default(),
                                             res = input.send(other.clone()) => res,
                                         };
                                         match res {
@@ -6288,7 +6288,7 @@ impl UserBridgeHub {
                                                     shadow_held.record(other.clone());
                                                 }
                                             }
-                                            Err(err) => break Some(err.to_string()),
+                                            Err(err) => break ViewerCloseNotice::from_io(&err),
                                         }
                                     }
                                 }
@@ -6297,17 +6297,17 @@ impl UserBridgeHub {
                     }
                 }
             };
-            (input, shadow_held, err_reason)
+            (input, shadow_held, close_notice)
         }));
 
         let mut graceful_close = false;
         let mut video_paused = false;
-        let close_reason = loop {
+        let close_notice = loop {
             tokio::select! {
                 biased;
-                _ = shutdown.cancelled() => break Some("service shutting down".to_owned()),
-                _ = session_cancel.cancelled() => break Some("console session changed".to_owned()),
-                _ = companion_cancel.cancelled() => break Some("companion control connection closed".to_owned()),
+                _ = shutdown.cancelled() => break ViewerCloseNotice::reason("service shutting down"),
+                _ = session_cancel.cancelled() => break ViewerCloseNotice::reason("console session changed"),
+                _ = companion_cancel.cancelled() => break ViewerCloseNotice::reason("companion control connection closed"),
                 video_res = async {
                     match video_task.as_mut() {
                         Some(handle) => handle.await,
@@ -6316,9 +6316,9 @@ impl UserBridgeHub {
                 } => {
                     video_task = None;
                     match video_res {
-                        Ok(Ok(())) => break None,
-                        Ok(Err(err)) => break Some(err.to_string()),
-                        Err(err) => break Some(err.to_string()),
+                        Ok(Ok(())) => break ViewerCloseNotice::default(),
+                        Ok(Err(err)) => break ViewerCloseNotice::from_io(&err),
+                        Err(err) => break ViewerCloseNotice::reason(err.to_string()),
                     }
                 }
                 _ = async {
@@ -6328,7 +6328,7 @@ impl UserBridgeHub {
                     }
                 } => {
                     writer_task = None;
-                    break Some("viewer pipe writer closed".to_owned());
+                    break ViewerCloseNotice::reason("viewer pipe writer closed");
                 }
                 up_res = async {
                     match upstream_task.as_mut() {
@@ -6338,15 +6338,15 @@ impl UserBridgeHub {
                 } => {
                     upstream_task = None;
                     match up_res {
-                        Ok((mut input, shadow_held, reason)) => {
+                        Ok((mut input, shadow_held, notice)) => {
                             let _ = tokio::time::timeout(
                                 VIEWER_RELEASE_TIMEOUT,
                                 input.release_and_finish(&shadow_held),
                             )
                             .await;
-                            break reason;
+                            break notice;
                         }
-                        Err(err) => break Some(err.to_string()),
+                        Err(err) => break ViewerCloseNotice::reason(err.to_string()),
                     }
                 }
                 frame = reader.read_raw_frame(&mut read_half) => {
@@ -6358,7 +6358,7 @@ impl UserBridgeHub {
                                 video_paused: visibility,
                             } = match serde_json::from_slice(&payload) {
                                 Ok(msg) => msg,
-                                Err(err) => break Some(format!("invalid viewer control frame: {err}")),
+                                Err(err) => break ViewerCloseNotice::reason(format!("invalid viewer control frame: {err}")),
                             };
                             let live_session = verify_active_session();
                             if check_pipe_client_session(
@@ -6367,7 +6367,7 @@ impl UserBridgeHub {
                                 client.session_id,
                                 live_session,
                             ).is_err() {
-                                break Some("console session no longer active".to_owned());
+                                break ViewerCloseNotice::reason("console session no longer active");
                             }
                             if let Some(paused) = visibility {
                                 tail.0 = None;
@@ -6381,7 +6381,7 @@ impl UserBridgeHub {
                                         }
                                         *media_epoch = egress.current_media_epoch();
                                     }
-                                    _ => break Some("invalid viewer visibility command".into()),
+                                    _ => break ViewerCloseNotice::reason("invalid viewer visibility command"),
                                 }
                                 video_paused = paused;
                             }
@@ -6399,16 +6399,16 @@ impl UserBridgeHub {
                             match msg {
                                 UserViewerClientMessage::Close => {
                                     graceful_close = true;
-                                    break None;
+                                    break ViewerCloseNotice::default();
                                 }
                                 UserViewerClientMessage::UpdateSettings { settings } => {
                                     if up_tx.try_send(QueuedCommand::Ordered(UpstreamViewerCmd::UpdateSettings(settings))).is_err() {
-                                        break Some("upstream viewer control queue full".to_owned());
+                                        break ViewerCloseNotice::reason("upstream viewer control queue full");
                                     }
                                 }
                                 UserViewerClientMessage::SetAudioEnabled { enabled } => {
                                     if up_tx.try_send(QueuedCommand::Ordered(UpstreamViewerCmd::SetAudioEnabled(enabled))).is_err() {
-                                        break Some("upstream viewer control queue full".to_owned());
+                                        break ViewerCloseNotice::reason("upstream viewer control queue full");
                                     }
                                 }
                                 UserViewerClientMessage::RequestKeyframe {
@@ -6429,7 +6429,7 @@ impl UserBridgeHub {
                                 }
                                 UserViewerClientMessage::Input { event } => {
                                     if payload.len() > miocube_core::desktop_stream_wire::VIEWER_CONTROL_BYTES {
-                                        break Some("oversized viewer input".into());
+                                        break ViewerCloseNotice::reason("oversized viewer input");
                                     }
                                     if input_intent == ViewerInputIntent::ViewOnly
                                         && !matches!(event, ViewerEvent::Presented { .. } | ViewerEvent::KeepAlive | ViewerEvent::RequestKeyframe { .. })
@@ -6443,28 +6443,28 @@ impl UserBridgeHub {
                                         && up_tx.try_send(queued).is_err()
                                     {
                                         // Never inject a button with a silently lost position.
-                                        break Some("upstream viewer input queue full".to_owned());
+                                        break ViewerCloseNotice::reason("upstream viewer input queue full");
                                     }
                                 }
                                 UserViewerClientMessage::Open { .. } => {
-                                    break Some("duplicate Open on Conn #2".to_owned());
+                                    break ViewerCloseNotice::reason("duplicate Open on Conn #2");
                                 }
                             }
                         }
                         Ok((FrameKind::BinaryPayload, _)) => {
-                            break Some("unexpected binary frame from viewer client".to_owned());
+                            break ViewerCloseNotice::reason("unexpected binary frame from viewer client");
                         }
                         Err(IpcError::Io(ref err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                            break Some("viewer pipe EOF".to_owned());
+                            break ViewerCloseNotice::reason("viewer pipe EOF");
                         }
-                        Err(err) => break Some(err.to_string()),
+                        Err(err) => break ViewerCloseNotice::reason(err.to_string()),
                     }
                 }
             }
         };
 
         // Acknowledge the close independently of upstream input cleanup.
-        egress.close(close_reason);
+        egress.close(close_notice);
         let close_deadline = tokio::time::Instant::now() + VIEWER_CLOSE_DRAIN_TIMEOUT;
 
         // Cancel upstream task so we immediately reclaim `(input, shadow_held)`
@@ -6529,6 +6529,28 @@ impl UserBridgeHub {
 // Bounded 4-Priority Egress Scheduler for Conn #2 (Zero-HoL + 64 KiB Video)
 // =============================================================================
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct ViewerCloseNotice {
+    issue: Option<StreamIssue>,
+    reason: Option<String>,
+}
+
+impl ViewerCloseNotice {
+    fn reason(reason: impl Into<String>) -> Self {
+        Self {
+            issue: None,
+            reason: Some(reason.into()),
+        }
+    }
+
+    fn from_io(err: &io::Error) -> Self {
+        Self {
+            issue: crate::desktop_stream::terminal_stream_issue_from_io(err),
+            reason: Some(err.to_string()),
+        }
+    }
+}
+
 struct ViewerProxyEgressState {
     presentation: ViewerPresentation,
     awaiting_restore_idr: bool,
@@ -6544,10 +6566,13 @@ struct ViewerProxyEgressState {
 }
 
 impl ViewerProxyEgressState {
-    fn finish(&mut self, reason: Option<String>) {
+    fn finish(&mut self, notice: ViewerCloseNotice) {
         if !self.closed {
             self.closed = true;
-            self.close_receipt = Some(UserViewerServerMessage::Closed { reason });
+            self.close_receipt = Some(UserViewerServerMessage::Closed {
+                issue: notice.issue,
+                reason: notice.reason,
+            });
             self.video_reset = None;
             self.audio_reset = None;
             self.audio_state = None;
@@ -6739,11 +6764,11 @@ impl ViewerProxyEgress {
         self.notify.notify_one();
     }
 
-    fn close(&self, reason: Option<String>) {
+    fn close(&self, notice: ViewerCloseNotice) {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .finish(reason);
+            .finish(notice);
         self.notify.notify_one();
     }
 
@@ -7925,6 +7950,7 @@ impl ProxyMediaInbox {
 pub struct ProxyViewerVideo {
     inbox: Arc<ProxyMediaInbox>,
     current_epoch: Arc<AtomicU64>,
+    terminal_issue: Arc<Mutex<Option<(StreamIssue, String)>>>,
 }
 
 impl ProxyViewerVideo {
@@ -7936,10 +7962,26 @@ impl ProxyViewerVideo {
         loop {
             let notified = self.inbox.notify.notified();
             if let Some(item) = self.inbox.pop_next() {
-                if let Ok(ViewerMediaEvent::EpochReset { media_epoch, .. }) = &item {
-                    self.current_epoch.store(*media_epoch, Ordering::Release);
+                match item {
+                    Ok(event) => {
+                        if let ViewerMediaEvent::EpochReset { media_epoch, .. } = &event {
+                            self.current_epoch.store(*media_epoch, Ordering::Release);
+                        }
+                        return Ok(event);
+                    }
+                    Err(err) => {
+                        if crate::desktop_stream::terminal_stream_issue_from_io(&err).is_none()
+                            && let Some((issue, detail)) = self
+                                .terminal_issue
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone()
+                        {
+                            return Err(crate::desktop_stream::issue_to_io(issue, detail));
+                        }
+                        return Err(err);
+                    }
                 }
-                return item;
             }
             notified.await;
         }
@@ -8147,9 +8189,25 @@ pub struct ProxyViewerInput {
     submitted: Option<u64>,
     close_receipt: Option<oneshot::Receiver<Option<String>>>,
     cancel: CancellationToken,
+    terminal_issue: Arc<Mutex<Option<(StreamIssue, String)>>>,
 }
 
 impl ProxyViewerInput {
+    fn closed_error(&self) -> io::Error {
+        if let Some((issue, detail)) = self
+            .terminal_issue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return crate::desktop_stream::issue_to_io(issue, detail);
+        }
+        io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "viewer proxy input channel closed",
+        )
+    }
+
     async fn send_msg(&mut self, msg: UserViewerClientMessage) -> io::Result<()> {
         self.enqueue(msg, None).await
     }
@@ -8159,11 +8217,8 @@ impl ProxyViewerInput {
         msg: UserViewerClientMessage,
         video_paused: Option<bool>,
     ) -> io::Result<()> {
-        if self.tx.is_closed() {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "viewer proxy input channel closed",
-            ));
+        if self.tx.is_closed() || self.cancel.is_cancelled() {
+            return Err(self.closed_error());
         }
         let msg = ViewerCommandEnvelope {
             video_paused,
@@ -8183,12 +8238,7 @@ impl ProxyViewerInput {
         // If a capacity wait is cancelled the next move must not update a
         // slot which was never queued.
         let tail = self.tail.0.take();
-        self.tx.send(queued).await.map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "viewer proxy input channel closed",
-            )
-        })?;
+        self.tx.send(queued).await.map_err(|_| self.closed_error())?;
         self.tail.0 = tail;
         Ok(())
     }
@@ -8507,9 +8557,11 @@ impl UserViewerClient {
         let audio_inbox = Arc::new(ProxyAudioInbox::new(epochs.audio_epoch));
         let (route_tx, route_rx) = watch::channel(info.initial_route);
         let cancel = CancellationToken::new();
+        let terminal_issue: Arc<Mutex<Option<(StreamIssue, String)>>> = Arc::new(Mutex::new(None));
 
         let writer_cancel = cancel.clone();
         tokio::spawn(async move {
+            let mut write_failed = false;
             loop {
                 let out = tokio::select! {
                     biased;
@@ -8531,6 +8583,7 @@ impl UserViewerClient {
                                 },
                             };
                             if write_json_frame_with_timeout(&mut write_half, &request, WRITE_TIMEOUT).await.is_err() {
+                                write_failed = true;
                                 break;
                             }
                         }
@@ -8541,6 +8594,7 @@ impl UserViewerClient {
                     .await
                     .is_err()
                 {
+                    write_failed = true;
                     break;
                 }
                 if matches!(out.request, UserViewerClientMessage::Close) {
@@ -8548,12 +8602,26 @@ impl UserViewerClient {
                     return;
                 }
             }
+            // If the write half failed (e.g. the service closed the pipe right
+            // after flushing `Closed { issue, reason }`), keep `in_rx` alive for
+            // a brief drain window so the reader can consume the terminal frame
+            // and populate `terminal_issue` before input sees channel closure.
+            drop(write_half);
+            if write_failed && !writer_cancel.is_cancelled() {
+                let _ = tokio::time::timeout(
+                    VIEWER_CLOSE_DRAIN_TIMEOUT,
+                    writer_cancel.cancelled(),
+                )
+                .await;
+            }
+            drop(in_rx);
             writer_cancel.cancel();
         });
 
         let reader_cancel = cancel.clone();
         let reader_video = Arc::clone(&video_inbox);
         let reader_audio = Arc::clone(&audio_inbox);
+        let reader_terminal_issue = Arc::clone(&terminal_issue);
         let reader_kf_tx = keyframe_tx;
         tokio::spawn(async move {
             let mut media = MediaReceiver::new(MediaWire::ViewerProxy, scope, epochs);
@@ -8652,12 +8720,25 @@ impl UserViewerClient {
                             UserViewerServerMessage::RouteUpdated { kind, rtt_ms } => {
                                 let _ = route_tx.send(kind.map(|k| (k, rtt_ms)));
                             }
-                            UserViewerServerMessage::Closed { reason } => {
+                            UserViewerServerMessage::Closed { issue, reason } => {
                                 let _ = close_tx.send(reason.clone());
-                                reader_video.push_terminal_err(io::Error::new(
-                                    io::ErrorKind::ConnectionReset,
-                                    reason.unwrap_or_else(|| "stream closed".to_owned()),
-                                ));
+                                let msg = reason.unwrap_or_else(|| "stream closed".to_owned());
+                                if let Some(issue) = issue
+                                    && issue != StreamIssue::Interrupted
+                                {
+                                    *reader_terminal_issue
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner()) =
+                                        Some((issue, msg.clone()));
+                                    reader_video.push_terminal_err(
+                                        crate::desktop_stream::issue_to_io(issue, msg),
+                                    );
+                                } else {
+                                    reader_video.push_terminal_err(io::Error::new(
+                                        io::ErrorKind::ConnectionReset,
+                                        msg,
+                                    ));
+                                }
                                 break;
                             }
                             UserViewerServerMessage::Opened { .. }
@@ -8703,6 +8784,7 @@ impl UserViewerClient {
         let video = ProxyViewerVideo {
             inbox: video_inbox,
             current_epoch: Arc::new(AtomicU64::new(info.media_epoch)),
+            terminal_issue: Arc::clone(&terminal_issue),
         };
         let audio = ProxyAudioReceiver {
             inbox: audio_inbox,
@@ -8718,6 +8800,7 @@ impl UserViewerClient {
             submitted: None,
             close_receipt: Some(close_rx),
             cancel,
+            terminal_issue,
         };
 
         Ok(Self {
@@ -9105,6 +9188,7 @@ mod viewer_lifetime_and_audio_tests {
             video: ProxyViewerVideo {
                 inbox: ProxyMediaInbox::new(SessionScope { stream_id: 1 }, 1),
                 current_epoch: Arc::new(AtomicU64::new(1)),
+                terminal_issue: Arc::new(Mutex::new(None)),
             },
             input: ProxyViewerInput {
                 capabilities: InputCapabilities::WINDOWS,
@@ -9114,6 +9198,7 @@ mod viewer_lifetime_and_audio_tests {
                 submitted: None,
                 close_receipt: None,
                 cancel,
+                terminal_issue: Arc::new(Mutex::new(None)),
             },
             audio: ProxyAudioReceiver {
                 inbox: Arc::new(ProxyAudioInbox::new(1)),
@@ -9436,11 +9521,12 @@ mod viewer_lifetime_and_audio_tests {
                 }
             ))
         ));
-        egress.close(None);
+        egress.close(ViewerCloseNotice::default());
         assert!(matches!(
             egress.pop_next(),
             Some(NextViewerOut::Control(UserViewerServerMessage::Closed {
-                reason: None
+                issue: None,
+                reason: None,
             }))
         ));
         assert!(matches!(egress.pop_next(), Some(NextViewerOut::Closed)));
