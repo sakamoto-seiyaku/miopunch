@@ -865,16 +865,15 @@ static void configure_encoder_options(MioHwVendor vendor, int codec,
     switch (vendor) {
     case MIO_HW_VENDOR_AMD:
         // Verified against bundled FFmpeg 8.1 (avcodec-62.dll):
-        // h264_amf, hevc_amf, and av1_amf all support usage=ultralowlatency,
-        // quality=speed, rc=vbr_peak (Peak-Constrained VBR), enforce_hrd=1,
-        // and filler_data=0. Without enforce_hrd=1, AMD VCN ignores peak_bitrate
-        // and VBV limits on high-motion desktop scrolling (emitting 70-90 Mbps
-        // at a 50 Mbps cap and >1 MB startup IDRs).
+        // On AMD RDNA3 VCN4 with usage=ultralowlatency, rc=vbr_latency +
+        // filler_data=0 + enforce_hrd=1 keeps static desktop bandwidth low
+        // (~6 Mbps @ 120 FPS) while proportional 40ms VBV + 50ms max_au_size
+        // strictly bound startup/recovery IDR sizes and scroll peaks.
         // Note the FFmpeg 8.1 option name split for disabling RC frame skipping:
         // h264_amf uses "frame_skipping", while hevc_amf / av1_amf use "skip_frame".
         av_dict_set(options, "usage", "ultralowlatency", 0);
         av_dict_set(options, "quality", "speed", 0);
-        av_dict_set(options, "rc", "vbr_peak", 0);
+        av_dict_set(options, "rc", "vbr_latency", 0);
         av_dict_set(options, "enforce_hrd", "1", 0);
         av_dict_set(options, "filler_data", "0", 0);
         if (codec == MIO_CODEC_H264) {
@@ -1070,7 +1069,27 @@ static int open_encoder_on_device(ID3D11Device *device, const DXGI_ADAPTER_DESC1
     context->framerate = (AVRational){fps, 1};
     uint32_t effective_vbv = clamp_vbv_bits(bitrate_kbps, vbv_buffer_bits);
     context->bit_rate = (int64_t)bitrate_kbps * 1000;
-    context->rc_max_rate = peak_bitrate_bps(bitrate_kbps);
+    if (vendor == MIO_HW_VENDOR_AMD) {
+        // Scale AMD AMF VBV (40ms, cap 16 Mbits to avoid upstream int32 fullness
+        // overflow in amfenc_*.c) and max_au_size (50ms on H.264/HEVC) directly
+        // with active target bitrate so startup/recovery IDRs and low-bitrate
+        // congestion cuts stay strictly within Wi-Fi budgets.
+        uint64_t amd_vbv = (uint64_t)bitrate_kbps * 40u;
+        if (amd_vbv < 256000u) amd_vbv = 256000u;
+        if (amd_vbv > 16u * 1024u * 1024u) amd_vbv = 16u * 1024u * 1024u;
+        effective_vbv = (uint32_t)amd_vbv;
+        context->rc_max_rate = (int64_t)bitrate_kbps * 1100;
+        if (codec == MIO_CODEC_H264 || codec == MIO_CODEC_HEVC) {
+            uint64_t max_au = (uint64_t)bitrate_kbps * 50u;
+            if (max_au < 400000u) max_au = 400000u;
+            if (max_au > 4000000u) max_au = 4000000u;
+            char max_au_buf[32];
+            snprintf(max_au_buf, sizeof(max_au_buf), "%llu", (unsigned long long)max_au);
+            av_dict_set(&options, "max_au_size", max_au_buf, 0);
+        }
+    } else {
+        context->rc_max_rate = peak_bitrate_bps(bitrate_kbps);
+    }
     context->rc_buffer_size = (int)effective_vbv;
     context->rc_initial_buffer_occupancy = (int)(((uint64_t)effective_vbv * 3u) / 4u);
     context->gop_size = gop;

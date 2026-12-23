@@ -2129,9 +2129,36 @@ impl HostSession {
                                         if diag_log::enabled() {
                                             let (rtt, lost, cong) = read_path_diag(&connection);
                                             diag_log::emit("host-quic", &format!(
-                                                "\"event\":\"transition\",\"kind\":\"producer_seq_gap\",\"prev\":{},\"got\":{},\"epoch\":{},\"rtt_ms\":{},\"lost\":{},\"cong\":{}",
-                                                prev, frame.sequence, video.header.media_epoch, rtt, lost, cong
+                                                "\"event\":\"transition\",\"kind\":\"producer_seq_gap\",\"prev\":{},\"got\":{},\"idr\":{},\"epoch\":{},\"rtt_ms\":{},\"lost\":{},\"cong\":{}",
+                                                prev, frame.sequence, frame.random_access, video.header.media_epoch, rtt, lost, cong
                                             ));
+                                        }
+                                        if frame.random_access {
+                                            // `frame` is already a valid recovery IDR: start the
+                                            // new epoch directly without requesting yet another
+                                            // keyframe (which would cause a self-sustaining IDR loop).
+                                            if !video
+                                                .advance(VideoTransition::ProducerBacklogWithFirstFrame(
+                                                    &frame,
+                                                ))
+                                                .await?
+                                            {
+                                                break Ok(());
+                                            }
+                                            let idr_bytes = frame.data.len() as u64;
+                                            if !video
+                                                .write_first_frame(
+                                                    &connection,
+                                                    &frame,
+                                                    &media_backlog_resets,
+                                                )
+                                                .await?
+                                            {
+                                                break Ok(());
+                                            }
+                                            diag_written += 1;
+                                            diag_bytes += idr_bytes;
+                                            continue;
                                         }
                                         if !video.advance(VideoTransition::ProducerBacklog).await? {
                                             break Ok(());
@@ -2283,6 +2310,7 @@ impl HostSession {
 enum VideoTransition<'a> {
     Backlog,
     ProducerBacklog,
+    ProducerBacklogWithFirstFrame(&'a Frame),
     KeyframeRequest(MediaResetReason),
     UseFirstFrame {
         capture: VerifiedCapture,
@@ -2310,10 +2338,20 @@ struct VideoGeneration<'a> {
 impl VideoGeneration<'_> {
     /// True once the reset is queued; transport delivery belongs to the control writer.
     async fn advance(&mut self, transition: VideoTransition<'_>) -> io::Result<bool> {
-        let producer_gap = matches!(&transition, VideoTransition::ProducerBacklog);
-        let wait_for_keyframe = !matches!(&transition, VideoTransition::UseFirstFrame { .. });
+        let producer_gap = matches!(
+            &transition,
+            VideoTransition::ProducerBacklog | VideoTransition::ProducerBacklogWithFirstFrame(_)
+        );
+        let wait_for_keyframe = !matches!(
+            &transition,
+            VideoTransition::UseFirstFrame { .. } | VideoTransition::ProducerBacklogWithFirstFrame(_)
+        );
         let (reason, on_epoch_switch) = match transition {
             VideoTransition::Backlog | VideoTransition::ProducerBacklog => {
+                (MediaResetReason::SendBacklog, None)
+            }
+            VideoTransition::ProducerBacklogWithFirstFrame(first_frame) => {
+                wire::validate_first(self.header.codec, first_frame)?;
                 (MediaResetReason::SendBacklog, None)
             }
             VideoTransition::KeyframeRequest(reason) => (reason, None),

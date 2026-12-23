@@ -261,11 +261,12 @@ fn parsec_vbr_peak_and_vbv_encoder_contract_is_preserved_in_ffmpeg_bridge() {
     const BRIDGE: &str = include_str!("../native/ffmpeg_bridge.c");
     for required in [
         "av_dict_set(options, \"quality\", \"speed\", 0);",
-        "av_dict_set(options, \"rc\", \"vbr_peak\", 0);",
+        "av_dict_set(options, \"rc\", \"vbr_latency\", 0);",
         "av_dict_set(options, \"enforce_hrd\", \"1\", 0);",
         "av_dict_set(options, \"filler_data\", \"0\", 0);",
         "av_dict_set(options, \"frame_skipping\", \"0\", 0);",
         "av_dict_set(options, \"skip_frame\", \"0\", 0);",
+        "av_dict_set(&options, \"max_au_size\", max_au_buf, 0);",
         "av_dict_set(options, \"rc\", \"vbr\", 0);",
         "av_dict_set(options, \"tune\", \"ull\", 0);",
         "static int64_t peak_bitrate_bps(uint32_t bitrate_kbps)",

@@ -243,7 +243,15 @@ impl PendingVideo {
             }
             self.waiting_drops = 0;
             self.last_kf_request = None;
-            self.retire();
+            let is_reconfigured = matches!(&item, HostStreamItem::Reconfigured { .. });
+            // Only discard queued frames when switching encoder configuration,
+            // recovering from a shed (`self.waiting`), or already at capacity.
+            // A healthy mid-stream IDR (e.g., seamless bitrate reopen or an
+            // overlapping keyframe) must stay in sequence order behind queued
+            // P-frames so the QUIC sender does not see an artificial seq gap.
+            if is_reconfigured || self.waiting || self.frames.len() >= STREAM_FRAME_BUFFER {
+                self.retire();
+            }
             if let Some(mut pending) = self.configuration.take()
                 && let HostStreamItem::Reconfigured { first_frame, .. } = &mut pending
                 && let HostStreamItem::Frame(frame) = &mut item
@@ -3296,6 +3304,41 @@ mod generation_state_tests {
             PushOutcome::default()
         );
         assert!(!pending.waiting);
+    }
+
+    #[test]
+    fn pending_video_preserves_healthy_pframes_before_seamless_idr() {
+        let mut pending = PendingVideo::default();
+        let start = Instant::now();
+        let p = |sequence: u64| {
+            HostStreamItem::Frame(crate::desktop_stream_wire::Frame {
+                sequence,
+                capture_us: sequence * 8_000,
+                random_access: false,
+                data: vec![0; 16],
+            })
+        };
+        let idr = |sequence: u64| {
+            HostStreamItem::Frame(crate::desktop_stream_wire::Frame {
+                sequence,
+                capture_us: sequence * 8_000,
+                random_access: true,
+                data: vec![0; 32],
+            })
+        };
+
+        assert_eq!(pending.push(p(10), start), PushOutcome::default());
+        assert_eq!(pending.push(p(11), start), PushOutcome::default());
+        assert_eq!(pending.push(idr(12), start), PushOutcome::default());
+        let seqs: Vec<u64> = pending
+            .frames
+            .iter()
+            .filter_map(|(_, item)| match item {
+                HostStreamItem::Frame(f) => Some(f.sequence),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seqs, vec![10, 11, 12]);
     }
 
     #[tokio::test]
