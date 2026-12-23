@@ -35,12 +35,13 @@ pub fn long_gop_frames(fps: u32) -> i32 {
         .min(i32::MAX as u32) as i32
 }
 
-/// Compute the Parsec-aligned 250ms VBV buffer size in bits tied to the user's
-/// configured ceiling bitrate: `max(2_000_000, ceiling_kbps * 250)` capped at
-/// `MAX_VBV_BUFFER_BITS` (64 MiB).
+/// Compute the 125ms VBV buffer size in bits tied to the user's configured
+/// ceiling bitrate: `max(2_000_000, ceiling_kbps * 125)` capped at
+/// `MAX_VBV_BUFFER_BITS` (64 Mbits). Gives ~15x single-frame burst headroom at
+/// 120 FPS while keeping startup IDRs Wi-Fi friendly (~400-550 KB at 50 Mbps).
 pub fn vbv_buffer_bits_for_ceiling(ceiling_kbps: u32) -> u32 {
-    let quarter_sec_bits = u64::from(ceiling_kbps).saturating_mul(250);
-    quarter_sec_bits
+    let window_bits = u64::from(ceiling_kbps).saturating_mul(125);
+    window_bits
         .max(u64::from(DEFAULT_MIN_VBV_BITS))
         .min(u64::from(MAX_VBV_BUFFER_BITS)) as u32
 }
@@ -408,20 +409,20 @@ mod tests {
         assert_eq!(parameters.vbv_buffer_bits, vbv_buffer_bits_for_ceiling(2777));
         assert_eq!(parameters.vbv_buffer_bits, DEFAULT_MIN_VBV_BITS);
 
-        // Parsec explicit bitrate stream config at 30 / 60 / 120 FPS:
-        // VBV = max(2 Mbits, ceiling_kbps * 250) (250ms window).
+        // Explicit bitrate stream config at 30 / 60 / 120 FPS:
+        // VBV = max(2 Mbits, ceiling_kbps * 125) (125ms window).
         let p30 = EncoderConfig::desktop_stream(Codec::Av1, 1920, 1080, 30, 10_000)
             .parameters()
             .unwrap();
         assert_eq!(p30.gop, 1800);
         assert_eq!(p30.bitrate_kbps, 10_000);
-        assert_eq!(p30.vbv_buffer_bits, 2_500_000);
+        assert_eq!(p30.vbv_buffer_bits, DEFAULT_MIN_VBV_BITS);
 
         let p60 = EncoderConfig::desktop_stream(Codec::Hevc, 2560, 1440, 60, 50_000)
             .parameters()
             .unwrap();
         assert_eq!(p60.gop, 1800);
-        assert_eq!(p60.vbv_buffer_bits, 12_500_000);
+        assert_eq!(p60.vbv_buffer_bits, 6_250_000);
 
         // Explicit ceiling-bound VBV stays fixed even when target bitrate drops.
         let p120 = EncoderConfig::desktop_stream(Codec::Av1, 1920, 1080, 120, 20_000)
@@ -429,15 +430,15 @@ mod tests {
             .parameters()
             .unwrap();
         assert_eq!(p120.gop, 3600);
-        assert_eq!(p120.vbv_buffer_bits, 12_500_000);
+        assert_eq!(p120.vbv_buffer_bits, 6_250_000);
 
         // Low bitrate clamps at DEFAULT_MIN_VBV_BITS (2 Mbits), never 0.
         assert_eq!(vbv_buffer_bits_for_ceiling(2_000), DEFAULT_MIN_VBV_BITS);
         assert_eq!(vbv_buffer_bits_for_ceiling(0), DEFAULT_MIN_VBV_BITS);
-        // 200 Mbps custom LAN stream retains full 50 Mbits (250ms) unclamped.
-        assert_eq!(vbv_buffer_bits_for_ceiling(200_000), 50_000_000);
+        // 200 Mbps custom LAN stream retains full 25 Mbits (125ms) unclamped.
+        assert_eq!(vbv_buffer_bits_for_ceiling(200_000), 25_000_000);
         // Huge bitrate clamps at MAX_VBV_BUFFER_BITS (64 Mbits).
-        assert_eq!(vbv_buffer_bits_for_ceiling(500_000), MAX_VBV_BUFFER_BITS);
+        assert_eq!(vbv_buffer_bits_for_ceiling(600_000), MAX_VBV_BUFFER_BITS);
 
         config.keyframe_interval = None;
         assert_eq!(config.parameters().unwrap().gop, i32::MAX);
@@ -446,12 +447,12 @@ mod tests {
             config.parameters().unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
-        // Explicit 0 matches C bridge fallback to the 250ms default VBV window.
+        // Explicit 0 matches C bridge fallback to the 125ms default VBV window.
         let p_zero = EncoderConfig::desktop_stream(Codec::Hevc, 1920, 1080, 60, 50_000)
             .with_vbv_buffer_bits(0)
             .parameters()
             .unwrap();
-        assert_eq!(p_zero.vbv_buffer_bits, 12_500_000);
+        assert_eq!(p_zero.vbv_buffer_bits, 6_250_000);
 
         let over_bitrate = EncoderConfig::desktop_stream(Codec::H264, 1920, 1080, 60, 500_001);
         assert_eq!(

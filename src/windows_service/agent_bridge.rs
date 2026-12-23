@@ -63,7 +63,8 @@ use crate::native_desktop_input::{
 
 const STREAM_START_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
-const STREAM_FRAME_BUFFER: usize = 8;
+const STREAM_FRAME_BUFFER: usize = 16;
+const PENDING_VIDEO_KF_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const STREAM_CONTROL_BUFFER: usize = 32;
 const STREAM_AUDIO_BUFFER: usize = 32;
 const CURSOR_FENCE_TIMEOUT: Duration = Duration::from_millis(150);
@@ -169,7 +170,14 @@ struct PendingVideo {
     configuration: Option<HostStreamItem>,
     waiting: bool,
     waiting_drops: u64,
+    last_kf_request: Option<Instant>,
     failure: Option<io::Error>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PushOutcome {
+    signal_backlog: bool,
+    request_keyframe: bool,
 }
 
 impl PendingVideo {
@@ -221,7 +229,7 @@ impl PendingVideo {
         false
     }
 
-    fn push(&mut self, mut item: HostStreamItem, now: Instant) -> bool {
+    fn push(&mut self, mut item: HostStreamItem, now: Instant) -> PushOutcome {
         let idr = match &item {
             HostStreamItem::Frame(frame) => frame.random_access,
             HostStreamItem::Reconfigured { .. } => true,
@@ -234,6 +242,7 @@ impl PendingVideo {
                 );
             }
             self.waiting_drops = 0;
+            self.last_kf_request = None;
             self.retire();
             if let Some(mut pending) = self.configuration.take()
                 && let HostStreamItem::Reconfigured { first_frame, .. } = &mut pending
@@ -245,31 +254,59 @@ impl PendingVideo {
             self.waiting = false;
         } else if self.waiting {
             self.waiting_drops += 1;
-            return false;
+            let retry_kf = self.last_kf_request.is_none_or(|last| {
+                now.saturating_duration_since(last) >= PENDING_VIDEO_KF_RETRY_INTERVAL
+            });
+            if retry_kf {
+                self.last_kf_request = Some(now);
+            }
+            return PushOutcome {
+                signal_backlog: false,
+                request_keyframe: retry_kf,
+            };
         } else if self.frames.len() == STREAM_FRAME_BUFFER {
             self.shed_dependents("buffer_full");
-            return true;
+            self.last_kf_request = Some(now);
+            return PushOutcome {
+                signal_backlog: true,
+                request_keyframe: true,
+            };
         } else if self.expire(now) {
-            return true;
+            self.last_kf_request = Some(now);
+            return PushOutcome {
+                signal_backlog: true,
+                request_keyframe: true,
+            };
         }
         self.frames.push_back((now, item));
-        false
+        PushOutcome::default()
     }
 }
+
+type KeyframeTrigger = Arc<dyn Fn() + Send + Sync>;
 
 struct VideoDelivery {
     pending: Arc<Mutex<PendingVideo>>,
     ready: mpsc::Sender<()>,
     backlog: BacklogSignal,
+    request_keyframe: Option<KeyframeTrigger>,
 }
 
 pub(crate) struct VideoInbox {
     pending: Arc<Mutex<PendingVideo>>,
     ready: mpsc::Receiver<()>,
     backlog: BacklogSignal,
+    request_keyframe: Option<KeyframeTrigger>,
 }
 
 fn video_mailbox(backlog: BacklogSignal) -> (VideoDelivery, VideoInbox) {
+    video_mailbox_with_keyframe(backlog, None)
+}
+
+fn video_mailbox_with_keyframe(
+    backlog: BacklogSignal,
+    request_keyframe: Option<KeyframeTrigger>,
+) -> (VideoDelivery, VideoInbox) {
     let pending = Arc::<Mutex<PendingVideo>>::default();
     let (tx, rx) = mpsc::channel(1);
     (
@@ -277,19 +314,27 @@ fn video_mailbox(backlog: BacklogSignal) -> (VideoDelivery, VideoInbox) {
             pending: pending.clone(),
             ready: tx,
             backlog: backlog.clone(),
+            request_keyframe: request_keyframe.clone(),
         },
         VideoInbox {
             pending,
             ready: rx,
             backlog,
+            request_keyframe,
         },
     )
 }
 
 impl VideoDelivery {
     fn push(&self, item: HostStreamItem) {
-        if self.pending.lock().unwrap().push(item, Instant::now()) {
+        let outcome = self.pending.lock().unwrap().push(item, Instant::now());
+        if outcome.signal_backlog {
             self.backlog.signal();
+        }
+        if outcome.request_keyframe
+            && let Some(trigger) = &self.request_keyframe
+        {
+            trigger();
         }
         let _ = self.ready.try_send(());
     }
@@ -304,22 +349,34 @@ impl VideoDelivery {
 impl VideoInbox {
     pub(crate) async fn recv(&mut self) -> Option<io::Result<HostStreamItem>> {
         loop {
-            {
+            let mut request_kf = false;
+            let result = {
                 let mut queue = self.pending.lock().unwrap();
                 if let Some(error) = queue.failure.take() {
                     queue.frames.clear();
                     self.ready.close();
                     return Some(Err(error));
                 }
-                if queue.expire(Instant::now()) {
+                let now = Instant::now();
+                if queue.expire(now) {
+                    queue.last_kf_request = Some(now);
                     self.backlog.signal();
+                    request_kf = true;
                 }
                 if let Some((_, item)) = queue.frames.pop_front() {
                     if queue.waiting {
                         self.backlog.signal();
                     }
-                    return Some(Ok(item));
+                    Some(Ok(item))
+                } else {
+                    None
                 }
+            };
+            if request_kf && let Some(trigger) = &self.request_keyframe {
+                trigger();
+            }
+            if let Some(item) = result {
+                return Some(item);
             }
             self.ready.recv().await?;
         }
@@ -1815,7 +1872,14 @@ impl AgentBridgeHub {
         initial_settings.codec = candidates[0];
 
         let (ready_tx, ready_rx) = oneshot::channel();
-        let (frames_tx, frames_rx) = video_mailbox(backlog);
+        let kf_egress = egress.clone();
+        let request_kf: KeyframeTrigger = Arc::new(move || {
+            kf_egress.send_p0_control(ControlMessage::StreamRequestKeyframe {
+                stream_id,
+                reason: KeyframeReason::Explicit,
+            });
+        });
+        let (frames_tx, frames_rx) = video_mailbox_with_keyframe(backlog, Some(request_kf));
         let (controls_tx, controls_rx) = mpsc::channel(STREAM_CONTROL_BUFFER);
         let (displays_tx, displays_rx) = watch::channel(None);
         let cursor_slot = CoalescedCursorSlot::new();
@@ -3184,6 +3248,54 @@ mod generation_state_tests {
         push(100, true);
         assert!(matches!(rx.recv().await, Some(Ok(HostStreamItem::Frame(f))) if f.sequence == 100));
         assert!(!signal.take());
+    }
+
+    #[test]
+    fn pending_video_requests_keyframe_on_shed_and_retries_until_idr_arrives() {
+        let mut pending = PendingVideo::default();
+        let t0 = Instant::now();
+        let make = |sequence, random_access| {
+            HostStreamItem::Frame(crate::desktop_stream_wire::Frame {
+                sequence,
+                capture_us: 0,
+                random_access,
+                data: vec![1],
+            })
+        };
+        assert_eq!(pending.push(make(1, true), t0), PushOutcome::default());
+        for seq in 2..=STREAM_FRAME_BUFFER as u64 {
+            assert_eq!(pending.push(make(seq, false), t0), PushOutcome::default());
+        }
+        // Overflow triggers shed + immediate keyframe request.
+        let shed = pending.push(make(STREAM_FRAME_BUFFER as u64 + 1, false), t0);
+        assert!(shed.signal_backlog);
+        assert!(shed.request_keyframe);
+
+        // Subsequent P-frame within retry interval does not spam requests.
+        let within = pending.push(
+            make(STREAM_FRAME_BUFFER as u64 + 2, false),
+            t0 + Duration::from_millis(50),
+        );
+        assert!(!within.signal_backlog);
+        assert!(!within.request_keyframe);
+
+        // After retry interval without an IDR, re-requests keyframe to prevent deadlock.
+        let retry = pending.push(
+            make(STREAM_FRAME_BUFFER as u64 + 3, false),
+            t0 + PENDING_VIDEO_KF_RETRY_INTERVAL,
+        );
+        assert!(!retry.signal_backlog);
+        assert!(retry.request_keyframe);
+
+        // Arriving IDR clears waiting state and stops retries.
+        assert_eq!(
+            pending.push(
+                make(STREAM_FRAME_BUFFER as u64 + 4, true),
+                t0 + PENDING_VIDEO_KF_RETRY_INTERVAL + Duration::from_millis(10)
+            ),
+            PushOutcome::default()
+        );
+        assert!(!pending.waiting);
     }
 
     #[tokio::test]

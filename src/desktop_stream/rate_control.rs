@@ -99,12 +99,12 @@ pub const STEP_UP_MIN_KBPS: u32 = 500;
 /// Minimum additive step-up (kbps) when probing above `soft_ceiling_kbps`.
 pub const PROBE_STEP_UP_MIN_KBPS: u32 = 3_000;
 
-/// Compute the Parsec-aligned 250ms VBV buffer size in bits tied to the user's
-/// configured ceiling bitrate (`max(2 Mbits, ceiling_kbps * 250)`), matching
+/// Compute the 125ms VBV buffer size in bits tied to the user's configured
+/// ceiling bitrate (`max(2 Mbits, ceiling_kbps * 125)`), matching
 /// `miocube-windows-media`.
 pub fn vbv_buffer_bits_for_ceiling(ceiling_kbps: u32) -> u32 {
-    let quarter_sec_bits = u64::from(ceiling_kbps).saturating_mul(250);
-    quarter_sec_bits
+    let window_bits = u64::from(ceiling_kbps).saturating_mul(125);
+    window_bits
         .max(u64::from(DEFAULT_MIN_VBV_BITS))
         .min(u64::from(MAX_VBV_BUFFER_BITS)) as u32
 }
@@ -1681,11 +1681,11 @@ mod tests {
             MAX_BITRATE_KBPS
         );
 
-        // Parsec-aligned 250ms VBV calculation and 64 Mbit ceiling clamp.
-        assert_eq!(vbv_buffer_bits_for_ceiling(50_000), 12_500_000);
-        assert_eq!(vbv_buffer_bits_for_ceiling(150_000), 37_500_000);
-        assert_eq!(vbv_buffer_bits_for_ceiling(200_000), 50_000_000);
-        assert_eq!(vbv_buffer_bits_for_ceiling(300_000), MAX_VBV_BUFFER_BITS);
+        // 125ms VBV calculation and 64 Mbit ceiling clamp.
+        assert_eq!(vbv_buffer_bits_for_ceiling(50_000), 6_250_000);
+        assert_eq!(vbv_buffer_bits_for_ceiling(150_000), 18_750_000);
+        assert_eq!(vbv_buffer_bits_for_ceiling(200_000), 25_000_000);
+        assert_eq!(vbv_buffer_bits_for_ceiling(600_000), MAX_VBV_BUFFER_BITS);
         assert_eq!(vbv_buffer_bits_for_ceiling(2_000), DEFAULT_MIN_VBV_BITS);
 
         // Auto mode with custom high FPS scales monotonically above 120 FPS and stays <= 200 Mbps.

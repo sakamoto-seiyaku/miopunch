@@ -866,12 +866,16 @@ static void configure_encoder_options(MioHwVendor vendor, int codec,
     case MIO_HW_VENDOR_AMD:
         // Verified against bundled FFmpeg 8.1 (avcodec-62.dll):
         // h264_amf, hevc_amf, and av1_amf all support usage=ultralowlatency,
-        // quality=speed, rc=vbr_peak (Peak-Constrained VBR), and filler_data=0.
+        // quality=speed, rc=vbr_peak (Peak-Constrained VBR), enforce_hrd=1,
+        // and filler_data=0. Without enforce_hrd=1, AMD VCN ignores peak_bitrate
+        // and VBV limits on high-motion desktop scrolling (emitting 70-90 Mbps
+        // at a 50 Mbps cap and >1 MB startup IDRs).
         // Note the FFmpeg 8.1 option name split for disabling RC frame skipping:
         // h264_amf uses "frame_skipping", while hevc_amf / av1_amf use "skip_frame".
         av_dict_set(options, "usage", "ultralowlatency", 0);
         av_dict_set(options, "quality", "speed", 0);
         av_dict_set(options, "rc", "vbr_peak", 0);
+        av_dict_set(options, "enforce_hrd", "1", 0);
         av_dict_set(options, "filler_data", "0", 0);
         if (codec == MIO_CODEC_H264) {
             av_dict_set(options, "frame_skipping", "0", 0);
@@ -944,9 +948,11 @@ static uint32_t clamp_vbv_bits(uint32_t bitrate_kbps, uint32_t requested_vbv_bit
     const uint64_t max_vbv = 64u * 1024u * 1024u;
     uint64_t vbv = requested_vbv_bits;
     if (vbv == 0) {
-        // Parsec-aligned 250ms VBV window with 2 Mbits floor.
-        uint64_t quarter_sec = (uint64_t)bitrate_kbps * 250u;
-        vbv = quarter_sec > default_floor ? quarter_sec : default_floor;
+        // 125ms VBV window with 2 Mbits floor: gives ~15x single-frame burst
+        // headroom at 120 FPS while keeping startup IDRs Wi-Fi friendly (~500 KB
+        // at 50 Mbps instead of >1.1 MB).
+        uint64_t window_bits = (uint64_t)bitrate_kbps * 125u;
+        vbv = window_bits > default_floor ? window_bits : default_floor;
     }
     if (vbv < min_vbv) vbv = min_vbv;
     if (vbv > max_vbv) vbv = max_vbv;

@@ -2359,7 +2359,10 @@ impl VideoGeneration<'_> {
                     }
                     _ = old.drain_bootstrap() => {}
                 }
-                let _ = self.backlog.take();
+                // Do NOT consume `self.backlog` here: if the producer shed
+                // dependent frames *during* `drain_bootstrap`, that signal
+                // belongs to the post-bootstrap chain and must stay armed so
+                // the media loop requests a fresh IDR instead of deadlocking.
             }
             old.reset(reset_code(reason));
         }

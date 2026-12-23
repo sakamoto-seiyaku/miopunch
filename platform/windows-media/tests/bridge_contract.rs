@@ -262,6 +262,7 @@ fn parsec_vbr_peak_and_vbv_encoder_contract_is_preserved_in_ffmpeg_bridge() {
     for required in [
         "av_dict_set(options, \"quality\", \"speed\", 0);",
         "av_dict_set(options, \"rc\", \"vbr_peak\", 0);",
+        "av_dict_set(options, \"enforce_hrd\", \"1\", 0);",
         "av_dict_set(options, \"filler_data\", \"0\", 0);",
         "av_dict_set(options, \"frame_skipping\", \"0\", 0);",
         "av_dict_set(options, \"skip_frame\", \"0\", 0);",
@@ -269,6 +270,7 @@ fn parsec_vbr_peak_and_vbv_encoder_contract_is_preserved_in_ffmpeg_bridge() {
         "av_dict_set(options, \"tune\", \"ull\", 0);",
         "static int64_t peak_bitrate_bps(uint32_t bitrate_kbps)",
         "return (int64_t)bitrate_kbps * 1200;",
+        "(uint64_t)bitrate_kbps * 125u",
         "context->rc_max_rate = peak_bitrate_bps(bitrate_kbps);",
         "encoder->codec->rc_max_rate = peak_bitrate_bps(bitrate_kbps);",
         "const uint64_t default_floor = 2000000u;",
