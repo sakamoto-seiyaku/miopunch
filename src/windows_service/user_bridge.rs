@@ -6041,7 +6041,30 @@ impl UserBridgeHub {
         let video_cancel = conn_cancel.clone();
         let mut video_task: Option<tokio::task::JoinHandle<io::Result<()>>> =
             Some(tokio::spawn(async move {
+                let mut d_sec_at = tokio::time::Instant::now();
+                let mut d_frames: u64 = 0;
+                let mut d_bytes: u64 = 0;
+                let mut d_resets: u64 = 0;
+                let mut d_gaps: u64 = 0;
+                crate::desktop_stream::diag_log::refresh_enabled();
                 loop {
+                    if crate::desktop_stream::diag_log::enabled()
+                        && d_sec_at.elapsed() >= Duration::from_secs(1)
+                    {
+                        let ms = d_sec_at.elapsed().as_millis().max(1) as u64;
+                        d_sec_at = tokio::time::Instant::now();
+                        crate::desktop_stream::diag_log::emit(
+                            "viewer-service",
+                            &format!(
+                                "\"event\":\"sec\",\"ms\":{},\"recv_quic\":{},\"bytes\":{},\"resets\":{},\"gaps\":{}",
+                                ms, d_frames, d_bytes, d_resets, d_gaps
+                            ),
+                        );
+                        d_frames = 0;
+                        d_bytes = 0;
+                        d_resets = 0;
+                        d_gaps = 0;
+                    }
                     let event = tokio::select! {
                         biased;
                         _ = video_cancel.cancelled() => break Ok(()),
@@ -6052,6 +6075,8 @@ impl UserBridgeHub {
                     };
                     let delivered = match event {
                         ViewerMediaEvent::Frame { media_epoch, frame } => {
+                            d_frames += 1;
+                            d_bytes += frame.data.len() as u64;
                             video_egress.push_video(media_epoch, frame);
                             true
                         }
@@ -6067,24 +6092,48 @@ impl UserBridgeHub {
                             encoder_name,
                             width,
                             height,
-                        } => video_egress.push_control(UserViewerServerMessage::EpochReset {
-                            media_epoch,
-                            reason,
-                            rotation,
-                            codec,
-                            encoder_name,
-                            width,
-                            height,
-                        }),
+                        } => {
+                            d_resets += 1;
+                            if crate::desktop_stream::diag_log::enabled() {
+                                crate::desktop_stream::diag_log::emit(
+                                    "viewer-service",
+                                    &format!(
+                                        "\"event\":\"epoch_reset\",\"epoch\":{},\"reason\":\"{:?}\",\"w\":{},\"h\":{}",
+                                        media_epoch, reason, width, height
+                                    ),
+                                );
+                            }
+                            video_egress.push_control(UserViewerServerMessage::EpochReset {
+                                media_epoch,
+                                reason,
+                                rotation,
+                                codec,
+                                encoder_name,
+                                width,
+                                height,
+                            })
+                        }
                         ViewerMediaEvent::SequenceGap {
                             media_epoch,
                             expected,
                             got,
-                        } => video_egress.push_control(UserViewerServerMessage::SequenceGap {
-                            media_epoch,
-                            expected,
-                            got,
-                        }),
+                        } => {
+                            d_gaps += 1;
+                            if crate::desktop_stream::diag_log::enabled() {
+                                crate::desktop_stream::diag_log::emit(
+                                    "viewer-service",
+                                    &format!(
+                                        "\"event\":\"seq_gap\",\"epoch\":{},\"expected\":{},\"got\":{}",
+                                        media_epoch, expected, got
+                                    ),
+                                );
+                            }
+                            video_egress.push_control(UserViewerServerMessage::SequenceGap {
+                                media_epoch,
+                                expected,
+                                got,
+                            })
+                        }
                         ViewerMediaEvent::DisplaysUpdated {
                             displays,
                             active_display_id,
@@ -6780,6 +6829,9 @@ impl ViewerProxyEgress {
         if s.awaiting_restore_idr && !frame.random_access {
             return;
         }
+        let seq = frame.sequence;
+        let is_idr = frame.random_access;
+        let bytes = frame.data.len();
         let Ok(result) = s.media.push_video(VideoPacket {
             media: ScopedFrame { scope, frame },
             reconfigured: false,
@@ -6788,6 +6840,17 @@ impl ViewerProxyEgress {
         };
         s.awaiting_restore_idr = false;
         drop(s);
+        if (result.dropped != 0 || result.request_keyframe)
+            && crate::desktop_stream::diag_log::enabled()
+        {
+            crate::desktop_stream::diag_log::emit(
+                "viewer-service",
+                &format!(
+                    "\"event\":\"ipc_drop\",\"epoch\":{},\"seq\":{},\"idr\":{},\"bytes\":{},\"dropped\":{},\"req_kf\":{}",
+                    media_epoch, seq, is_idr, bytes, result.dropped, result.request_keyframe
+                ),
+            );
+        }
         if result.request_keyframe {
             self.keyframe_needed.notify_one();
         }

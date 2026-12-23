@@ -80,7 +80,10 @@ pub const USER_CONTROL_EVENT_CAPACITY: usize = 64;
 /// Bounded egress queue capacities for Conn #2 Viewer Media Proxy (Session 0 -> Companion).
 pub const USER_VIEWER_CONTROL_CAPACITY: usize = 64;
 pub const USER_VIEWER_AUDIO_CAPACITY: usize = 8;
-pub const USER_VIEWER_VIDEO_CAPACITY: usize = 2;
+/// Bounded video frame queue between Session 0 viewer proxy and Session 1 UI.
+/// Sized to absorb short Wi-Fi packet-coalescing bursts at 120 FPS (~50 ms)
+/// without spuriously requesting keyframes while keeping 30 FPS tail latency <= 200 ms.
+pub const USER_VIEWER_VIDEO_CAPACITY: usize = 6;
 
 /// Identifies the running node that rendered a recovery file, including across service restarts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

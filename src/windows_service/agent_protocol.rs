@@ -56,7 +56,9 @@ pub const P1_INPUT_CAPACITY: usize = 256;
 /// Maximum queued P2 audio frames (~160 ms at 20 ms/frame); drops oldest when full.
 pub const P2_AUDIO_CAPACITY: usize = 8;
 /// Maximum queued P3 video frames; drops stale frame and arms IDR when full.
-pub const P3_VIDEO_CAPACITY: usize = 2;
+/// P3 video frame ring capacity on the Host Agent -> Session 0 IPC link.
+/// Matches `USER_VIEWER_VIDEO_CAPACITY` to absorb short 120 FPS bursts cleanly.
+pub const P3_VIDEO_CAPACITY: usize = 6;
 
 /// Total bounded wall-clock budget for draining queued P0 frames on shutdown.
 const SHUTDOWN_DRAIN_DEADLINE: Duration = Duration::from_secs(1);
@@ -1311,6 +1313,9 @@ impl PriorityEgressTx {
         let Some(media) = q.media.as_mut().filter(|media| media.session() == session) else {
             return Ok(false);
         };
+        let seq = video.frame.sequence;
+        let is_idr = video.frame.random_access;
+        let bytes = video.frame.data.len();
         let result = media.push_video(video.into())?;
         if result.dropped != 0 {
             self.shared
@@ -1321,11 +1326,23 @@ impl PriorityEgressTx {
             self.trigger_idr_rearm();
         }
         drop(q);
+        if (result.dropped != 0 || result.request_keyframe)
+            && crate::desktop_stream::diag_log::enabled()
+        {
+            crate::desktop_stream::diag_log::emit(
+                "host-agent-p3",
+                &format!(
+                    "\"event\":\"p3_drop\",\"seq\":{},\"idr\":{},\"bytes\":{},\"dropped\":{},\"req_kf\":{}",
+                    seq, is_idr, bytes, result.dropped, result.request_keyframe
+                ),
+            );
+        }
         self.shared.notify.notify_one();
         Ok(true)
     }
 
     pub fn open_media_session(&self, session: SessionScope) {
+        crate::desktop_stream::diag_log::refresh_enabled();
         let mut q = self
             .shared
             .queues

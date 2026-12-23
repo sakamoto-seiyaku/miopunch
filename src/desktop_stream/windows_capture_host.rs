@@ -957,13 +957,71 @@ impl CursorForwarder {
     }
 }
 
+fn should_rebase_constant_fps(active_fps: u32, display_refresh_hz: u32) -> bool {
+    display_refresh_hz > 0 && active_fps >= display_refresh_hz && active_fps % display_refresh_hz == 0
+}
+
+/// Choose the repeat deadline for `constant_fps` capture.
+/// When `active_fps` is an integer multiple of `display_refresh_hz` (e.g. 120 FPS
+/// on a 60 Hz panel, or 60 FPS on 60 Hz) and a real VBlank arrived recently, extend
+/// only VBlank-aligned slots by `CONSTANT_FPS_VBLANK_SLACK` (two-sided window) so
+/// real VBlank frames are not preempted by a repeat that triggers a double-frame burst.
+fn constant_fps_repeat_deadline(
+    next: Instant,
+    last_vblank: Option<Instant>,
+    active_fps: u32,
+    display_refresh_hz: u32,
+) -> Instant {
+    if !should_rebase_constant_fps(active_fps, display_refresh_hz) {
+        return next;
+    }
+    let Some(fresh) = last_vblank else {
+        return next;
+    };
+    let vblank = fresh + Duration::from_secs_f64(1.0 / f64::from(display_refresh_hz));
+    let slack = CONSTANT_FPS_VBLANK_SLACK;
+    if next + slack >= vblank && next <= vblank + slack {
+        vblank.max(next) + slack
+    } else {
+        next
+    }
+}
+
+fn can_use_seamless_bitrate_idr(
+    active_codec: Codec,
+    active_fps: TargetFps,
+    new_fps: TargetFps,
+    active_size: (u32, u32),
+    new_capture: &VerifiedCapture,
+    active_rotation: super::wire::Rotation,
+    active_encoder_name: &str,
+    new_encoder_name: &str,
+    has_pending_reconfigure: bool,
+) -> bool {
+    active_codec != Codec::Av1
+        && new_fps == active_fps
+        && (new_capture.width, new_capture.height) == active_size
+        && new_capture.rotation == active_rotation
+        && new_encoder_name == active_encoder_name
+        && !has_pending_reconfigure
+}
+
 fn capture_deadline(
     previous: Instant,
     captured: Instant,
     period: Duration,
     recovery: bool,
     rebase: bool,
+    is_repeat: bool,
 ) -> Instant {
+    if is_repeat && !recovery {
+        let advanced = previous + period;
+        return if advanced > captured {
+            advanced
+        } else {
+            captured + period
+        };
+    }
     if rebase || previous + period + period < captured {
         captured + period
     } else if recovery {
@@ -1338,6 +1396,9 @@ where
                 let mut active_codec = chosen.codec;
                 let mut encoder_codec = media_codec(active_codec);
                 let initial_fps = rate_ctrl.effective_fps();
+                let mut active_rotation = initial_capture.rotation;
+                let mut active_encoder_name =
+                    initial_encoder.hardware_session().implementation.clone();
                 let mut encoder = Some(initial_encoder);
                 let mut active_fps = initial_fps;
                 let mut active_bitrate_kbps = initial_params.bitrate_kbps;
@@ -1377,7 +1438,10 @@ where
                 let mut sequence = 0u64;
                 let mut transition_streak = 0u32;
                 let mut next = clock;
+                let mut last_vblank_at: Option<Instant> = None;
                 let mut last_telemetry = clock;
+                let mut rc_window_at = clock;
+                let mut rc_window_bytes: u64 = 0;
                 let mut encode_latency = EncodeLatencyTracker::new();
                 let mut pending_reconfigure: Option<PendingReconfigure> = None;
                 let mut captures = evidence.as_ref().map(|_| Timeline::new());
@@ -1405,8 +1469,88 @@ where
                     }
                 })?;
                 let mut scanning = false;
+                super::diag_log::refresh_enabled();
+                if super::diag_log::enabled() {
+                    super::diag_log::emit(
+                        "host-capture",
+                        &format!(
+                            "\"event\":\"start\",\"codec\":\"{}\",\"w\":{},\"h\":{},\"fps\":{},\"br_kbps\":{},\"cfps\":{},\"disp_hz\":{},\"in_place\":{}",
+                            active_codec.label(),
+                            active_width,
+                            active_height,
+                            active_fps.as_u32(),
+                            active_bitrate_kbps,
+                            applied_settings.constant_fps,
+                            display.refresh_hz,
+                            supports_in_place_bitrate,
+                        ),
+                    );
+                }
+                let mut d_sec_at = Instant::now();
+                let mut d_new: u64 = 0;
+                let mut d_rep: u64 = 0;
+                let mut d_rep_full: u64 = 0;
+                let mut d_enc: u64 = 0;
+                let mut d_idr: u64 = 0;
+                let mut d_full: u64 = 0;
+                let mut d_enc_max_us: u64 = 0;
+                let mut d_acq_max_us: u64 = 0;
+                let mut d_bytes: u64 = 0;
+                let mut d_new_bytes: u64 = 0;
+                let mut d_rep_bytes: u64 = 0;
+                let mut d_idr_bytes: u64 = 0;
+                let mut d_in_place: u64 = 0;
+                let mut d_reopens: u64 = 0;
+                let mut d_backlog_seen: u64 = 0;
                 let run = (|| {
                     while !worker_cancel.is_cancelled() {
+                        if super::diag_log::enabled()
+                            && d_sec_at.elapsed() >= Duration::from_secs(1)
+                        {
+                            let ms = d_sec_at.elapsed().as_millis().max(1) as u64;
+                            d_sec_at = Instant::now();
+                            super::diag_log::emit(
+                                "host-capture",
+                                &format!(
+                                    "\"event\":\"sec\",\"ms\":{},\"new\":{},\"rep\":{},\"rep_full\":{},\"enc\":{},\"idr\":{},\"full\":{},\"enc_max_us\":{},\"acq_max_us\":{},\"bytes\":{},\"new_bytes\":{},\"rep_bytes\":{},\"idr_bytes\":{},\"fps\":{},\"br_kbps\":{},\"rc_fps\":{},\"rc_kbps\":{},\"in_place_n\":{},\"reopens\":{},\"br_resets\":{}",
+                                    ms,
+                                    d_new,
+                                    d_rep,
+                                    d_rep_full,
+                                    d_enc,
+                                    d_idr,
+                                    d_full,
+                                    d_enc_max_us,
+                                    d_acq_max_us,
+                                    d_bytes,
+                                    d_new_bytes,
+                                    d_rep_bytes,
+                                    d_idr_bytes,
+                                    active_fps.as_u32(),
+                                    active_bitrate_kbps,
+                                    rate_ctrl.effective_fps().as_u32(),
+                                    rate_ctrl.target_bitrate_kbps(),
+                                    d_in_place,
+                                    d_reopens,
+                                    d_backlog_seen,
+                                ),
+                            );
+                            d_new = 0;
+                            d_rep = 0;
+                            d_rep_full = 0;
+                            d_enc = 0;
+                            d_idr = 0;
+                            d_full = 0;
+                            d_enc_max_us = 0;
+                            d_acq_max_us = 0;
+                            d_bytes = 0;
+                            d_new_bytes = 0;
+                            d_rep_bytes = 0;
+                            d_idr_bytes = 0;
+                            d_in_place = 0;
+                            d_reopens = 0;
+                            d_backlog_seen = 0;
+                        }
                         // 1. Apply live viewer UpdateSettings (codec / resolution / FPS / bitrate)
                         //    and display switches (viewer pick, host mode, hot-unplug).
                         let mut switch: Option<Option<u32>> = if display_lost {
@@ -1583,6 +1727,9 @@ where
                                 Err(error) => return Err(error),
                             };
                             validate_monitor_bounds(display.origin, display.width, display.height)?;
+                            active_rotation = new_capture.rotation;
+                            active_encoder_name =
+                                reopened.hardware_session().implementation.clone();
                             encoder = Some(reopened);
                             active_codec = reopened_codec;
                             encoder_codec = media_codec(active_codec);
@@ -1594,6 +1741,9 @@ where
                             period = Duration::from_secs_f64(1.0 / f64::from(active_fps.as_u32()));
                             rate_ctrl.mark_applied(now, active_bitrate_kbps, active_fps);
                             encode_latency.reset();
+                            last_vblank_at = None;
+                            rc_window_at = now;
+                            rc_window_bytes = 0;
                             if last_request.is_some() && last_request != Some(display.id) {
                                 last_request = None;
                             }
@@ -1658,6 +1808,9 @@ where
                                         capture: new_capture,
                                         in_place,
                                     } => {
+                                        active_rotation = new_capture.rotation;
+                                        active_encoder_name =
+                                            reopened.hardware_session().implementation.clone();
                                         encoder = Some(reopened);
                                         active_codec = updated.codec;
                                         encoder_codec = media_codec(active_codec);
@@ -1675,6 +1828,9 @@ where
                                             active_fps,
                                         );
                                         encode_latency.reset();
+                                        last_vblank_at = None;
+                                        rc_window_at = now;
+                                        rc_window_bytes = 0;
                                         let prev = pending_reconfigure.take();
                                         pending_reconfigure = Some(PendingReconfigure {
                                             capture: new_capture,
@@ -1827,23 +1983,46 @@ where
                                             encoder: reopened,
                                             params: new_params,
                                             capture: new_capture,
-                                            ..
+                                            in_place,
                                         } => {
+                                            let new_encoder_name = reopened
+                                                .hardware_session()
+                                                .implementation
+                                                .clone();
+                                            let seamless = can_use_seamless_bitrate_idr(
+                                                active_codec,
+                                                active_fps,
+                                                active_fps,
+                                                (active_width, active_height),
+                                                &new_capture,
+                                                active_rotation,
+                                                &active_encoder_name,
+                                                &new_encoder_name,
+                                                pending_reconfigure.is_some(),
+                                            );
+                                            d_reopens += 1;
+                                            active_rotation = new_capture.rotation;
+                                            active_encoder_name = new_encoder_name;
                                             encoder = Some(reopened);
                                             active_bitrate_kbps = new_params.bitrate_kbps;
+                                            supports_in_place_bitrate = in_place;
                                             rate_ctrl.mark_applied(
                                                 now,
                                                 active_bitrate_kbps,
                                                 active_fps,
                                             );
-                                            let prev = pending_reconfigure.take();
-                                            pending_reconfigure = Some(PendingReconfigure {
-                                                capture: new_capture,
-                                                topology: prev
-                                                    .as_ref()
-                                                    .and_then(|p| p.topology.clone()),
-                                                target: prev.and_then(|p| p.target),
-                                            });
+                                            if seamless {
+                                                keyframe.store(true, Ordering::Release);
+                                            } else {
+                                                let prev = pending_reconfigure.take();
+                                                pending_reconfigure = Some(PendingReconfigure {
+                                                    capture: new_capture,
+                                                    topology: prev
+                                                        .as_ref()
+                                                        .and_then(|p| p.topology.clone()),
+                                                    target: prev.and_then(|p| p.target),
+                                                });
+                                            }
                                             next = now;
                                         }
                                         ReconfigureOutcome::Recoverable(error) => {
@@ -1895,12 +2074,23 @@ where
                         let observed_resets = media_backlog_resets.load(Ordering::Acquire);
                         let mut poll_rate_ctrl = false;
                         if observed_resets != seen_media_backlog_resets {
+                            d_backlog_seen += observed_resets.saturating_sub(seen_media_backlog_resets);
                             seen_media_backlog_resets = observed_resets;
                             rate_ctrl.on_backlog_reset(now);
                             poll_rate_ctrl = true;
                         }
                         if now.duration_since(last_telemetry) >= TELEMETRY_INTERVAL {
                             last_telemetry = now;
+                            let rc_elapsed_ms = now.duration_since(rc_window_at).as_millis() as u64;
+                            if rc_elapsed_ms > 0 {
+                                let actual_kbps = u32::try_from(
+                                    rc_window_bytes.saturating_mul(8) / rc_elapsed_ms,
+                                )
+                                .unwrap_or(u32::MAX);
+                                rate_ctrl.record_actual_send_kbps(now, actual_kbps);
+                            }
+                            rc_window_at = now;
+                            rc_window_bytes = 0;
                             rate_ctrl.set_live_bitrate(supports_in_place_bitrate);
                             telemetry.observe(now, &mut rate_ctrl);
                             poll_rate_ctrl = true;
@@ -1938,6 +2128,16 @@ where
                                         Err(error) => return Err(error),
                                     };
                                     if applied {
+                                        d_in_place += 1;
+                                        if super::diag_log::enabled() {
+                                            super::diag_log::emit(
+                                                "host-capture",
+                                                &format!(
+                                                    "\"event\":\"in_place_br\",\"applied\":true,\"old_kbps\":{},\"new_kbps\":{}",
+                                                    active_bitrate_kbps, bitrate_kbps
+                                                ),
+                                            );
+                                        }
                                         active_bitrate_kbps = bitrate_kbps;
                                         rate_ctrl.mark_applied(
                                             now,
@@ -1945,12 +2145,24 @@ where
                                             active_fps,
                                         );
                                     } else {
+                                        if super::diag_log::enabled() {
+                                            super::diag_log::emit(
+                                                "host-capture",
+                                                &format!(
+                                                    "\"event\":\"in_place_br\",\"applied\":false,\"old_kbps\":{},\"new_kbps\":{}",
+                                                    active_bitrate_kbps, bitrate_kbps
+                                                ),
+                                            );
+                                        }
                                         supports_in_place_bitrate = false;
                                     }
                                 }
                                 RateAction::ReopenEncoder {
                                     bitrate_kbps, fps, ..
                                 } => {
+                                    let reopen_t0 = Instant::now();
+                                    let old_fps = active_fps.as_u32();
+                                    let old_br = active_bitrate_kbps;
                                     let desktop_ref = open_capture(&desktop)?;
                                     match reopen_encoder_with_rollback(
                                         &mut encoder,
@@ -1982,6 +2194,39 @@ where
                                             capture: new_capture,
                                             in_place,
                                         } => {
+                                            let new_encoder_name = reopened
+                                                .hardware_session()
+                                                .implementation
+                                                .clone();
+                                            let seamless = can_use_seamless_bitrate_idr(
+                                                active_codec,
+                                                active_fps,
+                                                fps,
+                                                (active_width, active_height),
+                                                &new_capture,
+                                                active_rotation,
+                                                &active_encoder_name,
+                                                &new_encoder_name,
+                                                pending_reconfigure.is_some(),
+                                            );
+                                            d_reopens += 1;
+                                            if super::diag_log::enabled() {
+                                                super::diag_log::emit(
+                                                    "host-capture",
+                                                    &format!(
+                                                        "\"event\":\"reopen\",\"outcome\":\"replaced\",\"seamless\":{},\"reopen_ms\":{},\"old_fps\":{},\"new_fps\":{},\"old_br\":{},\"new_br\":{},\"in_place\":{}",
+                                                        seamless,
+                                                        reopen_t0.elapsed().as_millis(),
+                                                        old_fps,
+                                                        fps.as_u32(),
+                                                        old_br,
+                                                        new_params.bitrate_kbps,
+                                                        in_place
+                                                    ),
+                                                );
+                                            }
+                                            active_rotation = new_capture.rotation;
+                                            active_encoder_name = new_encoder_name;
                                             encoder = Some(reopened);
                                             active_fps = fps;
                                             active_bitrate_kbps = new_params.bitrate_kbps;
@@ -1994,14 +2239,18 @@ where
                                                 active_bitrate_kbps,
                                                 active_fps,
                                             );
-                                            let prev = pending_reconfigure.take();
-                                            pending_reconfigure = Some(PendingReconfigure {
-                                                capture: new_capture,
-                                                topology: prev
-                                                    .as_ref()
-                                                    .and_then(|p| p.topology.clone()),
-                                                target: prev.and_then(|p| p.target),
-                                            });
+                                            if seamless {
+                                                keyframe.store(true, Ordering::Release);
+                                            } else {
+                                                let prev = pending_reconfigure.take();
+                                                pending_reconfigure = Some(PendingReconfigure {
+                                                    capture: new_capture,
+                                                    topology: prev
+                                                        .as_ref()
+                                                        .and_then(|p| p.topology.clone()),
+                                                    target: prev.and_then(|p| p.target),
+                                                });
+                                            }
                                             next = now;
                                         }
                                         ReconfigureOutcome::Recoverable(error) => {
@@ -2160,11 +2409,12 @@ where
                                 Err(error) => return Err(error),
                             }
                         } else if constant_fps {
-                            let repeat_deadline = if active_fps.as_u32() == display_refresh_hz {
-                                next + CONSTANT_FPS_VBLANK_SLACK
-                            } else {
-                                next
-                            };
+                            let repeat_deadline = constant_fps_repeat_deadline(
+                                next,
+                                last_vblank_at,
+                                active_fps.as_u32(),
+                                display_refresh_hz,
+                            );
                             match capture.next_frame_constant(
                                 repeat_deadline,
                                 acquire_budget,
@@ -2258,6 +2508,15 @@ where
                         {
                             pacer.wait(sub_ms);
                         }
+                        let is_repeat = captured.is_repeat();
+                        let paced_at = if constant_fps && is_repeat && !need_keyframe {
+                            Instant::now()
+                        } else {
+                            captured.captured_at
+                        };
+                        if !is_repeat {
+                            last_vblank_at = Some(captured.captured_at);
+                        }
                         let acquire = acquire_started.elapsed();
                         if worker_cancel.is_cancelled() {
                             // ACCESS_LOST while leaving is irrelevant.
@@ -2265,16 +2524,26 @@ where
                             break;
                         }
                         // An early recovery attempt consumes no future ordinary slot.
-                        next = capture_deadline(next, captured.captured_at, period, need_keyframe,
-                            constant_fps && !captured.is_repeat() && active_fps.as_u32() == display_refresh_hz);
+                        next = capture_deadline(
+                            next,
+                            paced_at,
+                            period,
+                            need_keyframe,
+                            constant_fps
+                                && !is_repeat
+                                && should_rebase_constant_fps(
+                                    active_fps.as_u32(),
+                                    display_refresh_hz,
+                                ),
+                            constant_fps && is_repeat,
+                        );
                         let pts_ms =
-                            i64::try_from(captured.captured_at.duration_since(clock).as_millis())
+                            i64::try_from(paced_at.duration_since(clock).as_millis())
                                 .map_err(io::Error::other)?;
                         let encode_started = Instant::now();
                         let had_keyframe_request = keyframe.swap(false, Ordering::AcqRel);
                         let force_random_access =
                             sequence == 0 || pending_reconfigure.is_some() || had_keyframe_request;
-                        let is_repeat = captured.is_repeat();
                         let active = encoder.as_mut().ok_or_else(|| io::Error::other("hardware encoder unavailable"))?;
                         let submitted = active.begin_encode(&captured, pts_ms, force_random_access);
                         // begin has copied the source; never retain the duplication lease while polling.
@@ -2310,6 +2579,14 @@ where
                             Err(error) => return Err(error),
                         };
                         let encode_us = micros(encode_started.elapsed());
+                        let acquire_us = micros(acquire);
+                        d_enc_max_us = d_enc_max_us.max(encode_us);
+                        d_acq_max_us = d_acq_max_us.max(acquire_us);
+                        if is_repeat {
+                            d_rep += 1;
+                        } else {
+                            d_new += 1;
+                        }
                         if let Some(captures) = &mut captures {
                             captures.record(CapturePoint {
                                 sender_capture_us: (pts_ms as u64).saturating_mul(1000),
@@ -2359,6 +2636,10 @@ where
                                         pending_reconfigure = Some(reconf);
                                         continue;
                                     }
+                                    d_enc += 1;
+                                    d_bytes += encoded_bytes as u64;
+                                    d_idr += 1;
+                                    d_idr_bytes += encoded_bytes as u64;
                                     let on_epoch_switch = reconf.target.map(
                                         |(generation, rect)| {
                                             let monitor = worker_monitor.clone();
@@ -2396,9 +2677,30 @@ where
                                     }
                                     (sent, channel_closed)
                                 } else {
+                                    d_enc += 1;
+                                    d_bytes += encoded_bytes as u64;
+                                    if frame.random_access {
+                                        d_idr += 1;
+                                        d_idr_bytes += encoded_bytes as u64;
+                                    } else if is_repeat {
+                                        d_rep_bytes += encoded_bytes as u64;
+                                    } else {
+                                        d_new_bytes += encoded_bytes as u64;
+                                    }
+                                    let frame_idr = frame.random_access;
                                     match frames.try_send(Ok(HostStreamItem::Frame(frame))) {
                                         Ok(()) => (true, false),
                                         Err(mpsc::error::TrySendError::Full(_)) => {
+                                            d_full += 1;
+                                            if super::diag_log::enabled() {
+                                                super::diag_log::emit(
+                                                    "host-capture",
+                                                    &format!(
+                                                        "\"event\":\"handoff_full\",\"seq\":{},\"rep\":{},\"idr\":{},\"bytes\":{}",
+                                                        sequence, is_repeat, frame_idr, encoded_bytes
+                                                    ),
+                                                );
+                                            }
                                             // Non-blocking handoff: never stall desktop capture.
                                             // Always re-arm keyframe so a dropped IDR (after
                                             // `keyframe.swap(false)`) cannot leave the media loop's
@@ -2408,6 +2710,7 @@ where
                                             rate_ctrl.on_backlog_reset(Instant::now());
                                             if is_repeat {
                                                 repeat_hit_full = true;
+                                                d_rep_full += 1;
                                             }
                                             (false, false)
                                         }
@@ -2428,6 +2731,8 @@ where
                                 return Ok(());
                             }
                             if enqueued {
+                                rc_window_bytes =
+                                    rc_window_bytes.saturating_add(encoded_bytes as u64);
                                 if force_random_access && emitted_random_access {
                                     next = Instant::now() + period;
                                 }
@@ -2661,11 +2966,212 @@ mod tests {
         let mut next = start + period;
         for n in 1..=12 {
             let acquired = start + period * n / 4;
-            next = capture_deadline(next, acquired, period, true, false);
+            next = capture_deadline(next, acquired, period, true, false, false);
             assert!(next <= acquired + period);
         }
         let admitted = start + period * 3;
-        assert!(capture_deadline(next, admitted, period, false, false) <= admitted + period);
+        assert!(
+            capture_deadline(next, admitted, period, false, false, false) <= admitted + period
+        );
+    }
+
+    #[test]
+    fn constant_fps_120_on_60hz_stays_locked_at_120_without_early_repeat_drift() {
+        let start = Instant::now();
+        let period = Duration::from_secs_f64(1.0 / 120.0);
+        let vblank_period = Duration::from_secs_f64(1.0 / 60.0);
+        assert!(should_rebase_constant_fps(120, 60));
+        assert!(should_rebase_constant_fps(60, 60));
+        assert!(!should_rebase_constant_fps(120, 144));
+
+        // Repeat frame paced slightly before/at `next` must NOT pull `next` early.
+        let slot = start + period;
+        let early_sample = slot - Duration::from_micros(800);
+        assert_eq!(
+            capture_deadline(slot, early_sample, period, false, false, true),
+            slot + period
+        );
+        // Late repeat past `previous + period` rebases to `paced_at + period`.
+        let late_sample = slot + period + Duration::from_millis(2);
+        assert_eq!(
+            capture_deadline(slot, late_sample, period, false, false, true),
+            late_sample + period
+        );
+
+        // Two-sided VBlank slack: mid-VBlank slot (+8.33ms) gets NO slack,
+        // VBlank-aligned slot (+16.67ms) gets vblank.max(next) + CONSTANT_FPS_VBLANK_SLACK.
+        let vblank = start;
+        let expected_vblank = vblank + vblank_period;
+        let mid_slot = vblank + period;
+        assert_eq!(
+            constant_fps_repeat_deadline(mid_slot, Some(vblank), 120, 60),
+            mid_slot
+        );
+        assert_eq!(
+            constant_fps_repeat_deadline(expected_vblank, Some(vblank), 120, 60),
+            expected_vblank + CONSTANT_FPS_VBLANK_SLACK
+        );
+        // Slightly early VBlank-aligned slot (-1.5ms before VBlank) still gets full +2ms
+        // margin past expected VBlank (`vblank.max(next) + slack`).
+        let early_aligned = expected_vblank - Duration::from_micros(1_500);
+        assert_eq!(
+            constant_fps_repeat_deadline(early_aligned, Some(vblank), 120, 60),
+            expected_vblank + CONSTANT_FPS_VBLANK_SLACK
+        );
+        // 60Hz -> 60fps static screen (past vblank + slack, or no fresh VBlank) exits slack immediately.
+        assert_eq!(
+            constant_fps_repeat_deadline(expected_vblank, None, 60, 60),
+            expected_vblank
+        );
+        let static_slot = expected_vblank + CONSTANT_FPS_VBLANK_SLACK + Duration::from_micros(100);
+        assert_eq!(
+            constant_fps_repeat_deadline(static_slot, Some(vblank), 60, 60),
+            static_slot
+        );
+        assert_eq!(
+            constant_fps_repeat_deadline(static_slot, Some(vblank), 120, 60),
+            static_slot
+        );
+
+        // Multi-frame 1s pacing simulations:
+        // (a) 60Hz active scroll @ 120fps with +0.5ms VBlank jitter -> 119..=121 fps.
+        let mut t = start;
+        let mut next = start + period;
+        let mut last_vb = Some(start);
+        let mut emitted = 0u32;
+        for step in 0..120 {
+            let is_vb_slot = step % 2 == 1;
+            let dl = constant_fps_repeat_deadline(next, last_vb, 120, 60);
+            if is_vb_slot {
+                let vb_at = start + vblank_period * ((step / 2) + 1) + Duration::from_micros(500);
+                assert!(dl >= vb_at, "VBlank slot must wait for jittered VBlank");
+                last_vb = Some(vb_at);
+                next = capture_deadline(next, vb_at, period, false, true, false);
+                t = vb_at;
+            } else {
+                let paced = dl;
+                next = capture_deadline(next, paced, period, false, false, true);
+                t = paced;
+            }
+            emitted += 1;
+        }
+        let elapsed_s = t.duration_since(start).as_secs_f64();
+        let fps = f64::from(emitted) / elapsed_s;
+        assert!((118.0..=122.0).contains(&fps), "60Hz->120fps scroll drifted: {fps}");
+
+        // (b) 120fps static screen (no new VBlanks) -> exact 120 fps.
+        let mut next = start + period;
+        let mut last = start;
+        for _ in 0..120 {
+            let dl = constant_fps_repeat_deadline(next, None, 120, 60);
+            let paced = dl;
+            next = capture_deadline(next, paced, period, false, false, true);
+            last = paced;
+        }
+        let static_fps = 120.0 / last.duration_since(start).as_secs_f64();
+        assert!((119.5..=120.5).contains(&static_fps), "static 120fps drifted: {static_fps}");
+
+        // (c) Slow frame (12.5ms > 8.33ms period) recovers cleanly without banking extra bursts.
+        let slow_at = start + Duration::from_micros(12_500);
+        let after_slow = capture_deadline(start + period, slow_at, period, false, false, true);
+        assert_eq!(after_slow, slow_at + period);
+
+        // (d) 144Hz -> 120fps (non-multiple) never adds VBlank slack or rebases.
+        assert!(!should_rebase_constant_fps(120, 144));
+        assert_eq!(
+            constant_fps_repeat_deadline(start + period, Some(start), 120, 144),
+            start + period
+        );
+    }
+
+    #[test]
+    fn seamless_bitrate_idr_guards_codec_fps_size_rotation_encoder_and_pending() {
+        let capture = VerifiedCapture::new(
+            Codec::Hevc,
+            3072,
+            1920,
+            Some(TargetFps::Fps120),
+            Some("hevc_amf".into()),
+        )
+        .unwrap();
+        assert!(can_use_seamless_bitrate_idr(
+            Codec::Hevc,
+            TargetFps::Fps120,
+            TargetFps::Fps120,
+            (3072, 1920),
+            &capture,
+            super::wire::Rotation::R0,
+            "hevc_amf",
+            "hevc_amf",
+            false,
+        ));
+        // Any structural/codec/encoder/pending mismatch must require full EpochReset.
+        assert!(!can_use_seamless_bitrate_idr(
+            Codec::Av1,
+            TargetFps::Fps120,
+            TargetFps::Fps120,
+            (3072, 1920),
+            &capture,
+            super::wire::Rotation::R0,
+            "av1_amf",
+            "av1_amf",
+            false,
+        ));
+        assert!(!can_use_seamless_bitrate_idr(
+            Codec::Hevc,
+            TargetFps::Fps120,
+            TargetFps::Fps60,
+            (3072, 1920),
+            &capture,
+            super::wire::Rotation::R0,
+            "hevc_amf",
+            "hevc_amf",
+            false,
+        ));
+        assert!(!can_use_seamless_bitrate_idr(
+            Codec::Hevc,
+            TargetFps::Fps120,
+            TargetFps::Fps120,
+            (1920, 1080),
+            &capture,
+            super::wire::Rotation::R0,
+            "hevc_amf",
+            "hevc_amf",
+            false,
+        ));
+        assert!(!can_use_seamless_bitrate_idr(
+            Codec::Hevc,
+            TargetFps::Fps120,
+            TargetFps::Fps120,
+            (3072, 1920),
+            &capture,
+            super::wire::Rotation::R90,
+            "hevc_amf",
+            "hevc_amf",
+            false,
+        ));
+        assert!(!can_use_seamless_bitrate_idr(
+            Codec::Hevc,
+            TargetFps::Fps120,
+            TargetFps::Fps120,
+            (3072, 1920),
+            &capture,
+            super::wire::Rotation::R0,
+            "hevc_amf",
+            "hevc_nvenc",
+            false,
+        ));
+        assert!(!can_use_seamless_bitrate_idr(
+            Codec::Hevc,
+            TargetFps::Fps120,
+            TargetFps::Fps120,
+            (3072, 1920),
+            &capture,
+            super::wire::Rotation::R0,
+            "hevc_amf",
+            "hevc_amf",
+            true,
+        ));
     }
 
     #[test]

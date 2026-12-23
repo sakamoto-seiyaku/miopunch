@@ -1511,23 +1511,83 @@ fn open_and_validate_decoder<P: WindowsVideoPresenter>(
     Ok(decoder)
 }
 
-// Fail closed for AV1, oversized initialization data and non-IDR starts.
-// Comparing the entire prefix (including optional SEI) can conservatively
-// reopen, but never accepts changed parameter sets on a reuse path.
-fn decoder_prefix(codec: Codec, frame: &Frame) -> Option<&[u8]> {
+// Extract only Annex-B parameter sets (H.264 SPS/PPS; HEVC VPS/SPS/PPS) before
+// the first VCL/IDR slice within the leading 64 KiB. Dynamic SEI NALs (such as
+// pic_timing / buffering_period) are ignored so periodic mid-epoch IDRs never
+// trigger spurious decoder reopens, while any real SPS/PPS/VPS change is caught.
+fn decoder_prefix(codec: Codec, frame: &Frame) -> Option<Vec<u8>> {
     if codec == Codec::Av1 || !frame.random_access {
         return None;
     }
     super::wire::validate_first(codec, frame).ok()?;
-    let end = frame.data.windows(4).take(64 * 1024).position(|nal| {
-        nal[..3] == [0, 0, 1]
-            && match codec {
-                Codec::H264 => nal[3] & 31 == 5,
-                Codec::Hevc => matches!((nal[3] >> 1) & 63, 19 | 20),
-                Codec::Av1 => false,
+    let data = &frame.data;
+    let scan_end = data.len().min(64 * 1024);
+    let mut param_sets = Vec::new();
+    let mut pos = 0usize;
+    let mut found_idr = false;
+    while pos + 3 < scan_end {
+        let Some((sc_pos, sc_len)) = find_annex_b_start_code(data, pos, scan_end) else {
+            break;
+        };
+        let body = sc_pos + sc_len;
+        let next_sc = find_annex_b_start_code(data, body, scan_end).map(|(p, _)| p);
+        let nal_end = next_sc.unwrap_or(data.len());
+        if body < nal_end {
+            let header = data[body];
+            match codec {
+                Codec::H264 => {
+                    let nal_type = header & 0x1f;
+                    if matches!(nal_type, 7 | 8) {
+                        param_sets.extend_from_slice(&[0, 0, 0, 1]);
+                        param_sets.extend_from_slice(&data[body..nal_end]);
+                    } else if nal_type == 5 {
+                        found_idr = true;
+                        break;
+                    } else if matches!(nal_type, 1..=4) {
+                        break;
+                    }
+                }
+                Codec::Hevc => {
+                    let nal_type = (header >> 1) & 0x3f;
+                    if matches!(nal_type, 32..=34) {
+                        param_sets.extend_from_slice(&[0, 0, 0, 1]);
+                        param_sets.extend_from_slice(&data[body..nal_end]);
+                    } else if matches!(nal_type, 19 | 20) {
+                        found_idr = true;
+                        break;
+                    } else if nal_type < 32 {
+                        break;
+                    }
+                }
+                Codec::Av1 => return None,
             }
-    })?;
-    Some(&frame.data[..end])
+        }
+        match next_sc {
+            Some(next) => pos = next,
+            None => break,
+        }
+    }
+    if found_idr && !param_sets.is_empty() {
+        Some(param_sets)
+    } else {
+        None
+    }
+}
+
+fn find_annex_b_start_code(data: &[u8], from: usize, limit: usize) -> Option<(usize, usize)> {
+    let mut i = from;
+    while i + 2 < limit {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                return Some((i, 3));
+            }
+            if data[i + 2] == 0 && i + 3 < limit && data[i + 3] == 1 {
+                return Some((i, 4));
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 struct DecodeWorkerState {
@@ -1606,14 +1666,36 @@ impl DecodeWorkerState {
         decoder: &mut Option<P::Decoder>,
     ) -> bool {
         let headers = decoder_prefix(self.active_codec, frame);
-        let reopen = std::mem::take(&mut self.check_headers)
-            && !(headers.is_some()
-                && headers == self.headers.as_deref()
+        if std::mem::take(&mut self.check_headers) {
+            let reopen = !(headers.is_some()
+                && headers.as_deref() == self.headers.as_deref()
                 && decoder
                     .as_mut()
                     .is_some_and(|active| active.flush_epoch(presenter).unwrap_or(false)));
-        self.headers = headers.map(<[u8]>::to_vec);
-        reopen
+            self.headers = headers;
+            return reopen;
+        }
+        let Some(new_headers) = headers else {
+            return false;
+        };
+        let changed = self
+            .headers
+            .as_deref()
+            .is_some_and(|previous| previous != new_headers.as_slice());
+        if changed && super::diag_log::enabled() {
+            super::diag_log::emit(
+                "viewer-player",
+                &format!(
+                    "\"event\":\"mid_epoch_headers_changed\",\"seq\":{},\"epoch\":{},\"old_len\":{},\"new_len\":{}",
+                    frame.sequence,
+                    self.current_epoch,
+                    self.headers.as_ref().map_or(0, Vec::len),
+                    new_headers.len(),
+                ),
+            );
+        }
+        self.headers = Some(new_headers);
+        changed
     }
 
     fn reset_decode_tracking(&mut self) {
@@ -1659,6 +1741,9 @@ impl DecodeWorkerState {
         Ok(())
     }
 
+    /// Returns `Ok(true)` when a `DeviceLostError` triggered full device
+    /// recovery (caller should `continue` and await the requested keyframe),
+    /// or `Ok(false)` when a fresh decoder opened cleanly on the existing device.
     #[allow(clippy::too_many_arguments)]
     fn open_or_recover_decoder<P: WindowsVideoPresenter>(
         &mut self,
@@ -1670,10 +1755,12 @@ impl DecodeWorkerState {
         stop: &CancellationToken,
         mailbox: &DecodeMailbox,
         keyframes: &KeyframeRequestSlot,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         // Drop the old decoder before opening the next codec on the same shared
         // D3D11VA device so the swap chain keeps its last frame intact.
         presenter.retire_candidate();
+        self.last_catch_up = None;
+        self.skipped_present_in_burst = false;
         decoder.take();
         let opened = presenter
             .set_expected_size(self.expected_size.0, self.expected_size.1)
@@ -1683,19 +1770,22 @@ impl DecodeWorkerState {
         match opened {
             Ok(active) => {
                 *decoder = Some(active);
-                Ok(())
+                Ok(false)
             }
-            Err(err) if is_device_lost(&err) => self.recover_device(
-                presenter,
-                decoder,
-                client_size.0,
-                client_size.1,
-                product,
-                status,
-                stop,
-                mailbox,
-                keyframes,
-            ),
+            Err(err) if is_device_lost(&err) => {
+                self.recover_device(
+                    presenter,
+                    decoder,
+                    client_size.0,
+                    client_size.1,
+                    product,
+                    status,
+                    stop,
+                    mailbox,
+                    keyframes,
+                )?;
+                Ok(true)
+            }
             Err(err) => Err(err),
         }
     }
@@ -1733,7 +1823,7 @@ impl DecodeWorkerState {
             self.check_headers = true;
             return Ok(());
         }
-        self.open_or_recover_decoder(
+        let _ = self.open_or_recover_decoder(
             presenter,
             decoder,
             client_size,
@@ -1742,7 +1832,8 @@ impl DecodeWorkerState {
             stop,
             mailbox,
             keyframes,
-        )
+        )?;
+        Ok(())
     }
 }
 
@@ -1821,7 +1912,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
             );
             state.rotation = initial_rotation;
             let mut decoder: Option<P::Decoder> = None;
-            state.open_or_recover_decoder(
+            let _ = state.open_or_recover_decoder(
                 &mut presenter,
                 &mut decoder,
                 initial_client_size,
@@ -1832,9 +1923,52 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 &worker_keyframes,
             )?;
 
-            let mut next_present = Instant::now() + Duration::from_millis(16);
+            const CATCH_UP_PRESENT_MIN_INTERVAL: Duration = Duration::from_millis(4);
+            let mut next_present = Instant::now() + CATCH_UP_PRESENT_MIN_INTERVAL;
             let mut notified_epoch = None;
+            super::diag_log::refresh_enabled();
+            let mut d_sec_at = Instant::now();
+            let mut d_decoded: u64 = 0;
+            let mut d_presented: u64 = 0;
+            let mut d_catchup: u64 = 0;
+            let mut d_stale: u64 = 0;
+            let mut d_resets: u64 = 0;
+            let mut d_idrs: u64 = 0;
+            let mut d_bytes: u64 = 0;
+            let mut d_dec_max_us: u64 = 0;
+            let mut d_gap_max_ms: u64 = 0;
+            let mut d_last_present: Option<Instant> = None;
             loop {
+                if super::diag_log::enabled() && d_sec_at.elapsed() >= Duration::from_secs(1) {
+                    let ms = d_sec_at.elapsed().as_millis().max(1) as u64;
+                    d_sec_at = Instant::now();
+                    super::diag_log::emit(
+                        "viewer-player",
+                        &format!(
+                            "\"event\":\"sec\",\"ms\":{},\"dec\":{},\"pres\":{},\"catchup\":{},\"stale\":{},\"resets\":{},\"idr\":{},\"bytes\":{},\"dec_max_us\":{},\"gap_max_ms\":{},\"epoch\":{}",
+                            ms,
+                            d_decoded,
+                            d_presented,
+                            d_catchup,
+                            d_stale,
+                            d_resets,
+                            d_idrs,
+                            d_bytes,
+                            d_dec_max_us,
+                            d_gap_max_ms,
+                            state.current_epoch,
+                        ),
+                    );
+                    d_decoded = 0;
+                    d_presented = 0;
+                    d_catchup = 0;
+                    d_stale = 0;
+                    d_resets = 0;
+                    d_idrs = 0;
+                    d_bytes = 0;
+                    d_dec_max_us = 0;
+                    d_gap_max_ms = 0;
+                }
                 let work = worker_mailbox.recv_blocking();
                 if worker_stop.is_cancelled() {
                     break;
@@ -1842,6 +1976,16 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 let (frame, received, catch_up_only) = match work {
                     NextDecodeWork::Closed => break,
                     NextDecodeWork::ResetEpoch(reset) => {
+                        d_resets += 1;
+                        if super::diag_log::enabled() {
+                            super::diag_log::emit(
+                                "viewer-player",
+                                &format!(
+                                    "\"event\":\"reset_epoch\",\"epoch\":{},\"w\":{},\"h\":{}",
+                                    reset.epoch, reset.expected_size.0, reset.expected_size.1
+                                ),
+                            );
+                        }
                         state.handle_reset_epoch(
                             reset,
                             &mut presenter,
@@ -1918,13 +2062,33 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             continue;
                         }
                         if received.elapsed() >= MAX_DECODE_AGE {
+                            d_stale += 1;
+                            if super::diag_log::enabled() {
+                                super::diag_log::emit(
+                                    "viewer-player",
+                                    &format!(
+                                        "\"event\":\"stale_drop\",\"seq\":{},\"age_ms\":{},\"epoch\":{}",
+                                        frame.sequence,
+                                        received.elapsed().as_millis(),
+                                        state.current_epoch
+                                    ),
+                                );
+                            }
                             worker_mailbox.require_keyframe(generation, true);
                             worker_keyframes.put(state.current_epoch, KeyframeReason::DecoderError);
                             continue;
                         }
                         let catch_up_only = catch_up_only && Instant::now() < next_present;
+                        if catch_up_only {
+                            d_catchup += 1;
+                        }
                         if !catch_up_only {
-                            next_present = Instant::now() + Duration::from_millis(16);
+                            next_present = Instant::now() + CATCH_UP_PRESENT_MIN_INTERVAL;
+                        }
+                        d_decoded += 1;
+                        d_bytes += frame.data.len() as u64;
+                        if frame.random_access {
+                            d_idrs += 1;
                         }
                         (frame, received, catch_up_only)
                     }
@@ -1955,8 +2119,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
 
                 if frame.random_access
                     && state.bootstrap_needs_reopen(&frame, &mut presenter, &mut decoder)
-                {
-                    state.open_or_recover_decoder(
+                    && state.open_or_recover_decoder(
                         &mut presenter,
                         &mut decoder,
                         presentation.client_size(),
@@ -1965,7 +2128,9 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         &worker_stop,
                         &worker_mailbox,
                         &worker_keyframes,
-                    )?;
+                    )?
+                {
+                    continue;
                 }
                 let sequence = frame.sequence;
                 let capture = frame.capture_us;
@@ -2017,6 +2182,8 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     Err(error) => return Err(error),
                 };
                 let mut any_presented = false;
+                let dec_elapsed_us = micros(started.elapsed());
+                d_dec_max_us = d_dec_max_us.max(dec_elapsed_us);
                 if catch_up_only && !presented_frames.is_empty() {
                     state.skipped_present_in_burst = true;
                 }
@@ -2094,6 +2261,22 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     }
                     if picture.presented {
                         any_presented = true;
+                        d_presented += 1;
+                        let now_p = Instant::now();
+                        if let Some(prev_p) = d_last_present {
+                            let gap_ms = now_p.duration_since(prev_p).as_millis() as u64;
+                            d_gap_max_ms = d_gap_max_ms.max(gap_ms);
+                            if gap_ms >= 50 && super::diag_log::enabled() {
+                                super::diag_log::emit(
+                                    "viewer-player",
+                                    &format!(
+                                        "\"event\":\"present_gap\",\"gap_ms\":{},\"seq\":{},\"epoch\":{}",
+                                        gap_ms, picture.sequence, state.current_epoch
+                                    ),
+                                );
+                            }
+                        }
+                        d_last_present = Some(now_p);
                         state.skipped_present_in_burst = false;
                         state.last_catch_up = None;
                         if presentation.record_presented(
@@ -3650,6 +3833,35 @@ mod tests {
             assert_eq!(p.flush_calls, flushes);
             assert_eq!(p.open_codecs.lock().unwrap().len(), opens);
         }
+    }
+
+    #[test]
+    fn mid_epoch_idr_reopens_only_when_decoder_headers_change() {
+        let mut p = MockPresenter::default();
+        let mut decoder = Some(p.open_decoder(Codec::H264).unwrap());
+        let mut state = DecodeWorkerState::new(Codec::H264, 1, 1, (1920, 1080), (1280, 720));
+
+        // Initial IDR seeds cached parameter-set headers without reopening.
+        let idr1 = test_frame(1, true);
+        assert!(!state.bootstrap_needs_reopen(&idr1, &mut p, &mut decoder));
+        assert_eq!(p.flush_calls, 0);
+
+        // Mid-epoch IDR with identical SPS/PPS + dynamic SEI must NOT reopen.
+        let mut idr_with_sei = test_frame(2, true);
+        // Insert a changing H.264 SEI NAL (type 6) between PPS and IDR slice.
+        let idr_slice_pos = idr_with_sei.data.len() - 5;
+        idr_with_sei
+            .data
+            .splice(idr_slice_pos..idr_slice_pos, [0, 0, 1, 0x06, 0x01, 0x99]);
+        assert!(!state.bootstrap_needs_reopen(&idr_with_sei, &mut p, &mut decoder));
+        assert_eq!(p.flush_calls, 0);
+
+        // Mid-epoch IDR with changed SPS/PPS triggers decoder reopen and refreshes headers.
+        let mut idr3 = test_frame(3, true);
+        idr3.data[4] = 2;
+        assert!(state.bootstrap_needs_reopen(&idr3, &mut p, &mut decoder));
+        // Subsequent IDR matching the new SPS/PPS no longer reopens.
+        assert!(!state.bootstrap_needs_reopen(&idr3, &mut p, &mut decoder));
     }
 
     #[test]

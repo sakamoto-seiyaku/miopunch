@@ -168,6 +168,7 @@ struct PendingVideo {
     frames: VecDeque<(Instant, HostStreamItem)>,
     configuration: Option<HostStreamItem>,
     waiting: bool,
+    waiting_drops: u64,
     failure: Option<io::Error>,
 }
 
@@ -180,15 +181,27 @@ impl PendingVideo {
         }
     }
 
-    fn shed_dependents(&mut self) {
+    fn shed_dependents(&mut self, reason: &'static str) {
         // The handshake and a pending reset cannot request another IDR until
         // their first frame arrives. Keep just that independent anchor.
+        let before = self.frames.len();
         let keep = matches!(
             self.frames.front(),
             Some((_, HostStreamItem::Reconfigured { .. }))
         ) || matches!(self.frames.front(), Some((_, HostStreamItem::Frame(frame))) if frame.random_access);
         self.frames.truncate(usize::from(keep));
         self.waiting = true;
+        if crate::desktop_stream::diag_log::enabled() {
+            crate::desktop_stream::diag_log::emit(
+                "host-bridge",
+                &format!(
+                    "\"event\":\"shed\",\"reason\":\"{}\",\"before\":{},\"kept\":{}",
+                    reason,
+                    before,
+                    usize::from(keep)
+                ),
+            );
+        }
     }
 
     fn expire(&mut self, now: Instant) -> bool {
@@ -202,7 +215,7 @@ impl PendingVideo {
         if oldest
             .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= Duration::from_millis(150))
         {
-            self.shed_dependents();
+            self.shed_dependents("expired_150ms");
             return true;
         }
         false
@@ -214,6 +227,13 @@ impl PendingVideo {
             HostStreamItem::Reconfigured { .. } => true,
         };
         if idr {
+            if self.waiting_drops > 0 && crate::desktop_stream::diag_log::enabled() {
+                crate::desktop_stream::diag_log::emit(
+                    "host-bridge",
+                    &format!("\"event\":\"idr_cleared\",\"waiting_drops\":{}", self.waiting_drops),
+                );
+            }
+            self.waiting_drops = 0;
             self.retire();
             if let Some(mut pending) = self.configuration.take()
                 && let HostStreamItem::Reconfigured { first_frame, .. } = &mut pending
@@ -224,9 +244,10 @@ impl PendingVideo {
             }
             self.waiting = false;
         } else if self.waiting {
+            self.waiting_drops += 1;
             return false;
         } else if self.frames.len() == STREAM_FRAME_BUFFER {
-            self.shed_dependents();
+            self.shed_dependents("buffer_full");
             return true;
         } else if self.expire(now) {
             return true;

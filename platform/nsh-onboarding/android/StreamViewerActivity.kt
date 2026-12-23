@@ -1511,6 +1511,7 @@ private class StreamDecoder(
     @Volatile private var reading = false
     @Volatile private var outputFailed = false
     private var headers: List<ByteBuffer>? = null
+    private var scratchBuffer: ByteBuffer? = null
     private var needsRandomAccess = true
     private var leasedInput = -1
     private val meta = LongArray(8)
@@ -1761,13 +1762,26 @@ private class StreamDecoder(
             requestKeyframe(REASON_DECODER_ERROR)
             return
         }
-        // Only a bootstrap needs a separate view to inspect the in-band headers.
+        // Bootstrap IDRs configure the codec; mid-epoch H.264/HEVC IDRs also check for
+        // in-band CSD changes (e.g. seamless host encoder bitrate reopen) without flushing
+        // when headers are unchanged.
         val bootstrap = if (needsRandomAccess) {
-            val bytes = ByteBuffer.allocateDirect(length.toInt())
+            val bytes = borrowScratch(length.toInt())
             if (viewer.nativeVideo(handle, bytes, meta, 0) != EVENT_VIDEO) return
             if (!configure(current, bytes)) {
                 recover(current)
                 return
+            }
+            bytes
+        } else if (randomAccess && formatCodec != CODEC_AV1 && headers != null) {
+            val bytes = borrowScratch(length.toInt())
+            if (viewer.nativeVideo(handle, bytes, meta, 0) != EVENT_VIDEO) return
+            val nextConfig = extractAnnexBConfig(formatCodec, bytes)
+            if (nextConfig != null && nextConfig != headers) {
+                if (!configure(current, bytes, precomputedCsd = nextConfig)) {
+                    recover(current)
+                    return
+                }
             }
             bytes
         } else null
@@ -1804,7 +1818,22 @@ private class StreamDecoder(
         synchronized(surfaceGate) { surfaceGate.notifyAll() }
     }
 
-    private fun configure(current: Target, payload: ByteBuffer): Boolean {
+    private fun borrowScratch(size: Int): ByteBuffer {
+        var buf = scratchBuffer
+        if (buf == null || buf.capacity() < size) {
+            buf = ByteBuffer.allocateDirect(size)
+            scratchBuffer = buf
+        }
+        buf.clear()
+        buf.limit(size)
+        return buf
+    }
+
+    private fun configure(
+        current: Target,
+        payload: ByteBuffer,
+        precomputedCsd: List<ByteBuffer>? = null,
+    ): Boolean {
         if (!isCurrent(current)) return false
         val mime = when (formatCodec) {
             CODEC_H264 -> MediaFormat.MIMETYPE_VIDEO_AVC
@@ -1814,10 +1843,14 @@ private class StreamDecoder(
         }
         val format = MediaFormat.createVideoFormat(mime, width, height)
         // AV1 random access frames already contain the in-band sequence header OBU.
-        if (formatCodec != CODEC_AV1 && !setAnnexBConfig(format, formatCodec, payload)) return false
-        val config = if (formatCodec == CODEC_AV1) null else
-            listOfNotNull(format.getByteBuffer("csd-0"), format.getByteBuffer("csd-1"))
-                .map { it.asReadOnlyBuffer() }
+        val config = if (formatCodec == CODEC_AV1) {
+            null
+        } else {
+            val csd = precomputedCsd ?: extractAnnexBConfig(formatCodec, payload) ?: return false
+            format.setByteBuffer("csd-0", csd[0].duplicate())
+            if (csd.size > 1) format.setByteBuffer("csd-1", csd[1].duplicate())
+            csd.map { it.asReadOnlyBuffer() }
+        }
         val existing = codec
         if (existing != null && config != null && config == headers && !outputFailed) {
             try {
@@ -1835,6 +1868,7 @@ private class StreamDecoder(
         disposeCodec()
         format.setInteger(MediaFormat.KEY_ROTATION, rotation)
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_FRAME_BYTES)
+        var sawTransientFailure = false
         for (info in codecs) {
             if (!isCurrent(current)) return false
             if (info.isEncoder || info.supportedTypes.none { it.equals(mime, true) }) continue
@@ -1856,6 +1890,7 @@ private class StreamDecoder(
                 MediaCodec.createByCodecName(info.name)
             } catch (e: java.io.IOException) {
                 if (!isCurrent(current)) return false
+                sawTransientFailure = true
                 Log.w(TAG, "Cannot create decoder=${info.name} mime=$mime", e)
                 continue
             }
@@ -1884,12 +1919,13 @@ private class StreamDecoder(
                 Log.w(TAG, "Decoder ${info.name} rejected $mime ${width}x$height", e)
             } catch (e: IllegalStateException) {
                 if (!isCurrent(current)) return false
+                sawTransientFailure = true
                 Log.w(TAG, "Cannot start decoder=${info.name} mime=$mime", e)
             } finally {
                 if (!installed) releaseCodec(active, current)
             }
         }
-        if (!isCurrent(current)) return false
+        if (!isCurrent(current) || sawTransientFailure) return false
         throw UnsupportedVideo()
     }
 
@@ -2148,16 +2184,23 @@ private class PendingFrames {
     }
 }
 
-/** Extract parameter-set NALs on decoder configuration only. Encoded frames remain in the direct buffer. */
-private fun setAnnexBConfig(format: MediaFormat, codec: Int, bytes: ByteBuffer): Boolean {
+/**
+ * Extract Annex-B parameter-set buffers without mutating the source position.
+ * Stops at the first VCL/IDR NAL or after 64 KiB so periodic IDRs never scan
+ * megabytes of coded slice payload.
+ */
+private fun extractAnnexBConfig(codec: Int, bytes: ByteBuffer): List<ByteBuffer>? {
+    if (codec != CODEC_H264 && codec != CODEC_HEVC) return null
     val avc = codec == CODEC_H264
+    val base = bytes.position()
+    val scanLimit = minOf(bytes.limit(), base + 64 * 1024)
     val offsets = IntArray(3)
     val lengths = IntArray(3)
     var randomAccess = false
-    var start = nextStartCode(bytes, 0)
+    var start = nextStartCode(bytes, base, scanLimit)
     while (start >= 0) {
         val body = start + if (bytes.get(start + 2).toInt() == 1) 3 else 4
-        val next = nextStartCode(bytes, body)
+        val next = nextStartCode(bytes, body, scanLimit)
         val end = if (next >= 0) next else bytes.limit()
         if (end - body >= 2) {
             val header = bytes.get(body).toInt() and 0xff
@@ -2167,31 +2210,37 @@ private fun setAnnexBConfig(format: MediaFormat, codec: Int, bytes: ByteBuffer):
                 offsets[index] = body
                 lengths[index] = end - body
             }
-            if ((avc && type == 5) || (!avc && type in 19..20)) randomAccess = true
+            if ((avc && type == 5) || (!avc && type in 19..20)) {
+                randomAccess = true
+                break
+            }
+            if ((avc && type in 1..4) || (!avc && type < 32)) {
+                break
+            }
         }
         start = next
     }
-    if (!randomAccess || lengths[0] == 0 || lengths[1] == 0 || (!avc && lengths[2] == 0)) return false
-    if (avc) {
-        format.setByteBuffer("csd-0", ByteBuffer.allocate(4 + lengths[0]).apply {
+    if (!randomAccess || lengths[0] == 0 || lengths[1] == 0 || (!avc && lengths[2] == 0)) return null
+    return if (avc) {
+        val csd0 = ByteBuffer.allocate(4 + lengths[0]).apply {
             putNal(bytes, offsets[0], lengths[0])
             flip()
-        })
-        format.setByteBuffer("csd-1", ByteBuffer.allocate(4 + lengths[1]).apply {
+        }
+        val csd1 = ByteBuffer.allocate(4 + lengths[1]).apply {
             putNal(bytes, offsets[1], lengths[1])
             flip()
-        })
+        }
+        listOf(csd0, csd1)
     } else {
-        format.setByteBuffer("csd-0", ByteBuffer.allocate(12 + lengths.sum()).apply {
+        val csd0 = ByteBuffer.allocate(12 + lengths.sum()).apply {
             for (index in offsets.indices) putNal(bytes, offsets[index], lengths[index])
             flip()
-        })
+        }
+        listOf(csd0)
     }
-    return true
 }
 
-private fun nextStartCode(bytes: ByteBuffer, from: Int): Int {
-    val limit = bytes.limit()
+private fun nextStartCode(bytes: ByteBuffer, from: Int, limit: Int = bytes.limit()): Int {
     for (index in from until limit - 2) {
         if (bytes.get(index).toInt() != 0 || bytes.get(index + 1).toInt() != 0) continue
         val third = bytes.get(index + 2).toInt()

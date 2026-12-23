@@ -12,6 +12,10 @@
 #define MIO_EXPORT
 #endif
 
+#define MIO_CODEC_H264 0
+#define MIO_CODEC_HEVC 1
+#define MIO_CODEC_AV1 2
+
 typedef struct MioSessionInfo {
     int32_t codec;
     int64_t adapter_luid;

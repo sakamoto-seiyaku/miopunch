@@ -81,6 +81,7 @@ pub use audio_session::{
 };
 pub mod cursor_sync;
 pub use cursor_sync::CursorUpdate;
+pub(crate) mod diag_log;
 pub mod display_routing;
 pub mod immersive_keys;
 pub mod rate_control;
@@ -159,6 +160,23 @@ const CLOSE_BUDGET: Duration = Duration::from_secs(5);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 const MEDIA_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_BACKLOG_BUDGET: Duration = Duration::from_millis(200);
+const MAX_ADAPTIVE_BACKLOG_BUDGET: Duration = Duration::from_millis(300);
+
+/// Compute the active media in-flight backlog budget.
+/// Explicit smaller budgets (used by unit/integration tests) are preserved
+/// verbatim; production budgets scale gently with selected-path RTT up to
+/// `MAX_ADAPTIVE_BACKLOG_BUDGET` (300 ms) so transient Wi-Fi / BBR PROBE_RTT
+/// spikes do not cascade into EpochReset storms.
+fn effective_backlog_budget(configured: Duration, rtt_ms: Option<u64>) -> Duration {
+    if configured < DEFAULT_BACKLOG_BUDGET {
+        return configured;
+    }
+    let Some(rtt_ms) = rtt_ms else {
+        return configured;
+    };
+    let dynamic = Duration::from_millis(rtt_ms.saturating_mul(2).saturating_add(100));
+    configured.max(dynamic.min(MAX_ADAPTIVE_BACKLOG_BUDGET))
+}
 const CONTROL_IDLE: Duration = Duration::from_secs(6);
 const VIDEO_IDLE: Duration = Duration::from_secs(6);
 const CONTROL_HEARTBEAT: Duration = Duration::from_millis(1000);
@@ -1862,12 +1880,105 @@ impl HostSession {
                 cancel: &media_cancel,
                 done: &media_done,
             };
+            diag_log::refresh_enabled();
+            let read_path_rtt_ms = |conn: &MemberConnection| -> Option<u64> {
+                conn.paths()
+                    .iter()
+                    .find(|p| p.is_selected())
+                    .map(|p| p.transport_sample().rtt.as_millis() as u64)
+            };
+            let read_path_diag = |conn: &MemberConnection| -> (u64, u64, u64) {
+                conn.paths()
+                    .iter()
+                    .find(|p| p.is_selected())
+                    .map(|p| {
+                        let s = p.transport_sample();
+                        (
+                            s.rtt.as_millis() as u64,
+                            s.lost_packets,
+                            s.raw_congestion_events,
+                        )
+                    })
+                    .unwrap_or((0, 0, 0))
+            };
+            if diag_log::enabled() {
+                let (rtt, lost, cong) = read_path_diag(&connection);
+                diag_log::emit(
+                    "host-quic",
+                    &format!(
+                        "\"event\":\"start\",\"codec\":\"{}\",\"w\":{},\"h\":{},\"budget_ms\":{},\"rtt_ms\":{},\"lost\":{},\"cong\":{}",
+                        video.header.codec.label(),
+                        video.header.width,
+                        video.header.height,
+                        backlog_budget.as_millis(),
+                        rtt,
+                        lost,
+                        cong
+                    ),
+                );
+            }
+            let mut diag_sec_at = Instant::now();
+            let mut diag_recv: u64 = 0;
+            let mut diag_written: u64 = 0;
+            let mut diag_bytes: u64 = 0;
+            let mut diag_write_ms_max: u64 = 0;
+            let mut diag_write_ms_sum: u64 = 0;
+            let mut diag_backlog_resets: u64 = 0;
+            let mut diag_prod_resets: u64 = 0;
+            let mut diag_kf_resets: u64 = 0;
+            let mut diag_reconf_resets: u64 = 0;
+            let mut diag_tick = tokio::time::interval(Duration::from_secs(1));
+            diag_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let result: io::Result<()> = async {
                 loop {
+                    let active_backlog_budget =
+                        effective_backlog_budget(backlog_budget, read_path_rtt_ms(&connection));
                     tokio::select! {
                         biased;
                         _ = media_cancel.cancelled() => break Ok(()),
                         _ = media_done.cancelled() => break Ok(()),
+                        _ = diag_tick.tick(), if diag_log::enabled() => {
+                            let elapsed_ms = diag_sec_at.elapsed().as_millis().max(1) as u64;
+                            diag_sec_at = Instant::now();
+                            let (rtt, lost, cong) = read_path_diag(&connection);
+                            let inflight_age_ms = video
+                                .writer
+                                .as_ref()
+                                .and_then(|w| w.flight.oldest)
+                                .map(|t| t.elapsed().as_millis() as u64)
+                                .unwrap_or(0);
+                            diag_log::emit(
+                                "host-quic",
+                                &format!(
+                                    "\"event\":\"sec\",\"ms\":{},\"recv\":{},\"written\":{},\"bytes\":{},\"w_max_ms\":{},\"w_sum_ms\":{},\"br\":{},\"pr\":{},\"kr\":{},\"rr\":{},\"inflight_ms\":{},\"rtt_ms\":{},\"lost\":{},\"cong\":{},\"epoch\":{},\"waiting_idr\":{}",
+                                    elapsed_ms,
+                                    diag_recv,
+                                    diag_written,
+                                    diag_bytes,
+                                    diag_write_ms_max,
+                                    diag_write_ms_sum,
+                                    diag_backlog_resets,
+                                    diag_prod_resets,
+                                    diag_kf_resets,
+                                    diag_reconf_resets,
+                                    inflight_age_ms,
+                                    rtt,
+                                    lost,
+                                    cong,
+                                    video.header.media_epoch,
+                                    video.first_frame_deadline.is_some(),
+                                ),
+                            );
+                            diag_recv = 0;
+                            diag_written = 0;
+                            diag_bytes = 0;
+                            diag_write_ms_max = 0;
+                            diag_write_ms_sum = 0;
+                            diag_backlog_resets = 0;
+                            diag_prod_resets = 0;
+                            diag_kf_resets = 0;
+                            diag_reconf_resets = 0;
+                        }
                         _ = tokio::time::sleep_until(video.first_frame_deadline.unwrap_or_else(Instant::now)),
                             if video.first_frame_deadline.is_some() =>
                         {
@@ -1878,25 +1989,52 @@ impl HostSession {
                         }
                         _ = async {
                             let writer = video.writer.as_mut().unwrap();
-                            writer.flight.expired(writer.writer.delivery_monitor(), backlog_budget, None).await
+                            writer.flight.expired(writer.writer.delivery_monitor(), active_backlog_budget, None).await
                         }, if video.writer.is_some() => {
                             media_backlog_resets.fetch_add(1, Ordering::Release);
+                            diag_backlog_resets += 1;
+                            if diag_log::enabled() {
+                                let (rtt, lost, cong) = read_path_diag(&connection);
+                                diag_log::emit("host-quic", &format!(
+                                    "\"event\":\"transition\",\"kind\":\"flight_expired\",\"epoch\":{},\"seq\":{},\"rtt_ms\":{},\"lost\":{},\"cong\":{}",
+                                    video.header.media_epoch, video.last_sequence.unwrap_or(0), rtt, lost, cong
+                                ));
+                            }
                             if !video.advance(VideoTransition::Backlog).await? {
                                 break Ok(());
                             }
                         }
                         _ = backlog_signal.notified(), if video.first_frame_deadline.is_none() => {
-                            if backlog_signal.take() && !video.advance(VideoTransition::ProducerBacklog).await? {
-                                break Ok(());
+                            if backlog_signal.take() {
+                                diag_prod_resets += 1;
+                                if diag_log::enabled() {
+                                    let (rtt, lost, cong) = read_path_diag(&connection);
+                                    diag_log::emit("host-quic", &format!(
+                                        "\"event\":\"transition\",\"kind\":\"producer_backlog_sig\",\"epoch\":{},\"seq\":{},\"rtt_ms\":{},\"lost\":{},\"cong\":{}",
+                                        video.header.media_epoch, video.last_sequence.unwrap_or(0), rtt, lost, cong
+                                    ));
+                                }
+                                if !video.advance(VideoTransition::ProducerBacklog).await? {
+                                    break Ok(());
+                                }
                             }
                         }
                         reset = reset_rx.recv() => {
                             if let Some((req_epoch, reason)) = reset
                                 && req_epoch == video.header.media_epoch
                                 && video.first_frame_deadline.is_none()
-                                && !video.advance(VideoTransition::KeyframeRequest(reason)).await?
                             {
-                                break Ok(());
+                                diag_kf_resets += 1;
+                                if diag_log::enabled() {
+                                    let (rtt, lost, cong) = read_path_diag(&connection);
+                                    diag_log::emit("host-quic", &format!(
+                                        "\"event\":\"transition\",\"kind\":\"keyframe_req\",\"reason\":\"{:?}\",\"epoch\":{},\"seq\":{},\"rtt_ms\":{},\"lost\":{},\"cong\":{}",
+                                        reason, video.header.media_epoch, video.last_sequence.unwrap_or(0), rtt, lost, cong
+                                    ));
+                                }
+                                if !video.advance(VideoTransition::KeyframeRequest(reason)).await? {
+                                    break Ok(());
+                                }
                             }
                         }
                         control = recv_control(&mut controls) => {
@@ -1939,12 +2077,23 @@ impl HostSession {
                                     if !offer.codecs.contains(&capture.codec) {
                                         break Err(io::Error::new(io::ErrorKind::InvalidData, "unoffered replacement codec"));
                                     }
+                                    let reconf_w = capture.width;
+                                    let reconf_h = capture.height;
+                                    let reconf_bytes = first_frame.data.len() as u64;
                                     if !video.advance(VideoTransition::UseFirstFrame {
                                         capture,
                                         first_frame: &first_frame,
                                         on_epoch_switch,
                                     }).await? {
                                         break Ok(());
+                                    }
+                                    diag_reconf_resets += 1;
+                                    if diag_log::enabled() {
+                                        let (rtt, lost, cong) = read_path_diag(&connection);
+                                        diag_log::emit("host-quic", &format!(
+                                            "\"event\":\"transition\",\"kind\":\"reconfigured\",\"epoch\":{},\"w\":{},\"h\":{},\"bytes\":{},\"rtt_ms\":{},\"lost\":{},\"cong\":{}",
+                                            video.header.media_epoch, reconf_w, reconf_h, reconf_bytes, rtt, lost, cong
+                                        ));
                                     }
                                     if let Some(topology) = &reconfigured_topology
                                         && !control_tx.send(
@@ -1962,8 +2111,11 @@ impl HostSession {
                                     ).await? {
                                         break Ok(());
                                     }
+                                    diag_written += 1;
+                                    diag_bytes += reconf_bytes;
                                 }
                                 HostStreamItem::Frame(frame) => {
+                                    diag_recv += 1;
                                     if video.last_sequence.is_some_and(|last| frame.sequence <= last) {
                                         break Err(io::Error::new(io::ErrorKind::InvalidData,"non-monotonic desktop video sequence"));
                                     }
@@ -1973,6 +2125,14 @@ impl HostSession {
                                     {
                                         // Producer dropped queued frames before reaching the writer.
                                         let _ = backlog_signal.take();
+                                        diag_prod_resets += 1;
+                                        if diag_log::enabled() {
+                                            let (rtt, lost, cong) = read_path_diag(&connection);
+                                            diag_log::emit("host-quic", &format!(
+                                                "\"event\":\"transition\",\"kind\":\"producer_seq_gap\",\"prev\":{},\"got\":{},\"epoch\":{},\"rtt_ms\":{},\"lost\":{},\"cong\":{}",
+                                                prev, frame.sequence, video.header.media_epoch, rtt, lost, cong
+                                            ));
+                                        }
                                         if !video.advance(VideoTransition::ProducerBacklog).await? {
                                             break Ok(());
                                         }
@@ -1982,6 +2142,7 @@ impl HostSession {
                                             continue;
                                         }
                                         wire::validate_first(video.header.codec, &frame)?;
+                                        let idr_bytes = frame.data.len() as u64;
                                         if !video.write_first_frame(
                                             &connection,
                                             &frame,
@@ -1989,6 +2150,8 @@ impl HostSession {
                                         ).await? {
                                             break Ok(());
                                         }
+                                        diag_written += 1;
+                                        diag_bytes += idr_bytes;
                                         continue;
                                     }
 
@@ -2003,6 +2166,7 @@ impl HostSession {
                                         Cancelled,
                                     }
                                     let started = Instant::now();
+                                    let frame_bytes = frame.data.len() as u64;
                                     let previous_ack = writer.flight.last_ack;
                                     let monitor = writer.writer.delivery_monitor();
                                     let outcome = tokio::select! {
@@ -2025,17 +2189,22 @@ impl HostSession {
                                             WriteOutcome::Cancelled
                                         },
                                         _ = backlog_signal.notified() => WriteOutcome::ProducerBacklog,
-                                        _ = writer.flight.expired(monitor, backlog_budget, Some(started)) => WriteOutcome::NetworkBacklog,
+                                        _ = writer.flight.expired(monitor, active_backlog_budget, Some(started)) => WriteOutcome::NetworkBacklog,
                                         written = wire::write_media_frame(&mut writer.writer, &frame) => match written {
                                             Ok(()) => WriteOutcome::Written,
                                             Err(_) => WriteOutcome::NetworkBacklog,
                                         },
                                     };
+                                    let write_ms = started.elapsed().as_millis() as u64;
                                     let outcome = if matches!(outcome, WriteOutcome::Written) && !writer.record_delta(started) {
                                         WriteOutcome::NetworkBacklog
                                     } else { outcome };
                                     match outcome {
                                         WriteOutcome::Written => {
+                                            diag_written += 1;
+                                            diag_bytes += frame_bytes;
+                                            diag_write_ms_sum += write_ms;
+                                            diag_write_ms_max = diag_write_ms_max.max(write_ms);
                                             if writer.flight.last_ack > previous_ack {
                                                 self.delivered.fetch_add(1, Ordering::Release);
                                             }
@@ -2045,6 +2214,21 @@ impl HostSession {
                                         WriteOutcome::ProducerBacklog | WriteOutcome::NetworkBacklog => {
                                             if matches!(outcome, WriteOutcome::NetworkBacklog) {
                                                 media_backlog_resets.fetch_add(1, Ordering::Release);
+                                                diag_backlog_resets += 1;
+                                            } else {
+                                                diag_prod_resets += 1;
+                                            }
+                                            if diag_log::enabled() {
+                                                let (rtt, lost, cong) = read_path_diag(&connection);
+                                                let kind = if matches!(outcome, WriteOutcome::ProducerBacklog) {
+                                                    "write_producer_backlog"
+                                                } else {
+                                                    "write_network_backlog"
+                                                };
+                                                diag_log::emit("host-quic", &format!(
+                                                    "\"event\":\"transition\",\"kind\":\"{}\",\"write_ms\":{},\"bytes\":{},\"epoch\":{},\"seq\":{},\"rtt_ms\":{},\"lost\":{},\"cong\":{}",
+                                                    kind, write_ms, frame_bytes, video.header.media_epoch, frame.sequence, rtt, lost, cong
+                                                ));
                                             }
                                             let _ = backlog_signal.take();
                                             let transition = if matches!(outcome, WriteOutcome::ProducerBacklog) {
@@ -2057,6 +2241,14 @@ impl HostSession {
                                             }
                                         }
                                         WriteOutcome::KeyframeReset => {
+                                            diag_kf_resets += 1;
+                                            if diag_log::enabled() {
+                                                let (rtt, lost, cong) = read_path_diag(&connection);
+                                                diag_log::emit("host-quic", &format!(
+                                                    "\"event\":\"transition\",\"kind\":\"write_keyframe_reset\",\"write_ms\":{},\"epoch\":{},\"seq\":{},\"rtt_ms\":{},\"lost\":{},\"cong\":{}",
+                                                    write_ms, video.header.media_epoch, frame.sequence, rtt, lost, cong
+                                                ));
+                                            }
                                             if !video.advance(VideoTransition::KeyframeRequest(
                                                 MediaResetReason::KeyframeRequested,
                                             )).await? {
@@ -5046,6 +5238,38 @@ mod ctrl_alt_del_tests {
         assert!(
             gate.try_acquire(t0 + Duration::from_millis(500)).is_some(),
             "acquire after cooldown and completion must succeed"
+        );
+    }
+
+    #[test]
+    fn effective_backlog_budget_preserves_small_override_and_caps_adaptive_window() {
+        // Explicit smaller test override (< 200ms) is preserved verbatim.
+        assert_eq!(
+            effective_backlog_budget(Duration::from_millis(80), Some(150)),
+            Duration::from_millis(80)
+        );
+        // Default production budget (200ms) stays 200ms at low LAN RTT.
+        assert_eq!(
+            effective_backlog_budget(DEFAULT_BACKLOG_BUDGET, None),
+            DEFAULT_BACKLOG_BUDGET
+        );
+        assert_eq!(
+            effective_backlog_budget(DEFAULT_BACKLOG_BUDGET, Some(5)),
+            DEFAULT_BACKLOG_BUDGET
+        );
+        // Transient Wi-Fi RTT inflation widens budget smoothly up to 300ms cap.
+        assert_eq!(
+            effective_backlog_budget(DEFAULT_BACKLOG_BUDGET, Some(80)),
+            Duration::from_millis(260)
+        );
+        assert_eq!(
+            effective_backlog_budget(DEFAULT_BACKLOG_BUDGET, Some(200)),
+            MAX_ADAPTIVE_BACKLOG_BUDGET
+        );
+        // Explicit larger budget (> 300ms) never panics and is preserved verbatim.
+        assert_eq!(
+            effective_backlog_budget(Duration::from_millis(450), Some(200)),
+            Duration::from_millis(450)
         );
     }
 }

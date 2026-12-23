@@ -866,6 +866,9 @@ static void configure_encoder_options(MioHwVendor vendor, int codec,
     case MIO_HW_VENDOR_AMD:
         av_dict_set(options, "usage", "ultralowlatency", 0);
         av_dict_set(options, "rc", "cbr", 0);
+        if (codec == MIO_CODEC_H264 || codec == MIO_CODEC_HEVC) {
+            av_dict_set(options, "filler_data", "0", 0);
+        }
         av_dict_set(options, "async_depth", "1", 0);
         av_dict_set(options, "bf", "0", 0);
         av_dict_set(options, "forced_idr", "1", 0);
