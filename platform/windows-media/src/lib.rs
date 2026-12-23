@@ -77,8 +77,9 @@ pub use media::{BackendPacket, Codec, EncodedAccessUnit, EncodedVideo, map_encod
 
 mod config;
 pub use config::{
-    CodecCandidate, DEFAULT_LONG_GOP_SECONDS, DEFAULT_MIN_QP, EncoderConfig, EncoderParameters,
-    HardwareEncoderCandidate, HardwareVendor, MAX_VBV_BUFFER_BITS, MIN_LONG_GOP_FRAMES,
-    MIN_VBV_BUFFER_BITS, VENDOR_AMD, VENDOR_INTEL, VENDOR_NVIDIA, long_gop_frames,
-    qualify_encoder_session, select_hardware_encoder, select_texture_codec, tight_vbv_buffer_bits,
+    CodecCandidate, DEFAULT_LONG_GOP_SECONDS, DEFAULT_MIN_QP, DEFAULT_MIN_VBV_BITS, EncoderConfig,
+    EncoderParameters, HardwareEncoderCandidate, HardwareVendor, MAX_VBV_BUFFER_BITS,
+    MIN_LONG_GOP_FRAMES, MIN_VBV_BUFFER_BITS, VENDOR_AMD, VENDOR_INTEL, VENDOR_NVIDIA,
+    long_gop_frames, qualify_encoder_session, select_hardware_encoder, select_texture_codec,
+    tight_vbv_buffer_bits, vbv_buffer_bits_for_ceiling,
 };

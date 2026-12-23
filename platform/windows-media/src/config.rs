@@ -14,12 +14,14 @@ pub const DEFAULT_LONG_GOP_SECONDS: u32 = 30;
 /// Lower bound for long GOP frame interval so even 30 FPS streams never emit
 /// frequent periodic IDR spikes.
 pub const MIN_LONG_GOP_FRAMES: u32 = 1800;
-/// Minimum tight VBV buffer size in bits (256 kbits = 32 KiB) so low-bitrate /
-/// high-FPS streams retain enough headroom for IDR headers without collapsing.
+/// Absolute minimum VBV buffer size in bits (256 kbits = 32 KiB).
 pub const MIN_VBV_BUFFER_BITS: u32 = 256_000;
-/// Upper bound for tight VBV buffer size in bits (32 Mbits = 4 MiB) to support
-/// up to 200 Mbps LAN streaming without clamping VBV below ~2 frames.
-pub const MAX_VBV_BUFFER_BITS: u32 = 32 * 1024 * 1024;
+/// Parsec-aligned default VBV floor in bits (2 Mbits = 250 KiB) so low-bitrate
+/// streams keep enough headroom for IDR headers and motion bursts without QP collapse.
+pub const DEFAULT_MIN_VBV_BITS: u32 = 2_000_000;
+/// Upper bound for VBV buffer size in bits (64 Mbits = 8 MiB) so up to 200 Mbps
+/// custom LAN streams retain the full 250ms VBV window (50 Mbits) unclamped.
+pub const MAX_VBV_BUFFER_BITS: u32 = 64 * 1024 * 1024;
 /// Safe minimum QP bound across H.264/HEVC/AV1 so flat/static desktop regions
 /// do not waste bits chasing imperceptible quantization noise.
 pub const DEFAULT_MIN_QP: u32 = 5;
@@ -33,17 +35,19 @@ pub fn long_gop_frames(fps: u32) -> i32 {
         .min(i32::MAX as u32) as i32
 }
 
-/// Compute a tight Parsec-style ~2-frame VBV buffer size in bits:
-/// `max(bitrate_bps * 2 / fps, MIN_VBV_BUFFER_BITS)`, clamped to `MAX_VBV_BUFFER_BITS`.
-/// Never returns 0 (which would cause NVENC to default to a multi-second VBV buffer).
-pub fn tight_vbv_buffer_bits(bitrate_kbps: u32, fps: u32) -> u32 {
-    let fps = u64::from(fps.max(1));
-    let bitrate_bps = u64::from(bitrate_kbps).saturating_mul(1000);
-    let two_frames = bitrate_bps.saturating_mul(2) / fps;
-    two_frames.clamp(
-        u64::from(MIN_VBV_BUFFER_BITS),
-        u64::from(MAX_VBV_BUFFER_BITS),
-    ) as u32
+/// Compute the Parsec-aligned 250ms VBV buffer size in bits tied to the user's
+/// configured ceiling bitrate: `max(2_000_000, ceiling_kbps * 250)` capped at
+/// `MAX_VBV_BUFFER_BITS` (64 MiB).
+pub fn vbv_buffer_bits_for_ceiling(ceiling_kbps: u32) -> u32 {
+    let quarter_sec_bits = u64::from(ceiling_kbps).saturating_mul(250);
+    quarter_sec_bits
+        .max(u64::from(DEFAULT_MIN_VBV_BITS))
+        .min(u64::from(MAX_VBV_BUFFER_BITS)) as u32
+}
+
+/// Legacy compatibility wrapper delegating to [`vbv_buffer_bits_for_ceiling`].
+pub fn tight_vbv_buffer_bits(bitrate_kbps: u32, _fps: u32) -> u32 {
+    vbv_buffer_bits_for_ceiling(bitrate_kbps)
 }
 
 /// Inputs to the hardware encoder adapter. Supports explicit target bitrates
@@ -57,13 +61,17 @@ pub struct EncoderConfig {
     pub fps: u32,
     pub quality: f32,
     pub bitrate_kbps: Option<u32>,
+    /// Optional explicit VBV buffer size in bits (when tied to a higher user
+    /// ceiling bitrate during congestion step-down). `None` derives the 250ms
+    /// Parsec VBV from the resolved `bitrate_kbps`.
+    pub vbv_buffer_bits: Option<u32>,
     pub keyframe_interval: Option<u32>,
     pub min_qp: u32,
 }
 
 impl EncoderConfig {
-    /// Default desktop streaming config: 60 FPS, long GOP (`>= 1800`), tight
-    /// ~2-frame VBV, and safe min-QP bound.
+    /// Default desktop streaming config: 60 FPS, long GOP (`>= 1800`), 250ms VBV,
+    /// and safe min-QP bound.
     pub fn desktop(codec: Codec, width: u32, height: u32) -> Self {
         Self {
             codec,
@@ -72,13 +80,14 @@ impl EncoderConfig {
             fps: 60,
             quality: 0.67,
             bitrate_kbps: None,
+            vbv_buffer_bits: None,
             keyframe_interval: Some(long_gop_frames(60) as u32),
             min_qp: DEFAULT_MIN_QP,
         }
     }
 
     /// Parsec-aligned desktop stream config with explicit target FPS and
-    /// dynamic congestion bitrate (kbps), long GOP, tight VBV, and min-QP.
+    /// dynamic congestion bitrate (kbps), long GOP, 250ms VBV, and min-QP.
     pub fn desktop_stream(
         codec: Codec,
         width: u32,
@@ -93,9 +102,16 @@ impl EncoderConfig {
             fps,
             quality: 0.67,
             bitrate_kbps: Some(bitrate_kbps),
+            vbv_buffer_bits: None,
             keyframe_interval: Some(long_gop_frames(fps) as u32),
             min_qp: DEFAULT_MIN_QP,
         }
+    }
+
+    /// Bind an explicit ceiling-derived VBV buffer size in bits.
+    pub fn with_vbv_buffer_bits(mut self, vbv_buffer_bits: u32) -> Self {
+        self.vbv_buffer_bits = Some(vbv_buffer_bits);
+        self
     }
 
     pub fn parameters(&self) -> io::Result<EncoderParameters> {
@@ -131,13 +147,16 @@ impl EncoderConfig {
             Some(explicit) => explicit,
             None => hardware_bitrate(self.codec, self.width, self.height, self.quality),
         };
-        if bitrate_kbps == 0 || bitrate_kbps > i32::MAX as u32 {
+        if bitrate_kbps == 0 || bitrate_kbps > 500_000 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "hardware bitrate is outside the backend range",
             ));
         }
-        let vbv_buffer_bits = tight_vbv_buffer_bits(bitrate_kbps, self.fps);
+        let vbv_buffer_bits = match self.vbv_buffer_bits {
+            Some(0) | None => vbv_buffer_bits_for_ceiling(bitrate_kbps),
+            Some(explicit) => explicit.clamp(MIN_VBV_BUFFER_BITS, MAX_VBV_BUFFER_BITS),
+        };
         Ok(EncoderParameters {
             codec: self.codec,
             width: self.width,
@@ -159,7 +178,7 @@ pub struct EncoderParameters {
     pub fps: u32,
     /// Kilobits per second.
     pub bitrate_kbps: u32,
-    /// Tight ~2-frame VBV buffer size in bits (never 0).
+    /// Parsec-aligned 250ms VBV buffer size in bits (`>= 2 Mbits`, capped at 64 MiB).
     pub vbv_buffer_bits: u32,
     pub gop: i32,
     /// Safe minimum QP bound to prevent bit waste on static/flat desktop regions.
@@ -386,34 +405,39 @@ mod tests {
         assert_eq!(parameters.gop, 1800);
         assert_eq!(parameters.bitrate_kbps, 2777);
         assert_eq!(parameters.min_qp, DEFAULT_MIN_QP);
-        assert_eq!(parameters.vbv_buffer_bits, tight_vbv_buffer_bits(2777, 60));
-        assert!(parameters.vbv_buffer_bits >= MIN_VBV_BUFFER_BITS);
+        assert_eq!(parameters.vbv_buffer_bits, vbv_buffer_bits_for_ceiling(2777));
+        assert_eq!(parameters.vbv_buffer_bits, DEFAULT_MIN_VBV_BITS);
 
-        // Parsec explicit bitrate stream config at 30 / 60 / 120 FPS.
+        // Parsec explicit bitrate stream config at 30 / 60 / 120 FPS:
+        // VBV = max(2 Mbits, ceiling_kbps * 250) (250ms window).
         let p30 = EncoderConfig::desktop_stream(Codec::Av1, 1920, 1080, 30, 10_000)
             .parameters()
             .unwrap();
         assert_eq!(p30.gop, 1800);
         assert_eq!(p30.bitrate_kbps, 10_000);
-        assert_eq!(p30.vbv_buffer_bits, 666_666);
+        assert_eq!(p30.vbv_buffer_bits, 2_500_000);
 
-        let p60 = EncoderConfig::desktop_stream(Codec::Hevc, 2560, 1440, 60, 10_000)
+        let p60 = EncoderConfig::desktop_stream(Codec::Hevc, 2560, 1440, 60, 50_000)
             .parameters()
             .unwrap();
         assert_eq!(p60.gop, 1800);
-        assert_eq!(p60.vbv_buffer_bits, 333_333);
+        assert_eq!(p60.vbv_buffer_bits, 12_500_000);
 
+        // Explicit ceiling-bound VBV stays fixed even when target bitrate drops.
         let p120 = EncoderConfig::desktop_stream(Codec::Av1, 1920, 1080, 120, 20_000)
+            .with_vbv_buffer_bits(vbv_buffer_bits_for_ceiling(50_000))
             .parameters()
             .unwrap();
         assert_eq!(p120.gop, 3600);
-        assert_eq!(p120.vbv_buffer_bits, 333_333);
+        assert_eq!(p120.vbv_buffer_bits, 12_500_000);
 
-        // Low bitrate / high FPS clamps at MIN_VBV_BUFFER_BITS (never 0).
-        assert_eq!(tight_vbv_buffer_bits(2_000, 120), MIN_VBV_BUFFER_BITS);
-        assert_eq!(tight_vbv_buffer_bits(0, 60), MIN_VBV_BUFFER_BITS);
-        // Huge bitrate clamps at MAX_VBV_BUFFER_BITS.
-        assert_eq!(tight_vbv_buffer_bits(500_000, 10), MAX_VBV_BUFFER_BITS);
+        // Low bitrate clamps at DEFAULT_MIN_VBV_BITS (2 Mbits), never 0.
+        assert_eq!(vbv_buffer_bits_for_ceiling(2_000), DEFAULT_MIN_VBV_BITS);
+        assert_eq!(vbv_buffer_bits_for_ceiling(0), DEFAULT_MIN_VBV_BITS);
+        // 200 Mbps custom LAN stream retains full 50 Mbits (250ms) unclamped.
+        assert_eq!(vbv_buffer_bits_for_ceiling(200_000), 50_000_000);
+        // Huge bitrate clamps at MAX_VBV_BUFFER_BITS (64 Mbits).
+        assert_eq!(vbv_buffer_bits_for_ceiling(500_000), MAX_VBV_BUFFER_BITS);
 
         config.keyframe_interval = None;
         assert_eq!(config.parameters().unwrap().gop, i32::MAX);
@@ -422,6 +446,19 @@ mod tests {
             config.parameters().unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+        // Explicit 0 matches C bridge fallback to the 250ms default VBV window.
+        let p_zero = EncoderConfig::desktop_stream(Codec::Hevc, 1920, 1080, 60, 50_000)
+            .with_vbv_buffer_bits(0)
+            .parameters()
+            .unwrap();
+        assert_eq!(p_zero.vbv_buffer_bits, 12_500_000);
+
+        let over_bitrate = EncoderConfig::desktop_stream(Codec::H264, 1920, 1080, 60, 500_001);
+        assert_eq!(
+            over_bitrate.parameters().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
         let invalid_bitrate = EncoderConfig::desktop_stream(Codec::H264, 1920, 1080, 60, 0);
         assert_eq!(
             invalid_bitrate.parameters().unwrap_err().kind(),

@@ -864,15 +864,24 @@ static void configure_encoder_options(MioHwVendor vendor, int codec,
 {
     switch (vendor) {
     case MIO_HW_VENDOR_AMD:
+        // Verified against bundled FFmpeg 8.1 (avcodec-62.dll):
+        // h264_amf, hevc_amf, and av1_amf all support usage=ultralowlatency,
+        // quality=speed, rc=vbr_peak (Peak-Constrained VBR), and filler_data=0.
+        // Note the FFmpeg 8.1 option name split for disabling RC frame skipping:
+        // h264_amf uses "frame_skipping", while hevc_amf / av1_amf use "skip_frame".
         av_dict_set(options, "usage", "ultralowlatency", 0);
-        av_dict_set(options, "rc", "cbr", 0);
-        if (codec == MIO_CODEC_H264 || codec == MIO_CODEC_HEVC) {
-            av_dict_set(options, "filler_data", "0", 0);
+        av_dict_set(options, "quality", "speed", 0);
+        av_dict_set(options, "rc", "vbr_peak", 0);
+        av_dict_set(options, "filler_data", "0", 0);
+        if (codec == MIO_CODEC_H264) {
+            av_dict_set(options, "frame_skipping", "0", 0);
+        } else if (codec == MIO_CODEC_HEVC || codec == MIO_CODEC_AV1) {
+            av_dict_set(options, "skip_frame", "0", 0);
         }
         av_dict_set(options, "async_depth", "1", 0);
         av_dict_set(options, "bf", "0", 0);
         av_dict_set(options, "forced_idr", "1", 0);
-        if (codec == 2) {
+        if (codec == MIO_CODEC_AV1) {
             if (width == 1920 && height == 1080) {
                 av_dict_set(options, "align", "1080p", 0);
                 snprintf(info->alignment, sizeof(info->alignment), "1080p");
@@ -881,17 +890,19 @@ static void configure_encoder_options(MioHwVendor vendor, int codec,
                 snprintf(info->alignment, sizeof(info->alignment), "64x16");
             }
             av_dict_set(options, "header_insertion_mode", "frame", 0);
-        } else if (codec == 1) {
+        } else if (codec == MIO_CODEC_HEVC) {
             av_dict_set(options, "header_insertion_mode", "idr", 0);
         }
         break;
     case MIO_HW_VENDOR_NVIDIA:
         // Verified against FFmpeg 8.1 (avcodec-62.dll) for h264_nvenc, hevc_nvenc,
-        // and av1_nvenc. Leaving AV_CODEC_FLAG_GLOBAL_HEADER unset emits inline
-        // SPS/PPS/VPS (H.264/HEVC) and sequence header OBUs (AV1) on keyframes.
+        // and av1_nvenc. rc=vbr with rc_max_rate = 1.2x bit_rate and qmin=5 matches
+        // Parsec's peak-constrained VBR and supports in-place reconfig_encoder()
+        // updates for averageBitRate, maxBitRate, and vbvBufferSize. Leaving
+        // AV_CODEC_FLAG_GLOBAL_HEADER unset emits inline parameter sets / seq OBUs.
         av_dict_set(options, "preset", "p1", 0);
         av_dict_set(options, "tune", "ull", 0);
-        av_dict_set(options, "rc", "cbr", 0);
+        av_dict_set(options, "rc", "vbr", 0);
         av_dict_set(options, "multipass", "disabled", 0);
         av_dict_set(options, "zerolatency", "1", 0);
         av_dict_set(options, "delay", "0", 0);
@@ -901,16 +912,17 @@ static void configure_encoder_options(MioHwVendor vendor, int codec,
         break;
     case MIO_HW_VENDOR_INTEL:
         // Verified against FFmpeg 8.1 (avcodec-62.dll) for h264_qsv, hevc_qsv,
-        // and av1_qsv. bit_rate == rc_max_rate selects CBR; unset
-        // AV_CODEC_FLAG_GLOBAL_HEADER keeps parameter sets / sequence headers inline.
+        // and av1_qsv. Setting rc_max_rate > bit_rate (1.2x) automatically selects
+        // MFX_RATECONTROL_VBR and supports live TargetKbps/MaxKbps/BufferSizeInKB
+        // resets. Unset AV_CODEC_FLAG_GLOBAL_HEADER keeps headers inline.
         av_dict_set(options, "preset", "veryfast", 0);
         av_dict_set(options, "async_depth", "1", 0);
         av_dict_set(options, "bf", "0", 0);
         av_dict_set(options, "forced_idr", "1", 0);
-        if (codec == 0 || codec == 1) {
+        if (codec == MIO_CODEC_H264 || codec == MIO_CODEC_HEVC) {
             av_dict_set(options, "idr_interval", "0", 0);
         }
-        if (codec == 0) {
+        if (codec == MIO_CODEC_H264) {
             av_dict_set(options, "repeat_pps", "1", 0);
         }
         break;
@@ -920,14 +932,21 @@ static void configure_encoder_options(MioHwVendor vendor, int codec,
     }
 }
 
-static uint32_t clamp_tight_vbv_bits(uint32_t bitrate_kbps, uint32_t fps, uint32_t requested_vbv_bits)
+static int64_t peak_bitrate_bps(uint32_t bitrate_kbps)
+{
+    return (int64_t)bitrate_kbps * 1200; // 1.2x target bitrate in bps
+}
+
+static uint32_t clamp_vbv_bits(uint32_t bitrate_kbps, uint32_t requested_vbv_bits)
 {
     const uint64_t min_vbv = 256000u;
-    const uint64_t max_vbv = 32u * 1024u * 1024u;
+    const uint64_t default_floor = 2000000u;
+    const uint64_t max_vbv = 64u * 1024u * 1024u;
     uint64_t vbv = requested_vbv_bits;
     if (vbv == 0) {
-        uint64_t safe_fps = fps > 0 ? (uint64_t)fps : 60u;
-        vbv = ((uint64_t)bitrate_kbps * 1000u * 2u) / safe_fps;
+        // Parsec-aligned 250ms VBV window with 2 Mbits floor.
+        uint64_t quarter_sec = (uint64_t)bitrate_kbps * 250u;
+        vbv = quarter_sec > default_floor ? quarter_sec : default_floor;
     }
     if (vbv < min_vbv) vbv = min_vbv;
     if (vbv > max_vbv) vbv = max_vbv;
@@ -963,7 +982,7 @@ static int open_encoder_on_device(ID3D11Device *device, const DXGI_ADAPTER_DESC1
     encoder->input_height = input_height;
     encoder->info.visible_width = width;
     encoder->info.visible_height = height;
-    if (vendor == MIO_HW_VENDOR_AMD && codec == 2) {
+    if (vendor == MIO_HW_VENDOR_AMD && codec == MIO_CODEC_AV1) {
         if (width == 1920 && height == 1080) {
             encoder->info.coded_width = width;
             encoder->info.coded_height = height + 2;
@@ -1043,9 +1062,9 @@ static int open_encoder_on_device(ID3D11Device *device, const DXGI_ADAPTER_DESC1
     context->height = height;
     context->time_base = (AVRational){1, 1000};
     context->framerate = (AVRational){fps, 1};
-    uint32_t effective_vbv = clamp_tight_vbv_bits(bitrate_kbps, fps, vbv_buffer_bits);
+    uint32_t effective_vbv = clamp_vbv_bits(bitrate_kbps, vbv_buffer_bits);
     context->bit_rate = (int64_t)bitrate_kbps * 1000;
-    context->rc_max_rate = context->bit_rate;
+    context->rc_max_rate = peak_bitrate_bps(bitrate_kbps);
     context->rc_buffer_size = (int)effective_vbv;
     context->rc_initial_buffer_occupancy = (int)(((uint64_t)effective_vbv * 3u) / 4u);
     context->gop_size = gop;
@@ -1120,7 +1139,8 @@ int mio_encoder_open(void *device, int codec, uint32_t input_width, uint32_t inp
         return fail_status(MIO_ERR_INVALID_ARG, error, size, "missing capture device or session info");
     if (codec_id(codec) == AV_CODEC_ID_NONE)
         return fail_status(MIO_ERR_UNSUPPORTED, error, size, "unsupported codec %d", codec);
-    if (!input_width || !input_height || !width || !height || !fps || !bitrate_kbps)
+    if (!input_width || !input_height || !width || !height || !fps || !bitrate_kbps ||
+        bitrate_kbps > 500000u)
         return fail_status(MIO_ERR_INVALID_ARG, error, size,
                            "invalid encoder dimensions, fps, or bitrate");
 
@@ -1234,16 +1254,9 @@ int mio_encoder_set_bitrate(void *opaque, uint32_t bitrate_kbps,
     if (encoder->vendor != MIO_HW_VENDOR_NVIDIA && encoder->vendor != MIO_HW_VENDOR_INTEL) {
         return 0;
     }
-    uint32_t fps = 60u;
-    if (encoder->codec->framerate.num > 0 && encoder->codec->framerate.den > 0) {
-        int64_t computed = (int64_t)encoder->codec->framerate.num / encoder->codec->framerate.den;
-        if (computed > 0 && computed <= 1000) {
-            fps = (uint32_t)computed;
-        }
-    }
-    uint32_t effective_vbv = clamp_tight_vbv_bits(bitrate_kbps, fps, vbv_buffer_bits);
+    uint32_t effective_vbv = clamp_vbv_bits(bitrate_kbps, vbv_buffer_bits);
     encoder->codec->bit_rate = (int64_t)bitrate_kbps * 1000;
-    encoder->codec->rc_max_rate = encoder->codec->bit_rate;
+    encoder->codec->rc_max_rate = peak_bitrate_bps(bitrate_kbps);
     encoder->codec->rc_buffer_size = (int)effective_vbv;
     encoder->codec->rc_initial_buffer_occupancy = (int)(((uint64_t)effective_vbv * 3u) / 4u);
     return 1;

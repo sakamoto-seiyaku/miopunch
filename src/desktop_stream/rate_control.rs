@@ -29,10 +29,12 @@ pub const SUSTAINED_INTERVALS: u32 = 2;
 pub const MIN_BITRATE_KBPS: u32 = 2_000;
 pub const MAX_BITRATE_KBPS: u32 = 200_000;
 
-/// Minimum tight VBV buffer size in bits (256 kbits = 32 KiB).
+/// Absolute minimum VBV buffer size in bits (256 kbits = 32 KiB).
 pub const MIN_VBV_BUFFER_BITS: u32 = 256_000;
-/// Maximum tight VBV buffer size in bits (32 Mbits = 4 MiB).
-pub const MAX_VBV_BUFFER_BITS: u32 = 32 * 1024 * 1024;
+/// Parsec-aligned default VBV floor in bits (2 Mbits = 250 KiB).
+pub const DEFAULT_MIN_VBV_BITS: u32 = 2_000_000;
+/// Maximum VBV buffer size in bits (64 Mbits = 8 MiB) covering up to 200 Mbps x 250ms.
+pub const MAX_VBV_BUFFER_BITS: u32 = 64 * 1024 * 1024;
 
 /// Minimum relative bitrate change required before triggering an AMD AMF
 /// same-device encoder reopen (`>= 12%`), lowered so early `-15%` RTT cuts and
@@ -68,6 +70,12 @@ const SEND_LOAD_WINDOW: Duration = Duration::from_secs(2);
 /// Minimum actual-to-applied send load ratio (%) required before probing upward
 /// near/above `soft_ceiling_kbps`, avoiding idle-screen probe oscillations.
 const LOAD_GATE_MIN_RATIO_PCT: u64 = 55;
+/// Low-load cut suppression thresholds (Parsec `cwindow >= 101 pkts` analogue):
+/// ignore isolated 1-interval loss bursts or early +25ms RTT jitters when the
+/// stream is clearly idle/light (< 25% of applied bitrate AND < 8 Mbps).
+/// Sustained multi-interval loss, severe RTT (> +60ms), and backlog resets still cut.
+const CUT_LOAD_GATE_MAX_RATIO_PCT: u64 = 25;
+const CUT_LOAD_GATE_MAX_KBPS: u32 = 8_000;
 /// Ratio (%) of `soft_ceiling_kbps` below which recovery runs without load gating.
 const SOFT_CEILING_RECOVERY_RATIO_PCT: u64 = 90;
 
@@ -91,15 +99,19 @@ pub const STEP_UP_MIN_KBPS: u32 = 500;
 /// Minimum additive step-up (kbps) when probing above `soft_ceiling_kbps`.
 pub const PROBE_STEP_UP_MIN_KBPS: u32 = 3_000;
 
-/// Compute the tight ~2-frame VBV buffer size in bits matching `miocube-windows-media`.
-pub fn tight_vbv_buffer_bits(bitrate_kbps: u32, fps: u32) -> u32 {
-    let fps = u64::from(fps.max(1));
-    let bitrate_bps = u64::from(bitrate_kbps).saturating_mul(1000);
-    let two_frames = bitrate_bps.saturating_mul(2) / fps;
-    two_frames.clamp(
-        u64::from(MIN_VBV_BUFFER_BITS),
-        u64::from(MAX_VBV_BUFFER_BITS),
-    ) as u32
+/// Compute the Parsec-aligned 250ms VBV buffer size in bits tied to the user's
+/// configured ceiling bitrate (`max(2 Mbits, ceiling_kbps * 250)`), matching
+/// `miocube-windows-media`.
+pub fn vbv_buffer_bits_for_ceiling(ceiling_kbps: u32) -> u32 {
+    let quarter_sec_bits = u64::from(ceiling_kbps).saturating_mul(250);
+    quarter_sec_bits
+        .max(u64::from(DEFAULT_MIN_VBV_BITS))
+        .min(u64::from(MAX_VBV_BUFFER_BITS)) as u32
+}
+
+/// Compatibility wrapper delegating to [`vbv_buffer_bits_for_ceiling`].
+pub fn tight_vbv_buffer_bits(bitrate_kbps: u32, _fps: u32) -> u32 {
+    vbv_buffer_bits_for_ceiling(bitrate_kbps)
 }
 
 /// Compute the bitrate ceiling (kbps) from stream settings and encoded
@@ -189,6 +201,7 @@ pub struct CongestionRateController {
     target_bitrate_kbps: u32,
     effective_fps: TargetFps,
     applied_bitrate_kbps: u32,
+    applied_vbv_buffer_bits: u32,
     applied_fps: TargetFps,
     baseline_rtt_ms: Option<u64>,
     plateau: Option<RttPlateau>,
@@ -242,6 +255,7 @@ impl CongestionRateController {
             target_bitrate_kbps: ceiling_kbps,
             effective_fps: fps_limit,
             applied_bitrate_kbps: ceiling_kbps,
+            applied_vbv_buffer_bits: vbv_buffer_bits_for_ceiling(ceiling_kbps),
             applied_fps: fps_limit,
             baseline_rtt_ms: None,
             plateau: None,
@@ -268,6 +282,12 @@ impl CongestionRateController {
 
     pub fn ceiling_kbps(&self) -> u32 {
         self.ceiling_kbps
+    }
+
+    /// Parsec-aligned 250ms VBV buffer size tied to `self.ceiling_kbps` so
+    /// congestion bitrate step-downs never shrink VBV and crush motion QP.
+    pub fn vbv_buffer_bits(&self) -> u32 {
+        vbv_buffer_bits_for_ceiling(self.ceiling_kbps)
     }
 
     pub fn target_bitrate_kbps(&self) -> u32 {
@@ -334,7 +354,8 @@ impl CongestionRateController {
         // clear the flag so a no-op settings update cannot bypass cooldown on
         // a later congestion step.
         self.force_immediate_apply = self.target_bitrate_kbps != self.applied_bitrate_kbps
-            || self.effective_fps != self.applied_fps;
+            || self.effective_fps != self.applied_fps
+            || self.vbv_buffer_bits() != self.applied_vbv_buffer_bits;
     }
 
     /// Plan a hardware candidate without committing a failed encoder attempt.
@@ -519,16 +540,26 @@ impl CongestionRateController {
             self.rtt_streak = 0;
         }
 
+        self.prune_send_samples(now);
+        let peak_send_kbps = self.recent_peak_send_kbps(now);
+        let low_load_idle = peak_send_kbps.is_some_and(|peak| {
+            peak < CUT_LOAD_GATE_MAX_KBPS
+                && u64::from(peak) * 100
+                    < u64::from(self.applied_bitrate_kbps) * CUT_LOAD_GATE_MAX_RATIO_PCT
+        });
+
         // Isolated Wi-Fi reordering/loss (1-2 packets in one interval) must
         // not step the bitrate down: require a real burst or consecutive
-        // lossy intervals.
+        // lossy intervals. Under low-load idle (< 25% of applied & < 8 Mbps),
+        // suppress single-interval loss bursts while still cutting on sustained
+        // multi-interval loss.
         if sample.packet_loss_delta > 0 {
             self.loss_streak = self.loss_streak.saturating_add(1);
         } else {
             self.loss_streak = 0;
         }
-        let mut congestion_factor: Option<f64> = if sample.packet_loss_delta >= LOSS_BURST_PACKETS
-            || self.loss_streak >= SUSTAINED_INTERVALS
+        let mut congestion_factor: Option<f64> = if self.loss_streak >= SUSTAINED_INTERVALS
+            || (!low_load_idle && sample.packet_loss_delta >= LOSS_BURST_PACKETS)
         {
             Some(STEP_DOWN_FACTOR)
         } else {
@@ -537,6 +568,7 @@ impl CongestionRateController {
         if !drained || sample.packet_loss_delta != 0 || sample.rtt_ms.is_none() {
             self.plateau = None;
         }
+        let mut rtt_inflated = false;
         if let Some(rtt_ms) = sample.rtt_ms {
             match self.baseline_rtt_ms {
                 None => {
@@ -553,6 +585,7 @@ impl CongestionRateController {
                         self.plateau = None;
                     }
                     if rtt_ms > threshold {
+                        rtt_inflated = true;
                         // Require sustained ACK movement at a reduced applied
                         // rate, then verify a small upward probe before rebasing.
                         if drained
@@ -565,19 +598,22 @@ impl CongestionRateController {
                         {
                             return;
                         }
-                        self.rtt_streak = self.rtt_streak.saturating_add(1);
                         if rtt_ms > severe {
+                            self.rtt_streak = self.rtt_streak.saturating_add(1);
                             congestion_factor = Some(
                                 congestion_factor.map_or(SEVERE_RTT_STEP_DOWN_FACTOR, |f| {
                                     f.min(SEVERE_RTT_STEP_DOWN_FACTOR)
                                 }),
                             );
-                        } else if self.rtt_streak >= SUSTAINED_INTERVALS {
-                            congestion_factor = Some(
-                                congestion_factor.map_or(EARLY_RTT_STEP_DOWN_FACTOR, |f| {
-                                    f.min(EARLY_RTT_STEP_DOWN_FACTOR)
-                                }),
-                            );
+                        } else if !low_load_idle {
+                            self.rtt_streak = self.rtt_streak.saturating_add(1);
+                            if self.rtt_streak >= SUSTAINED_INTERVALS {
+                                congestion_factor = Some(
+                                    congestion_factor.map_or(EARLY_RTT_STEP_DOWN_FACTOR, |f| {
+                                        f.min(EARLY_RTT_STEP_DOWN_FACTOR)
+                                    }),
+                                );
+                            }
                         }
                     } else if rtt_ms < baseline {
                         self.rtt_streak = 0;
@@ -597,7 +633,7 @@ impl CongestionRateController {
             return;
         }
 
-        if sample.packet_loss_delta > 0 || self.rtt_streak > 0 {
+        if sample.packet_loss_delta > 0 || self.rtt_streak > 0 || rtt_inflated {
             self.healthy_since = None;
             self.healthy_at_soft_elapsed = Duration::ZERO;
             self.last_soft_decay_tick = None;
@@ -612,8 +648,6 @@ impl CongestionRateController {
             return;
         }
 
-        self.prune_send_samples(now);
-        let peak_send_kbps = self.recent_peak_send_kbps(now);
         let load_active = match peak_send_kbps {
             Some(peak) => {
                 u64::from(peak) * 100
@@ -748,11 +782,12 @@ impl CongestionRateController {
             .target_bitrate_kbps
             .clamp(self.floor_kbps, self.ceiling_kbps);
         let target_fps = self.effective_fps;
-        let vbv_buffer_bits = tight_vbv_buffer_bits(target_kbps, target_fps.as_u32());
+        let vbv_buffer_bits = self.vbv_buffer_bits();
 
         let fps_changed = target_fps != self.applied_fps;
         let bitrate_changed = target_kbps != self.applied_bitrate_kbps;
-        if !fps_changed && !bitrate_changed {
+        let vbv_changed = vbv_buffer_bits != self.applied_vbv_buffer_bits;
+        if !fps_changed && !bitrate_changed && !vbv_changed {
             return RateAction::None;
         }
 
@@ -788,6 +823,7 @@ impl CongestionRateController {
     pub fn mark_applied(&mut self, now: Instant, bitrate_kbps: u32, fps: TargetFps) {
         self.last_applied_was_cut = bitrate_kbps < self.applied_bitrate_kbps;
         self.applied_bitrate_kbps = bitrate_kbps;
+        self.applied_vbv_buffer_bits = self.vbv_buffer_bits();
         self.applied_fps = fps;
         self.last_applied_at = Some(now);
         self.force_immediate_apply = false;
@@ -1345,12 +1381,13 @@ mod tests {
         assert_eq!(rc.poll_action(t1, true), RateAction::None);
 
         // At 1000 ms cooldown elapsed, 30% >= 10% -> applies in-place on NVENC/QSV!
+        // VBV stays bound to the 10 Mbps user ceiling rather than shrinking to 7 Mbps.
         let t1_inplace = t0 + IN_PLACE_COOLDOWN;
         assert_eq!(
             rc.poll_action(t1_inplace, true),
             RateAction::UpdateBitrateInPlace {
                 bitrate_kbps: 7_000,
-                vbv_buffer_bits: tight_vbv_buffer_bits(7_000, 60),
+                vbv_buffer_bits: vbv_buffer_bits_for_ceiling(10_000),
             }
         );
 
@@ -1363,7 +1400,7 @@ mod tests {
             rc.poll_action(t2, false),
             RateAction::ReopenEncoder {
                 bitrate_kbps: 7_000,
-                vbv_buffer_bits: tight_vbv_buffer_bits(7_000, 60),
+                vbv_buffer_bits: vbv_buffer_bits_for_ceiling(10_000),
                 fps: TargetFps::Fps60,
             }
         );
@@ -1380,7 +1417,7 @@ mod tests {
             sub_hysteresis.poll_action(t_sub, true),
             RateAction::UpdateBitrateInPlace {
                 bitrate_kbps: 7_735,
-                vbv_buffer_bits: tight_vbv_buffer_bits(7_735, 60),
+                vbv_buffer_bits: vbv_buffer_bits_for_ceiling(10_000),
             }
         );
 
@@ -1395,14 +1432,14 @@ mod tests {
             rc.poll_action(t4, true),
             RateAction::UpdateBitrateInPlace {
                 bitrate_kbps: 8_050,
-                vbv_buffer_bits: tight_vbv_buffer_bits(8_050, 60),
+                vbv_buffer_bits: vbv_buffer_bits_for_ceiling(10_000),
             }
         );
         assert_eq!(
             rc.poll_action(t4, false),
             RateAction::ReopenEncoder {
                 bitrate_kbps: 8_050,
-                vbv_buffer_bits: tight_vbv_buffer_bits(8_050, 60),
+                vbv_buffer_bits: vbv_buffer_bits_for_ceiling(10_000),
                 fps: TargetFps::Fps60,
             }
         );
@@ -1460,14 +1497,14 @@ mod tests {
             rc.poll_action(t1, true),
             RateAction::UpdateBitrateInPlace {
                 bitrate_kbps: 20_000,
-                vbv_buffer_bits: tight_vbv_buffer_bits(20_000, 60),
+                vbv_buffer_bits: vbv_buffer_bits_for_ceiling(20_000),
             }
         );
         assert_eq!(
             rc.poll_action(t1, false),
             RateAction::ReopenEncoder {
                 bitrate_kbps: 20_000,
-                vbv_buffer_bits: tight_vbv_buffer_bits(20_000, 60),
+                vbv_buffer_bits: vbv_buffer_bits_for_ceiling(20_000),
                 fps: TargetFps::Fps60,
             }
         );
@@ -1644,10 +1681,12 @@ mod tests {
             MAX_BITRATE_KBPS
         );
 
-        // Tight ~2-frame VBV calculation and 32 Mbit ceiling clamp.
-        assert_eq!(tight_vbv_buffer_bits(150_000, 60), 5_000_000);
-        assert_eq!(tight_vbv_buffer_bits(200_000, 60), 6_666_666);
-        assert_eq!(tight_vbv_buffer_bits(200_000, 10), MAX_VBV_BUFFER_BITS);
+        // Parsec-aligned 250ms VBV calculation and 64 Mbit ceiling clamp.
+        assert_eq!(vbv_buffer_bits_for_ceiling(50_000), 12_500_000);
+        assert_eq!(vbv_buffer_bits_for_ceiling(150_000), 37_500_000);
+        assert_eq!(vbv_buffer_bits_for_ceiling(200_000), 50_000_000);
+        assert_eq!(vbv_buffer_bits_for_ceiling(300_000), MAX_VBV_BUFFER_BITS);
+        assert_eq!(vbv_buffer_bits_for_ceiling(2_000), DEFAULT_MIN_VBV_BITS);
 
         // Auto mode with custom high FPS scales monotonically above 120 FPS and stays <= 200 Mbps.
         settings.max_bitrate = MaxBitrate::Auto;
@@ -1948,5 +1987,173 @@ mod tests {
         }
         assert_eq!(applied, 50_000);
         assert_eq!(rc.target_bitrate_kbps(), 50_000);
+    }
+
+    #[test]
+    fn low_load_idle_ignores_isolated_loss_and_early_rtt_but_cuts_on_sustained_or_severe() {
+        let t0 = Instant::now();
+        let settings = StreamSettings {
+            codec: Codec::Hevc,
+            resolution_cap: EncodeResolutionCap::Original,
+            target_fps: TargetFps::Fps120,
+            max_bitrate: MaxBitrate::Mbps50,
+            host_display_mode: crate::desktop_stream_wire::HostDisplayMode::KeepHost,
+            display_id: None,
+            client_monitor_size: None,
+            constant_fps: true,
+            audio_enabled: true,
+        };
+        let make_idle = || {
+            let mut rc = CongestionRateController::new(
+                settings,
+                3072,
+                1920,
+                Some(MemberPathKind::Direct),
+                t0,
+            );
+            rc.record_actual_send_kbps(t0 + Duration::from_millis(250), 3_000);
+            rc.observe_delivery(t0 + Duration::from_millis(250), sample(5, 0), true);
+            rc
+        };
+
+        // 1. Isolated 1-interval loss burst while idle (3 Mbps < 25% of 50M & < 8 Mbps)
+        // must NOT cut bitrate or arm soft_ceiling.
+        let mut rc = make_idle();
+        rc.record_actual_send_kbps(t0 + Duration::from_millis(500), 3_000);
+        rc.observe_delivery(t0 + Duration::from_millis(500), sample(5, 22), true);
+        assert_eq!(rc.target_bitrate_kbps(), 50_000);
+        assert_eq!(rc.soft_ceiling_kbps(), None);
+        // Recovery back to 0 loss resets streak cleanly.
+        rc.record_actual_send_kbps(t0 + Duration::from_millis(750), 3_000);
+        rc.observe_delivery(t0 + Duration::from_millis(750), sample(5, 0), true);
+        assert_eq!(rc.target_bitrate_kbps(), 50_000);
+
+        // 2. Sustained 2-interval loss even while idle MUST still cut.
+        rc.record_actual_send_kbps(t0 + Duration::from_millis(1_000), 3_000);
+        rc.observe_delivery(t0 + Duration::from_millis(1_000), sample(5, 2), true);
+        assert_eq!(rc.target_bitrate_kbps(), 50_000);
+        rc.record_actual_send_kbps(t0 + Duration::from_millis(1_250), 3_000);
+        rc.observe_delivery(t0 + Duration::from_millis(1_250), sample(5, 2), true);
+        assert_eq!(rc.target_bitrate_kbps(), 35_000);
+
+        // 3. Early RTT jitter (+30ms) while idle must NOT cut AND must NOT pre-arm
+        // rtt_streak so a single active early-RTT tick does not cut prematurely.
+        let mut rc_rtt = make_idle();
+        for i in 1..=4 {
+            let at = t0 + Duration::from_millis(250 + i * 250);
+            rc_rtt.record_actual_send_kbps(at, 3_000);
+            rc_rtt.observe_delivery(at, sample(35, 0), true);
+        }
+        assert_eq!(rc_rtt.target_bitrate_kbps(), 50_000);
+        assert_eq!(rc_rtt.soft_ceiling_kbps(), None);
+        // Load ramps to active (25 Mbps): first early RTT tick (streak 1 < 2) must NOT cut.
+        rc_rtt.record_actual_send_kbps(t0 + Duration::from_millis(1_500), 25_000);
+        rc_rtt.observe_delivery(t0 + Duration::from_millis(1_500), sample(35, 0), true);
+        assert_eq!(rc_rtt.target_bitrate_kbps(), 50_000);
+        // Second consecutive active early RTT tick cuts cleanly (-15%).
+        rc_rtt.record_actual_send_kbps(t0 + Duration::from_millis(1_750), 25_000);
+        rc_rtt.observe_delivery(t0 + Duration::from_millis(1_750), sample(35, 0), true);
+        assert_eq!(rc_rtt.target_bitrate_kbps(), 42_500);
+
+        // 4. Severe RTT spike (> +60ms) while idle MUST still cut.
+        let mut rc_severe = make_idle();
+        rc_severe.record_actual_send_kbps(t0 + Duration::from_millis(500), 3_000);
+        rc_severe.observe_delivery(t0 + Duration::from_millis(500), sample(85, 0), true);
+        assert_eq!(rc_severe.target_bitrate_kbps(), 37_500);
+
+        // 5. Backlog reset while idle MUST still cut immediately.
+        let mut rc_backlog = make_idle();
+        rc_backlog.on_backlog_reset(t0 + Duration::from_millis(500));
+        assert_eq!(rc_backlog.target_bitrate_kbps(), 35_000);
+    }
+
+    #[test]
+    fn active_load_and_low_ceiling_streams_cut_normally_on_loss_and_early_rtt() {
+        let t0 = Instant::now();
+        let s50 = StreamSettings {
+            codec: Codec::Hevc,
+            resolution_cap: EncodeResolutionCap::Original,
+            target_fps: TargetFps::Fps120,
+            max_bitrate: MaxBitrate::Mbps50,
+            host_display_mode: crate::desktop_stream_wire::HostDisplayMode::KeepHost,
+            display_id: None,
+            client_monitor_size: None,
+            constant_fps: true,
+            audio_enabled: true,
+        };
+        // 1. Active 50M stream sending 25 Mbps cuts on single loss burst.
+        let mut rc50 =
+            CongestionRateController::new(s50, 3072, 1920, Some(MemberPathKind::Direct), t0);
+        rc50.record_actual_send_kbps(t0 + Duration::from_millis(250), 25_000);
+        rc50.observe_delivery(t0 + Duration::from_millis(250), sample(5, 0), true);
+        rc50.record_actual_send_kbps(t0 + Duration::from_millis(500), 25_000);
+        rc50.observe_delivery(t0 + Duration::from_millis(500), sample(5, 4), true);
+        assert_eq!(rc50.target_bitrate_kbps(), 35_000);
+
+        // 2. Active 50M stream cuts on 2 consecutive early RTT (+30ms) ticks.
+        let mut rc_early =
+            CongestionRateController::new(s50, 3072, 1920, Some(MemberPathKind::Direct), t0);
+        rc_early.record_actual_send_kbps(t0 + Duration::from_millis(250), 25_000);
+        rc_early.observe_delivery(t0 + Duration::from_millis(250), sample(5, 0), true);
+        rc_early.record_actual_send_kbps(t0 + Duration::from_millis(500), 25_000);
+        rc_early.observe_delivery(t0 + Duration::from_millis(500), sample(35, 0), true);
+        assert_eq!(rc_early.target_bitrate_kbps(), 50_000);
+        rc_early.record_actual_send_kbps(t0 + Duration::from_millis(750), 25_000);
+        rc_early.observe_delivery(t0 + Duration::from_millis(750), sample(35, 0), true);
+        assert_eq!(rc_early.target_bitrate_kbps(), 42_500);
+
+        // 3. Exact boundary peak == 8_000 kbps (not < 8_000) cuts normally.
+        let mut rc_8m =
+            CongestionRateController::new(s50, 3072, 1920, Some(MemberPathKind::Direct), t0);
+        rc_8m.record_actual_send_kbps(t0 + Duration::from_millis(250), 8_000);
+        rc_8m.observe_delivery(t0 + Duration::from_millis(250), sample(5, 0), true);
+        rc_8m.record_actual_send_kbps(t0 + Duration::from_millis(500), 8_000);
+        rc_8m.observe_delivery(t0 + Duration::from_millis(500), sample(5, 4), true);
+        assert_eq!(rc_8m.target_bitrate_kbps(), 35_000);
+
+        // 4. No actual send sample recorded yet (`peak_send_kbps == None`) cuts normally.
+        let mut rc_none =
+            CongestionRateController::new(s50, 3072, 1920, Some(MemberPathKind::Direct), t0);
+        rc_none.observe_delivery(t0 + Duration::from_millis(250), sample(5, 0), true);
+        rc_none.observe_delivery(t0 + Duration::from_millis(500), sample(5, 4), true);
+        assert_eq!(rc_none.target_bitrate_kbps(), 35_000);
+
+        // 5. Low-ceiling 10M stream at exact 25% boundary (2_500 kbps, even though < 8 Mbps)
+        // MUST still cut on single loss burst (both `< 25%` AND `< 8 Mbps` required).
+        let s10 = StreamSettings {
+            max_bitrate: MaxBitrate::Mbps10,
+            ..s50
+        };
+        let mut rc10 =
+            CongestionRateController::new(s10, 1920, 1080, Some(MemberPathKind::Direct), t0);
+        rc10.record_actual_send_kbps(t0 + Duration::from_millis(250), 2_500);
+        rc10.observe_delivery(t0 + Duration::from_millis(250), sample(5, 0), true);
+        rc10.record_actual_send_kbps(t0 + Duration::from_millis(500), 2_500);
+        rc10.observe_delivery(t0 + Duration::from_millis(500), sample(5, 4), true);
+        assert_eq!(rc10.target_bitrate_kbps(), 7_000);
+
+        // 6. Ceiling-only change (e.g., congested 50M -> 20M, then user sets cap to 20M)
+        // still emits an immediate VBV update (12.5M -> 5.0M) even though bitrate matches.
+        let mut rc_vbv =
+            CongestionRateController::new(s50, 3072, 1920, Some(MemberPathKind::Direct), t0);
+        rc_vbv.mark_applied(t0 + Duration::from_secs(1), 20_000, TargetFps::Fps120);
+        let s20 = StreamSettings {
+            max_bitrate: MaxBitrate::Mbps20,
+            ..s50
+        };
+        rc_vbv.on_settings_changed(
+            t0 + Duration::from_millis(1_100),
+            s20,
+            3072,
+            1920,
+            Some(MemberPathKind::Direct),
+        );
+        assert_eq!(
+            rc_vbv.poll_action(t0 + Duration::from_millis(1_100), true),
+            RateAction::UpdateBitrateInPlace {
+                bitrate_kbps: 20_000,
+                vbv_buffer_bits: vbv_buffer_bits_for_ceiling(20_000),
+            }
+        );
     }
 }

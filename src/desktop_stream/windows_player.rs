@@ -261,6 +261,24 @@ fn proxy_open_failure_to_client_error(err: UserViewerOpenFailure) -> ClientError
 const RECOVERY_BUDGET: Duration = Duration::from_secs(8);
 const CONTROL_BUDGET: Duration = Duration::from_millis(600);
 const MAX_DECODE_TIMINGS: usize = 64;
+
+/// Maximum interval between visible presents while draining a decode backlog.
+/// Normal frames (when the mailbox has no newer frame queued) present immediately
+/// with zero artificial throttle; during a burst backlog, intermediate frames
+/// run `decode_only` so the decoder skips straight to the freshest frame while
+/// still guaranteeing at least ~30 FPS visual progress if the burst persists.
+const CATCH_UP_PRESENT_MAX_INTERVAL: Duration = Duration::from_millis(33);
+
+fn should_skip_present_for_catch_up(
+    mailbox_catch_up: bool,
+    last_present_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    mailbox_catch_up
+        && last_present_at.is_some_and(|at| {
+            now.saturating_duration_since(at) < CATCH_UP_PRESENT_MAX_INTERVAL
+        })
+}
 /// Upper bound on queued encoded frames in `DecodeMailbox` before requesting
 /// a recovery keyframe (prevents unbounded growth during GPU hangs while
 /// allowing smooth 120 FPS -> 60 Hz VSync catch-up without stalling `receive`).
@@ -1604,6 +1622,7 @@ struct DecodeWorkerState {
     first_output: bool,
     skipped_present_in_burst: bool,
     last_catch_up: Option<(u64, Instant)>,
+    last_present_at: Option<Instant>,
 }
 
 impl DecodeWorkerState {
@@ -1628,6 +1647,7 @@ impl DecodeWorkerState {
             first_output: true,
             skipped_present_in_burst: false,
             last_catch_up: None,
+            last_present_at: None,
         }
     }
 
@@ -1706,6 +1726,7 @@ impl DecodeWorkerState {
         self.first_output = true;
         self.skipped_present_in_burst = false;
         self.last_catch_up = None;
+        self.last_present_at = None;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1761,6 +1782,7 @@ impl DecodeWorkerState {
         presenter.retire_candidate();
         self.last_catch_up = None;
         self.skipped_present_in_burst = false;
+        self.last_present_at = None;
         decoder.take();
         let opened = presenter
             .set_expected_size(self.expected_size.0, self.expected_size.1)
@@ -1923,8 +1945,6 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                 &worker_keyframes,
             )?;
 
-            const CATCH_UP_PRESENT_MIN_INTERVAL: Duration = Duration::from_millis(4);
-            let mut next_present = Instant::now() + CATCH_UP_PRESENT_MIN_INTERVAL;
             let mut notified_epoch = None;
             super::diag_log::refresh_enabled();
             let mut d_sec_at = Instant::now();
@@ -2078,12 +2098,13 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             worker_keyframes.put(state.current_epoch, KeyframeReason::DecoderError);
                             continue;
                         }
-                        let catch_up_only = catch_up_only && Instant::now() < next_present;
+                        let catch_up_only = should_skip_present_for_catch_up(
+                            catch_up_only,
+                            state.last_present_at,
+                            Instant::now(),
+                        );
                         if catch_up_only {
                             d_catchup += 1;
-                        }
-                        if !catch_up_only {
-                            next_present = Instant::now() + CATCH_UP_PRESENT_MIN_INTERVAL;
                         }
                         d_decoded += 1;
                         d_bytes += frame.data.len() as u64;
@@ -2263,6 +2284,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         any_presented = true;
                         d_presented += 1;
                         let now_p = Instant::now();
+                        state.last_present_at = Some(now_p);
                         if let Some(prev_p) = d_last_present {
                             let gap_ms = now_p.duration_since(prev_p).as_millis() as u64;
                             d_gap_max_ms = d_gap_max_ms.max(gap_ms);
@@ -2302,19 +2324,27 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                     state.skipped_present_in_burst = false;
                     match state.flush_candidate(&mut presenter, vsync) {
                         Ok(receipt) => {
-                            if let Some((seq, decode_started)) = receipt
-                                && presentation.record_presented(
+                            if let Some((seq, decode_started)) = receipt {
+                                let now_p = Instant::now();
+                                state.last_present_at = Some(now_p);
+                                d_presented += 1;
+                                if let Some(prev_p) = d_last_present {
+                                    let gap_ms = now_p.duration_since(prev_p).as_millis() as u64;
+                                    d_gap_max_ms = d_gap_max_ms.max(gap_ms);
+                                }
+                                d_last_present = Some(now_p);
+                                if presentation.record_presented(
                                     state.current_generation,
                                     seq,
                                     state.expected_size,
                                     decode_started.into_std(),
-                                )
-                            {
-                                worker_presented_any.store(true, Ordering::Release);
-                                if notified_epoch != Some(state.current_epoch)
-                                    && presented_tx.try_send((state.current_epoch, seq)).is_ok()
-                                {
-                                    notified_epoch = Some(state.current_epoch);
+                                ) {
+                                    worker_presented_any.store(true, Ordering::Release);
+                                    if notified_epoch != Some(state.current_epoch)
+                                        && presented_tx.try_send((state.current_epoch, seq)).is_ok()
+                                    {
+                                        notified_epoch = Some(state.current_epoch);
+                                    }
                                 }
                             }
                         }
@@ -3862,6 +3892,101 @@ mod tests {
         assert!(state.bootstrap_needs_reopen(&idr3, &mut p, &mut decoder));
         // Subsequent IDR matching the new SPS/PPS no longer reopens.
         assert!(!state.bootstrap_needs_reopen(&idr3, &mut p, &mut decoder));
+    }
+
+    #[test]
+    fn catch_up_skip_to_latest_drains_backlog_without_blocking_normal_presents() {
+        let t0 = Instant::now();
+        // Before any frame has presented (initial / post-reset / post-recovery),
+        // NEVER skip presenting even if the mailbox already has queued frames.
+        assert!(!should_skip_present_for_catch_up(true, None, t0));
+        assert!(!should_skip_present_for_catch_up(false, None, t0));
+
+        // No backlog: never skip present regardless of how recently we presented.
+        assert!(!should_skip_present_for_catch_up(false, Some(t0), t0));
+        assert!(!should_skip_present_for_catch_up(
+            false,
+            Some(t0),
+            t0 + Duration::from_millis(2),
+        ));
+
+        // Backlog active: skip intermediate presents up to the 33ms (~30 FPS) safety floor.
+        assert!(should_skip_present_for_catch_up(true, Some(t0), t0));
+        assert!(should_skip_present_for_catch_up(
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(32),
+        ));
+        assert!(!should_skip_present_for_catch_up(
+            true,
+            Some(t0),
+            t0 + CATCH_UP_PRESENT_MAX_INTERVAL,
+        ));
+        assert!(!should_skip_present_for_catch_up(
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(80),
+        ));
+
+        // Resetting decode tracking clears last_present_at so post-reset /
+        // post-recovery keyframes present immediately.
+        let mut state = DecodeWorkerState::new(Codec::H264, 1, 1, (1920, 1080), (1920, 1080));
+        state.last_present_at = Some(t0);
+        state.reset_decode_tracking();
+        assert_eq!(state.last_present_at, None);
+
+        // DecodeMailbox burst [F1, F2, F3]: F1 & F2 return catch_up_only == true
+        // (skipped via decode_only), F3 (latest) returns catch_up_only == false.
+        let mailbox = DecodeMailbox::new(1, Codec::H264);
+        assert_eq!(mailbox.push_frame(1, test_frame(1, true), t0), (true, false));
+        assert_eq!(
+            mailbox.push_frame(1, test_frame(2, false), t0 + Duration::from_millis(5)),
+            (true, false)
+        );
+        assert_eq!(
+            mailbox.push_frame(1, test_frame(3, false), t0 + Duration::from_millis(10)),
+            (true, false)
+        );
+        for (expected_seq, expected_catch_up) in [(1, true), (2, true), (3, false)] {
+            match mailbox.recv_blocking() {
+                NextDecodeWork::Frame {
+                    frame,
+                    catch_up_only,
+                    ..
+                } => {
+                    assert_eq!(frame.sequence, expected_seq);
+                    assert_eq!(catch_up_only, expected_catch_up);
+                }
+                _ => panic!("expected frame {expected_seq}"),
+            }
+        }
+
+        // DecodeMailbox IDR peek fast-forward: [P4, P5, IDR6] drops P4/P5 and
+        // hands IDR6 directly with catch_up_only == false.
+        assert_eq!(
+            mailbox.push_frame(1, test_frame(4, false), t0 + Duration::from_millis(15)),
+            (true, false)
+        );
+        assert_eq!(
+            mailbox.push_frame(1, test_frame(5, false), t0 + Duration::from_millis(20)),
+            (true, false)
+        );
+        assert_eq!(
+            mailbox.push_frame(1, test_frame(6, true), t0 + Duration::from_millis(25)),
+            (true, false)
+        );
+        match mailbox.recv_blocking() {
+            NextDecodeWork::Frame {
+                frame,
+                catch_up_only,
+                ..
+            } => {
+                assert_eq!(frame.sequence, 6);
+                assert!(frame.random_access);
+                assert!(!catch_up_only);
+            }
+            _ => panic!("expected fast-forwarded IDR 6"),
+        }
     }
 
     #[test]

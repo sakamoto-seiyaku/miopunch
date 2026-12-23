@@ -255,3 +255,32 @@ mod windows {
         }
     }
 }
+
+#[test]
+fn parsec_vbr_peak_and_vbv_encoder_contract_is_preserved_in_ffmpeg_bridge() {
+    const BRIDGE: &str = include_str!("../native/ffmpeg_bridge.c");
+    for required in [
+        "av_dict_set(options, \"quality\", \"speed\", 0);",
+        "av_dict_set(options, \"rc\", \"vbr_peak\", 0);",
+        "av_dict_set(options, \"filler_data\", \"0\", 0);",
+        "av_dict_set(options, \"frame_skipping\", \"0\", 0);",
+        "av_dict_set(options, \"skip_frame\", \"0\", 0);",
+        "av_dict_set(options, \"rc\", \"vbr\", 0);",
+        "av_dict_set(options, \"tune\", \"ull\", 0);",
+        "static int64_t peak_bitrate_bps(uint32_t bitrate_kbps)",
+        "return (int64_t)bitrate_kbps * 1200;",
+        "context->rc_max_rate = peak_bitrate_bps(bitrate_kbps);",
+        "encoder->codec->rc_max_rate = peak_bitrate_bps(bitrate_kbps);",
+        "const uint64_t default_floor = 2000000u;",
+        "const uint64_t max_vbv = 64u * 1024u * 1024u;",
+    ] {
+        assert!(
+            BRIDGE.contains(required),
+            "missing Parsec VBR/VBV contract line in ffmpeg_bridge.c: {required}"
+        );
+    }
+    assert!(
+        !BRIDGE.contains("av_dict_set(options, \"rc\", \"cbr\", 0);"),
+        "strict CBR must not be configured on hardware encoders"
+    );
+}
