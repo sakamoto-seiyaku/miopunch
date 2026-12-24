@@ -3,12 +3,12 @@
 //! Noq carries the socket ID independently of the real local IP. The existing
 //! pool owns the descriptor; paths and pending packets retain its identity.
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, LazyLock, Mutex, RwLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -55,6 +55,15 @@ pub struct LocalSocketBinding {
     pub local_addr: SocketAddr,
 }
 
+/// Process-wide unique ID allocator so [`LocalSocketId`]s never collide across endpoints
+/// in the same process (e.g. integration tests or multi-endpoint hosts) in [`PINNED_POOL_INTERFACES`].
+static NEXT_POOL_SOCKET_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide lookup from `noq::LocalSocketId::get()` to OS egress interface index for
+/// interface-pinned [`PoolSocket`]s, used by per-path MTU hints and route-backed scope scoring.
+static PINNED_POOL_INTERFACES: LazyLock<RwLock<HashMap<u64, u32>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
 #[derive(Debug)]
 pub(crate) struct PoolSocket {
     pub(crate) id: LocalSocketId,
@@ -64,6 +73,7 @@ pub(crate) struct PoolSocket {
     pool: Weak<PoolState>,
     real_ip: Mutex<Option<IpAddr>>,
     pinned_ip: Mutex<Option<IpAddr>>,
+    pinned_interface_index: Option<u32>,
     port: u16,
     retained: AtomicBool,
     path_used: AtomicBool,
@@ -96,8 +106,24 @@ impl PoolSocket {
             io.transport.set_default_buffer_sizes();
         }
     }
+    pub(crate) fn pinned_interface_index(&self) -> Option<u32> {
+        self.pinned_interface_index
+    }
+    pub(crate) fn pinned_interface_for_noq_socket(id: noq::LocalSocketId) -> Option<u32> {
+        PINNED_POOL_INTERFACES
+            .read()
+            .expect("pinned pool interfaces")
+            .get(&id.get())
+            .copied()
+    }
     pub(crate) fn close(&self) {
         self.io.lock().expect("pool IO").take();
+        if self.pinned_interface_index.is_some() {
+            PINNED_POOL_INTERFACES
+                .write()
+                .expect("pinned pool interfaces")
+                .remove(&self.id.get());
+        }
         if let Some(pool) = self.pool.upgrade() {
             pool.remove(self.id);
         }
@@ -237,6 +263,12 @@ impl PoolSocket {
 
 impl Drop for PoolSocket {
     fn drop(&mut self) {
+        if self.pinned_interface_index.is_some() {
+            PINNED_POOL_INTERFACES
+                .write()
+                .expect("pinned pool interfaces")
+                .remove(&self.id.get());
+        }
         if let Some(pool) = self.pool.upgrade() {
             pool.remove(self.id);
         }
@@ -296,7 +328,6 @@ impl ArcWake for SocketReady {
 #[derive(Debug, Default)]
 pub(crate) struct SocketPool {
     state: Arc<PoolState>,
-    next: AtomicU64,
     #[cfg(feature = "miocube-test-hooks")]
     force_ttl_unavailable: AtomicBool,
 }
@@ -320,6 +351,17 @@ impl SocketPool {
         connection_id: usize,
         metrics: Arc<SocketMetrics>,
     ) -> io::Result<Arc<PoolSocket>> {
+        self.bind_on_interface(source, None, remote, connection_id, metrics)
+    }
+
+    pub(crate) fn bind_on_interface(
+        &self,
+        source: Option<IpAddr>,
+        pinned_interface: Option<(u32, Option<String>)>,
+        remote: EndpointId,
+        connection_id: usize,
+        metrics: Arc<SocketMetrics>,
+    ) -> io::Result<Arc<PoolSocket>> {
         let mut sockets = self.state.sockets.lock().expect("socket pool");
         if sockets.len() >= Self::MAX_SOCKETS {
             return Err(io::Error::other("Endpoint UDP listener capacity exhausted"));
@@ -333,13 +375,18 @@ impl SocketPool {
             },
             IpAddr::V6(source) => Config::V6 {
                 ip_net: Ipv6Net::new(source, 0).expect("IPv6 network"),
-                scope_id: 0,
+                scope_id: if source.is_unicast_link_local() {
+                    pinned_interface.as_ref().map_or(0, |(idx, _)| *idx)
+                } else {
+                    0
+                },
                 port: 0,
                 is_required: true,
                 is_default: false,
             },
         };
-        let transport = IpTransport::bind_pool(config, metrics)?;
+        let transport = IpTransport::bind_pool_with_interface(config, metrics, pinned_interface)?;
+        let pinned_interface_index = transport.pinned_interface_index();
         let port = transport.local_addr.get().port();
         let sender = transport.create_sender();
         #[cfg(feature = "miocube-test-hooks")]
@@ -347,11 +394,17 @@ impl SocketPool {
             sender.test_force_ttl_unavailable();
         }
         let id = LocalSocketId(
-            self.next
+            NEXT_POOL_SOCKET_ID
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                 .map_err(|_| io::Error::other("UDP socket IDs exhausted"))?
                 + 1,
         );
+        if let Some(ifindex) = pinned_interface_index {
+            PINNED_POOL_INTERFACES
+                .write()
+                .expect("pinned pool interfaces")
+                .insert(id.get(), ifindex);
+        }
         let socket = Arc::new(PoolSocket {
             id,
             remote,
@@ -360,6 +413,7 @@ impl SocketPool {
             pool: Arc::downgrade(&self.state),
             real_ip: Mutex::new(source),
             pinned_ip: Mutex::new(None),
+            pinned_interface_index,
             port,
             retained: AtomicBool::new(false),
             path_used: AtomicBool::new(false),
@@ -490,5 +544,62 @@ impl SocketPool {
             }
         }
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn next_test_socket_id() -> LocalSocketId {
+        LocalSocketId(NEXT_POOL_SOCKET_ID.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    fn dummy_pool_socket(id: LocalSocketId, pinned_interface_index: Option<u32>) -> PoolSocket {
+        if let Some(ifindex) = pinned_interface_index {
+            PINNED_POOL_INTERFACES
+                .write()
+                .expect("pinned pool interfaces")
+                .insert(id.get(), ifindex);
+        }
+        PoolSocket {
+            id,
+            remote: iroh_base::SecretKey::from_bytes(&[1u8; 32]).public(),
+            connection_id: 1,
+            io: Mutex::new(None),
+            pool: Weak::new(),
+            real_ip: Mutex::new(None),
+            pinned_ip: Mutex::new(None),
+            pinned_interface_index,
+            port: 0,
+            retained: AtomicBool::new(false),
+            path_used: AtomicBool::new(false),
+        }
+    }
+
+    #[test]
+    fn pinned_interface_lookup_and_cleanup_on_close_and_drop() {
+        assert_eq!(
+            crate::pinned_interface_for_local_socket(LocalSocketId::PRIMARY),
+            None
+        );
+
+        let unpinned_id = next_test_socket_id();
+        let unpinned = dummy_pool_socket(unpinned_id, None);
+        assert_eq!(crate::pinned_interface_for_local_socket(unpinned_id), None);
+        drop(unpinned);
+
+        let close_id = next_test_socket_id();
+        let to_close = dummy_pool_socket(close_id, Some(42));
+        assert_eq!(crate::pinned_interface_for_local_socket(close_id), Some(42));
+        to_close.close();
+        assert_eq!(crate::pinned_interface_for_local_socket(close_id), None);
+        drop(to_close);
+
+        let drop_id = next_test_socket_id();
+        let to_drop = dummy_pool_socket(drop_id, Some(77));
+        assert_eq!(crate::pinned_interface_for_local_socket(drop_id), Some(77));
+        drop(to_drop);
+        assert_eq!(crate::pinned_interface_for_local_socket(drop_id), None);
     }
 }

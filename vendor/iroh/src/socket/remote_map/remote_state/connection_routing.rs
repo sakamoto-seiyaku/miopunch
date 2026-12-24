@@ -53,12 +53,29 @@ impl Path<'_> {
         interfaces: Option<&netwatch::interfaces::State>,
         custom_socket: impl Fn(&iroh_base::CustomAddr) -> Option<SocketAddr>,
     ) -> Option<(SocketAddr, Option<netwatch::AddressScope>)> {
+        Self::observe_bound_address_with_interface(address, local_ip, None, interfaces, custom_socket)
+    }
+
+    /// Decode an IP-bearing carrier using the source and optional pinned egress
+    /// interface of this path, classifying scope against live OS routing when available.
+    pub fn observe_bound_address_with_interface(
+        address: &TransportAddr,
+        local_ip: Option<IpAddr>,
+        pinned_interface_index: Option<u32>,
+        interfaces: Option<&netwatch::interfaces::State>,
+        custom_socket: impl Fn(&iroh_base::CustomAddr) -> Option<SocketAddr>,
+    ) -> Option<(SocketAddr, Option<netwatch::AddressScope>)> {
         let socket = match address {
             TransportAddr::Ip(socket) => *socket,
             TransportAddr::Custom(addr) => custom_socket(addr)?,
             _ => return None,
         };
-        let scope = member_udp::scope_with_state(local_ip, socket.ip(), interfaces);
+        let scope = member_udp::scope_with_routed_state(
+            local_ip,
+            pinned_interface_index,
+            socket.ip(),
+            interfaces,
+        );
         Some((socket, scope))
     }
 
@@ -229,8 +246,22 @@ impl<'a> PathSelectionContext<'a> {
             .map(|ip| ip.to_canonical())
             .filter(|ip| !ip.is_unspecified());
             let remote = path.network_path().remote().into();
-            let address =
-                Path::observe_bound_address(&remote, local_ip, self.interfaces, &custom_socket);
+            #[cfg(not(wasm_browser))]
+            let pinned_interface_index = path.local_socket.and_then(|sock_id| match &self.source {
+                PathsSource::Connection(state) => {
+                    state.pinned_interface_index_for_noq_socket(sock_id)
+                }
+                _ => transports::PoolSocket::pinned_interface_for_noq_socket(sock_id),
+            });
+            #[cfg(wasm_browser)]
+            let pinned_interface_index: Option<u32> = None;
+            let address = Path::observe_bound_address_with_interface(
+                &remote,
+                local_ip,
+                pinned_interface_index,
+                self.interfaces,
+                &custom_socket,
+            );
             let remote_ip = address.map(|(socket, _)| socket.ip());
             let observation = PathObservation {
                 path_id,
@@ -581,7 +612,7 @@ impl ConnectionRouting {
                 && let Some(concurrent) = member.policy.has_concurrent_business()
             {
                 let ready = conn_state
-                    .direct_path_health(conn, member, interfaces)
+                    .direct_path_health(conn, member, interfaces, local_reflexive_ips)
                     .ready;
                 let member = conn_state
                     .member_paths

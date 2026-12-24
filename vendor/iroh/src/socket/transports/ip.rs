@@ -177,11 +177,23 @@ impl IpTransport {
     }
 
     pub(crate) fn bind_pool(config: Config, metrics: Arc<SocketMetrics>) -> io::Result<Self> {
-        Self::bind_with_options(
-            config,
-            metrics,
-            netwatch::BindOptions::new().buffer_size(netwatch::POOL_SOCKET_BUFFER_SIZE),
-        )
+        Self::bind_pool_with_interface(config, metrics, None)
+    }
+
+    pub(crate) fn bind_pool_with_interface(
+        config: Config,
+        metrics: Arc<SocketMetrics>,
+        pinned_interface: Option<(u32, Option<String>)>,
+    ) -> io::Result<Self> {
+        let mut opts = netwatch::BindOptions::new().buffer_size(netwatch::POOL_SOCKET_BUFFER_SIZE);
+        if let Some((interface_index, interface_name)) = pinned_interface {
+            opts = opts.bind_interface(interface_index, interface_name);
+        }
+        Self::bind_with_options(config, metrics, opts)
+    }
+
+    pub(crate) fn pinned_interface_index(&self) -> Option<u32> {
+        self.socket.pinned_interface_index()
     }
 
     fn bind_with_options(

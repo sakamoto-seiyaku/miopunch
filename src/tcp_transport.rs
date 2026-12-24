@@ -2699,10 +2699,15 @@ async fn run_stream(
                     .fetch_add(batch_bytes, Ordering::Relaxed);
             }
         });
+        let recv_local = if socket_local.ip().is_unspecified() {
+            local
+        } else {
+            SocketAddr::new(socket_local.ip(), local.port())
+        };
         let read_packets = read_framed_packets(
             &mut reader,
             peer,
-            local,
+            recv_local,
             &shared.incoming,
             &shared.pinned_slabs,
             &shared.traffic,
@@ -4385,6 +4390,54 @@ mod tests {
             source.port(),
             global_addr.port(),
             "ordinary non-punch TCP dials must use an OS ephemeral port to avoid TIME_WAIT reuse collisions"
+        );
+    }
+
+    #[tokio::test]
+    async fn wildcard_listener_reports_concrete_socket_local_ip_on_recv() {
+        let traffic = Arc::new(Traffic::default());
+        let transport = TcpTransport::new(Ipv4Addr::UNSPECIFIED, traffic);
+        let mut endpoint = transport.bind().unwrap();
+        let listener_port = transport.bound_socket_addr().unwrap().port();
+        let connect_target = SocketAddr::from((Ipv4Addr::LOCALHOST, listener_port));
+
+        let mut peer_stream = TcpStream::connect(connect_target).await.unwrap();
+        let mut server_preface = [0u8; 6];
+        peer_stream.read_exact(&mut server_preface).await.unwrap();
+        peer_stream
+            .write_all(&encode(peer_stream.local_addr().unwrap()))
+            .await
+            .unwrap();
+        let payload = b"hello-tcp-local-ip";
+        let len = (payload.len() as u16).to_be_bytes();
+        peer_stream.write_all(&len).await.unwrap();
+        peer_stream.write_all(payload).await.unwrap();
+
+        let mut buf = [0u8; 256];
+        let mut meta = [noq_udp::RecvMeta::default()];
+        let mut info = [RecvInfo::new(TcpTransport::address(connect_target), None)];
+        let count = tokio::time::timeout(
+            Duration::from_secs(2),
+            std::future::poll_fn(|cx| {
+                let mut slices = [std::io::IoSliceMut::new(&mut buf)];
+                endpoint.poll_recv(cx, &mut slices, &mut meta, &mut info)
+            }),
+        )
+        .await
+        .expect("timed out waiting for framed TCP datagram")
+        .expect("poll_recv failed");
+        assert_eq!(count, 1);
+        let expected = RecvInfo::new(
+            TcpTransport::address(peer_stream.local_addr().unwrap()),
+            Some(TcpTransport::address(SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                listener_port,
+            )))),
+        );
+        assert_eq!(
+            format!("{:?}", info[0]),
+            format!("{expected:?}"),
+            "wildcard TCP listener must report the connected socket's concrete local IP (not 0.0.0.0) so routed scope classification sees the real interface IP"
         );
     }
 }

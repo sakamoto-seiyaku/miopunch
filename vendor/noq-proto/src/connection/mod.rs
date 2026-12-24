@@ -1058,10 +1058,9 @@ impl Connection {
         let sub_base_eligible =
             path_id != PathId::ZERO && self.is_sub_base_plpmtu_eligible(network_path);
         let (local_cap, known_cap) = if sub_base_eligible {
-            (
-                self.query_local_egress_cap(network_path),
-                self.known_low_mtu_cap(network_path),
-            )
+            let local_cap = self.query_local_egress_cap(network_path);
+            let known_cap = self.low_mtu_cap_for_tuple(network_path, now);
+            (local_cap, known_cap)
         } else {
             (None, None)
         };
@@ -2118,6 +2117,7 @@ impl Connection {
         path_id: PathId,
         path_options: &mut dyn FnMut(FourTuple) -> Option<NonZeroUsize>,
     ) -> Option<Transmit> {
+        let pad_size = self.effective_validation_pad_size(path_id);
         let (prev_cid, prev_path) = self.paths.get_mut(&path_id)?.prev.as_mut()?;
         if !prev_path.pending_challenge {
             return None;
@@ -2127,6 +2127,7 @@ impl Connection {
         let token = self.rng.random();
         let network_path = prev_path.network_path;
         prev_path.record_path_challenge_sent(now, token, network_path);
+        prev_path.mtud.record_challenge_sent_mtu(token, pad_size);
 
         debug_assert_eq!(
             self.highest_space,
@@ -2151,7 +2152,7 @@ impl Connection {
         // (or the adapted sub-base PLPMTU on authenticated low-MTU 1-RTT paths),
         // unless the anti-amplification limit for the path does not permit
         // sending a datagram of this size
-        builder.pad_to(self.effective_validation_pad_size(path_id));
+        builder.pad_to(pad_size);
 
         builder.finish(self, now);
         self.path_stats
@@ -2210,7 +2211,7 @@ impl Connection {
 
         // TODO: make off-path probes unlinkable.
         let cid = cid_queue.active();
-        let pad_target = self.next_off_path_response_pad_size(network_path);
+        let pad_target = self.next_off_path_response_pad_size(network_path, now);
 
         // PATH_RESPONSE (off-path)
         let frame = frame::PathResponse(token);
@@ -2776,6 +2777,7 @@ impl Connection {
                             );
                             debug!("path migration validation failed");
                             path.data.reset_on_path_challenges();
+                            path.data.mtud.clear_challenge_sent_mtus();
                             if let Some((_, prev)) = path.prev.take() {
                                 path.data = prev;
                                 self.set_loss_detection_timer(now, path_id);
@@ -2787,7 +2789,7 @@ impl Connection {
                                 && self.paths.get(&path_id).is_some_and(|p| {
                                     self.is_sub_base_plpmtu_eligible(p.data.network_path)
                                 });
-                            let mut lowered: Option<(FourTuple, u16)> = None;
+                            let mut lowered = false;
                             let Some(path) = self.paths.get_mut(&path_id) else {
                                 continue;
                             };
@@ -2795,7 +2797,12 @@ impl Connection {
                             path.data.pending_challenge = true;
                             let prior_losses = path.data.lost_challenge_count;
                             path.data.lost_challenge_count += 1;
-                            if allow_sub_base && matches!(prior_losses, 0 | 2 | 4) {
+                            // Require at least 2 full 1200B PATH_CHALLENGE timeouts before
+                            // stepping down below BASE_PLPMTU so 1- or 2-packet Wi-Fi loss
+                            // during path opening never collapses MTU. Never record into
+                            // `low_mtu_tuples` here: unverified timeouts must not poison future
+                            // paths (recording happens only when PATH_RESPONSE confirms it).
+                            if allow_sub_base && prior_losses >= 2 {
                                 let cur = path.data.mtud.current_mtu();
                                 let next = crate::config::step_down_sub_base_mtu(cur);
                                 if next < cur
@@ -2808,7 +2815,7 @@ impl Connection {
                                 {
                                     let new_mtu = path.data.mtud.current_mtu();
                                     path.data.congestion.on_mtu_update(new_mtu);
-                                    lowered = Some((path.data.network_path, new_mtu));
+                                    lowered = true;
                                     debug!(
                                         %path_id,
                                         prior_losses,
@@ -2819,8 +2826,7 @@ impl Connection {
                                 }
                             }
                             let next_pto = path.data.on_path_challenge_pto();
-                            if let Some((tuple, new_mtu)) = lowered {
-                                self.record_low_mtu_cap(tuple, new_mtu);
+                            if lowered {
                                 self.reconcile_datagram_budget();
                             }
                             self.timers.set(
@@ -3327,9 +3333,12 @@ impl Connection {
                 }
                 let mtu_updated = path_data.mtud.on_acked(space.kind(), packet, info.size);
                 if mtu_updated {
-                    path_data
-                        .congestion
-                        .on_mtu_update(path_data.mtud.current_mtu());
+                    let new_mtu = path_data.mtud.current_mtu();
+                    path_data.congestion.on_mtu_update(new_mtu);
+                    let tuple = path_data.network_path;
+                    if new_mtu >= MIN_INITIAL_SIZE {
+                        self.clear_low_mtu_tuple(tuple);
+                    }
                 }
 
                 // Notify ack frequency that a packet was acked, because it might contain an
@@ -6271,8 +6280,27 @@ impl Connection {
             return;
         }
         let was_validated = path.data.validated;
+        let mut confirmed_sub_base: Option<(FourTuple, u16)> = None;
+        let mut mtu_restored = false;
         match path.data.on_path_response_received(now, response.0) {
             paths::OnPathResponseReceived::OnPath if !self.abandoned_paths.contains(&path_id) => {
+                let challenge_sent_mtu = path.data.mtud.take_challenge_sent_mtu(response.0);
+                let cur_mtu = path.data.mtud.current_mtu();
+                if path_id != PathId::ZERO
+                    && let Some(sent_mtu) = challenge_sent_mtu
+                {
+                    if sent_mtu < MIN_INITIAL_SIZE {
+                        let confirmed_cap = sent_mtu.min(cur_mtu);
+                        if cur_mtu < MIN_INITIAL_SIZE && confirmed_cap < MIN_INITIAL_SIZE {
+                            path.data.mtud.confirm_sub_base_cap(confirmed_cap);
+                            confirmed_sub_base = Some((path.data.network_path, confirmed_cap));
+                        }
+                    } else if path.data.mtud.clear_unverified_sub_base_step_down() {
+                        let restored_mtu = path.data.mtud.current_mtu();
+                        path.data.congestion.on_mtu_update(restored_mtu);
+                        mtu_restored = true;
+                    }
+                }
                 let qlog = self.qlog.with_time(now);
                 self.timers.stop(
                     Timer::PerPath(path_id, PathTimer::PathValidationFailed),
@@ -6310,9 +6338,11 @@ impl Connection {
                     // validated and we can stop sending challenges that try to
                     // re-validate the previous path.
                     prev.reset_on_path_challenges();
+                    prev.mtud.clear_challenge_sent_mtus();
                 }
             }
             paths::OnPathResponseReceived::OnPath => {
+                path.data.mtud.clear_challenge_sent_mtus();
                 trace!(
                     %response,
                     "ignoring PATH_RESPONSE received after path is abandoned"
@@ -6327,6 +6357,14 @@ impl Connection {
             } => {
                 debug!(%sent_on, %current_path, %response, "ignoring valid PATH_RESPONSE");
             }
+        }
+        if mtu_restored {
+            self.reconcile_datagram_budget();
+        }
+        if let Some((tuple, cap)) = confirmed_sub_base
+            && self.is_sub_base_plpmtu_eligible(tuple)
+        {
+            self.record_low_mtu_cap(tuple, cap, now);
         }
     }
 
@@ -6414,7 +6452,14 @@ impl Connection {
         let mut new_path_data = if network_path.remote.is_ipv4()
             && network_path.remote.ip() == path.data.network_path.remote.ip()
         {
-            PathData::from_previous(network_path, &path.data, self.path_generation_counter, now)
+            let mut migrated = PathData::from_previous(
+                network_path,
+                &path.data,
+                self.path_generation_counter,
+                now,
+            );
+            migrated.mtud.clear_challenge_sent_mtus();
+            migrated
         } else {
             let peer_max_udp_payload_size =
                 u16::try_from(self.peer_params.max_udp_payload_size.into_inner())
@@ -6497,6 +6542,7 @@ impl Connection {
         if self.state.is_drained() {
             return;
         }
+        self.clear_all_low_mtu_tuples();
         if self.highest_space < SpaceKind::Data {
             for path in self.paths.values_mut() {
                 if hint.is_some_and(|hint| !hint.is_path_affected(path.data.network_path)) {
@@ -6896,6 +6942,7 @@ impl Connection {
 
             let token = self.rng.random();
             path.record_path_challenge_sent(now, token, path.network_path);
+            path.mtud.record_challenge_sent_mtu(token, validation_pad_size);
             // Generate a new challenge every time we send a new PATH_CHALLENGE
             let challenge = frame::PathChallenge(token);
             builder.write_frame(challenge, stats);
@@ -8815,6 +8862,175 @@ mod tests {
             .record_path_challenge_sent(now, token2, candidate);
         conn.handle_path_response_on_path(now, frame::PathResponse(token2), id, candidate);
         assert!(conn.poll().is_none());
+    }
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn sub_base_path_challenge_loss_never_records_unverified_and_confirms_on_response() {
+        let (now, mut conn) = crate::tests::established_test_connection();
+        Arc::make_mut(&mut conn.config).allow_sub_base_plpmtu = true;
+
+        let id = PathId(1);
+        let candidate = FourTuple::from_remote("192.0.2.42:42000".parse().unwrap());
+        conn.create_path(id, candidate, now, None);
+        assert_eq!(conn.path_data(id).mtud.current_mtu(), MIN_INITIAL_SIZE);
+
+        let mut t = now;
+        let expected_after_loss = [
+            MIN_INITIAL_SIZE, // prior_losses == 0: stay at 1200B
+            MIN_INITIAL_SIZE, // prior_losses == 1: stay at 1200B
+            1152,             // prior_losses == 2: step down to 1152B
+            1056,             // prior_losses == 3: step down to 1056B
+            960,              // prior_losses == 4: step down to 960B
+            768,              // prior_losses == 5: step down to 768B
+            548,              // prior_losses == 6: step down to 548B
+        ];
+        for expected in expected_after_loss {
+            t += Duration::from_millis(10);
+            conn.timers.set(
+                Timer::PerPath(id, PathTimer::PathChallengeLost),
+                t,
+                conn.qlog.with_time(t),
+            );
+            conn.handle_timeout(t);
+            assert_eq!(conn.path_data(id).mtud.current_mtu(), expected);
+            // Unverified timeouts must NEVER poison `low_mtu_tuples`.
+            assert_eq!(conn.low_mtu_cap_for_tuple(candidate, t), None);
+        }
+
+        // Now test a reachable sub-base path that steps down on prior_losses == 2 -> 1152B and
+        // actually receives PATH_RESPONSE: only then is 1152B confirmed & recorded.
+        let id2 = PathId(2);
+        let candidate2 = FourTuple::from_remote("192.0.2.43:42000".parse().unwrap());
+        conn.create_path(id2, candidate2, t, None);
+        for expected in [MIN_INITIAL_SIZE, MIN_INITIAL_SIZE, 1152] {
+            t += Duration::from_millis(10);
+            conn.timers.set(
+                Timer::PerPath(id2, PathTimer::PathChallengeLost),
+                t,
+                conn.qlog.with_time(t),
+            );
+            conn.handle_timeout(t);
+            assert_eq!(conn.path_data(id2).mtud.current_mtu(), expected);
+            assert_eq!(conn.low_mtu_cap_for_tuple(candidate2, t), None);
+        }
+        let token = 0x5566_7788_1122_3344u64;
+        conn.path_data_mut(id2)
+            .record_path_challenge_sent(t, token, candidate2);
+        conn.path_data_mut(id2)
+            .mtud
+            .record_challenge_sent_mtu(token, 1152);
+        conn.handle_path_response_on_path(t, frame::PathResponse(token), id2, candidate2);
+        assert_eq!(conn.path_data(id2).mtud.proven_sub_base_cap(), Some(1152));
+        assert_eq!(conn.low_mtu_cap_for_tuple(candidate2, t), Some(1152));
+        // TTL expiry: valid before 120s, expired at 120s.
+        assert_eq!(
+            conn.low_mtu_cap_for_tuple(candidate2, t + Duration::from_secs(119)),
+            Some(1152)
+        );
+        assert_eq!(
+            conn.low_mtu_cap_for_tuple(candidate2, t + Duration::from_secs(120)),
+            None
+        );
+
+        // Network change clears all cached low-MTU tuples immediately.
+        conn.record_low_mtu_cap(candidate2, 1056, t);
+        assert_eq!(conn.low_mtu_cap_for_tuple(candidate2, t), Some(1056));
+        conn.handle_network_change(None, t + Duration::from_secs(1));
+        assert_eq!(
+            conn.low_mtu_cap_for_tuple(candidate2, t + Duration::from_secs(1)),
+            None
+        );
+    }
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn responder_off_path_response_pad_size_matches_prior_losses_threshold() {
+        let (now, mut conn) = crate::tests::established_test_connection();
+        Arc::make_mut(&mut conn.config).allow_sub_base_plpmtu = true;
+
+        let candidate = FourTuple::from_remote("192.0.2.50:42000".parse().unwrap());
+        let expected = [
+            MIN_INITIAL_SIZE, // prev_sent == 0: stay at 1200B
+            MIN_INITIAL_SIZE, // prev_sent == 1: stay at 1200B (matches prior_losses >= 2)
+            1152,             // prev_sent == 2: step down to 1152B
+            1056,             // prev_sent == 3: step down to 1056B
+            960,              // prev_sent == 4: step down to 960B
+            768,              // prev_sent == 5: step down to 768B
+            548,              // prev_sent == 6: floor 548B
+            548,              // prev_sent == 7: clamped at floor 548B
+        ];
+        for (i, want) in expected.into_iter().enumerate() {
+            let got = conn.next_off_path_response_pad_size(candidate, now);
+            assert_eq!(got, want, "mismatch on off-path response #{i}");
+        }
+    }
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn late_1200b_path_response_never_stamps_sub_base_cap_and_restores_mtu() {
+        let (now, mut conn) = crate::tests::established_test_connection();
+        Arc::make_mut(&mut conn.config).allow_sub_base_plpmtu = true;
+
+        let id = PathId(1);
+        let candidate = FourTuple::from_remote("192.0.2.60:42000".parse().unwrap());
+        conn.create_path(id, candidate, now, None);
+
+        // Initial 1200B challenge sent before timeouts.
+        let token_1200 = 0xaaaa_bbbb_cccc_0001u64;
+        conn.path_data_mut(id)
+            .record_path_challenge_sent(now, token_1200, candidate);
+        conn.path_data_mut(id)
+            .mtud
+            .record_challenge_sent_mtu(token_1200, MIN_INITIAL_SIZE);
+
+        // Three timeouts step `current_mtu` down to 1152B (unverified).
+        let mut t = now;
+        for expected in [MIN_INITIAL_SIZE, MIN_INITIAL_SIZE, 1152] {
+            t += Duration::from_millis(10);
+            conn.timers.set(
+                Timer::PerPath(id, PathTimer::PathChallengeLost),
+                t,
+                conn.qlog.with_time(t),
+            );
+            conn.handle_timeout(t);
+            assert_eq!(conn.path_data(id).mtud.current_mtu(), expected);
+        }
+        assert_eq!(conn.path_data(id).mtud.proven_sub_base_cap(), None);
+        assert_eq!(conn.low_mtu_cap_for_tuple(candidate, t), None);
+
+        // A smaller 1152B challenge is now sent as well.
+        let token_1152 = 0xaaaa_bbbb_cccc_0002u64;
+        conn.path_data_mut(id)
+            .record_path_challenge_sent(t, token_1152, candidate);
+        conn.path_data_mut(id)
+            .mtud
+            .record_challenge_sent_mtu(token_1152, 1152);
+
+        // Late PATH_RESPONSE arrives for the earlier 1200B challenge: must NEVER confirm < 1200B
+        // or poison `low_mtu_tuples`, and must clear the unverified step-down back to 1200B.
+        conn.handle_path_response_on_path(t, frame::PathResponse(token_1200), id, candidate);
+        assert_eq!(conn.path_data(id).mtud.proven_sub_base_cap(), None);
+        assert_eq!(conn.low_mtu_cap_for_tuple(candidate, t), None);
+        assert_eq!(conn.path_data(id).mtud.current_mtu(), MIN_INITIAL_SIZE);
+
+        // Asymmetric path: if the peer's PATH_RESPONSE packet itself was < 1200B (1152B),
+        // `mirror_peer_sub_base_plpmtu` already proved 1152B before `handle_path_response_on_path`;
+        // matching the 1200B challenge token must preserve that proven sub-base cap.
+        let id2 = PathId(2);
+        let candidate2 = FourTuple::from_remote("192.0.2.61:42000".parse().unwrap());
+        conn.create_path(id2, candidate2, t, None);
+        let token2_1200 = 0xaaaa_bbbb_cccc_0003u64;
+        conn.path_data_mut(id2)
+            .record_path_challenge_sent(t, token2_1200, candidate2);
+        conn.path_data_mut(id2)
+            .mtud
+            .record_challenge_sent_mtu(token2_1200, MIN_INITIAL_SIZE);
+        conn.mirror_peer_sub_base_plpmtu(t, id2, candidate2, 1152, false);
+        conn.handle_path_response_on_path(t, frame::PathResponse(token2_1200), id2, candidate2);
+        assert_eq!(conn.path_data(id2).mtud.proven_sub_base_cap(), Some(1152));
+        assert_eq!(conn.path_data(id2).mtud.current_mtu(), 1152);
+        assert_eq!(conn.low_mtu_cap_for_tuple(candidate2, t), Some(1152));
     }
 
     #[test]

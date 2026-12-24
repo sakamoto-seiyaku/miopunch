@@ -598,7 +598,19 @@ impl RemoteStateActor {
             if let Some(conn) = state.handle.upgrade() {
                 if state.member_paths.is_some() {
                     // Members schedule additions within their own window. Retire
-                    // vanished addresses even when a healthy path needs no probes.
+                    // vanished addresses even when a healthy path needs no probes,
+                    // while preserving this connection's live physical-bypass ports.
+                    #[cfg(not(wasm_browser))]
+                    let bypass_addrs = state.live_physical_bypass_addrs();
+                    #[cfg(not(wasm_browser))]
+                    if !bypass_addrs.is_empty() {
+                        let mut keep_addrs = local_addrs.clone();
+                        keep_addrs.extend(bypass_addrs);
+                        let _ = withdraw_stale_qnt_candidates(&conn, &keep_addrs);
+                    } else {
+                        let _ = withdraw_stale_qnt_candidates(&conn, &local_addrs);
+                    }
+                    #[cfg(wasm_browser)]
                     let _ = withdraw_stale_qnt_candidates(&conn, &local_addrs);
                 } else {
                     update_qnt_candidates(&conn, &local_addrs, interfaces.as_ref(), None);

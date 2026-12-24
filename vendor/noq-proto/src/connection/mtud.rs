@@ -11,12 +11,22 @@ use tracing::trace;
 pub(crate) struct MtuDiscovery {
     /// Detected MTU for the path
     current_mtu: u16,
+    /// Baseline minimum MTU configured for this path (typically `MIN_INITIAL_SIZE` = 1200B)
+    base_min_mtu: u16,
     /// The state of the MTU discovery, if enabled
     state: Option<EnabledMtuDiscovery>,
     /// The state of the black hole detector
     black_hole_detector: BlackHoleDetector,
     /// Optional RFC 8899 `MIN_PLPMTU < BASE_PLPMTU` floor for authenticated 1-RTT paths
     sub_base_floor: Option<u16>,
+    /// Proven `< MIN_INITIAL_SIZE` UDP payload cap for this path, set only by explicit
+    /// evidence (local OS egress MTU hint, synchronous `EMSGSIZE` at `<= 1200B`, mirrored peer
+    /// `< 1200B` validation packet, or a `< 1200B` `PATH_CHALLENGE` confirmed by `PATH_RESPONSE`).
+    proven_sub_base_cap: Option<u16>,
+    /// Validation padding / MTU size at which each in-flight on-path `PATH_CHALLENGE` token was
+    /// transmitted, so a late response to an earlier `>= 1200B` challenge never confirms a
+    /// subsequent `< 1200B` step-down.
+    challenge_sent_mtus: Vec<(u64, u16)>,
 }
 
 impl MtuDiscovery {
@@ -55,32 +65,45 @@ impl MtuDiscovery {
     fn with_state(current_mtu: u16, min_mtu: u16, state: Option<EnabledMtuDiscovery>) -> Self {
         Self {
             current_mtu,
+            base_min_mtu: min_mtu,
             state,
             black_hole_detector: BlackHoleDetector::new(min_mtu),
             sub_base_floor: None,
+            proven_sub_base_cap: None,
+            challenge_sent_mtus: Vec::new(),
         }
     }
 
     /// Enables RFC 8899 `MIN_PLPMTU < BASE_PLPMTU` adaptation on this path.
+    ///
+    /// Does NOT lower `black_hole_detector.min_mtu` below `MIN_INITIAL_SIZE` (1200B) until a
+    /// sub-base cap is explicitly proven, so steady-state congestion loss on `>= 1200B` paths
+    /// can never collapse `current_mtu` below 1200B.
     pub(crate) fn enable_sub_base_plpmtu(&mut self, floor_mtu: u16) {
         self.sub_base_floor = Some(floor_mtu);
-        if floor_mtu < self.black_hole_detector.min_mtu {
-            self.black_hole_detector.min_mtu = floor_mtu;
-            self.black_hole_detector.acked_mtu = self.black_hole_detector.acked_mtu.min(self.current_mtu);
-        }
     }
 
     /// Applies a `< BASE_PLPMTU` initial capacity hint (from local egress MTU or peer
     /// `< 1200B` path validation packet) before the first search round runs.
-    pub(crate) fn set_initial_cap(&mut self, cap: u16, floor_mtu: u16, cap_initial_upper: bool) -> bool {
+    pub(crate) fn set_initial_cap(
+        &mut self,
+        cap: u16,
+        floor_mtu: u16,
+        cap_initial_upper: bool,
+    ) -> bool {
         self.enable_sub_base_plpmtu(floor_mtu);
         let target = cap.max(floor_mtu).min(self.current_mtu);
         if target >= self.current_mtu {
             return false;
         }
         self.current_mtu = target;
+        if target < crate::MIN_INITIAL_SIZE {
+            self.proven_sub_base_cap = Some(target);
+            self.black_hole_detector.min_mtu = target;
+        }
         self.black_hole_detector.acked_mtu = target;
         self.black_hole_detector.suspicious_loss_bursts.clear();
+        self.black_hole_detector.current_loss_burst = None;
         if let Some(state) = self.state.as_mut() {
             if cap_initial_upper {
                 state.initial_upper_bound = Some(target);
@@ -96,6 +119,103 @@ impl MtuDiscovery {
             }
         }
         true
+    }
+
+    /// Confirms a proven `< BASE_PLPMTU` capacity for this path (e.g., when a `< 1200B`
+    /// `PATH_CHALLENGE` receives a matching `PATH_RESPONSE`, or when mirroring an authenticated
+    /// peer `< 1200B` validation packet).
+    pub(crate) fn confirm_sub_base_cap(&mut self, cap: u16) {
+        if cap >= crate::MIN_INITIAL_SIZE {
+            return;
+        }
+        let floor = self
+            .sub_base_floor
+            .unwrap_or(crate::config::SUB_BASE_PLPMTU_FLOOR);
+        let target = cap.max(floor).min(self.current_mtu);
+        if target >= crate::MIN_INITIAL_SIZE {
+            return;
+        }
+        self.proven_sub_base_cap = Some(target);
+        self.black_hole_detector.min_mtu = target;
+        self.black_hole_detector.acked_mtu = self
+            .black_hole_detector
+            .acked_mtu
+            .min(self.current_mtu)
+            .max(target);
+        self.black_hole_detector.suspicious_loss_bursts.clear();
+        self.black_hole_detector.current_loss_burst = None;
+    }
+
+    /// Records the padding / MTU size at which an on-path `PATH_CHALLENGE` `token` was sent.
+    pub(crate) fn record_challenge_sent_mtu(&mut self, token: u64, sent_mtu: u16) {
+        const MAX_TRACKED_CHALLENGE_MTUS: usize = 32;
+        if let Some((_, existing)) = self
+            .challenge_sent_mtus
+            .iter_mut()
+            .find(|(t, _)| *t == token)
+        {
+            *existing = sent_mtu;
+            return;
+        }
+        if self.challenge_sent_mtus.len() >= MAX_TRACKED_CHALLENGE_MTUS {
+            self.challenge_sent_mtus.remove(0);
+        }
+        self.challenge_sent_mtus.push((token, sent_mtu));
+    }
+
+    /// Takes the recorded sent MTU for `token` and clears all pending challenge MTU records.
+    pub(crate) fn take_challenge_sent_mtu(&mut self, token: u64) -> Option<u16> {
+        let sent_mtu = self
+            .challenge_sent_mtus
+            .iter()
+            .find(|(t, _)| *t == token)
+            .map(|&(_, mtu)| mtu);
+        self.challenge_sent_mtus.clear();
+        sent_mtu
+    }
+
+    /// Clears all pending challenge MTU records.
+    pub(crate) fn clear_challenge_sent_mtus(&mut self) {
+        self.challenge_sent_mtus.clear();
+    }
+
+    /// Restores `current_mtu` back to `>= MIN_INITIAL_SIZE` when an on-path `PATH_RESPONSE`
+    /// arrives for a `>= MIN_INITIAL_SIZE` `PATH_CHALLENGE`, clearing any unverified sub-base
+    /// timeout step-down without overriding an explicitly proven sub-base cap.
+    ///
+    /// Returns `true` if `current_mtu` was restored upward.
+    pub(crate) fn clear_unverified_sub_base_step_down(&mut self) -> bool {
+        if self.proven_sub_base_cap.is_some() || self.current_mtu >= crate::MIN_INITIAL_SIZE {
+            return false;
+        }
+        let restored = self.base_min_mtu.max(crate::MIN_INITIAL_SIZE);
+        let target = if let Some(state) = self.state.as_ref() {
+            restored.min(state.peer_max_udp_payload_size)
+        } else {
+            restored
+        };
+        if target <= self.current_mtu {
+            return false;
+        }
+        self.current_mtu = target;
+        self.black_hole_detector.min_mtu = self.base_min_mtu.min(target);
+        self.black_hole_detector.acked_mtu = target;
+        self.black_hole_detector.suspicious_loss_bursts.clear();
+        self.black_hole_detector.current_loss_burst = None;
+        if let Some(state) = self.state.as_mut() {
+            state.initial_upper_bound = None;
+            state.phase = Phase::Searching(SearchState::new(
+                target,
+                state.peer_max_udp_payload_size,
+                &state.config,
+            ));
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn proven_sub_base_cap(&self) -> Option<u16> {
+        self.proven_sub_base_cap
     }
 
     /// Handles synchronous local `EMSGSIZE` / `WSAEMSGSIZE` feedback for a single datagram of
@@ -148,12 +268,15 @@ impl MtuDiscovery {
             return None;
         }
         let upper_cap = failed_len.saturating_sub(1).max(target);
-        self.apply_sub_base_fallback(now, target, floor, Some(upper_cap));
+        self.apply_sub_base_fallback(now, target, Some(upper_cap), true);
         Some(target)
     }
 
     /// Lowers `current_mtu` below `BASE_PLPMTU` due to silent path validation loss or peer
     /// `< 1200B` implicit mirroring, while keeping DPLPMTUD searching upward from the new floor.
+    ///
+    /// Does NOT set `proven_sub_base_cap` or lower `black_hole_detector.min_mtu` until the
+    /// sub-base cap is explicitly confirmed via [`Self::confirm_sub_base_cap`].
     pub(crate) fn on_low_mtu_fallback(
         &mut self,
         now: Instant,
@@ -166,7 +289,7 @@ impl MtuDiscovery {
         if target >= self.current_mtu {
             return false;
         }
-        self.apply_sub_base_fallback(now, target, floor_mtu, upper_cap);
+        self.apply_sub_base_fallback(now, target, upper_cap, false);
         true
     }
 
@@ -174,11 +297,14 @@ impl MtuDiscovery {
         &mut self,
         _now: Instant,
         target: u16,
-        floor_mtu: u16,
         upper_cap: Option<u16>,
+        proven: bool,
     ) {
         self.current_mtu = target;
-        self.black_hole_detector.min_mtu = self.black_hole_detector.min_mtu.min(floor_mtu);
+        if proven && target < crate::MIN_INITIAL_SIZE {
+            self.proven_sub_base_cap = Some(target);
+            self.black_hole_detector.min_mtu = target;
+        }
         self.black_hole_detector.acked_mtu = target;
         self.black_hole_detector.suspicious_loss_bursts.clear();
         self.black_hole_detector.current_loss_burst = None;
@@ -245,6 +371,10 @@ impl MtuDiscovery {
             .and_then(|state| state.on_probe_acked(pn))
         {
             self.current_mtu = new_mtu;
+            if new_mtu >= crate::MIN_INITIAL_SIZE {
+                self.proven_sub_base_cap = None;
+                self.black_hole_detector.min_mtu = self.base_min_mtu.min(new_mtu);
+            }
             trace!(current_mtu = self.current_mtu, "new MTU detected");
 
             self.black_hole_detector.on_probe_acked(pn, len);
@@ -285,24 +415,18 @@ impl MtuDiscovery {
     /// Returns true if a black hole was detected
     ///
     /// Calling this function will close the previous loss burst. If a black hole is detected, the
-    /// current MTU will be reset to `min_mtu`.
+    /// current MTU will be reset to the proven sub-base cap (if any) or the baseline `min_mtu`
+    /// (`>= MIN_INITIAL_SIZE`), never stepping below `MIN_INITIAL_SIZE` on unverified steady-state
+    /// congestion loss.
     pub(crate) fn black_hole_detected(&mut self, now: Instant) -> bool {
         if !self.black_hole_detector.black_hole_detected() {
             return false;
         }
 
-        self.current_mtu = if let Some(floor) = self.sub_base_floor {
-            let base_mtu = crate::MIN_INITIAL_SIZE.max(floor);
-            if self.current_mtu > base_mtu {
-                // Standard `> 1200B` paths reset to `MIN_INITIAL_SIZE` (1200B) first before ever
-                // stepping into sub-base PLPMTU territory.
-                base_mtu
-            } else {
-                step_down_sub_base_mtu(self.current_mtu).max(floor)
-            }
-        } else {
-            self.black_hole_detector.min_mtu
-        };
+        self.current_mtu = self
+            .proven_sub_base_cap
+            .unwrap_or(self.base_min_mtu)
+            .min(self.current_mtu);
         self.black_hole_detector.acked_mtu = self.current_mtu;
 
         if let Some(state) = &mut self.state {
@@ -575,15 +699,6 @@ impl BlackHoleDetector {
             // Advance the watermark when a newer packet at the current `acked_mtu` is delivered,
             // so earlier non-contiguous losses swept in a single time-threshold batch do not
             // appear newer than the last proven delivery at this MTU.
-            if pn > self.largest_post_loss_packet {
-                self.largest_post_loss_packet = pn;
-            }
-            return;
-        }
-        if len == self.acked_mtu {
-            // Another delivery of the largest size seen since the most recent suspicious loss
-            // burst. It doesn't raise `acked_mtu`, but loss bursts that precede it cannot be
-            // explained by an MTU reduction either, so remember it as the newest such delivery.
             self.largest_post_loss_packet = self.largest_post_loss_packet.max(pn);
             return;
         }
@@ -1220,13 +1335,16 @@ mod tests {
         mtud.enable_sub_base_plpmtu(crate::config::SUB_BASE_PLPMTU_FLOOR);
 
         // 1200B fails locally with EMSGSIZE on a 1214-byte IPv4 VPN (max UDP payload 1186B).
+        // Finer 5-rung ladder steps 1200 -> 1152 and marks 1152 as the proven sub-base cap.
         assert_eq!(
             mtud.on_msg_too_big(now, 1200, Some(crate::config::SUB_BASE_PLPMTU_FLOOR)),
-            Some(1024)
+            Some(1152)
         );
-        assert_eq!(mtud.current_mtu(), 1024);
+        assert_eq!(mtud.current_mtu(), 1152);
+        assert_eq!(mtud.proven_sub_base_cap, Some(1152));
+        assert_eq!(mtud.black_hole_detector.min_mtu, 1152);
 
-        // DPLPMTUD searches upward within [1024, 1199] and converges near 1186B.
+        // DPLPMTUD searches upward within [1152, 1199] and converges near 1186B.
         let mut pn = 10;
         while let Some(probe_size) = mtud.poll_transmit(now, pn) {
             if probe_size <= 1186 {
@@ -1254,16 +1372,28 @@ mod tests {
         let mut mtud = MtuDiscovery::new(1200, 1200, Some(1452), MtuDiscoveryConfig::default());
         assert!(mtud.set_initial_cap(1186, crate::config::SUB_BASE_PLPMTU_FLOOR, true));
         assert_eq!(mtud.current_mtu(), 1186);
+        assert_eq!(mtud.proven_sub_base_cap, Some(1186));
+        assert_eq!(mtud.black_hole_detector.min_mtu, 1186);
         // First round respects local NIC cap (no wasted probes above 1186B).
         assert_eq!(mtud.poll_transmit(now, 1), None);
 
-        // Mid-session black hole at 1186B steps down conservatively to 1024B (not straight to 548B).
+        // Steady-state loss bursts at the proven cap (1186B) must NOT trigger black hole
+        // collapse below the proven cap.
         for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
             mtud.on_non_probe_lost(10 + i as u64 * 2, 1186);
         }
-        assert!(
-            mtud.black_hole_detected(now) && mtud.current_mtu() == 1024
+        assert!(!mtud.black_hole_detected(now));
+        assert_eq!(mtud.current_mtu(), 1186);
+
+        // If the local tunnel genuinely shrinks mid-session, explicit EMSGSIZE steps down
+        // conservatively along the 5-rung ladder (1186 -> 1152, not straight to 548).
+        assert_eq!(
+            mtud.on_msg_too_big(now, 1186, Some(crate::config::SUB_BASE_PLPMTU_FLOOR)),
+            Some(1152)
         );
+        assert_eq!(mtud.current_mtu(), 1152);
+        assert_eq!(mtud.proven_sub_base_cap, Some(1152));
+        assert_eq!(mtud.black_hole_detector.min_mtu, 1152);
     }
 
     #[test]
@@ -1297,11 +1427,134 @@ mod tests {
             Some(1200)
         );
         assert_eq!(mtud.current_mtu(), 1200);
+        assert_eq!(mtud.proven_sub_base_cap, None);
+        assert_eq!(mtud.black_hole_detector.min_mtu, 1200);
         // Only a subsequent failure at <= 1200B steps below BASE_PLPMTU.
         assert_eq!(
             mtud.on_msg_too_big(now, 1200, Some(crate::config::SUB_BASE_PLPMTU_FLOOR)),
-            Some(1024)
+            Some(1152)
         );
-        assert_eq!(mtud.current_mtu(), 1024);
+        assert_eq!(mtud.current_mtu(), 1152);
+        assert_eq!(mtud.proven_sub_base_cap, Some(1152));
+        assert_eq!(mtud.black_hole_detector.min_mtu, 1152);
+    }
+
+    #[test]
+    fn steady_state_loss_bursts_on_standard_path_never_drop_below_1200() {
+        let now = Instant::now();
+        let mut mtud = MtuDiscovery::new(1452, 1200, Some(1452), MtuDiscoveryConfig::default());
+        mtud.enable_sub_base_plpmtu(crate::config::SUB_BASE_PLPMTU_FLOOR);
+        // Enabling sub-base capability must NOT lower black_hole_detector.min_mtu below 1200B.
+        assert_eq!(mtud.proven_sub_base_cap, None);
+        assert_eq!(mtud.black_hole_detector.min_mtu, 1200);
+
+        // Heavy non-probe loss bursts at 1452B trigger black hole recovery down to 1200B.
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            mtud.on_non_probe_lost(10 + i as u64 * 2, 1452);
+        }
+        assert!(mtud.black_hole_detected(now));
+        assert_eq!(mtud.current_mtu(), 1200);
+
+        // Repeated non-probe loss bursts at 1200B (e.g. Wi-Fi jitter / congestion) must NEVER
+        // drop current_mtu below 1200B.
+        for round in 0..3u64 {
+            for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+                mtud.on_non_probe_lost(100 + round * 20 + i as u64 * 2, 1200);
+            }
+            assert!(!mtud.black_hole_detected(now + Duration::from_secs(round + 1)));
+            assert_eq!(mtud.current_mtu(), 1200);
+        }
+    }
+
+    #[test]
+    fn sub_base_probed_black_hole_resets_to_proven_cap_and_upward_probe_clears_it() {
+        let now = Instant::now();
+        let mut mtud = MtuDiscovery::new(1200, 1200, Some(1452), MtuDiscoveryConfig::default());
+        mtud.enable_sub_base_plpmtu(crate::config::SUB_BASE_PLPMTU_FLOOR);
+
+        // Explicit EMSGSIZE at 1200B proves sub-base cap 1152B.
+        assert_eq!(
+            mtud.on_msg_too_big(now, 1200, Some(crate::config::SUB_BASE_PLPMTU_FLOOR)),
+            Some(1152)
+        );
+        assert_eq!(mtud.proven_sub_base_cap, Some(1152));
+        assert_eq!(mtud.black_hole_detector.min_mtu, 1152);
+
+        // Upward probe within [1152, 1199] succeeds at 1175B (< 1200B), keeping proven cap 1152B.
+        let probe1 = mtud.poll_transmit(now, 10).unwrap();
+        assert_eq!(probe1, 1175);
+        assert!(mtud.on_acked(SpaceKind::Data, 10, probe1));
+        assert_eq!(mtud.current_mtu(), 1175);
+        assert_eq!(mtud.proven_sub_base_cap, Some(1152));
+        assert_eq!(mtud.black_hole_detector.min_mtu, 1152);
+
+        // Black hole at 1175B resets back to proven_sub_base_cap (1152B), not lower.
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            mtud.on_non_probe_lost(20 + i as u64 * 2, 1175);
+        }
+        assert!(mtud.black_hole_detected(now));
+        assert_eq!(mtud.current_mtu(), 1152);
+
+        // After black_hole_cooldown (60s), search restarts up to peer_max_udp_payload_size (1452B).
+        let after_cooldown = now + Duration::from_secs(60);
+        let probe2 = mtud.poll_transmit(after_cooldown, 40).unwrap();
+        assert!(probe2 >= 1200, "expected upward probe >= 1200B, got {probe2}");
+        assert!(mtud.on_acked(SpaceKind::Data, 40, probe2));
+        assert_eq!(mtud.current_mtu(), probe2);
+        // Upward probe ACK >= 1200B clears proven_sub_base_cap and restores 1200B floor.
+        assert_eq!(mtud.proven_sub_base_cap, None);
+        assert_eq!(mtud.black_hole_detector.min_mtu, 1200);
+
+        // A later black hole now resets to 1200B (not 1152B).
+        for i in 0..(BLACK_HOLE_THRESHOLD + 1) {
+            mtud.on_non_probe_lost(60 + i as u64 * 2, probe2);
+        }
+        assert!(mtud.black_hole_detected(after_cooldown + Duration::from_secs(1)));
+        assert_eq!(mtud.current_mtu(), 1200);
+    }
+
+    #[test]
+    fn unverified_sub_base_step_down_clears_on_1200b_proof_but_proven_cap_stays() {
+        let now = Instant::now();
+        let mut mtud = MtuDiscovery::new(1200, 1200, Some(1452), MtuDiscoveryConfig::default());
+        mtud.enable_sub_base_plpmtu(crate::config::SUB_BASE_PLPMTU_FLOOR);
+
+        // Track an earlier 1200B challenge token, then step down unverified to 1152B and send a
+        // 1152B challenge token.
+        mtud.record_challenge_sent_mtu(0x1111, 1200);
+        assert!(mtud.on_low_mtu_fallback(
+            now,
+            1152,
+            crate::config::SUB_BASE_PLPMTU_FLOOR,
+            Some(1199),
+        ));
+        mtud.record_challenge_sent_mtu(0x2222, 1152);
+        assert_eq!(mtud.current_mtu(), 1152);
+        assert_eq!(mtud.proven_sub_base_cap(), None);
+
+        // Late response matches 0x1111 -> sent MTU was 1200B (and pending records are cleared).
+        assert_eq!(mtud.take_challenge_sent_mtu(0x1111), Some(1200));
+        assert_eq!(mtud.take_challenge_sent_mtu(0x2222), None);
+
+        // Clearing the unverified step-down restores 1200B and re-enables upward probing > 1200B.
+        assert!(mtud.clear_unverified_sub_base_step_down());
+        assert_eq!(mtud.current_mtu(), 1200);
+        assert_eq!(mtud.proven_sub_base_cap(), None);
+        assert_eq!(mtud.black_hole_detector.min_mtu, 1200);
+        let probe = mtud.poll_transmit(now, 1).unwrap();
+        assert!(probe > 1200, "expected upward probe > 1200B, got {probe}");
+
+        // Once a sub-base cap IS explicitly proven, `clear_unverified_sub_base_step_down` must not
+        // clobber it.
+        assert!(mtud.on_low_mtu_fallback(
+            now,
+            1152,
+            crate::config::SUB_BASE_PLPMTU_FLOOR,
+            Some(1199),
+        ));
+        mtud.confirm_sub_base_cap(1152);
+        assert!(!mtud.clear_unverified_sub_base_step_down());
+        assert_eq!(mtud.current_mtu(), 1152);
+        assert_eq!(mtud.proven_sub_base_cap(), Some(1152));
     }
 }

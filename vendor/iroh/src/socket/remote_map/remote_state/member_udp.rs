@@ -21,15 +21,29 @@ struct FamilyProbes {
     // advertised list; only withdrawing one of these should wake repair when
     // another verified direct path in this family is already live.
     advertised_verified: BTreeSet<SocketAddr>,
+    // Bounded count of QNT exchange rounds attempted while upgrading toward
+    // PrivateLan (e.g. from Public, HairpinPublic, Overlay, or direct TCP).
+    private_lan_exchange_attempts: u8,
 }
 
 const SECONDARY_CLOSED_COOLDOWN: Duration = Duration::from_secs(60);
+/// Bounded number of periodic retries for `PrivateLan` probes, QNT exchanges,
+/// and physical-bypass `PoolSocket` probes while no `PrivateLan` UDP path is
+/// healthy yet (e.g. when `Public`, `HairpinPublic`, `Overlay`, or direct TCP
+/// connects first).
+const PRIVATE_LAN_UPGRADE_MAX_ATTEMPTS: u8 = 4;
 
 #[derive(Debug, Default)]
 pub(super) struct MemberUdpProbes {
     families: [FamilyProbes; 2],
     rotated_at: Option<Instant>,
     known_probes: FxHashMap<SocketAddr, Instant>,
+    known_probe_attempts: FxHashMap<SocketAddr, u8>,
+    // Bounded per-remote physical-bypass PoolSocket probe attempts (last attempt +
+    // attempt count) in the current network epoch so a missed unpunched first shot
+    // retries cleanly on the connection's reused pinned PoolSocket.
+    #[cfg(not(wasm_browser))]
+    physical_bypass_probes: FxHashMap<SocketAddr, (Instant, u8)>,
     // Recently closed secondary direct IP paths that were not admitted into the
     // balancing pool; suppress immediate re-probing to prevent 6s flapping loops.
     secondary_closed: FxHashMap<SocketAddr, Instant>,
@@ -46,6 +60,7 @@ pub(super) struct DirectPaths {
     pub(super) primary_scope: Option<AddressScope>,
     pub(super) good_udp: bool,
     pub(super) good_private_lan_udp: bool,
+    pub(super) only_hairpin_public: bool,
     pub(super) healthy_tcp: bool,
     pub(super) best_tcp_scope: Option<AddressScope>,
     pub(super) verified: BTreeSet<SocketAddr>,
@@ -56,6 +71,8 @@ pub(super) struct ProbeConditions<'a> {
     pub(super) direct: &'a DirectPaths,
     pub(super) interfaces: Option<&'a InterfaceState>,
     pub(super) peer_ip: Option<IpAddr>,
+    #[cfg(not(wasm_browser))]
+    pub(super) physical_bypass_locals: &'a BTreeSet<SocketAddr>,
     pub(super) refresh: [bool; 2],
     pub(super) adding_direct: bool,
     pub(super) paused: [bool; 2],
@@ -80,6 +97,18 @@ impl ProbeConditions<'_> {
 
     fn is_private_lan(&self, addr: &SocketAddr) -> bool {
         private_lan_target(addr.ip(), self.interfaces)
+    }
+
+    fn is_physical_bypass_local(&self, addr: &SocketAddr) -> bool {
+        #[cfg(not(wasm_browser))]
+        {
+            self.physical_bypass_locals.contains(addr)
+        }
+        #[cfg(wasm_browser)]
+        {
+            let _ = addr;
+            false
+        }
     }
 
     fn can_balance_candidate(&self, addr: &SocketAddr) -> bool {
@@ -113,6 +142,12 @@ impl ProbeConditions<'_> {
         // Anti-starvation: never block same-round PrivateLan native UDP probing merely
         // because an Overlay UDP path or direct TCP path became healthy first.
         if private_lan && !self.direct.good_private_lan_udp {
+            return true;
+        }
+        // Hairpin Public UDP must not suppress Overlay follow-up probing.
+        if self.direct.only_hairpin_public
+            && scope_with_state(None, addr.ip(), self.interfaces) == Some(AddressScope::Overlay)
+        {
             return true;
         }
         // Same-scope or better-scope UDP upgrade over Direct TCP (paths.md / ADR 0026):
@@ -156,21 +191,89 @@ pub(super) fn scope_with_state(
     }
 }
 
+pub(super) fn scope_with_routed_state(
+    local_ip: Option<IpAddr>,
+    pinned_interface_index: Option<u32>,
+    ip: IpAddr,
+    interfaces: Option<&InterfaceState>,
+) -> Option<AddressScope> {
+    match interfaces {
+        Some(state) => state.classify_routed_path_scope(local_ip, pinned_interface_index, ip),
+        None => classify_ip_scope(ip),
+    }
+}
+
 impl MemberUdpProbes {
     pub(super) fn peer_added(&mut self, address: SocketAddr) {
+        self.known_probes.remove(&address);
+        self.known_probe_attempts.remove(&address);
+        #[cfg(not(wasm_browser))]
+        self.physical_bypass_probes.remove(&address);
         self.secondary_closed.remove(&address);
         self.scope_mismatched.remove(&address);
-        self.families[usize::from(address.is_ipv6())]
-            .refresh_peers
-            .insert(address);
+        let family = &mut self.families[usize::from(address.is_ipv6())];
+        if family
+            .last_exchange
+            .as_ref()
+            .is_some_and(|last| !last.remote_candidates.contains(&address))
+        {
+            family.private_lan_exchange_attempts = 0;
+        }
+        family.refresh_peers.insert(address);
     }
 
     pub(super) fn peer_removed(&mut self, address: &SocketAddr) {
+        self.known_probes.remove(address);
+        self.known_probe_attempts.remove(address);
+        #[cfg(not(wasm_browser))]
+        self.physical_bypass_probes.remove(address);
         self.secondary_closed.remove(address);
         self.scope_mismatched.remove(address);
         self.families[usize::from(address.is_ipv6())]
             .refresh_peers
             .remove(address);
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(super) fn has_physical_bypass_attempts_remaining(&self, remote: &SocketAddr) -> bool {
+        self.physical_bypass_probes
+            .get(remote)
+            .is_none_or(|(_, attempts)| *attempts < PRIVATE_LAN_UPGRADE_MAX_ATTEMPTS)
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(super) fn can_attempt_physical_bypass(&self, remote: &SocketAddr, now: Instant) -> bool {
+        match self.physical_bypass_probes.get(remote) {
+            None => true,
+            Some((last, attempts)) => {
+                *attempts < PRIVATE_LAN_UPGRADE_MAX_ATTEMPTS
+                    && now.saturating_duration_since(*last) >= HOLEPUNCH_ATTEMPTS_INTERVAL
+            }
+        }
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(super) fn record_physical_bypass_attempt(&mut self, remote: SocketAddr, now: Instant) {
+        let entry = self
+            .physical_bypass_probes
+            .entry(remote)
+            .or_insert((now, 0));
+        entry.0 = now;
+        entry.1 = entry.1.saturating_add(1);
+    }
+
+    /// Re-enables bounded `PrivateLan` / physical-bypass probing for `remote` when a
+    /// sibling connection to the same peer actually validates a `PrivateLan` path to
+    /// `remote` (proving any router pinhole / physical LAN route to `remote` is live).
+    pub(super) fn notify_sibling_private_lan_established(&mut self, remote: SocketAddr) {
+        self.secondary_closed.remove(&remote);
+        self.scope_mismatched.remove(&remote);
+        self.known_probes.remove(&remote);
+        self.known_probe_attempts.remove(&remote);
+        #[cfg(not(wasm_browser))]
+        self.physical_bypass_probes.remove(&remote);
+        let family = usize::from(remote.is_ipv6());
+        self.families[family].private_lan_exchange_attempts = 0;
     }
 
     pub(super) fn secondary_closed(
@@ -191,6 +294,11 @@ impl MemberUdpProbes {
     pub(super) fn network_changed(&mut self, changed: [bool; 2], valid: &HashSet<SocketAddr>) {
         self.known_probes
             .retain(|addr, _| valid.contains(addr) || !changed[usize::from(addr.is_ipv6())]);
+        self.known_probe_attempts
+            .retain(|addr, _| valid.contains(addr) || !changed[usize::from(addr.is_ipv6())]);
+        #[cfg(not(wasm_browser))]
+        self.physical_bypass_probes
+            .retain(|addr, _| !changed[usize::from(addr.is_ipv6())]);
         self.secondary_closed
             .retain(|addr, _| !changed[usize::from(addr.is_ipv6())]);
         self.scope_mismatched
@@ -206,6 +314,7 @@ impl MemberUdpProbes {
                 family.last_exchange = None;
                 family.network_refresh = true;
                 family.advertised_verified.clear();
+                family.private_lan_exchange_attempts = 0;
             }
         }
     }
@@ -226,21 +335,48 @@ impl MemberUdpProbes {
         }
         let mut pending = [false, false];
         for addr in input.known_unverified {
+            let can_attempt = self.known_probe_attempts.get(addr).copied().unwrap_or(0)
+                < PRIVATE_LAN_UPGRADE_MAX_ATTEMPTS;
+            let suppressed_secondary = update.direct.good_udp
+                && !update.direct.only_hairpin_public
+                && (self.secondary_closed.contains_key(addr)
+                    || self.scope_mismatched.contains(addr));
             if update.is_private_lan(addr)
                 && update.allowed(addr, true)
-                && !self.known_probes.contains_key(addr)
+                && !suppressed_secondary
+                && can_attempt
             {
                 pending[usize::from(addr.is_ipv6())] = true;
             }
         }
+        #[cfg(not(wasm_browser))]
+        for addr in input
+            .known_unverified
+            .iter()
+            .chain(update.direct.verified.iter())
+        {
+            let family = usize::from(addr.is_ipv6());
+            if !pending[family]
+                && !update.paused[family]
+                && input.policy.permits(transports::Addr::Ip(*addr))
+                && update.interfaces.is_some_and(|ifs| {
+                    ifs.physical_bypass_for_tunnel_routed_private(*addr).is_some()
+                })
+                && self.has_physical_bypass_attempts_remaining(addr)
+            {
+                pending[family] = true;
+            }
+        }
         if input.is_server {
-            // Server must still advertise its PrivateLan local candidates even if
-            // Overlay UDP or direct TCP came up first.
+            // Server must still advertise its PrivateLan local candidates (including
+            // any connection-owned physical-bypass PoolSocket) even if Public,
+            // Overlay UDP, or direct TCP came up first.
             for addr in input.local_all {
                 if update.is_private_local(addr)
                     && update.allowed(addr, true)
                     && !input.announced.contains(addr)
-                    && !self.recently_probed(addr.is_ipv6(), update.now, |_| true)
+                    && (!self.recently_probed(addr.is_ipv6(), update.now, |_| true)
+                        || update.is_physical_bypass_local(addr))
                 {
                     pending[usize::from(addr.is_ipv6())] = true;
                 }
@@ -272,10 +408,22 @@ impl MemberUdpProbes {
                 .iter()
                 .copied()
                 .filter(|addr| {
+                    let bypass_needed = {
+                        #[cfg(not(wasm_browser))]
+                        {
+                            update.interfaces.is_some_and(|ifs| {
+                                ifs.physical_bypass_for_tunnel_routed_private(*addr).is_some()
+                            }) && self.has_physical_bypass_attempts_remaining(addr)
+                        }
+                        #[cfg(wasm_browser)]
+                        {
+                            false
+                        }
+                    };
                     addr.is_ipv6() == ipv6
                         && update.is_private_lan(addr)
                         && input.policy.permits(transports::Addr::Ip(*addr))
-                        && !update.direct.verified.contains(addr)
+                        && (!update.direct.verified.contains(addr) || bypass_needed)
                 })
                 .collect();
             let last = self.families[family].last_exchange.as_ref();
@@ -283,7 +431,76 @@ impl MemberUdpProbes {
                 local_private.is_subset(&last.local_candidates)
                     && remote_private.is_subset(&last.remote_candidates)
             });
-            if !covered_by_last && (!remote_private.is_empty() || last.is_none()) {
+            let upgrade_retry_remaining = !remote_private.is_empty()
+                && self.families[family].private_lan_exchange_attempts
+                    < PRIVATE_LAN_UPGRADE_MAX_ATTEMPTS;
+            if (!covered_by_last && (!remote_private.is_empty() || last.is_none()))
+                || upgrade_retry_remaining
+            {
+                pending[family] = true;
+            }
+        }
+        pending
+    }
+
+    /// Reports per-family (`[ipv4, ipv6]`) whether `Overlay` follow-up work is still
+    /// pending while the connection's only healthy UDP path is a NAT-hairpin `Public` path.
+    pub(super) fn pending_overlay_followup_families(
+        &self,
+        input: &PrivateLanRoundInput<'_>,
+        update: &ProbeConditions<'_>,
+    ) -> [bool; 2] {
+        if !update.direct.only_hairpin_public {
+            return [false, false];
+        }
+        let mut pending = [false, false];
+        for addr in input.known_unverified {
+            if scope_with_state(None, addr.ip(), update.interfaces) == Some(AddressScope::Overlay)
+                && update.allowed(addr, false)
+                && !self.known_probes.contains_key(addr)
+            {
+                pending[usize::from(addr.is_ipv6())] = true;
+            }
+        }
+        if input.is_server {
+            for addr in input.local_all {
+                if scope_with_state(Some(addr.ip()), addr.ip(), update.interfaces)
+                    == Some(AddressScope::Overlay)
+                    && update.allowed(addr, false)
+                    && !input.announced.contains(addr)
+                    && !self.recently_probed(addr.is_ipv6(), update.now, |_| true)
+                {
+                    pending[usize::from(addr.is_ipv6())] = true;
+                }
+            }
+            return pending;
+        }
+        let Some(advertised_remote) = input.advertised_remote else {
+            return pending;
+        };
+        for ipv6 in [false, true] {
+            let family = usize::from(ipv6);
+            if pending[family] || update.paused[family] {
+                continue;
+            }
+            let remote_overlay: BTreeSet<_> = advertised_remote
+                .iter()
+                .copied()
+                .filter(|addr| {
+                    addr.is_ipv6() == ipv6
+                        && scope_with_state(None, addr.ip(), update.interfaces)
+                            == Some(AddressScope::Overlay)
+                        && input.policy.permits(transports::Addr::Ip(*addr))
+                        && !update.direct.verified.contains(addr)
+                })
+                .collect();
+            if remote_overlay.is_empty() {
+                continue;
+            }
+            let last = self.families[family].last_exchange.as_ref();
+            let covered_by_last =
+                last.is_some_and(|last| remote_overlay.is_subset(&last.remote_candidates));
+            if !covered_by_last {
                 pending[family] = true;
             }
         }
@@ -444,9 +661,12 @@ impl MemberUdpProbes {
             .filter(|addr| {
                 let is_private_lan = update.is_private_lan(addr);
                 let private_lan_followup = is_private_lan && !update.direct.good_private_lan_udp;
+                let candidate_scope = scope_with_state(None, addr.ip(), update.interfaces);
+                let overlay_followup = update.direct.only_hairpin_public
+                    && candidate_scope == Some(AddressScope::Overlay);
                 let direct_scope_followup = !update.direct.good_udp
                     && matches!(
-                        scope_with_state(None, addr.ip(), update.interfaces),
+                        candidate_scope,
                         Some(AddressScope::Public | AddressScope::Overlay)
                     );
                 let wanted = if balancing {
@@ -456,12 +676,24 @@ impl MemberUdpProbes {
                         || update.refresh[usize::from(addr.is_ipv6())]
                         || update.paused.contains(&true)
                         || private_lan_followup
+                        || overlay_followup
                         || direct_scope_followup
                 };
-                // For a follow-up probe when Overlay UDP or direct TCP is already healthy,
-                // complete the current round once per candidate rather than retrying forever if
-                // UDP is genuinely unreachable.
-                let allow_retry_for_addr = if (private_lan_followup || direct_scope_followup)
+                // Whenever no PrivateLan UDP path is healthy yet (including non-hairpin
+                // Public under a full-tunnel corporate VPN, hairpin Public, Overlay, or
+                // direct TCP), allow bounded periodic retries for PrivateLan candidates so
+                // a missed unpunched first probe or late peer punch still upgrades to LAN.
+                // Overlay and same-scope TCP->UDP follow-ups stay one-shot.
+                let private_lan_upgrade_retry = private_lan_followup
+                    && self
+                        .known_probe_attempts
+                        .get(addr)
+                        .copied()
+                        .unwrap_or(0)
+                        < PRIVATE_LAN_UPGRADE_MAX_ATTEMPTS;
+                let allow_retry_for_addr = if private_lan_upgrade_retry {
+                    true
+                } else if (private_lan_followup || overlay_followup || direct_scope_followup)
                     && (update.direct.good_udp || update.direct.healthy_tcp)
                     && !update.refresh[usize::from(addr.is_ipv6())]
                 {
@@ -470,6 +702,7 @@ impl MemberUdpProbes {
                     may_retry
                 };
                 let suppressed_secondary = update.direct.good_udp
+                    && !update.direct.only_hairpin_public
                     && (self.secondary_closed.contains_key(addr)
                         || self.scope_mismatched.contains(addr));
                 wanted
@@ -484,6 +717,8 @@ impl MemberUdpProbes {
 
     pub(super) fn probe_started(&mut self, remote: SocketAddr, now: Instant, balancing: bool) {
         self.known_probes.insert(remote, now);
+        let attempts = self.known_probe_attempts.entry(remote).or_insert(0);
+        *attempts = attempts.saturating_add(1);
         if balancing {
             self.additional_direct = Some(remote);
         }
@@ -525,12 +760,17 @@ impl MemberUdpProbes {
             .filter(|addr| {
                 let private = update.is_private_local(addr);
                 let private_lan_needed = private && !update.direct.good_private_lan_udp;
+                let overlay_needed = update.direct.only_hairpin_public
+                    && scope_with_state(Some(addr.ip()), addr.ip(), update.interfaces)
+                        == Some(AddressScope::Overlay);
                 announced.contains(addr)
-                    || (!self.recently_probed(addr.is_ipv6(), update.now, |_| true)
+                    || ((!self.recently_probed(addr.is_ipv6(), update.now, |_| true)
+                        || update.is_physical_bypass_local(addr))
                         && update.allowed(addr, private)
                         && (verified.is_empty()
                             || update.refresh[usize::from(addr.is_ipv6())]
                             || private_lan_needed
+                            || overlay_needed
                             || (addr.ip().to_canonical().is_ipv6() && !have_ipv6)))
             })
             .collect()
@@ -550,6 +790,7 @@ impl MemberUdpProbes {
             return None;
         }
         let only_private_lan = !update.direct.good_private_lan_udp
+            && !update.direct.only_hairpin_public
             && !update.refresh[family]
             && !update.adding_direct
             && (update.direct.good_udp
@@ -583,28 +824,66 @@ impl MemberUdpProbes {
             .collect();
         let verified = &update.direct.verified;
         let last = self.families[family].last_exchange.as_ref();
-        let needs_private_lan_exchange = !update.direct.good_private_lan_udp
+        let has_bypass_remote_needing_upgrade = {
+            #[cfg(not(wasm_browser))]
+            {
+                !update.direct.good_private_lan_udp
+                    && remote_candidates.iter().any(|addr| {
+                        update.interfaces.is_some_and(|ifs| {
+                            ifs.physical_bypass_for_tunnel_routed_private(*addr).is_some()
+                        }) && self.has_physical_bypass_attempts_remaining(addr)
+                    })
+            }
+            #[cfg(wasm_browser)]
+            {
+                false
+            }
+        };
+        let has_unverified_private_remote = remote_candidates
+            .iter()
+            .any(|addr| update.is_private_lan(addr) && !verified.contains(addr));
+        let needs_private_lan_exchange = (!update.direct.good_private_lan_udp
+            || update.direct.only_hairpin_public)
             && (!remote_candidates.is_subset(verified)
+                || has_bypass_remote_needing_upgrade
                 || (only_private_lan
                     && last
                         .is_none_or(|last| !local_candidates.is_subset(&last.local_candidates))));
+        let has_physical_bypass_local = local_candidates
+            .iter()
+            .any(|addr| update.is_physical_bypass_local(addr));
 
-        if self.recently_probed(ipv6, update.now, |addr| {
-            let private = update.is_private_lan(addr);
-            update.allowed(addr, private) && (!only_private_lan || private)
-        }) || (!verified.is_empty()
-            && !needs_private_lan_exchange
-            && remote_candidates.is_subset(verified)
-            && !known.iter().any(|addr| addr.is_ipv6() == ipv6))
+        if (!has_physical_bypass_local
+            && self.recently_probed(ipv6, update.now, |addr| {
+                let private = update.is_private_lan(addr);
+                update.allowed(addr, private) && (!only_private_lan || private)
+            }))
+            || (!verified.is_empty()
+                && !needs_private_lan_exchange
+                && remote_candidates.is_subset(verified)
+                && !known.iter().any(|addr| addr.is_ipv6() == ipv6))
         {
             return None;
         }
+        let private_lan_retry_due = !update.direct.good_private_lan_udp
+            && (has_unverified_private_remote || has_bypass_remote_needing_upgrade)
+            && self.families[family].private_lan_exchange_attempts
+                < PRIVATE_LAN_UPGRADE_MAX_ATTEMPTS;
+        let hairpin_retry_due = update.direct.only_hairpin_public
+            && !remote_candidates.is_subset(verified)
+            && self.families[family].private_lan_exchange_attempts
+                < PRIVATE_LAN_UPGRADE_MAX_ATTEMPTS;
+        let retry_due = private_lan_retry_due || hairpin_retry_due;
         if last.is_some_and(|last| {
             local_candidates.is_subset(&last.local_candidates)
                 && remote_candidates.is_subset(&last.remote_candidates)
-                && (update.direct.good_udp
-                    || update.direct.healthy_tcp
-                    || update.now - last.when < HOLEPUNCH_ATTEMPTS_INTERVAL)
+                && (if retry_due {
+                    update.now - last.when < HOLEPUNCH_ATTEMPTS_INTERVAL
+                } else {
+                    update.direct.good_udp
+                        || update.direct.healthy_tcp
+                        || update.now - last.when < HOLEPUNCH_ATTEMPTS_INTERVAL
+                })
         }) {
             return None;
         }
@@ -615,8 +894,18 @@ impl MemberUdpProbes {
         })
     }
 
-    pub(super) fn exchange_started(&mut self, ipv6: bool, attempt: HolepunchAttempt) {
-        self.families[usize::from(ipv6)].last_exchange = Some(attempt);
+    pub(super) fn exchange_started(
+        &mut self,
+        ipv6: bool,
+        attempt: HolepunchAttempt,
+        count_private_lan_upgrade: bool,
+    ) {
+        let family = &mut self.families[usize::from(ipv6)];
+        family.last_exchange = Some(attempt);
+        if count_private_lan_upgrade {
+            family.private_lan_exchange_attempts =
+                family.private_lan_exchange_attempts.saturating_add(1);
+        }
     }
 }
 
@@ -725,14 +1014,17 @@ pub fn verify_private_lan_anti_starvation_invariants() {
         primary_scope: None,
         good_udp: false,
         good_private_lan_udp: false,
+        only_hairpin_public: false,
         healthy_tcp: false,
         best_tcp_scope: None,
         verified: BTreeSet::new(),
     };
+    let no_bypass = BTreeSet::new();
     let cond_all = ProbeConditions {
         direct: &empty_direct,
         interfaces: Some(&wg_state),
         peer_ip: None,
+        physical_bypass_locals: &no_bypass,
         refresh: [false, false],
         adding_direct: false,
         paused: [false, false],
@@ -754,6 +1046,7 @@ pub fn verify_private_lan_anti_starvation_invariants() {
         primary_scope: None,
         good_udp: false,
         good_private_lan_udp: false,
+        only_hairpin_public: false,
         healthy_tcp: true,
         best_tcp_scope: None,
         verified: BTreeSet::new(),
@@ -762,6 +1055,7 @@ pub fn verify_private_lan_anti_starvation_invariants() {
         direct: &tcp_first,
         interfaces: Some(&wg_state),
         peer_ip: Some(private_lan.ip()),
+        physical_bypass_locals: &no_bypass,
         refresh: [false, false],
         adding_direct: false,
         paused: [false, false],
@@ -834,6 +1128,7 @@ pub fn verify_private_lan_anti_starvation_invariants() {
             primary_scope: Some(AddressScope::Overlay),
             good_udp: true,
             good_private_lan_udp: false,
+            only_hairpin_public: false,
             healthy_tcp: false,
             best_tcp_scope: None,
             verified: BTreeSet::from([verified_overlay]),
@@ -842,6 +1137,7 @@ pub fn verify_private_lan_anti_starvation_invariants() {
             direct: &overlay_first,
             interfaces: Some(&wg_state),
             peer_ip: Some(private_lan.ip()),
+            physical_bypass_locals: &no_bypass,
             refresh: [false, false],
             adding_direct: false,
             paused: [false, false],
@@ -917,15 +1213,18 @@ pub fn verify_additional_direct_advances_past_failing_candidate() {
         primary_scope: None,
         good_udp: true,
         good_private_lan_udp: true,
+        only_hairpin_public: false,
         healthy_tcp: false,
         best_tcp_scope: None,
         verified: BTreeSet::new(),
     };
     let t0 = Instant::now();
+    let no_bypass = BTreeSet::new();
     let make_cond = |now| ProbeConditions {
         direct: &direct,
         interfaces: None,
         peer_ip: None,
+        physical_bypass_locals: &no_bypass,
         refresh: [false, false],
         adding_direct: true,
         paused: [false, false],
@@ -1017,29 +1316,34 @@ mod tests {
             primary_scope: Some(AddressScope::PrivateLan),
             good_udp: true,
             good_private_lan_udp: true,
+            only_hairpin_public: false,
             healthy_tcp: false,
             best_tcp_scope: None,
             verified: BTreeSet::new(),
         };
-        fn make_cond<'a>(direct: &'a DirectPaths, now: Instant) -> ProbeConditions<'a> {
-            ProbeConditions {
-                direct,
-                interfaces: None,
-                peer_ip: None,
-                refresh: [false, false],
-                adding_direct: true,
-                paused: [false, false],
-                now,
-            }
+        let no_bypass = BTreeSet::new();
+        macro_rules! make_cond {
+            ($direct:expr, $now:expr) => {
+                ProbeConditions {
+                    direct: $direct,
+                    interfaces: None,
+                    peer_ip: None,
+                    physical_bypass_locals: &no_bypass,
+                    refresh: [false, false],
+                    adding_direct: true,
+                    paused: [false, false],
+                    now: $now,
+                }
+            };
         }
 
         let mut probes = MemberUdpProbes::default();
         assert_eq!(
-            probes.known_targets(&BTreeSet::from([overlay, public]), &explicit, true, &make_cond(&lan_primary, t0)),
+            probes.known_targets(&BTreeSet::from([overlay, public]), &explicit, true, &make_cond!(&lan_primary, t0)),
             Vec::<SocketAddr>::new()
         );
         assert_eq!(
-            probes.known_targets(&known, &explicit, true, &make_cond(&lan_primary, t0)),
+            probes.known_targets(&known, &explicit, true, &make_cond!(&lan_primary, t0)),
             vec![lan_b]
         );
         probes.probe_started(lan_b, t0, true);
@@ -1049,7 +1353,7 @@ mod tests {
         probes.secondary_closed(lan_b, false, t_close);
         assert!(
             probes
-                .known_targets(&known, &explicit, true, &make_cond(&lan_primary, t_close + Duration::from_millis(20)))
+                .known_targets(&known, &explicit, true, &make_cond!(&lan_primary, t_close + Duration::from_millis(20)))
                 .is_empty()
         );
         // After cooldown expires, lan_b becomes eligible again.
@@ -1058,7 +1362,7 @@ mod tests {
                 &known,
                 &explicit,
                 true,
-                &make_cond(&lan_primary, t_close + SECONDARY_CLOSED_COOLDOWN)
+                &make_cond!(&lan_primary, t_close + SECONDARY_CLOSED_COOLDOWN)
             ),
             vec![lan_b]
         );
@@ -1069,6 +1373,7 @@ mod tests {
             primary_scope: Some(AddressScope::Overlay),
             good_udp: true,
             good_private_lan_udp: false,
+            only_hairpin_public: false,
             healthy_tcp: false,
             best_tcp_scope: None,
             verified: BTreeSet::new(),
@@ -1076,7 +1381,7 @@ mod tests {
         let mut probes_ov = MemberUdpProbes::default();
         assert!(
             probes_ov
-                .known_targets(&known, &explicit, true, &make_cond(&overlay_primary, t0))
+                .known_targets(&known, &explicit, true, &make_cond!(&overlay_primary, t0))
                 .is_empty()
         );
     }
@@ -1143,6 +1448,7 @@ mod tests {
             primary_scope: Some(AddressScope::PrivateLan),
             good_udp: true,
             good_private_lan_udp: true,
+            only_hairpin_public: false,
             healthy_tcp: false,
             best_tcp_scope: None,
             verified: BTreeSet::new(),
@@ -1152,6 +1458,7 @@ mod tests {
             primary_scope: None,
             good_udp: false,
             good_private_lan_udp: false,
+            only_hairpin_public: false,
             healthy_tcp: false,
             best_tcp_scope: None,
             verified: BTreeSet::new(),
@@ -1160,33 +1467,37 @@ mod tests {
         let mut probes = MemberUdpProbes::default();
         probes.secondary_closed(subnet_router_remote, true, t0);
 
-        fn make_cond<'a>(direct: &'a DirectPaths, now: Instant) -> ProbeConditions<'a> {
-            ProbeConditions {
-                direct,
-                interfaces: None,
-                peer_ip: None,
-                refresh: [true, false],
-                adding_direct: false,
-                paused: [false, false],
-                now,
-            }
+        let no_bypass = BTreeSet::new();
+        macro_rules! make_cond {
+            ($direct:expr, $now:expr) => {
+                ProbeConditions {
+                    direct: $direct,
+                    interfaces: None,
+                    peer_ip: None,
+                    physical_bypass_locals: &no_bypass,
+                    refresh: [true, false],
+                    adding_direct: false,
+                    paused: [false, false],
+                    now: $now,
+                }
+            };
         }
         // Even past cooldown and with refresh=true, mismatched-scope remote is suppressed while good_udp=true.
         let t_later = t0 + SECONDARY_CLOSED_COOLDOWN + Duration::from_secs(30);
         assert!(
             probes
-                .known_targets(&known, &explicit, false, &make_cond(&healthy_primary, t_later))
+                .known_targets(&known, &explicit, false, &make_cond!(&healthy_primary, t_later))
                 .is_empty()
         );
         // If primary UDP fails (good_udp=false), failover immediately re-enables it.
         assert_eq!(
-            probes.known_targets(&known, &explicit, false, &make_cond(&failed_primary, t_later)),
+            probes.known_targets(&known, &explicit, false, &make_cond!(&failed_primary, t_later)),
             vec![subnet_router_remote]
         );
         // On network_changed, scope_mismatched is cleared.
         probes.network_changed([true, false], &HashSet::new());
         assert_eq!(
-            probes.known_targets(&known, &explicit, false, &make_cond(&healthy_primary, t_later)),
+            probes.known_targets(&known, &explicit, false, &make_cond!(&healthy_primary, t_later)),
             vec![subnet_router_remote]
         );
     }
@@ -1219,15 +1530,18 @@ mod tests {
             primary_scope: None,
             good_udp: false,
             good_private_lan_udp: false,
+            only_hairpin_public: false,
             healthy_tcp: true,
             best_tcp_scope: Some(AddressScope::Overlay),
             verified: BTreeSet::new(),
         };
         let t0 = Instant::now();
+        let no_bypass = BTreeSet::new();
         let cond = ProbeConditions {
             direct: &overlay_tcp,
             interfaces: Some(&state),
             peer_ip: None,
+            physical_bypass_locals: &no_bypass,
             refresh: [false, false],
             adding_direct: false,
             paused: [false, false],
@@ -1251,6 +1565,415 @@ mod tests {
             probes
                 .known_targets(&known, &BTreeSet::new(), false, &cond_later)
                 .is_empty()
+        );
+    }
+
+    #[cfg(not(wasm_browser))]
+    #[test]
+    fn hairpin_public_keeps_overlay_private_lan_retries_and_enhanced_fallback_active() {
+        use netwatch::interfaces::{
+            Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net, State as InterfaceState,
+        };
+        use std::net::{IpAddr, Ipv4Addr};
+        use super::*;
+
+        let wifi_ip = Ipv4Addr::new(192, 168, 5, 165);
+        let ts_ip = Ipv4Addr::new(100, 64, 0, 1);
+        let state = InterfaceState::from_interfaces(
+            vec![
+                Interface::from_spec(InterfaceSpec {
+                    name: "Wi-Fi".to_string(),
+                    index: 5,
+                    is_up: true,
+                    addrs: vec![IpNet::V4(Ipv4Net::new(wifi_ip, 24).unwrap())],
+                    kind: InterfaceKind::Regular,
+                    is_default_route: true,
+                    ..Default::default()
+                }),
+                Interface::from_spec(InterfaceSpec {
+                    name: "Tailscale".to_string(),
+                    index: 12,
+                    is_up: true,
+                    addrs: vec![IpNet::V4(Ipv4Net::new(ts_ip, 10).unwrap())],
+                    kind: InterfaceKind::Tunnel,
+                    ..Default::default()
+                }),
+            ],
+            Some("Wi-Fi".to_string()),
+        );
+
+        let local_lan = SocketAddr::new(IpAddr::V4(wifi_ip), 5000);
+        let local_overlay = SocketAddr::new(IpAddr::V4(ts_ip), 5000);
+        let local_all = BTreeSet::from([local_lan, local_overlay]);
+
+        let hairpin_public = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(111, 199, 104, 226)), 2465);
+        let peer_lan = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 4, 5)), 54018);
+        let peer_overlay = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)), 54018);
+        let known = BTreeSet::from([peer_lan, peer_overlay]);
+        let advertised = [hairpin_public, peer_lan, peer_overlay];
+        let policy = MemberPathPolicy::new(None, |_| true);
+
+        let hairpin_direct = DirectPaths {
+            ready: vec![PathId::ZERO],
+            primary_scope: Some(AddressScope::Public),
+            good_udp: true,
+            good_private_lan_udp: false,
+            only_hairpin_public: true,
+            healthy_tcp: false,
+            best_tcp_scope: None,
+            verified: BTreeSet::from([hairpin_public]),
+        };
+        let t0 = Instant::now();
+        let no_bypass = BTreeSet::new();
+        macro_rules! make_cond {
+            ($direct:expr, $now:expr) => {
+                ProbeConditions {
+                    direct: $direct,
+                    interfaces: Some(&state),
+                    peer_ip: Some(peer_lan.ip()),
+                    physical_bypass_locals: &no_bypass,
+                    refresh: [false, false],
+                    adding_direct: false,
+                    paused: [false, false],
+                    now: $now,
+                }
+            };
+        }
+        let client_input = PrivateLanRoundInput {
+            is_server: false,
+            local_all: &local_all,
+            announced: &[],
+            known_unverified: &known,
+            advertised_remote: Some(&advertised),
+            policy: &policy,
+        };
+
+        let mut probes = MemberUdpProbes::default();
+        let cond0 = make_cond!(&hairpin_direct, t0);
+
+        // 1. Both PrivateLan and Overlay follow-up stay pending under hairpin Public.
+        assert_eq!(
+            probes.pending_private_lan_families(&client_input, &cond0),
+            [true, false]
+        );
+        assert_eq!(
+            probes.pending_overlay_followup_families(&client_input, &cond0),
+            [true, false]
+        );
+        let targets0 = probes.known_targets(&known, &BTreeSet::new(), false, &cond0);
+        assert!(targets0.contains(&peer_lan));
+        assert!(targets0.contains(&peer_overlay));
+        probes.probe_started(peer_lan, t0, false);
+        probes.probe_started(peer_overlay, t0, false);
+
+        // 2. PrivateLan retries periodically up to PRIVATE_LAN_UPGRADE_MAX_ATTEMPTS (4),
+        //    while Overlay does not spin past its first shot.
+        for round in 1..PRIVATE_LAN_UPGRADE_MAX_ATTEMPTS {
+            let t = t0 + HOLEPUNCH_ATTEMPTS_INTERVAL * u32::from(round);
+            let cond = make_cond!(&hairpin_direct, t);
+            assert_eq!(
+                probes.pending_private_lan_families(&client_input, &cond),
+                [true, false]
+            );
+            let targets = probes.known_targets(&known, &BTreeSet::new(), false, &cond);
+            assert_eq!(targets, vec![peer_lan]);
+            probes.probe_started(peer_lan, t, false);
+        }
+        // After 4 total shots, PrivateLan known_targets retry stops cleanly.
+        let t_exhausted =
+            t0 + HOLEPUNCH_ATTEMPTS_INTERVAL * u32::from(PRIVATE_LAN_UPGRADE_MAX_ATTEMPTS);
+        assert!(
+            probes
+                .known_targets(
+                    &known,
+                    &BTreeSet::new(),
+                    false,
+                    &make_cond!(&hairpin_direct, t_exhausted),
+                )
+                .is_empty()
+        );
+
+        // 3. next_exchange includes BOTH PrivateLan and Overlay (not restricted to private-only)
+        //    and retries up to PRIVATE_LAN_UPGRADE_MAX_ATTEMPTS rounds.
+        let mut ex_probes = MemberUdpProbes::default();
+        for round in 0..PRIVATE_LAN_UPGRADE_MAX_ATTEMPTS {
+            let t = t0 + HOLEPUNCH_ATTEMPTS_INTERVAL * u32::from(round);
+            let attempt = ex_probes
+                .next_exchange(
+                    false,
+                    &local_all,
+                    &advertised,
+                    &known,
+                    &policy,
+                    &make_cond!(&hairpin_direct, t),
+                )
+                .expect("hairpin Public must keep PrivateLan + Overlay exchange active");
+            assert!(attempt.remote_candidates.contains(&peer_lan));
+            assert!(attempt.remote_candidates.contains(&peer_overlay));
+            ex_probes.exchange_started(false, attempt, true);
+        }
+        // After LOCAL_PROBE_GRACE, enhanced_fallback stays active while still on hairpin Public.
+        let t_after_grace = t0
+            + HOLEPUNCH_ATTEMPTS_INTERVAL * u32::from(PRIVATE_LAN_UPGRADE_MAX_ATTEMPTS)
+            + LOCAL_PROBE_GRACE;
+        assert_eq!(
+            ex_probes.enhanced_fallback([true, false], t_after_grace),
+            [true, false]
+        );
+
+        // 4. Once a non-hairpin PrivateLan path validates, hairpin follow-up stops immediately.
+        let lan_validated = DirectPaths {
+            ready: vec![PathId::ZERO],
+            primary_scope: Some(AddressScope::PrivateLan),
+            good_udp: true,
+            good_private_lan_udp: true,
+            only_hairpin_public: false,
+            healthy_tcp: false,
+            best_tcp_scope: None,
+            verified: BTreeSet::from([hairpin_public, peer_lan]),
+        };
+        let cond_lan = make_cond!(&lan_validated, t_after_grace);
+        assert_eq!(
+            probes.pending_private_lan_families(&client_input, &cond_lan),
+            [false, false]
+        );
+        assert_eq!(
+            probes.pending_overlay_followup_families(&client_input, &cond_lan),
+            [false, false]
+        );
+
+        // 5. Once a non-hairpin Public path validates, Overlay follow-up stops immediately.
+        let non_hairpin_public = DirectPaths {
+            ready: vec![PathId::ZERO],
+            primary_scope: Some(AddressScope::Public),
+            good_udp: true,
+            good_private_lan_udp: false,
+            only_hairpin_public: false,
+            healthy_tcp: false,
+            best_tcp_scope: None,
+            verified: BTreeSet::from([hairpin_public]),
+        };
+        let cond_pub = make_cond!(&non_hairpin_public, t_after_grace);
+        assert_eq!(
+            probes.pending_overlay_followup_families(&client_input, &cond_pub),
+            [false, false]
+        );
+    }
+
+    #[cfg(not(wasm_browser))]
+    #[test]
+    fn non_hairpin_public_under_corporate_vpn_upgrades_to_late_private_lan_via_physical_bypass() {
+        use netwatch::interfaces::{
+            Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net, State as InterfaceState,
+        };
+        use std::net::{IpAddr, Ipv4Addr};
+        use super::*;
+
+        let wifi_ip = Ipv4Addr::new(192, 168, 5, 165);
+        let ts_ip = Ipv4Addr::new(100, 64, 10, 8);
+        let corp_vpn_ip = Ipv4Addr::new(172, 29, 195, 110);
+        let state = InterfaceState::from_interfaces(
+            vec![
+                Interface::from_spec(InterfaceSpec {
+                    name: "Wi-Fi".to_string(),
+                    index: 5,
+                    is_up: true,
+                    addrs: vec![IpNet::V4(Ipv4Net::new(wifi_ip, 24).unwrap())],
+                    kind: InterfaceKind::Regular,
+                    is_default_route: true,
+                    ..Default::default()
+                }),
+                Interface::from_spec(InterfaceSpec {
+                    name: "Tailscale".to_string(),
+                    index: 44,
+                    is_up: true,
+                    addrs: vec![IpNet::V4(Ipv4Net::new(ts_ip, 10).unwrap())],
+                    kind: InterfaceKind::Tunnel,
+                    ..Default::default()
+                }),
+                Interface::from_spec(InterfaceSpec {
+                    name: "Cisco AnyConnect".to_string(),
+                    index: 20,
+                    is_up: true,
+                    addrs: vec![IpNet::V4(Ipv4Net::new(corp_vpn_ip, 16).unwrap())],
+                    kind: InterfaceKind::Tunnel,
+                    ..Default::default()
+                }),
+            ],
+            Some("Wi-Fi".to_string()),
+        );
+
+        let local_primary = SocketAddr::new(IpAddr::V4(wifi_ip), 5000);
+        let local_bypass = SocketAddr::new(IpAddr::V4(wifi_ip), 59123);
+        let local_overlay = SocketAddr::new(IpAddr::V4(ts_ip), 5000);
+        let local_all = BTreeSet::from([local_primary, local_bypass, local_overlay]);
+        let bypass_locals = BTreeSet::from([local_bypass]);
+
+        // Full-tunnel corporate VPN gives a different reflexive IP from MAIN's home WAN IP,
+        // so MAIN's Public path is non-hairpin (`only_hairpin_public: false`).
+        let peer_public = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(111, 199, 104, 226)), 2465);
+        let peer_lan = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 4, 5)), 54018);
+        let peer_lan_late = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 4, 6)), 54019);
+        let peer_overlay = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)), 54018);
+        let policy = MemberPathPolicy::new(None, |_| true);
+
+        let non_hairpin_public = DirectPaths {
+            ready: vec![PathId::ZERO],
+            primary_scope: Some(AddressScope::Public),
+            good_udp: true,
+            good_private_lan_udp: false,
+            only_hairpin_public: false,
+            healthy_tcp: false,
+            best_tcp_scope: None,
+            verified: BTreeSet::from([peer_public]),
+        };
+        let t0 = Instant::now();
+        macro_rules! make_cond {
+            ($direct:expr, $now:expr) => {
+                ProbeConditions {
+                    direct: $direct,
+                    interfaces: Some(&state),
+                    peer_ip: Some(peer_lan.ip()),
+                    physical_bypass_locals: &bypass_locals,
+                    refresh: [false, false],
+                    adding_direct: false,
+                    paused: [false, false],
+                    now: $now,
+                }
+            };
+        }
+
+        let known = BTreeSet::from([peer_lan, peer_overlay]);
+        let advertised = [peer_public, peer_lan, peer_overlay];
+        let client_input = PrivateLanRoundInput {
+            is_server: false,
+            local_all: &local_all,
+            announced: &[local_primary],
+            known_unverified: &known,
+            advertised_remote: Some(&advertised),
+            policy: &policy,
+        };
+
+        let mut probes = MemberUdpProbes::default();
+        let cond0 = make_cond!(&non_hairpin_public, t0);
+
+        // 1. Non-hairpin Public keeps Overlay suppressed while PrivateLan stays pending.
+        assert_eq!(
+            probes.pending_overlay_followup_families(&client_input, &cond0),
+            [false, false]
+        );
+        assert_eq!(
+            probes.pending_private_lan_families(&client_input, &cond0),
+            [true, false]
+        );
+
+        // 2. Client probes PrivateLan (never Overlay), AND next_exchange fires immediately
+        //    on the same tick without waiting behind recently_probed because a physical-bypass
+        //    local port is ready to be advertised in REACH_OUT!
+        for round in 0..PRIVATE_LAN_UPGRADE_MAX_ATTEMPTS {
+            let t = t0 + HOLEPUNCH_ATTEMPTS_INTERVAL * u32::from(round);
+            let cond = make_cond!(&non_hairpin_public, t);
+            assert_eq!(
+                probes.known_targets(&known, &BTreeSet::new(), false, &cond),
+                vec![peer_lan]
+            );
+            probes.probe_started(peer_lan, t, false);
+            assert!(probes.can_attempt_physical_bypass(&peer_lan, t));
+            probes.record_physical_bypass_attempt(peer_lan, t);
+
+            let attempt = probes
+                .next_exchange(false, &local_all, &advertised, &known, &policy, &cond)
+                .expect("PrivateLan QNT exchange must run and advertise physical-bypass port");
+            assert!(attempt.local_candidates.contains(&local_bypass));
+            assert!(!attempt.local_candidates.contains(&local_overlay));
+            assert_eq!(attempt.remote_candidates, BTreeSet::from([peer_lan]));
+            probes.exchange_started(false, attempt, true);
+        }
+
+        // 3. After 4 bounded retries, PrivateLan probing, QNT exchange, and physical-bypass stop cleanly.
+        let t_exhausted =
+            t0 + HOLEPUNCH_ATTEMPTS_INTERVAL * u32::from(PRIVATE_LAN_UPGRADE_MAX_ATTEMPTS);
+        let cond_ex = make_cond!(&non_hairpin_public, t_exhausted);
+        assert!(
+            probes
+                .known_targets(&known, &BTreeSet::new(), false, &cond_ex)
+                .is_empty()
+        );
+        assert!(!probes.can_attempt_physical_bypass(&peer_lan, t_exhausted));
+        assert!(
+            probes
+                .next_exchange(false, &local_all, &advertised, &known, &policy, &cond_ex)
+                .is_none()
+        );
+
+        // 4. Late-arriving new PrivateLan candidate resets exchange budget and probes cleanly.
+        probes.peer_added(peer_lan_late);
+        let known_late = BTreeSet::from([peer_lan, peer_lan_late, peer_overlay]);
+        let adv_late = [peer_public, peer_lan, peer_lan_late, peer_overlay];
+        assert!(probes.can_attempt_physical_bypass(&peer_lan_late, t_exhausted));
+        assert_eq!(
+            probes.known_targets(&known_late, &BTreeSet::new(), false, &cond_ex),
+            vec![peer_lan_late]
+        );
+        let late_attempt = probes
+            .next_exchange(false, &local_all, &adv_late, &known_late, &policy, &cond_ex)
+            .expect("late PrivateLan candidate must trigger fresh QNT REACH_OUT");
+        assert!(late_attempt.local_candidates.contains(&local_bypass));
+        assert!(late_attempt.remote_candidates.contains(&peer_lan_late));
+        assert!(!late_attempt.remote_candidates.contains(&peer_overlay));
+
+        // 5. Server side immediately advertises the physical-bypass port even right after probe_started.
+        let srv_input = PrivateLanRoundInput {
+            is_server: true,
+            local_all: &local_all,
+            announced: &[local_primary],
+            known_unverified: &BTreeSet::new(),
+            advertised_remote: None,
+            policy: &policy,
+        };
+        let mut srv_probes = MemberUdpProbes::default();
+        srv_probes.probe_started(peer_lan, t0, false);
+        assert_eq!(
+            srv_probes.pending_private_lan_families(&srv_input, &cond0),
+            [true, false]
+        );
+        let srv_ads = srv_probes.server_advertisements(local_all.clone(), &[local_primary], &cond0);
+        assert!(srv_ads.contains(&local_bypass));
+        assert!(!srv_ads.contains(&local_overlay));
+
+        // 6. When a sibling connection (e.g. ControlSession) later establishes a real
+        // PrivateLan path to `peer_lan` after our 4 initial attempts were exhausted
+        // (and even after an unpinned Overlay path to `peer_lan` was secondary-closed),
+        // `notify_sibling_private_lan_established` re-enables bounded PrivateLan probing.
+        probes.secondary_closed(peer_lan, true, t_exhausted);
+        assert!(!probes.has_physical_bypass_attempts_remaining(&peer_lan));
+        probes.notify_sibling_private_lan_established(peer_lan);
+        assert!(probes.has_physical_bypass_attempts_remaining(&peer_lan));
+        assert!(probes.can_attempt_physical_bypass(&peer_lan, t_exhausted));
+        assert_eq!(
+            probes.known_targets(
+                &known,
+                &BTreeSet::new(),
+                false,
+                &make_cond!(&non_hairpin_public, t_exhausted)
+            ),
+            vec![peer_lan]
+        );
+
+        // 7. Once PrivateLan validates, all follow-up stops immediately.
+        let lan_ready = DirectPaths {
+            ready: vec![PathId::ZERO],
+            primary_scope: Some(AddressScope::PrivateLan),
+            good_udp: true,
+            good_private_lan_udp: true,
+            only_hairpin_public: false,
+            healthy_tcp: false,
+            best_tcp_scope: None,
+            verified: BTreeSet::from([peer_public, peer_lan]),
+        };
+        assert_eq!(
+            probes.pending_private_lan_families(&client_input, &make_cond!(&lan_ready, t_exhausted)),
+            [false, false]
         );
     }
 }

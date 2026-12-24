@@ -31,7 +31,7 @@ pub(crate) const SUB_BASE_PLPMTU_FLOOR: u16 = 548;
 
 /// Conservative step-down ladder below QUIC `BASE_PLPMTU` (1200B), aligned with
 /// RFC 8899 `MIN_PLPMTU < BASE_PLPMTU`.
-pub(crate) const SUB_BASE_PLPMTU_STEPS: [u16; 3] = [1024, 768, SUB_BASE_PLPMTU_FLOOR];
+pub(crate) const SUB_BASE_PLPMTU_STEPS: [u16; 5] = [1152, 1056, 960, 768, SUB_BASE_PLPMTU_FLOOR];
 
 /// Returns the next conservative UDP payload size strictly below `from`, clamped at
 /// [`SUB_BASE_PLPMTU_FLOOR`].

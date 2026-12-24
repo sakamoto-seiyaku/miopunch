@@ -8,7 +8,10 @@ use std::{
     net::SocketAddr,
     num::NonZeroUsize,
     pin::Pin,
-    sync::{Arc, RwLock, RwLockReadGuard, TryLockError, atomic::AtomicBool},
+    sync::{
+        Arc, RwLock, RwLockReadGuard, TryLockError,
+        atomic::{AtomicBool, AtomicU32},
+    },
     task::{Context, Poll},
 };
 
@@ -19,9 +22,121 @@ use tracing::{debug, trace, warn};
 
 use super::IpFamily;
 
+mod egress;
 mod traversal;
 
-// Reuse only the query channel and scratch, never an egress decision.
+pub use self::egress::{
+    UdpEgressRoute, egress_udp_payload_cap_for_interface, resolve_udp_egress,
+};
+pub(crate) use self::egress::{UdpEgressVerdict, resolve_udp_egress_verdict};
+
+#[cfg(any(windows, test))]
+const ROUTE_VERDICT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy)]
+struct CachedRouteVerdict {
+    epoch: u64,
+    local: SocketAddr,
+    dst_ip: std::net::IpAddr,
+    source: Option<std::net::IpAddr>,
+    allowed: bool,
+    at: std::time::Instant,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct RouteVerdictCache {
+    entries: [Option<CachedRouteVerdict>; 8],
+}
+
+#[cfg(any(windows, test))]
+impl RouteVerdictCache {
+    fn matches_key(
+        entry: &CachedRouteVerdict,
+        epoch: u64,
+        local: SocketAddr,
+        dst_ip: std::net::IpAddr,
+        source: Option<std::net::IpAddr>,
+    ) -> bool {
+        entry.epoch == epoch
+            && entry.local == local
+            && entry.dst_ip == dst_ip
+            && entry.source == source
+    }
+
+    fn is_live(entry: &CachedRouteVerdict, now: std::time::Instant, epoch: u64) -> bool {
+        entry.epoch == epoch && now.saturating_duration_since(entry.at) < ROUTE_VERDICT_CACHE_TTL
+    }
+
+    fn lookup(
+        &mut self,
+        now: std::time::Instant,
+        epoch: u64,
+        local: SocketAddr,
+        dst_ip: std::net::IpAddr,
+        source: Option<std::net::IpAddr>,
+    ) -> Option<bool> {
+        let idx = self.entries.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|entry| Self::matches_key(entry, epoch, local, dst_ip, source))
+        })?;
+        let entry = self.entries[idx]?;
+        if now.saturating_duration_since(entry.at) >= ROUTE_VERDICT_CACHE_TTL {
+            self.entries[idx] = None;
+            return None;
+        }
+        if idx > 0 {
+            self.entries[..=idx].rotate_right(1);
+        }
+        Some(entry.allowed)
+    }
+
+    fn insert(
+        &mut self,
+        now: std::time::Instant,
+        epoch: u64,
+        local: SocketAddr,
+        dst_ip: std::net::IpAddr,
+        source: Option<std::net::IpAddr>,
+        allowed: bool,
+    ) {
+        let verdict = CachedRouteVerdict {
+            epoch,
+            local,
+            dst_ip,
+            source,
+            allowed,
+            at: now,
+        };
+        if let Some(idx) = self.entries.iter().position(|slot| {
+            slot.as_ref()
+                .is_some_and(|entry| Self::matches_key(entry, epoch, local, dst_ip, source))
+        }) {
+            self.entries[idx] = Some(verdict);
+            if idx > 0 {
+                self.entries[..=idx].rotate_right(1);
+            }
+            return;
+        }
+        if let Some(idx) = self.entries.iter().position(|slot| {
+            slot.as_ref()
+                .is_none_or(|entry| !Self::is_live(entry, now, epoch))
+        }) {
+            self.entries[idx] = Some(verdict);
+            if idx > 0 {
+                self.entries[..=idx].rotate_right(1);
+            }
+            return;
+        }
+        self.entries.rotate_right(1);
+        self.entries[0] = Some(verdict);
+    }
+}
+
+// Reuse query channel, scratch, and short-TTL Windows route verdicts keyed by
+// `virtual_network_exclusion_epoch()` so hot-path QUIC sends do not call
+// `GetBestRoute2` + `ConvertInterfaceLuidToAlias/NameW` under `noq::Connection` lock.
 #[derive(Default)]
 struct RouteQuery {
     #[cfg(target_os = "linux")]
@@ -30,14 +145,24 @@ struct RouteQuery {
     sequence: u32,
     #[cfg(target_os = "linux")]
     buffer: Vec<u8>,
+    #[cfg(windows)]
+    verdict_cache: RouteVerdictCache,
+    pinned_verdict: Option<(u64, u32, bool)>,
 }
 
 fn check_egress(
     local: SocketAddr,
     dst: SocketAddr,
     explicit: Option<std::net::IpAddr>,
+    pinned_interface_index: Option<u32>,
 ) -> io::Result<()> {
-    check_route(&mut RouteQuery::default(), local, dst, explicit)
+    check_route(
+        &mut RouteQuery::default(),
+        local,
+        dst,
+        explicit,
+        pinned_interface_index,
+    )
 }
 
 // Use a route lookup for the actual UDP tuple. Checking which interface
@@ -48,7 +173,11 @@ fn check_route(
     local: SocketAddr,
     dst: SocketAddr,
     explicit: Option<std::net::IpAddr>,
+    pinned_interface_index: Option<u32>,
 ) -> io::Result<()> {
+    if let Some(pinned_idx) = pinned_interface_index {
+        return egress::check_pinned_interface_allowed(query, pinned_idx, local, dst, explicit);
+    }
     use crate::address_scope::{excluded_egress, exclusions_active, is_excluded_virtual_ip};
     let epoch = crate::address_scope::virtual_network_exclusion_epoch();
     if !exclusions_active() {
@@ -70,11 +199,35 @@ fn check_route(
     {
         return Err(denied());
     }
-    let (index, names, actual) = udp_route(query, local, dst, source)?;
-    if is_excluded_virtual_ip(actual)
-        || excluded_egress(index, &[&names.0, &names.1])
-        || epoch != crate::address_scope::virtual_network_exclusion_epoch()
+    #[cfg(windows)]
+    let dst_ip = dst.ip().to_canonical();
+    #[cfg(windows)]
+    if let Some(allowed) = query.verdict_cache.lookup(
+        std::time::Instant::now(),
+        epoch,
+        local,
+        dst_ip,
+        source,
+    ) && epoch == crate::address_scope::virtual_network_exclusion_epoch()
     {
+        return if allowed { Ok(()) } else { Err(denied()) };
+    }
+    let (index, names, actual) = udp_route(query, local, dst, source)?;
+    let blocked = is_excluded_virtual_ip(actual)
+        || excluded_egress(index, &[&names.0, &names.1])
+        || epoch != crate::address_scope::virtual_network_exclusion_epoch();
+    #[cfg(windows)]
+    if epoch == crate::address_scope::virtual_network_exclusion_epoch() {
+        query.verdict_cache.insert(
+            std::time::Instant::now(),
+            epoch,
+            local,
+            dst_ip,
+            source,
+            !blocked,
+        );
+    }
+    if blocked {
         return Err(denied());
     }
     Ok(())
@@ -164,11 +317,15 @@ fn egress_interface_mtu(_dst: SocketAddr, _source: Option<std::net::IpAddr>) -> 
 
 #[cfg(not(any(target_os = "linux", windows)))]
 fn check_route(
-    _query: &mut RouteQuery,
+    query: &mut RouteQuery,
     local: SocketAddr,
     dst: SocketAddr,
     explicit: Option<std::net::IpAddr>,
+    pinned_interface_index: Option<u32>,
 ) -> io::Result<()> {
+    if let Some(pinned_idx) = pinned_interface_index {
+        return egress::check_pinned_interface_allowed(query, pinned_idx, local, dst, explicit);
+    }
     use crate::address_scope::is_excluded_virtual_ip;
     if [Some(local.ip()), Some(dst.ip()), explicit]
         .into_iter()
@@ -324,12 +481,12 @@ fn udp_route(
     let mut name = [0; 257];
     ok(unsafe { ConvertInterfaceLuidToAlias(&route.InterfaceLuid, &mut alias) })?;
     ok(unsafe { ConvertInterfaceLuidToNameW(&route.InterfaceLuid, &mut name) })?;
-    let decode = |v: &[u16]| {
-        String::from_utf16_lossy(&v[..v.iter().position(|&x| x == 0).unwrap_or(v.len())])
-    };
     Ok((
         route.InterfaceIndex,
-        (decode(&alias), decode(&name)),
+        (
+            egress::decode_utf16_nul(&alias),
+            egress::decode_utf16_nul(&name),
+        ),
         actual,
     ))
 }
@@ -340,6 +497,7 @@ fn submit(
     state: &noq_udp::UdpSocketState,
     transmit: &Transmit<'_>,
     confirmed: bool,
+    pinned_interface_index: Option<u32>,
 ) -> io::Result<()> {
     submit_with_route(
         socket,
@@ -347,6 +505,7 @@ fn submit(
         transmit,
         confirmed,
         &mut RouteQuery::default(),
+        pinned_interface_index,
     )
 }
 
@@ -356,6 +515,7 @@ fn submit_with_route(
     transmit: &Transmit<'_>,
     _confirmed: bool,
     query: &mut RouteQuery,
+    pinned_interface_index: Option<u32>,
 ) -> io::Result<()> {
     socket.try_io(Interest::WRITABLE, || {
         check_route(
@@ -363,6 +523,7 @@ fn submit_with_route(
             socket.local_addr()?,
             transmit.destination,
             transmit.src_ip,
+            pinned_interface_index,
         )?;
         state.try_send(socket.into(), transmit)
     })
@@ -376,6 +537,8 @@ pub struct UdpSocket {
     send_waker: AtomicWaker,
     /// Set to true, when an error occurred, that means we need to rebind the socket.
     is_broken: AtomicBool,
+    /// Optional OS interface index this socket is pinned to for egress (`0` = unpinned).
+    pinned_interface_index: AtomicU32,
     /// Serializes temporary socket-level `IP_TTL` / `IPV6_UNICAST_HOPS` overrides on dedicated
     /// traversal pool sockets so concurrent callers cannot leak a reduced TTL onto each other.
     dedicated_ttl_lock: std::sync::Mutex<()>,
@@ -465,6 +628,7 @@ pub struct BindOptions {
     #[debug(skip)]
     configure: Option<Configurator>,
     buffer_size: Option<usize>,
+    pinned_interface: Option<(u32, Option<String>)>,
 }
 
 impl BindOptions {
@@ -476,6 +640,20 @@ impl BindOptions {
     /// Overrides the initial `SO_RCVBUF` / `SO_SNDBUF` size requested on bind.
     pub fn buffer_size(mut self, size: usize) -> Self {
         self.buffer_size = Some(size);
+        self
+    }
+
+    /// Pins this socket's egress traffic to a specific OS network interface.
+    ///
+    /// Applied on initial bind and on every automatic rebind. Fails closed with
+    /// [`io::ErrorKind::PermissionDenied`] if the requested interface matches an
+    /// excluded virtual interface.
+    pub fn bind_interface(
+        mut self,
+        interface_index: u32,
+        interface_name: Option<String>,
+    ) -> Self {
+        self.pinned_interface = Some((interface_index, interface_name));
         self
     }
 
@@ -551,17 +729,32 @@ impl UdpSocket {
 
     /// Bind to any provided [`SocketAddr`], using the given [`BindOptions`].
     pub fn bind_with(addr: impl Into<SocketAddr>, opts: BindOptions) -> io::Result<Self> {
-        let socket = SocketState::bind(addr.into(), opts.configure, opts.buffer_size)?;
+        let socket = SocketState::bind(
+            addr.into(),
+            opts.configure,
+            opts.buffer_size,
+            opts.pinned_interface,
+        )?;
+        let pinned_interface_index = AtomicU32::new(socket.pinned_interface_index().unwrap_or(0));
 
         Ok(UdpSocket {
             socket: RwLock::new(socket),
             recv_waker: AtomicWaker::default(),
             send_waker: AtomicWaker::default(),
             is_broken: AtomicBool::new(false),
+            pinned_interface_index,
             dedicated_ttl_lock: std::sync::Mutex::new(()),
             #[cfg(feature = "miocube-test-hooks")]
             ttl_unavailable: AtomicBool::new(false),
         })
+    }
+
+    /// Returns the OS interface index this socket is pinned to, if any.
+    pub fn pinned_interface_index(&self) -> Option<u32> {
+        let idx = self
+            .pinned_interface_index
+            .load(std::sync::atomic::Ordering::Acquire);
+        (idx != 0).then_some(idx)
     }
 
     /// Enlarges this socket's kernel send/receive buffers to [`SOCKET_BUFFER_SIZE`].
@@ -602,6 +795,10 @@ impl UdpSocket {
         {
             let mut guard = self.socket.write().unwrap();
             guard.rebind()?;
+            self.pinned_interface_index.store(
+                guard.pinned_interface_index().unwrap_or(0),
+                std::sync::atomic::Ordering::Release,
+            );
 
             // Clear errors
             self.is_broken
@@ -696,7 +893,12 @@ impl UdpSocket {
         remote: SocketAddr,
         source: Option<std::net::IpAddr>,
     ) -> io::Result<()> {
-        check_egress(self.local_addr()?, remote, source)
+        check_egress(
+            self.local_addr()?,
+            remote,
+            source,
+            self.pinned_interface_index(),
+        )
     }
 
     /// Returns the local address of this socket.
@@ -813,6 +1015,10 @@ impl UdpSocket {
         }
 
         guard.rebind()?;
+        self.pinned_interface_index.store(
+            guard.pinned_interface_index().unwrap_or(0),
+            std::sync::atomic::Ordering::Release,
+        );
         self.is_broken
             .store(false, std::sync::atomic::Ordering::Release);
         drop(guard);
@@ -864,7 +1070,7 @@ impl UdpSocket {
 
             // TODO: `send` is deprecated, but `try_send` surfaces all I/O errors, which noq treats as fatal.
             #[allow(deprecated)]
-            let res = submit(socket, state, transmit, false);
+            let res = submit(socket, state, transmit, false, self.pinned_interface_index());
 
             match res {
                 Ok(()) => return Ok(()),
@@ -896,7 +1102,7 @@ impl UdpSocket {
                 Poll::Ready(Ok(())) => {
                     // TODO: `send` is deprecated, but `try_send` surfaces all I/O errors, which noq treats as fatal.
                     #[allow(deprecated)]
-                    let res = submit(socket, state, transmit, false);
+                    let res = submit(socket, state, transmit, false, self.pinned_interface_index());
                     if let Err(err) = res {
                         if err.kind() == io::ErrorKind::WouldBlock {
                             continue;
@@ -1177,7 +1383,12 @@ impl Future for SendFut<'_, '_> {
                     return Poll::Pending;
                 }
                 Poll::Ready(Ok(())) => {
-                    check_egress(socket.local_addr()?, socket.peer_addr()?, None)?;
+                    check_egress(
+                        socket.local_addr()?,
+                        socket.peer_addr()?,
+                        None,
+                        self.socket.pinned_interface_index(),
+                    )?;
                     let res = socket.try_send(self.buffer);
                     if let Err(err) = res {
                         if err.kind() == io::ErrorKind::WouldBlock {
@@ -1228,7 +1439,12 @@ impl Future for SendToFut<'_, '_> {
                     return Poll::Pending;
                 }
                 Poll::Ready(Ok(())) => {
-                    check_egress(socket.local_addr()?, self.to, None)?;
+                    check_egress(
+                        socket.local_addr()?,
+                        self.to,
+                        None,
+                        self.socket.pinned_interface_index(),
+                    )?;
                     let res = socket.try_send_to(self.buffer, self.to);
                     if let Err(err) = res {
                         if err.kind() == io::ErrorKind::WouldBlock {
@@ -1264,6 +1480,7 @@ enum SocketState {
         #[debug(skip)]
         configure: Option<Configurator>,
         buffer_size: Option<usize>,
+        pinned_interface: Option<(u32, Option<String>)>,
     },
     Closed {
         /// The addr to rebind to when recovering.
@@ -1272,6 +1489,7 @@ enum SocketState {
         #[debug(skip)]
         configure: Option<Configurator>,
         buffer_size: Option<usize>,
+        pinned_interface: Option<(u32, Option<String>)>,
         last_max_gso_segments: NonZeroUsize,
         last_gro_segments: NonZeroUsize,
         last_may_fragment: bool,
@@ -1287,6 +1505,7 @@ impl SocketState {
                 addr: _,
                 configure: _,
                 buffer_size: _,
+                pinned_interface: _,
             } => Ok((socket, state)),
             Self::Closed { .. } => {
                 warn!("socket closed");
@@ -1295,11 +1514,28 @@ impl SocketState {
         }
     }
 
+    fn pinned_interface_index(&self) -> Option<u32> {
+        let pinned = match self {
+            Self::Connected {
+                pinned_interface, ..
+            }
+            | Self::Closed {
+                pinned_interface, ..
+            } => pinned_interface,
+        };
+        pinned.as_ref().and_then(|(idx, _)| (*idx != 0).then_some(*idx))
+    }
+
     fn bind(
         addr: SocketAddr,
         configure: Option<Configurator>,
         buffer_size: Option<usize>,
+        mut pinned_interface: Option<(u32, Option<String>)>,
     ) -> io::Result<Self> {
+        if let Some((idx, ref name)) = pinned_interface {
+            egress::ensure_pinned_interface_allowed(idx, name.as_deref())?;
+        }
+
         let network = IpFamily::from(addr.ip());
         let socket = socket2::Socket::new(
             network.into(),
@@ -1327,6 +1563,12 @@ impl SocketState {
         #[cfg(target_vendor = "apple")]
         if let Err(err) = set_recv_anyif(&socket) {
             debug!("failed to set SO_RECV_ANYIF: {:?}", err);
+        }
+
+        if let Some((idx, name)) = &mut pinned_interface {
+            let resolved =
+                egress::apply_pinned_interface(&socket, network, *idx, name.as_deref())?;
+            *idx = resolved.get();
         }
 
         // Let the caller configure the socket before it is bound. An error here
@@ -1366,23 +1608,26 @@ impl SocketState {
             addr: local_addr,
             configure,
             buffer_size,
+            pinned_interface,
         })
     }
 
     fn rebind(&mut self) -> io::Result<()> {
-        let (addr, configure, buffer_size) = match self {
+        let (addr, configure, buffer_size, pinned_interface) = match self {
             Self::Connected {
                 addr,
                 configure,
                 buffer_size,
+                pinned_interface,
                 ..
             }
             | Self::Closed {
                 addr,
                 configure,
                 buffer_size,
+                pinned_interface,
                 ..
-            } => (*addr, configure.clone(), *buffer_size),
+            } => (*addr, configure.clone(), *buffer_size, pinned_interface.clone()),
         };
         debug!("rebinding {}", addr);
 
@@ -1393,13 +1638,14 @@ impl SocketState {
                 addr,
                 configure: configure.clone(),
                 buffer_size,
+                pinned_interface: pinned_interface.clone(),
                 last_max_gso_segments: state.max_gso_segments(),
                 last_gro_segments: state.gro_segments(),
                 last_may_fragment: state.may_fragment(),
             };
         }
 
-        match Self::bind(addr, configure, buffer_size) {
+        match Self::bind(addr, configure, buffer_size, pinned_interface) {
             Ok(new_state) => {
                 *self = new_state;
                 Ok(())
@@ -1423,12 +1669,14 @@ impl SocketState {
                 addr,
                 configure,
                 buffer_size,
+                pinned_interface,
                 ..
             } => {
                 let s = SocketState::Closed {
                     addr: *addr,
                     configure: configure.clone(),
                     buffer_size: *buffer_size,
+                    pinned_interface: pinned_interface.clone(),
                     last_max_gso_segments: state.max_gso_segments(),
                     last_gro_segments: state.gro_segments(),
                     last_may_fragment: state.may_fragment(),
@@ -1584,8 +1832,14 @@ impl UdpSender {
                 }
                 continue;
             }
-            let result =
-                submit_with_route(socket, state, transmit, confirm_submission, &mut this.route);
+            let result = submit_with_route(
+                socket,
+                state,
+                transmit,
+                confirm_submission,
+                &mut this.route,
+                this.socket.pinned_interface_index(),
+            );
 
             match result {
                 // We thought the socket was writable, but it wasn't, then retry so that either another
@@ -1608,7 +1862,13 @@ impl UdpSender {
         match self.socket.socket.try_read() {
             Ok(guard) => {
                 let (socket, state) = guard.try_get_connected()?;
-                submit(socket, state, transmit, false)
+                submit(
+                    socket,
+                    state,
+                    transmit,
+                    false,
+                    self.socket.pinned_interface_index(),
+                )
             }
             Err(TryLockError::Poisoned(e)) => panic!("socket lock poisoned: {e}"),
             Err(TryLockError::WouldBlock) => {
@@ -1646,7 +1906,13 @@ impl Future for SendFutNoq<'_, '_> {
                 Poll::Ready(Ok(())) => {
                     // TODO: `send` is deprecated, but `try_send` surfaces all I/O errors, which noq treats as fatal.
                     #[allow(deprecated)]
-                    let res = submit(socket, state, self.transmit, false);
+                    let res = submit(
+                        socket,
+                        state,
+                        self.transmit,
+                        false,
+                        self.socket.pinned_interface_index(),
+                    );
 
                     if let Err(err) = res {
                         if err.kind() == io::ErrorKind::WouldBlock {
@@ -1684,6 +1950,179 @@ mod tests {
     use super::*;
 
     #[test]
+    fn route_verdict_cache_hits_within_ttl_and_expires_at_boundary() {
+        use std::{
+            net::IpAddr,
+            time::{Duration, Instant},
+        };
+
+        let mut cache = RouteVerdictCache::default();
+        let t0 = Instant::now();
+        let local = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 4000));
+        let other_local = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 4001));
+        let allowed_dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let denied_dst = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
+        let source = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+
+        cache.insert(t0, 1, local, allowed_dst, None, true);
+        cache.insert(t0, 1, local, denied_dst, source, false);
+
+        // Hits immediately and right before TTL expiry for both allow and deny verdicts.
+        assert_eq!(cache.lookup(t0, 1, local, allowed_dst, None), Some(true));
+        assert_eq!(cache.lookup(t0, 1, local, denied_dst, source), Some(false));
+        let just_before = t0 + ROUTE_VERDICT_CACHE_TTL - Duration::from_millis(1);
+        assert_eq!(
+            cache.lookup(just_before, 1, local, allowed_dst, None),
+            Some(true)
+        );
+        assert_eq!(
+            cache.lookup(just_before, 1, local, denied_dst, source),
+            Some(false)
+        );
+
+        // Key components (local, source) must not collide.
+        assert_eq!(cache.lookup(t0, 1, other_local, allowed_dst, None), None);
+        assert_eq!(cache.lookup(t0, 1, local, allowed_dst, source), None);
+        assert_eq!(cache.lookup(t0, 1, local, denied_dst, None), None);
+
+        // Hits must not extend TTL: exact TTL boundary and after TTL must miss.
+        let at_expiry = t0 + ROUTE_VERDICT_CACHE_TTL;
+        assert_eq!(cache.lookup(at_expiry, 1, local, allowed_dst, None), None);
+        assert_eq!(
+            cache.lookup(
+                at_expiry + Duration::from_secs(1),
+                1,
+                local,
+                denied_dst,
+                source,
+            ),
+            None
+        );
+
+        // Re-inserting an existing key updates both verdict and timestamp in place.
+        let t1 = at_expiry + Duration::from_secs(2);
+        cache.insert(t1, 1, local, allowed_dst, None, true);
+        cache.insert(
+            t1 + Duration::from_millis(500),
+            1,
+            local,
+            allowed_dst,
+            None,
+            false,
+        );
+        assert_eq!(
+            cache.lookup(
+                t1 + Duration::from_millis(600),
+                1,
+                local,
+                allowed_dst,
+                None,
+            ),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn route_verdict_cache_invalidates_immediately_on_epoch_change() {
+        use std::{
+            net::IpAddr,
+            time::{Duration, Instant},
+        };
+
+        let mut cache = RouteVerdictCache::default();
+        let t0 = Instant::now();
+        let local = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 5000));
+        let peer_a = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
+        let peer_b = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2));
+
+        for i in 1u8..=8 {
+            let dst = IpAddr::V4(Ipv4Addr::new(203, 0, 113, i));
+            cache.insert(t0, 7, local, dst, None, i % 2 == 1);
+        }
+        assert_eq!(cache.lookup(t0, 7, local, peer_a, None), Some(true));
+        assert_eq!(cache.lookup(t0, 7, local, peer_b, None), Some(false));
+
+        // Any change in exclusion epoch invalidates all prior verdicts immediately.
+        assert_eq!(cache.lookup(t0, 8, local, peer_a, None), None);
+        assert_eq!(cache.lookup(t0, 8, local, peer_b, None), None);
+
+        // Fresh verdicts under the new epoch reclaim stale slots and serve immediately.
+        let t1 = t0 + Duration::from_millis(10);
+        cache.insert(t1, 8, local, peer_a, None, false);
+        assert_eq!(cache.lookup(t1, 8, local, peer_a, None), Some(false));
+        assert_eq!(cache.lookup(t1, 8, local, peer_b, None), None);
+    }
+
+    #[test]
+    fn route_verdict_cache_avoids_multi_destination_thrashing_and_evicts_lru_past_capacity() {
+        use std::{
+            net::IpAddr,
+            time::{Duration, Instant},
+        };
+
+        let mut cache = RouteVerdictCache::default();
+        let t0 = Instant::now();
+        let local = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 6000));
+        let lan_peer = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let relay = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+
+        // Alternating sends between LAN peer and relay stay hot without thrashing.
+        cache.insert(t0, 3, local, lan_peer, None, true);
+        cache.insert(t0, 3, local, relay, None, true);
+        for _ in 0..16 {
+            assert_eq!(cache.lookup(t0, 3, local, lan_peer, None), Some(true));
+            assert_eq!(cache.lookup(t0, 3, local, relay, None), Some(true));
+        }
+
+        // Fill all 8 slots with distinct destinations.
+        let mut cache = RouteVerdictCache::default();
+        let dsts: Vec<IpAddr> = (0u8..10)
+            .map(|i| IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10 + i)))
+            .collect();
+        for (i, &dst) in dsts[..8].iter().enumerate() {
+            cache.insert(t0, 3, local, dst, None, i % 2 == 0);
+        }
+        for (i, &dst) in dsts[..8].iter().enumerate() {
+            assert_eq!(cache.lookup(t0, 3, local, dst, None), Some(i % 2 == 0));
+        }
+        // Order from MRU to LRU is now [7, 6, 5, 4, 3, 2, 1, 0]; promote 0 to MRU so 1 becomes LRU.
+        assert_eq!(cache.lookup(t0, 3, local, dsts[0], None), Some(true));
+
+        // Inserting a 9th distinct destination evicts LRU (dsts[1]) and preserves promoted dsts[0].
+        cache.insert(t0, 3, local, dsts[8], None, true);
+        assert_eq!(cache.lookup(t0, 3, local, dsts[8], None), Some(true));
+        assert_eq!(cache.lookup(t0, 3, local, dsts[0], None), Some(true));
+        assert_eq!(cache.lookup(t0, 3, local, dsts[1], None), None);
+        for (i, &dst) in dsts[2..8].iter().enumerate() {
+            assert_eq!(
+                cache.lookup(t0, 3, local, dst, None),
+                Some((i + 2) % 2 == 0)
+            );
+        }
+
+        // Expired slots are reclaimed before evicting any fresh entry even if recently touched.
+        let mut cache = RouteVerdictCache::default();
+        cache.insert(t0, 3, local, dsts[0], None, true);
+        let t1 = t0 + Duration::from_secs(1);
+        for &dst in &dsts[1..8] {
+            cache.insert(t1, 3, local, dst, None, true);
+        }
+        // Promote dsts[0] to MRU while still fresh.
+        assert_eq!(
+            cache.lookup(t1 + Duration::from_millis(500), 3, local, dsts[0], None),
+            Some(true)
+        );
+        // At t0 + TTL, dsts[0] is expired while dsts[1..8] remain fresh.
+        let t2 = t0 + ROUTE_VERDICT_CACHE_TTL;
+        cache.insert(t2, 3, local, dsts[9], None, false);
+        assert_eq!(cache.lookup(t2, 3, local, dsts[9], None), Some(false));
+        assert_eq!(cache.lookup(t2, 3, local, dsts[0], None), None);
+        for &dst in &dsts[1..8] {
+            assert_eq!(cache.lookup(t2, 3, local, dst, None), Some(true));
+        }
+    }
+
+    #[test]
     fn egress_rechecks_mapped_destinations_and_explicit_sources() {
         use crate::address_scope::{
             VirtualNetworkExclusionSpec, register_virtual_network_exclusion,
@@ -1697,7 +2136,7 @@ mod tests {
         let local = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 3333));
         let mapped = SocketAddr::from((blocked.to_ipv6_mapped(), 3478));
         assert_eq!(
-            check_egress(local, mapped, None).unwrap_err().kind(),
+            check_egress(local, mapped, None, None).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
         guard.update(VirtualNetworkExclusionSpec {
@@ -1705,7 +2144,165 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            check_egress(local, mapped, Some(source.into()))
+            check_egress(local, mapped, Some(source.into()), None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn pinned_interface_bind_and_egress_fail_closed_on_exclusions() {
+        use crate::address_scope::{
+            VirtualNetworkExclusionSpec, register_virtual_network_exclusion,
+        };
+
+        let blocked_ip = Ipv4Addr::new(192, 0, 2, 201);
+        let allowed_ip = Ipv4Addr::new(192, 0, 2, 202);
+        let excluded_idx = 4_000_000_111u32;
+        let other_idx = 4_000_000_112u32;
+
+        // Reserved MioCube virtual interface name must be denied even with no exclusion guard
+        // and even when interface_index is 0.
+        let opts = BindOptions::new().bind_interface(999, Some("miocube0".to_string()));
+        let err = UdpSocket::bind_with(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), opts)
+            .expect_err("reserved miocube interface must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let opts = BindOptions::new().bind_interface(0, Some("miocube0".to_string()));
+        let err = UdpSocket::bind_with(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), opts)
+            .expect_err("reserved miocube interface with zero index must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Zero interface index without a resolvable OS interface must never bind or store Some(0).
+        let opts = BindOptions::new().bind_interface(0, None);
+        let err = UdpSocket::bind_with(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), opts)
+            .expect_err("zero interface index without name must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let opts = BindOptions::new().bind_interface(
+            0,
+            Some("nonexistent-miocube-test-iface-999".to_string()),
+        );
+        let err = UdpSocket::bind_with(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), opts)
+            .expect_err("zero interface index with unknown name must fail");
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ),
+            "unexpected error kind: {:?}",
+            err.kind()
+        );
+
+        // Driver description matching MioCube Wintun must be excluded even with generic name/alias.
+        assert!(egress::is_excluded_interface(
+            0,
+            Some("ethernet_1"),
+            Some("Ethernet 2"),
+            Some("MioCube Wintun Tunnel"),
+        ));
+
+        let guard = register_virtual_network_exclusion(VirtualNetworkExclusionSpec {
+            interface_names: vec!["custom-excluded-tun".to_string()],
+            interface_indices: vec![excluded_idx],
+            ipv4_cidrs: vec![(blocked_ip, 32)],
+            ..Default::default()
+        });
+
+        let opts = BindOptions::new().bind_interface(excluded_idx, Some("eth99".to_string()));
+        let err = UdpSocket::bind_with(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), opts)
+            .expect_err("registered excluded interface index must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        let opts =
+            BindOptions::new().bind_interface(other_idx, Some("CUSTOM-EXCLUDED-TUN".to_string()));
+        let err = UdpSocket::bind_with(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), opts)
+            .expect_err("registered excluded interface name must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Excluded dst/source IP return Excluded from verdict API and None from legacy wrapper.
+        assert_eq!(
+            resolve_udp_egress_verdict(SocketAddr::from((blocked_ip, 4000)), None),
+            UdpEgressVerdict::Excluded
+        );
+        assert_eq!(
+            resolve_udp_egress_verdict(
+                SocketAddr::from((allowed_ip, 4000)),
+                Some(blocked_ip.into()),
+            ),
+            UdpEgressVerdict::Excluded
+        );
+        assert_eq!(
+            resolve_udp_egress(SocketAddr::from((blocked_ip, 4000)), None),
+            None
+        );
+        assert_eq!(
+            resolve_udp_egress(
+                SocketAddr::from((allowed_ip, 4000)),
+                Some(blocked_ip.into()),
+            ),
+            None
+        );
+        assert_eq!(egress_udp_payload_cap_for_interface(0, false), None);
+        assert_eq!(
+            egress_udp_payload_cap_for_interface(excluded_idx, false),
+            None
+        );
+
+        // Pinned route check rejects zero index, excluded dst/source/interface, and updates when epoch advances.
+        let mut query = RouteQuery::default();
+        let local = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 4000));
+        let allowed_dst = SocketAddr::from((allowed_ip, 4000));
+        let blocked_dst = SocketAddr::from((blocked_ip, 4000));
+        assert_eq!(
+            egress::check_pinned_interface_allowed(&mut query, 0, local, allowed_dst, None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            egress::check_pinned_interface_allowed(&mut query, other_idx, local, blocked_dst, None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            egress::check_pinned_interface_allowed(
+                &mut query,
+                other_idx,
+                local,
+                allowed_dst,
+                Some(blocked_ip.into()),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            egress::check_pinned_interface_allowed(
+                &mut query,
+                excluded_idx,
+                local,
+                allowed_dst,
+                None
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(
+            egress::check_pinned_interface_allowed(&mut query, other_idx, local, allowed_dst, None)
+                .is_ok()
+        );
+
+        // Adding `other_idx` to exclusions must immediately invalidate the cached pinned verdict.
+        guard.update(VirtualNetworkExclusionSpec {
+            interface_indices: vec![other_idx],
+            ..Default::default()
+        });
+        assert_eq!(
+            egress::check_pinned_interface_allowed(&mut query, other_idx, local, allowed_dst, None)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::PermissionDenied

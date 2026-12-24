@@ -1174,6 +1174,7 @@ impl EndpointInner {
         );
         Ok(UdpTraversalLease {
             socket: self.sock.clone(),
+            interfaces: self.local_interfaces_watcher.clone(),
             remote,
             connection_id: conn_id,
             round,
@@ -1642,6 +1643,7 @@ impl std::error::Error for UdpDatagramSendError {
 #[derive(Debug)]
 pub struct UdpTraversalLease {
     socket: Arc<Socket>,
+    interfaces: n0_watcher::Direct<netmon::State>,
     remote: EndpointId,
     connection_id: usize,
     round: [u8; 16],
@@ -1820,6 +1822,22 @@ impl UdpTraversalLease {
         self.listen_random_ports_checked(attempts, &|| Ok(())).await
     }
 
+    fn physical_interface_for_source(&self, source: IpAddr) -> Option<(u32, Option<String>)> {
+        let source = source.to_canonical();
+        if source.is_unspecified() || source.is_loopback() {
+            return None;
+        }
+        let state = self.interfaces.clone().get();
+        state.interfaces.values().find_map(|iface| {
+            let matches_ip = iface.is_up()
+                && !iface.is_tunnel()
+                && !netwatch::interfaces::is_excluded_virtual_interface(iface)
+                && iface.index() != 0
+                && iface.addrs().any(|net| net.addr().to_canonical() == source);
+            matches_ip.then(|| (iface.index(), Some(iface.name().to_string())))
+        })
+    }
+
     /// Recheck application admission between each OS binding attempt.
     pub async fn listen_random_ports_checked(
         &mut self,
@@ -1832,6 +1850,8 @@ impl UdpTraversalLease {
             ));
         }
         self.sender().authorize().await?;
+        let source = self.primary_binding.map(|binding| binding.ip());
+        let mut pinned_interface = source.and_then(|ip| self.physical_interface_for_source(ip));
         for _ in 0..attempts {
             check()?;
             let live = self.live.lock().expect("traversal lease");
@@ -1839,12 +1859,28 @@ impl UdpTraversalLease {
                 return Err(io::Error::other("traversal round closed"));
             }
             self.listener_report.attempted += 1;
-            match self.socket.udp_socket_pool.bind_on(
-                self.primary_binding.map(|binding| binding.ip()),
+            let bind_result = match self.socket.udp_socket_pool.bind_on_interface(
+                source,
+                pinned_interface.clone(),
                 self.remote,
                 self.connection_id,
                 self.socket.metrics.socket.clone(),
             ) {
+                Err(err)
+                    if pinned_interface.is_some()
+                        && err.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    pinned_interface = None;
+                    self.socket.udp_socket_pool.bind_on(
+                        source,
+                        self.remote,
+                        self.connection_id,
+                        self.socket.metrics.socket.clone(),
+                    )
+                }
+                other => other,
+            };
+            match bind_result {
                 Ok(socket) => {
                     let (tx, rx) = mpsc::channel(32);
                     self.socket

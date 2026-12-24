@@ -125,7 +125,17 @@ pub(crate) fn exclusions_active() -> bool {
         .is_empty()
 }
 
-#[cfg(any(target_os = "linux", windows))]
+fn is_excluded_interface_index(index: u32) -> bool {
+    index != 0
+        && exclusions()
+            .read()
+            .expect("virtual exclusion registry poisoned")
+            .entries
+            .values()
+            .any(|spec| spec.interface_indices.contains(&index))
+}
+
+#[cfg(not(wasm_browser))]
 pub(crate) fn excluded_egress(index: u32, names: &[&str]) -> bool {
     exclusions()
         .read()
@@ -133,12 +143,43 @@ pub(crate) fn excluded_egress(index: u32, names: &[&str]) -> bool {
         .entries
         .values()
         .any(|spec| {
-            spec.interface_indices.contains(&index)
-                || spec
-                    .interface_names
-                    .iter()
-                    .any(|n| names.iter().any(|actual| n.eq_ignore_ascii_case(actual)))
+            (index != 0 && spec.interface_indices.contains(&index))
+                || spec.interface_names.iter().any(|n| {
+                    names
+                        .iter()
+                        .any(|actual| !actual.is_empty() && n.eq_ignore_ascii_case(actual))
+                })
         })
+}
+
+/// Returns whether an interface identified by OS name, friendly alias, or driver
+/// description is a reserved MioCube virtual interface or matches an active
+/// virtual-network exclusion registration.
+pub fn is_excluded_virtual_interface_name(
+    name: Option<&str>,
+    friendly_name: Option<&str>,
+    description: Option<&str>,
+) -> bool {
+    let reserved_name = |raw: &str| raw.trim().to_ascii_lowercase().starts_with("miocube");
+    let reserved = name.is_some_and(reserved_name)
+        || friendly_name.is_some_and(reserved_name)
+        || description.is_some_and(|desc| {
+            let lower = desc.to_ascii_lowercase();
+            lower.contains("wintun") && lower.contains("miocube")
+        });
+    if reserved {
+        return true;
+    }
+    let registry = exclusions()
+        .read()
+        .expect("virtual exclusion registry poisoned");
+    registry.entries.values().any(|spec| {
+        spec.interface_names.iter().any(|excluded| {
+            name.is_some_and(|n| !n.is_empty() && excluded.eq_ignore_ascii_case(n))
+                || friendly_name
+                    .is_some_and(|f| !f.is_empty() && excluded.eq_ignore_ascii_case(f))
+        })
+    })
 }
 
 /// Returns whether an IP belongs to any registered virtual prefix.
@@ -661,6 +702,46 @@ fn ip_net_contains(net: &IpNet, ip: IpAddr) -> bool {
     }
 }
 
+/// Internal egress lookup verdict decoupling `address_scope` from `crate::udp`
+/// so `address_scope` compiles cleanly on `wasm_browser`.
+#[cfg_attr(wasm_browser, allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EgressLookup {
+    Routed {
+        index: u32,
+        alias: String,
+        name: String,
+        source_ip: IpAddr,
+    },
+    Excluded,
+    Unknown,
+}
+
+#[cfg(not(wasm_browser))]
+impl From<crate::udp::UdpEgressVerdict> for EgressLookup {
+    fn from(verdict: crate::udp::UdpEgressVerdict) -> Self {
+        match verdict {
+            crate::udp::UdpEgressVerdict::Routed(route) => Self::Routed {
+                index: route.interface_index,
+                alias: route.interface_alias,
+                name: route.interface_name,
+                source_ip: route.source_ip,
+            },
+            crate::udp::UdpEgressVerdict::Excluded => Self::Excluded,
+            crate::udp::UdpEgressVerdict::Unknown => Self::Unknown,
+        }
+    }
+}
+
+#[cfg_attr(wasm_browser, allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoutedEgressKind {
+    NonTunnel,
+    Tunnel,
+    Excluded,
+    Unknown,
+}
+
 impl State {
     /// Builds a [`State`] from enumerated interfaces and an optional default-route
     /// interface name, applying the unified address-scope classification and ordering.
@@ -781,11 +862,241 @@ impl State {
         Some(scope)
     }
 
-    /// An on-link private peer merits a probe even under a broader tunnel
+    /// Finds the interface in this snapshot matching OS egress metadata by index first,
+    /// then by OS name or friendly alias.
+    fn find_interface_by_egress(&self, index: u32, alias: &str, name: &str) -> Option<&Interface> {
+        if index != 0
+            && let Some(iface) = self
+                .interfaces
+                .values()
+                .find(|iface| iface.index() == index)
+        {
+            return Some(iface);
+        }
+        if !name.is_empty()
+            && let Some(iface) = self.interfaces.values().find(|iface| {
+                iface.name().eq_ignore_ascii_case(name)
+                    || iface
+                        .friendly_name()
+                        .is_some_and(|friendly| friendly.eq_ignore_ascii_case(name))
+            })
+        {
+            return Some(iface);
+        }
+        if !alias.is_empty()
+            && let Some(iface) = self.interfaces.values().find(|iface| {
+                iface.name().eq_ignore_ascii_case(alias)
+                    || iface
+                        .friendly_name()
+                        .is_some_and(|friendly| friendly.eq_ignore_ascii_case(alias))
+            })
+        {
+            return Some(iface);
+        }
+        None
+    }
+
+    /// Selects the best usable unicast IP of the requested family on `iface`,
+    /// preferring same-subnet addresses (when `dst_ip` is provided), non-deprecated IPv6,
+    /// and lower `AddressScope` rank (`PrivateLan < Public < Overlay`).
+    fn usable_interface_source_ip(
+        iface: &Interface,
+        is_ipv6: bool,
+        dst_ip: Option<IpAddr>,
+    ) -> Option<IpAddr> {
+        let dst_ip = dst_ip.map(|ip| ip.to_canonical());
+        iface
+            .addrs()
+            .filter_map(|net| {
+                let (ip, deprecated) = match &net {
+                    IpNet::V4(v4) if !is_ipv6 => (IpAddr::V4(v4.addr()), false),
+                    IpNet::V6 { net: v6, flags, .. } if is_ipv6 => {
+                        if flags.tentative || flags.duplicated {
+                            return None;
+                        }
+                        (IpAddr::V6(v6.addr()), flags.deprecated)
+                    }
+                    _ => return None,
+                };
+                let ip = ip.to_canonical();
+                if !is_advertisable_ip(ip) || is_excluded_virtual_ip(ip) {
+                    return None;
+                }
+                let same_subnet_rank = u8::from(
+                    !dst_ip.is_some_and(|dst| ip_net_contains(&net, dst)),
+                );
+                let scope_rank =
+                    AddressScope::option_rank(classify_interface_ip_scope(iface, ip));
+                Some(((same_subnet_rank, u8::from(deprecated), scope_rank, ip), ip))
+            })
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, ip)| ip)
+    }
+
+    fn has_usable_physical_interface_for_family(&self, is_ipv6: bool) -> bool {
+        self.interfaces.values().any(|iface| {
+            iface.is_up()
+                && !iface.is_tunnel()
+                && !is_excluded_virtual_interface(iface)
+                && Self::usable_interface_source_ip(iface, is_ipv6, None).is_some()
+        })
+    }
+
+    fn classify_egress_lookup(&self, verdict: EgressLookup) -> RoutedEgressKind {
+        match verdict {
+            EgressLookup::Excluded => RoutedEgressKind::Excluded,
+            EgressLookup::Unknown => RoutedEgressKind::Unknown,
+            EgressLookup::Routed {
+                index,
+                alias,
+                name,
+                source_ip,
+            } => {
+                let source_ip = source_ip.to_canonical();
+                if is_excluded_virtual_ip(source_ip) || is_excluded_interface_index(index) {
+                    return RoutedEgressKind::Excluded;
+                }
+                if let Some(iface) = self.find_interface_by_egress(index, &alias, &name) {
+                    if is_excluded_virtual_interface(iface) {
+                        return RoutedEgressKind::Excluded;
+                    }
+                    if !iface.is_up() {
+                        return RoutedEgressKind::Unknown;
+                    }
+                    return if iface.is_tunnel() {
+                        RoutedEgressKind::Tunnel
+                    } else {
+                        RoutedEgressKind::NonTunnel
+                    };
+                }
+                if is_excluded_virtual_interface_name(
+                    (!name.is_empty()).then_some(name.as_str()),
+                    (!alias.is_empty()).then_some(alias.as_str()),
+                    None,
+                ) {
+                    return RoutedEgressKind::Excluded;
+                }
+                if is_cgnat_overlay_ip(source_ip)
+                    || is_tunnel_interface_name(
+                        &name,
+                        (!alias.is_empty()).then_some(alias.as_str()),
+                        None,
+                    )
+                {
+                    RoutedEgressKind::Tunnel
+                } else {
+                    RoutedEgressKind::Unknown
+                }
+            }
+        }
+    }
+
+    fn classify_routed_path_scope_with<F>(
+        &self,
+        local_ip: Option<IpAddr>,
+        pinned_interface_index: Option<u32>,
+        remote_ip: IpAddr,
+        resolve_egress: F,
+    ) -> Option<AddressScope>
+    where
+        F: FnOnce() -> EgressLookup,
+    {
+        let remote = remote_ip.to_canonical();
+        // Use IP-only classification first so a local VPN TUN with an overlapping
+        // RFC1918/ULA CIDR does not override an explicit physical interface pin.
+        let base_scope = classify_ip_scope(remote)?;
+        if local_ip.is_some_and(is_excluded_virtual_ip) {
+            return Some(AddressScope::Overlay);
+        }
+
+        let pinned_interface_index = pinned_interface_index.filter(|&idx| idx != 0);
+        if pinned_interface_index.is_some_and(is_excluded_interface_index) {
+            return Some(AddressScope::Overlay);
+        }
+        let pinned_iface = pinned_interface_index
+            .and_then(|idx| self.interfaces.values().find(|iface| iface.index() == idx));
+        if let Some(iface) = pinned_iface {
+            if is_excluded_virtual_interface(iface) || iface.is_tunnel() {
+                return Some(AddressScope::Overlay);
+            }
+            if base_scope == AddressScope::Overlay {
+                return Some(AddressScope::Overlay);
+            }
+            if iface.is_up() {
+                return Some(base_scope);
+            }
+        }
+
+        if base_scope == AddressScope::Overlay {
+            return Some(AddressScope::Overlay);
+        }
+        if base_scope == AddressScope::Public {
+            return self.classify_path_scope(local_ip, remote);
+        }
+
+        // base_scope == AddressScope::PrivateLan
+        match self.classify_egress_lookup(resolve_egress()) {
+            RoutedEgressKind::Excluded | RoutedEgressKind::Tunnel => Some(AddressScope::Overlay),
+            RoutedEgressKind::NonTunnel => Some(AddressScope::PrivateLan),
+            RoutedEgressKind::Unknown => self.classify_path_scope(local_ip, remote),
+        }
+    }
+
+    #[cfg(test)]
+    fn classify_routed_path_scope_with_egress(
+        &self,
+        local_ip: Option<IpAddr>,
+        pinned_interface_index: Option<u32>,
+        remote_ip: IpAddr,
+        egress: EgressLookup,
+    ) -> Option<AddressScope> {
+        self.classify_routed_path_scope_with(local_ip, pinned_interface_index, remote_ip, || egress)
+    }
+
+    /// Classifies a routed UDP path using pinned interface metadata when set, or
+    /// live OS UDP egress routing on native platforms so tunnel-hijacked private
+    /// routes (e.g. Tailscale subnet routes or Cisco AnyConnect corporate routes,
+    /// including under Windows Weak Host) are accurately classified as [`AddressScope::Overlay`].
+    pub fn classify_routed_path_scope(
+        &self,
+        local_ip: Option<IpAddr>,
+        pinned_interface_index: Option<u32>,
+        remote_ip: IpAddr,
+    ) -> Option<AddressScope> {
+        self.classify_routed_path_scope_with(
+            local_ip,
+            pinned_interface_index,
+            remote_ip,
+            || {
+                #[cfg(not(wasm_browser))]
+                {
+                    crate::udp::resolve_udp_egress_verdict(
+                        SocketAddr::new(remote_ip.to_canonical(), 1),
+                        local_ip,
+                    )
+                    .into()
+                }
+                #[cfg(wasm_browser)]
+                {
+                    EgressLookup::Unknown
+                }
+            },
+        )
+    }
+
+    /// An on-link or multi-subnet private LAN peer merits a probe whenever the host
+    /// has an up non-excluded non-tunnel interface with a usable unicast IP of the
+    /// same address family, or an on-link physical interface under a broader tunnel
     /// prefix. This is not evidence that a validated path used that interface.
     pub fn is_private_lan_probe_target(&self, remote: IpAddr) -> bool {
+        let remote = remote.to_canonical();
+        if is_excluded_virtual_ip(remote) {
+            return false;
+        }
         match self.classify_remote_ip_scope(remote) {
-            Some(AddressScope::PrivateLan) => true,
+            Some(AddressScope::PrivateLan) => {
+                self.has_usable_physical_interface_for_family(remote.is_ipv6())
+            }
             Some(AddressScope::Overlay) if is_private_lan_ip(remote) => {
                 self.interfaces.values().any(|iface| {
                     iface.is_up()
@@ -799,6 +1110,135 @@ impl State {
                 })
             }
             _ => false,
+        }
+    }
+
+    #[cfg(any(not(wasm_browser), test))]
+    fn select_physical_bypass_interface(&self, dst_ip: IpAddr) -> Option<(u32, String, IpAddr)> {
+        let dst_ip = dst_ip.to_canonical();
+        let is_ipv6 = dst_ip.is_ipv6();
+        self.interfaces
+            .values()
+            .filter(|iface| {
+                iface.is_up()
+                    && iface.index() != 0
+                    && !iface.is_tunnel()
+                    && !is_excluded_virtual_interface(iface)
+            })
+            .filter_map(|iface| {
+                let is_default = self.is_default_route_interface(iface);
+                let same_subnet = iface.addrs().any(|net| ip_net_contains(&net, dst_ip));
+                if iface.is_virtual_bridge() && !is_default && !same_subnet {
+                    return None;
+                }
+                let source_ip = Self::usable_interface_source_ip(iface, is_ipv6, Some(dst_ip))?;
+                let same_subnet_rank = u8::from(!same_subnet);
+                let tier_rank = match (iface.is_virtual_bridge(), is_default) {
+                    (false, true) => 0u8,
+                    (false, false) => 1u8,
+                    (true, true) => 2u8,
+                    (true, false) => 3u8,
+                };
+                Some((
+                    (same_subnet_rank, tier_rank, iface.index(), iface.name()),
+                    (iface.index(), iface.name().to_string(), source_ip),
+                ))
+            })
+            .min_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, selected)| selected)
+    }
+
+    #[cfg(any(not(wasm_browser), test))]
+    fn physical_bypass_for_tunnel_routed_private_with<F>(
+        &self,
+        dst: SocketAddr,
+        resolve_egress: F,
+    ) -> Option<(u32, String, IpAddr)>
+    where
+        F: FnOnce(SocketAddr) -> EgressLookup,
+    {
+        let dst_ip = dst.ip().to_canonical();
+        // Use IP-only classification so a local VPN TUN with an overlapping
+        // RFC1918/ULA CIDR still checks live OS egress routing for physical bypass.
+        if classify_ip_scope(dst_ip) != Some(AddressScope::PrivateLan) {
+            return None;
+        }
+        let canonical_dst = SocketAddr::new(dst_ip, dst.port());
+        if self.classify_egress_lookup(resolve_egress(canonical_dst)) != RoutedEgressKind::Tunnel {
+            return None;
+        }
+        self.select_physical_bypass_interface(dst_ip)
+    }
+
+    /// Returns a physical bypass `(interface_index, interface_name, source_ip)` when
+    /// a `PrivateLan` destination would otherwise be hijacked into a non-excluded
+    /// tunnel interface (e.g. Tailscale subnet router or full-tunnel VPN).
+    pub fn physical_bypass_for_tunnel_routed_private(
+        &self,
+        dst: SocketAddr,
+    ) -> Option<(u32, String, IpAddr)> {
+        #[cfg(wasm_browser)]
+        {
+            let _ = dst;
+            None
+        }
+        #[cfg(not(wasm_browser))]
+        {
+            self.physical_bypass_for_tunnel_routed_private_with(dst, |canonical_dst| {
+                crate::udp::resolve_udp_egress_verdict(canonical_dst, None).into()
+            })
+        }
+    }
+
+    #[cfg(any(not(wasm_browser), test))]
+    fn source_routed_physical_bypass_works_with<F>(
+        &self,
+        dst: SocketAddr,
+        phys_src_ip: IpAddr,
+        resolve_egress: F,
+    ) -> bool
+    where
+        F: FnOnce(SocketAddr, Option<IpAddr>) -> EgressLookup,
+    {
+        let dst_ip = dst.ip().to_canonical();
+        let src_ip = phys_src_ip.to_canonical();
+        if classify_ip_scope(dst_ip) != Some(AddressScope::PrivateLan)
+            || src_ip.is_unspecified()
+            || is_excluded_virtual_ip(src_ip)
+            || src_ip.is_ipv6() != dst_ip.is_ipv6()
+        {
+            return false;
+        }
+        let canonical_dst = SocketAddr::new(dst_ip, dst.port());
+        self.classify_egress_lookup(resolve_egress(canonical_dst, Some(src_ip)))
+            == RoutedEgressKind::NonTunnel
+    }
+
+    /// Returns `true` when supplying `phys_src_ip` as the explicit UDP source IP
+    /// already causes the OS routing table to select a non-tunnel physical interface
+    /// (e.g. Windows `GetBestRoute2` with `src = 192.168.5.165` bypassing a Tailscale
+    /// subnet route). In that case, opening a path on the primary UDP socket with
+    /// `local = Some(phys_src_ip)` both bypasses the tunnel and reuses the primary
+    /// advertised port so any stateful router pinhole punched by the peer matches.
+    pub fn source_routed_physical_bypass_works(
+        &self,
+        dst: SocketAddr,
+        phys_src_ip: IpAddr,
+    ) -> bool {
+        #[cfg(wasm_browser)]
+        {
+            let _ = (dst, phys_src_ip);
+            false
+        }
+        #[cfg(not(wasm_browser))]
+        {
+            self.source_routed_physical_bypass_works_with(
+                dst,
+                phys_src_ip,
+                |canonical_dst, src_ip| {
+                    crate::udp::resolve_udp_egress_verdict(canonical_dst, src_ip).into()
+                },
+            )
         }
     }
 
@@ -1665,5 +2105,519 @@ mod tests {
             candidate_priority_key(*addr, Some(&state), Some("172.18.0.2".parse().unwrap()))
         });
         assert_eq!(same_subnet, vec![bridge, pub_v6]);
+    }
+
+    #[test]
+    fn routed_path_scope_and_physical_bypass_handle_multi_vpn_and_bridges() {
+        let make_iface = |name: &str,
+                          friendly: Option<&str>,
+                          desc: Option<&str>,
+                          index: u32,
+                          kind: InterfaceKind,
+                          is_default: bool,
+                          addrs: Vec<IpNet>| {
+            Interface::from_spec(InterfaceSpec {
+                name: name.to_string(),
+                friendly_name: friendly.map(str::to_string),
+                description: desc.map(str::to_string),
+                index,
+                is_up: true,
+                mac_addr: None,
+                addrs,
+                kind,
+                is_default_route: is_default,
+            })
+        };
+
+        // Scenario 1: Tailscale subnet router hijacks 192.168.4.0/24 on a host with
+        // Hyper-V external switch `vEthernet (bridge)` as default route (192.168.5.165/24)
+        // plus a non-default `vEthernet (WSL)` bridge (172.24.16.1/20).
+        let hyperv_bridge = make_iface(
+            "{GUID-BRIDGE}",
+            Some("vEthernet (bridge)"),
+            Some("Hyper-V Virtual Ethernet Adapter"),
+            12,
+            InterfaceKind::VirtualBridge,
+            true,
+            vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(192, 168, 5, 165), 24).unwrap(),
+            )],
+        );
+        let wsl_bridge = make_iface(
+            "{GUID-WSL}",
+            Some("vEthernet (WSL)"),
+            Some("Hyper-V Virtual Ethernet Adapter"),
+            15,
+            InterfaceKind::VirtualBridge,
+            false,
+            vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(172, 24, 16, 1), 20).unwrap(),
+            )],
+        );
+        let tailscale = make_iface(
+            "{GUID-TS}",
+            Some("Tailscale"),
+            Some("Tailscale Tunnel"),
+            20,
+            InterfaceKind::Tunnel,
+            false,
+            vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(100, 64, 0, 10), 32).unwrap(),
+            )],
+        );
+        let anyconnect = make_iface(
+            "{GUID-AC}",
+            Some("Cisco AnyConnect"),
+            Some("Cisco AnyConnect Secure Mobility Client Virtual Miniport Adapter"),
+            21,
+            InterfaceKind::Tunnel,
+            false,
+            vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(10, 99, 0, 5), 24).unwrap(),
+            )],
+        );
+        let state = State::from_interfaces(
+            vec![hyperv_bridge, wsl_bridge, tailscale, anyconnect],
+            Some("vEthernet (bridge)".to_string()),
+        );
+
+        let peer_lan_other_subnet = IpAddr::V4(Ipv4Addr::new(192, 168, 4, 5));
+        let local_bridge_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 5, 165));
+        let ts_src = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 10));
+
+        // Off-subnet LAN peer remains a valid PrivateLan probe target when host has
+        // an up non-tunnel IPv4 interface, while IPv6 ULA has no IPv6 host interface.
+        assert!(state.is_private_lan_probe_target(peer_lan_other_subnet));
+        assert!(!state.is_private_lan_probe_target(
+            IpAddr::V6("fd00:1234::5".parse().unwrap())
+        ));
+
+        let routed = |index, alias: &str, name: &str, source_ip| EgressLookup::Routed {
+            index,
+            alias: alias.to_string(),
+            name: name.to_string(),
+            source_ip,
+        };
+
+        // Windows Weak-Host case: local_ip is physical 192.168.5.165, unpinned,
+        // but OS egress routes 192.168.4.5 into Tailscale -> must classify as Overlay!
+        assert_eq!(
+            state.classify_routed_path_scope_with_egress(
+                Some(local_bridge_ip),
+                None,
+                peer_lan_other_subnet,
+                routed(20, "Tailscale", "tunnel_1", ts_src),
+            ),
+            Some(AddressScope::Overlay)
+        );
+
+        // Cisco AnyConnect routing remote corporate 192.168.1.50 with local_ip = None -> Overlay!
+        assert_eq!(
+            state.classify_routed_path_scope_with_egress(
+                None,
+                None,
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+                routed(
+                    21,
+                    "Cisco AnyConnect",
+                    "tunnel_2",
+                    IpAddr::V4(Ipv4Addr::new(10, 99, 0, 5)),
+                ),
+            ),
+            Some(AddressScope::Overlay)
+        );
+
+        // Excluded egress verdict must fail closed to Overlay (never falling back to PrivateLan).
+        assert_eq!(
+            state.classify_routed_path_scope_with_egress(
+                Some(local_bridge_ip),
+                None,
+                peer_lan_other_subnet,
+                EgressLookup::Excluded,
+            ),
+            Some(AddressScope::Overlay)
+        );
+
+        // Once pinned to Hyper-V default-route `vEthernet (bridge)` (index 12),
+        // the exact same peer classifies as PrivateLan!
+        assert_eq!(
+            state.classify_routed_path_scope_with_egress(
+                Some(local_bridge_ip),
+                Some(12),
+                peer_lan_other_subnet,
+                routed(20, "Tailscale", "tunnel_1", ts_src),
+            ),
+            Some(AddressScope::PrivateLan)
+        );
+
+        // Public peer pinned to a tunnel interface upgrades to Overlay; unpinned stays Public.
+        let public_peer = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+        assert_eq!(
+            state.classify_routed_path_scope_with_egress(
+                None,
+                Some(20),
+                public_peer,
+                EgressLookup::Unknown,
+            ),
+            Some(AddressScope::Overlay)
+        );
+        assert_eq!(
+            state.classify_routed_path_scope_with_egress(
+                None,
+                Some(12),
+                public_peer,
+                EgressLookup::Unknown,
+            ),
+            Some(AddressScope::Public)
+        );
+
+        // Physical bypass triggers for Tailscale-hijacked 192.168.4.5 and selects
+        // default-route `vEthernet (bridge)` (skipping non-default `vEthernet (WSL)`).
+        let dst = SocketAddr::new(peer_lan_other_subnet, 41234);
+        assert_eq!(
+            state.physical_bypass_for_tunnel_routed_private_with(dst, |_| {
+                routed(20, "Tailscale", "tunnel_1", ts_src)
+            }),
+            Some((12, "{GUID-BRIDGE}".into(), local_bridge_ip))
+        );
+
+        // When OS already routes out the non-tunnel bridge, no bypass is needed.
+        assert_eq!(
+            state.physical_bypass_for_tunnel_routed_private_with(dst, |_| {
+                routed(12, "vEthernet (bridge)", "{GUID-BRIDGE}", local_bridge_ip)
+            }),
+            None
+        );
+
+        // When OS route lookup returns Unknown (e.g. macOS) or Excluded, bypass MUST NOT trigger.
+        assert_eq!(
+            state.physical_bypass_for_tunnel_routed_private_with(dst, |_| EgressLookup::Unknown),
+            None
+        );
+        assert_eq!(
+            state.physical_bypass_for_tunnel_routed_private_with(dst, |_| EgressLookup::Excluded),
+            None
+        );
+
+        // Non-default WSL bridge is NEVER chosen for off-subnet traffic, even if it is the
+        // only non-tunnel interface, UNLESS its subnet directly contains dst.ip().
+        let wsl_only_state = State::from_interfaces(
+            vec![
+                make_iface(
+                    "{GUID-WSL}",
+                    Some("vEthernet (WSL)"),
+                    Some("Hyper-V Virtual Ethernet Adapter"),
+                    15,
+                    InterfaceKind::VirtualBridge,
+                    false,
+                    vec![IpNet::V4(
+                        Ipv4Net::new(Ipv4Addr::new(172, 24, 16, 1), 20).unwrap(),
+                    )],
+                ),
+                make_iface(
+                    "tailscale0",
+                    Some("Tailscale"),
+                    None,
+                    20,
+                    InterfaceKind::Tunnel,
+                    false,
+                    vec![IpNet::V4(
+                        Ipv4Net::new(Ipv4Addr::new(100, 64, 0, 10), 32).unwrap(),
+                    )],
+                ),
+            ],
+            None,
+        );
+        assert_eq!(
+            wsl_only_state.physical_bypass_for_tunnel_routed_private_with(dst, |_| {
+                routed(20, "Tailscale", "tailscale0", ts_src)
+            }),
+            None
+        );
+        let wsl_peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 24, 16, 42)), 5000);
+        assert_eq!(
+            wsl_only_state.physical_bypass_for_tunnel_routed_private_with(wsl_peer, |_| {
+                routed(20, "Tailscale", "tailscale0", ts_src)
+            }),
+            Some((
+                15,
+                "{GUID-WSL}".into(),
+                IpAddr::V4(Ipv4Addr::new(172, 24, 16, 1))
+            ))
+        );
+
+        // Regular default-route NIC beats secondary Regular NIC and default-route VirtualBridge.
+        let mixed_state = State::from_interfaces(
+            vec![
+                make_iface(
+                    "br0",
+                    Some("vEthernet (bridge)"),
+                    None,
+                    12,
+                    InterfaceKind::VirtualBridge,
+                    true,
+                    vec![IpNet::V4(
+                        Ipv4Net::new(Ipv4Addr::new(192, 168, 5, 10), 24).unwrap(),
+                    )],
+                ),
+                make_iface(
+                    "eth1",
+                    None,
+                    None,
+                    11,
+                    InterfaceKind::Regular,
+                    false,
+                    vec![IpNet::V4(
+                        Ipv4Net::new(Ipv4Addr::new(192, 168, 6, 10), 24).unwrap(),
+                    )],
+                ),
+                make_iface(
+                    "eth0",
+                    None,
+                    None,
+                    10,
+                    InterfaceKind::Regular,
+                    true,
+                    vec![IpNet::V4(
+                        Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 10), 24).unwrap(),
+                    )],
+                ),
+            ],
+            Some("eth0".into()),
+        );
+        assert_eq!(
+            mixed_state.select_physical_bypass_interface(peer_lan_other_subnet),
+            Some((10, "eth0".into(), IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))))
+        );
+    }
+
+    #[test]
+    fn vpn_tun_overlapping_rfc1918_prefix_preserves_pinned_lan_and_physical_bypass() {
+        let wifi = Interface::from_spec(InterfaceSpec {
+            name: "{GUID-WIFI}".to_string(),
+            friendly_name: Some("Wi-Fi".to_string()),
+            description: Some("Intel(R) Wi-Fi 6E AX211".to_string()),
+            index: 11,
+            is_up: true,
+            mac_addr: None,
+            addrs: vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(192, 168, 5, 165), 24).unwrap(),
+            )],
+            kind: InterfaceKind::Regular,
+            is_default_route: true,
+        });
+        let vpn_tun = Interface::from_spec(InterfaceSpec {
+            name: "tun0".to_string(),
+            friendly_name: Some("Corporate VPN".to_string()),
+            description: Some("WireGuard Tunnel".to_string()),
+            index: 25,
+            is_up: true,
+            mac_addr: None,
+            addrs: vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(192, 168, 4, 10), 24).unwrap(),
+            )],
+            kind: InterfaceKind::Tunnel,
+            is_default_route: false,
+        });
+        let miocube_tun = Interface::from_spec(InterfaceSpec {
+            name: "miocube0".to_string(),
+            friendly_name: Some("MioCube".to_string()),
+            description: Some("MioCube Wintun Tunnel".to_string()),
+            index: 77,
+            is_up: true,
+            mac_addr: None,
+            addrs: vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(10, 200, 0, 1), 24).unwrap(),
+            )],
+            kind: InterfaceKind::Tunnel,
+            is_default_route: false,
+        });
+
+        let state = State::from_interfaces(vec![wifi, vpn_tun, miocube_tun], Some("Wi-Fi".into()));
+        let peer_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 4, 5));
+        let peer_dst = SocketAddr::new(peer_ip, 41234);
+        let wifi_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 5, 165));
+        let tun_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 4, 10));
+
+        // Static remote classification still treats the VPN TUN's covering CIDR as Overlay.
+        assert_eq!(
+            state.classify_remote_ip_scope(peer_ip),
+            Some(AddressScope::Overlay)
+        );
+
+        // Explicitly pinned physical `Wi-Fi` socket MUST classify as PrivateLan despite
+        // the overlapping `192.168.4.10/24` CIDR on `tun0`.
+        assert_eq!(
+            state.classify_routed_path_scope_with_egress(
+                Some(wifi_ip),
+                Some(11),
+                peer_ip,
+                EgressLookup::Routed {
+                    index: 25,
+                    alias: "Corporate VPN".into(),
+                    name: "tun0".into(),
+                    source_ip: tun_ip,
+                },
+            ),
+            Some(AddressScope::PrivateLan)
+        );
+
+        // Unpinned socket routed into `tun0` classifies as Overlay, while unpinned routed
+        // directly out `Wi-Fi` classifies as PrivateLan.
+        assert_eq!(
+            state.classify_routed_path_scope_with_egress(
+                Some(wifi_ip),
+                None,
+                peer_ip,
+                EgressLookup::Routed {
+                    index: 25,
+                    alias: "Corporate VPN".into(),
+                    name: "tun0".into(),
+                    source_ip: tun_ip,
+                },
+            ),
+            Some(AddressScope::Overlay)
+        );
+        assert_eq!(
+            state.classify_routed_path_scope_with_egress(
+                Some(wifi_ip),
+                None,
+                peer_ip,
+                EgressLookup::Routed {
+                    index: 11,
+                    alias: "Wi-Fi".into(),
+                    name: "{GUID-WIFI}".into(),
+                    source_ip: wifi_ip,
+                },
+            ),
+            Some(AddressScope::PrivateLan)
+        );
+
+        // Excluded pinned interface or excluded egress verdict must fail closed to Overlay.
+        assert_eq!(
+            state.classify_routed_path_scope_with_egress(
+                Some(wifi_ip),
+                Some(77),
+                peer_ip,
+                EgressLookup::Unknown,
+            ),
+            Some(AddressScope::Overlay)
+        );
+        assert_eq!(
+            state.classify_routed_path_scope_with_egress(
+                Some(wifi_ip),
+                None,
+                peer_ip,
+                EgressLookup::Excluded,
+            ),
+            Some(AddressScope::Overlay)
+        );
+
+        // CGNAT stays Overlay even when pinned to physical `Wi-Fi`.
+        assert_eq!(
+            state.classify_routed_path_scope_with_egress(
+                Some(wifi_ip),
+                Some(11),
+                IpAddr::V4(Ipv4Addr::new(100, 64, 1, 5)),
+                EgressLookup::Unknown,
+            ),
+            Some(AddressScope::Overlay)
+        );
+
+        // Non-advertisable destinations keep returning None.
+        assert_eq!(
+            state.classify_routed_path_scope_with_egress(
+                Some(wifi_ip),
+                Some(11),
+                IpAddr::V4(Ipv4Addr::new(198, 18, 0, 5)),
+                EgressLookup::Unknown,
+            ),
+            None
+        );
+
+        // Physical bypass MUST trigger when unpinned OS egress routes `192.168.4.5` into
+        // `tun0`, even though `tun0`'s `192.168.4.10/24` CIDR covers `192.168.4.5`!
+        assert_eq!(
+            state.physical_bypass_for_tunnel_routed_private_with(peer_dst, |_| {
+                EgressLookup::Routed {
+                    index: 25,
+                    alias: "Corporate VPN".into(),
+                    name: "tun0".into(),
+                    source_ip: tun_ip,
+                }
+            }),
+            Some((11, "{GUID-WIFI}".into(), wifi_ip))
+        );
+
+        // Excluded interface, Excluded verdict, Unknown verdict, and physical routes must NOT bypass.
+        assert_eq!(
+            state.physical_bypass_for_tunnel_routed_private_with(peer_dst, |_| {
+                EgressLookup::Routed {
+                    index: 77,
+                    alias: "MioCube".into(),
+                    name: "miocube0".into(),
+                    source_ip: IpAddr::V4(Ipv4Addr::new(10, 200, 0, 1)),
+                }
+            }),
+            None
+        );
+        assert_eq!(
+            state.physical_bypass_for_tunnel_routed_private_with(peer_dst, |_| {
+                EgressLookup::Excluded
+            }),
+            None
+        );
+        assert_eq!(
+            state.physical_bypass_for_tunnel_routed_private_with(peer_dst, |_| {
+                EgressLookup::Unknown
+            }),
+            None
+        );
+        assert_eq!(
+            state.physical_bypass_for_tunnel_routed_private_with(peer_dst, |_| {
+                EgressLookup::Routed {
+                    index: 11,
+                    alias: "Wi-Fi".into(),
+                    name: "{GUID-WIFI}".into(),
+                    source_ip: wifi_ip,
+                }
+            }),
+            None
+        );
+        assert_eq!(
+            state.physical_bypass_for_tunnel_routed_private_with(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 1, 5)), 41234),
+                |_| EgressLookup::Routed {
+                    index: 25,
+                    alias: "Corporate VPN".into(),
+                    name: "tun0".into(),
+                    source_ip: tun_ip,
+                },
+            ),
+            None
+        );
+
+        // Source-routed physical bypass succeeds only when the OS resolves
+        // `(dst, Some(phys_src_ip))` to a non-tunnel physical interface.
+        assert!(state.source_routed_physical_bypass_works_with(peer_dst, wifi_ip, |_, src| {
+            assert_eq!(src, Some(wifi_ip));
+            EgressLookup::Routed {
+                index: 11,
+                alias: "Wi-Fi".into(),
+                name: "{GUID-WIFI}".into(),
+                source_ip: wifi_ip,
+            }
+        }));
+        assert!(!state.source_routed_physical_bypass_works_with(peer_dst, wifi_ip, |_, _| {
+            EgressLookup::Routed {
+                index: 25,
+                alias: "Corporate VPN".into(),
+                name: "tun0".into(),
+                source_ip: tun_ip,
+            }
+        }));
+        assert!(!state.source_routed_physical_bypass_works_with(peer_dst, wifi_ip, |_, _| {
+            EgressLookup::Unknown
+        }));
     }
 }

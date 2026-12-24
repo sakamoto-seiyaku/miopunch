@@ -294,6 +294,18 @@ pub use n0_watcher::Watcher;
 pub use net_report::{NetReportConfig, TIMEOUT as NET_REPORT_TIMEOUT};
 pub use netwatch::AddressScope;
 
+/// Returns the pinned OS egress interface index for an interface-pinned
+/// local UDP [`endpoint::LocalSocketId`], if any.
+///
+/// Returns `None` for the primary endpoint socket, for unpinned pool sockets
+/// (such as fallback sockets without kernel interface binding), or after the
+/// socket has been closed.
+#[cfg(not(wasm_browser))]
+pub fn pinned_interface_for_local_socket(id: endpoint::LocalSocketId) -> Option<u32> {
+    id.to_noq()
+        .and_then(socket::transports::PoolSocket::pinned_interface_for_noq_socket)
+}
+
 /// Unified three-tier address scope classification, advertisement filtering, and
 /// interface-aware candidate ordering shared across native UDP, direct TCP, and diagnostics.
 pub mod address_scope {

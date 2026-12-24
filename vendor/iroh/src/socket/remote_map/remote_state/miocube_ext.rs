@@ -188,7 +188,7 @@ impl RemoteStateActor {
                     let _ = tx.send(Err(PATH_IDENTIFIERS_UNAVAILABLE));
                     return;
                 }
-                let result = if let Some(state) = self.connections.get(&ConnId(conn_id)) {
+                let result = if let Some(state) = self.connections.get_mut(&ConnId(conn_id)) {
                     let fused_bootstrap = state.purpose == ConnectionPurpose::Control
                         && state.member_paths.as_ref().is_some_and(|paths| matches!(&remote, TransportAddr::Custom(address)
                             if paths.policy.requires_path_ack(&transports::Addr::Custom(address.clone()))
@@ -198,6 +198,11 @@ impl RemoteStateActor {
                             "data carrier opening requires an admitted or pending member connection",
                         )
                     } else if let Some(conn) = state.handle.upgrade() {
+                        #[cfg(not(wasm_browser))]
+                        let ip_remote = match &remote {
+                            TransportAddr::Ip(address) => Some(*address),
+                            _ => None,
+                        };
                         let address = match remote {
                             TransportAddr::Ip(address) => transports::Addr::Ip(address),
                             TransportAddr::Relay(url) => {
@@ -210,14 +215,29 @@ impl RemoteStateActor {
                             }
                         };
                         let path = transports::PathBinding::from_remote(address);
-                        self.state.open_path_inner(
+                        let res = self.state.open_path_inner(
                             ConnId(conn_id),
                             state,
                             &conn,
                             &path,
                             true,
                             own_candidate,
-                        )
+                        );
+                        #[cfg(not(wasm_browser))]
+                        if res.is_ok()
+                            && let Some(ip_remote) = ip_remote
+                            && conn.side().is_client()
+                        {
+                            let interfaces = self.state.interfaces_snapshot();
+                            self.state.maybe_open_physical_bypass_path(
+                                ConnId(conn_id),
+                                state,
+                                &conn,
+                                ip_remote,
+                                interfaces.as_ref(),
+                            );
+                        }
+                        res
                     } else {
                         Err("connection closed")
                     }
@@ -371,7 +391,7 @@ impl RemoteStateActor {
                 let defer_identifiers = self.test_defer_path_identifiers(ConnId(conn_id));
                 #[cfg(not(wasm_browser))]
                 trace!(conn_id, ?local, %remote, "opening requested data path");
-                let result = if let Some(state) = self.connections.get(&ConnId(conn_id)) {
+                let result = if let Some(state) = self.connections.get_mut(&ConnId(conn_id)) {
                     if let Some(conn) = state.handle.upgrade() {
                         if conn.side().is_client() {
                             #[cfg(feature = "miocube-test-hooks")]
@@ -411,14 +431,26 @@ impl RemoteStateActor {
                                     }
                                 },
                             );
-                            self.state.open_path_inner(
+                            let res = self.state.open_path_inner(
                                 ConnId(conn_id),
                                 state,
                                 &conn,
                                 &path,
                                 true,
                                 keep_spare,
-                            )
+                            );
+                            #[cfg(not(wasm_browser))]
+                            if res.is_ok() && local.is_none() {
+                                let interfaces = self.state.interfaces_snapshot();
+                                self.state.maybe_open_physical_bypass_path(
+                                    ConnId(conn_id),
+                                    state,
+                                    &conn,
+                                    remote,
+                                    interfaces.as_ref(),
+                                );
+                            }
+                            res
                         } else {
                             Err("only the dialing side can open a data path")
                         }
@@ -448,7 +480,10 @@ impl RemoteStateActor {
                             && socket.is_live() =>
                     {
                         state.udp_sockets.retain(|socket| socket.is_live());
-                        state.udp_sockets.push(ConnectionSocket(socket));
+                        state.udp_sockets.push(ConnectionSocket {
+                            socket,
+                            physical_bypass: false,
+                        });
                         Ok(())
                     }
                     _ => Err("winner binding requires its live authorized original connection"),
@@ -887,6 +922,31 @@ impl RemoteStateActor {
     /// Retained standby and business both activate QNT on the original. A
     /// server advertisement also asks the client's existing role to participate.
     pub(super) fn update_member_udp(&mut self, id: ConnId, peer_advertised: bool) {
+        #[cfg(not(wasm_browser))]
+        let sibling_validated_ips: BTreeSet<SocketAddr> = self
+            .connections
+            .iter()
+            .filter(|(other_id, _)| **other_id != id)
+            .flat_map(|(_, other_state)| {
+                let conn = other_state
+                    .handle
+                    .upgrade()
+                    .filter(|conn| conn.close_reason().is_none());
+                other_state
+                    .paths
+                    .iter()
+                    .filter_map(move |(path_id, binding)| {
+                        let conn = conn.as_ref()?;
+                        let transports::FourTuple::Ip { remote, .. } = binding.address else {
+                            return None;
+                        };
+                        conn.path(*path_id)
+                            .and_then(|path| path.is_validated().ok())
+                            .filter(|validated| *validated)
+                            .map(|_| remote)
+                    })
+            })
+            .collect();
         let Some(state) = self.connections.get_mut(&id) else {
             return;
         };
@@ -923,14 +983,20 @@ impl RemoteStateActor {
         };
         let now = Instant::now();
         let interfaces = self.state.interfaces_snapshot();
-        let direct = state.direct_path_health(&conn, member, interfaces.as_ref());
+        let local_reflexive_ips = self.state.local_reflexive_ips();
+        let direct = state.direct_path_health(
+            &conn,
+            member,
+            interfaces.as_ref(),
+            Some(&local_reflexive_ips),
+        );
         let member = state
             .member_paths
             .as_mut()
             .expect("checked member connection");
         let ready_direct = direct.ready.len();
         let verified = &direct.verified;
-        let all_candidates = physical_candidates(self.state.local_candidates());
+        let mut all_candidates = physical_candidates(self.state.local_candidates());
         let advertised_remote = conn
             .get_remote_nat_traversal_addresses()
             .map(|mut addresses| {
@@ -938,12 +1004,6 @@ impl RemoteStateActor {
                 addresses
             });
         let announced = conn.get_local_nat_traversal_addresses().unwrap_or_default();
-        let refresh_families = member.udp_probes.refresh_needed(
-            verified,
-            &all_candidates,
-            advertised_remote.as_deref().ok(),
-        );
-        let refreshing = refresh_families.iter().any(|refreshing| *refreshing);
         let ipv4_paused = conn.ipv4_nat_traversal_probes_paused();
         let ipv6_paused = conn.nat_traversal_probes_paused(true);
         let explicit: BTreeSet<_> = self
@@ -976,6 +1036,79 @@ impl RemoteStateActor {
                     }),
             )
             .collect();
+        #[cfg(not(wasm_browser))]
+        let bypass_seed_targets: Vec<(SocketAddr, bool)> = if !direct.good_private_lan_udp {
+            let mut seen = BTreeSet::new();
+            known
+                .iter()
+                .chain(verified.iter())
+                .chain(sibling_validated_ips.iter())
+                .copied()
+                .filter(|remote| seen.insert(*remote))
+                .filter_map(|remote| {
+                    if is_excluded_virtual_ip(remote.ip())
+                        || !member.policy.permits(transports::Addr::Ip(remote))
+                        || (!conn.side().is_server()
+                            && !member
+                                .udp_probes
+                                .has_physical_bypass_attempts_remaining(&remote))
+                    {
+                        return None;
+                    }
+                    let ifs = interfaces.as_ref()?;
+                    let (_, _, phys_src_ip) = ifs.physical_bypass_for_tunnel_routed_private(remote)?;
+                    let source_routed =
+                        ifs.source_routed_physical_bypass_works(remote, phys_src_ip);
+                    Some((remote, source_routed))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        #[cfg(not(wasm_browser))]
+        {
+            // Release unused physical-bypass PoolSockets once PrivateLan UDP is healthy.
+            if direct.good_private_lan_udp
+                && state.udp_sockets.iter().any(|s| s.physical_bypass)
+            {
+                let live_bindings: BTreeSet<transports::LocalSocketId> = conn
+                    .network_paths()
+                    .iter()
+                    .filter_map(|(_, path)| {
+                        path.local_socket_id()
+                            .map(transports::LocalSocketId::from_noq)
+                    })
+                    .collect();
+                state
+                    .udp_sockets
+                    .retain(|s| !s.physical_bypass || live_bindings.contains(&s.id));
+            }
+            for &(remote, source_routed) in &bypass_seed_targets {
+                if !source_routed {
+                    let _ = self.state.ensure_physical_bypass_socket(
+                        id,
+                        state,
+                        &conn,
+                        remote,
+                        interfaces.as_ref(),
+                    );
+                }
+            }
+            let bypass_locals = state.live_physical_bypass_addrs();
+            all_candidates.extend(bypass_locals.iter().copied());
+        }
+        #[cfg(not(wasm_browser))]
+        let physical_bypass_locals = state.live_physical_bypass_addrs();
+        let member = state
+            .member_paths
+            .as_mut()
+            .expect("checked member connection");
+        let refresh_families = member.udp_probes.refresh_needed(
+            verified,
+            &all_candidates,
+            advertised_remote.as_deref().ok(),
+        );
+        let refreshing = refresh_families.iter().any(|refreshing| *refreshing);
         let peer_ip = known
             .iter()
             .chain(verified.iter())
@@ -992,6 +1125,8 @@ impl RemoteStateActor {
             direct: &direct,
             interfaces: interfaces.as_ref(),
             peer_ip,
+            #[cfg(not(wasm_browser))]
+            physical_bypass_locals: &physical_bypass_locals,
             refresh: refresh_families,
             adding_direct: false,
             paused: [ipv4_paused, ipv6_paused],
@@ -1008,8 +1143,15 @@ impl RemoteStateActor {
         let pending_private_lan = member
             .udp_probes
             .pending_private_lan_families(&private_lan_input, &pre_update);
-        let private_lan_pending = pending_private_lan.contains(&true);
-        let protect_private_lan = ready_direct != 0 && private_lan_pending;
+        let pending_overlay_followup = member
+            .udp_probes
+            .pending_overlay_followup_families(&private_lan_input, &pre_update);
+        let followup_pending_families: [bool; 2] = std::array::from_fn(|family| {
+            pending_private_lan[family] || pending_overlay_followup[family]
+        });
+        let private_lan_pending = followup_pending_families.contains(&true);
+        let protect_private_lan =
+            ready_direct != 0 && (private_lan_pending || direct.only_hairpin_public);
         if !active && !enhanced && !protect_private_lan {
             #[cfg(not(wasm_browser))]
             {
@@ -1030,13 +1172,17 @@ impl RemoteStateActor {
         if concurrent == Some(false) || ready_direct >= 2 {
             member.udp_probes.clear_additional_direct();
         }
-        let balancing =
-            ready_direct != 0 && concurrent.is_some() && !refreshing && !private_lan_pending;
+        let balancing = ready_direct != 0
+            && concurrent.is_some()
+            && !refreshing
+            && !private_lan_pending
+            && !direct.only_hairpin_public;
         let adding_direct = balancing && ready_direct == 1 && concurrent == Some(true);
         #[cfg(not(wasm_browser))]
         let healthy_return = ready_direct != 0
             && !refreshing
             && !private_lan_pending
+            && !direct.only_hairpin_public
             && (!member.policy.business_active() || balancing)
             && !adding_direct;
         #[cfg(not(wasm_browser))]
@@ -1049,22 +1195,70 @@ impl RemoteStateActor {
             healthy_return,
             (adding_direct || private_lan_pending) && conn.side().is_server(),
         );
+        #[cfg(not(wasm_browser))]
+        let mut bypass_targets: Vec<SocketAddr> = Vec::new();
+        #[cfg(not(wasm_browser))]
+        if conn.side().is_client() && !direct.good_private_lan_udp && member.policy.building.is_none()
+        {
+            // If a PrivateLan remote is tunnel-hijacked (either already verified via an
+            // unpinned VPN/Overlay route, learned via a sibling connection, or suppressed
+            // on PRIMARY), retry physical-bypass probing up to the bounded upgrade cap.
+            for remote in verified
+                .iter()
+                .chain(known.iter())
+                .chain(sibling_validated_ips.iter())
+                .copied()
+            {
+                if !is_excluded_virtual_ip(remote.ip())
+                    && member.policy.permits(transports::Addr::Ip(remote))
+                    && member.udp_probes.can_attempt_physical_bypass(&remote, now)
+                    && !bypass_targets.contains(&remote)
+                    && interfaces
+                        .as_ref()
+                        .and_then(|ifs| ifs.physical_bypass_for_tunnel_routed_private(remote))
+                        .is_some()
+                {
+                    bypass_targets.push(remote);
+                }
+            }
+        }
         if ready_direct != 0
             && !refreshing
             && !private_lan_pending
+            && !direct.only_hairpin_public
             && (!member.policy.business_active() || balancing)
         {
             member.policy.needs_enhanced_udp([false; 2]);
             if !adding_direct {
+                #[cfg(not(wasm_browser))]
+                if member.policy.building.is_none() {
+                    for remote in bypass_targets {
+                        if self.state.maybe_open_physical_bypass_path(
+                            id,
+                            state,
+                            &conn,
+                            remote,
+                            interfaces.as_ref(),
+                        ) {
+                            if let Some(member) = state.member_paths.as_mut() {
+                                member.udp_probes.record_physical_bypass_attempt(remote, now);
+                            }
+                        }
+                    }
+                }
                 // Existing probes retain their position until their bounded ACK/response
                 // work settles. A healthy return must not acquire a new position merely
                 // to drop it and wake this actor again.
                 return;
             }
         }
+        let has_local_family =
+            [false, true].map(|ipv6| all_candidates.iter().any(|addr| addr.is_ipv6() == ipv6));
         let needs_enhanced = std::array::from_fn(|family| {
             refresh_families[family]
-                || pending_private_lan[family]
+                || (followup_pending_families[family]
+                    && (!direct.good_udp || direct.only_hairpin_public))
+                || (direct.only_hairpin_public && has_local_family[family])
                 || (!direct.healthy_tcp && verified.is_empty())
         });
         if !active && !protect_private_lan {
@@ -1081,6 +1275,8 @@ impl RemoteStateActor {
             direct: &direct,
             interfaces: interfaces.as_ref(),
             peer_ip,
+            #[cfg(not(wasm_browser))]
+            physical_bypass_locals: &physical_bypass_locals,
             refresh: refresh_families,
             adding_direct,
             paused: [ipv4_paused, ipv6_paused],
@@ -1172,9 +1368,33 @@ impl RemoteStateActor {
                 member
                     .response_deadlines
                     .insert(remote, now + HOLEPUNCH_ATTEMPTS_INTERVAL);
+                #[cfg(not(wasm_browser))]
+                if conn.side().is_client()
+                    && member_udp::private_lan_target(remote.ip(), interfaces.as_ref())
+                    && !bypass_targets.contains(&remote)
+                    && member.udp_probes.has_physical_bypass_attempts_remaining(&remote)
+                {
+                    bypass_targets.push(remote);
+                }
             }
         }
         if balancing {
+            #[cfg(not(wasm_browser))]
+            if member.policy.building.is_none() {
+                for remote in bypass_targets {
+                    if self.state.maybe_open_physical_bypass_path(
+                        id,
+                        state,
+                        &conn,
+                        remote,
+                        interfaces.as_ref(),
+                    ) {
+                        if let Some(member) = state.member_paths.as_mut() {
+                            member.udp_probes.record_physical_bypass_attempt(remote, now);
+                        }
+                    }
+                }
+            }
             return;
         }
         let fallback = member.udp_probes.enhanced_fallback(needs_enhanced, now);
@@ -1194,6 +1414,22 @@ impl RemoteStateActor {
         }
         let Ok(remote) = advertised_remote else {
             member.policy.needs_enhanced_udp(fallback);
+            #[cfg(not(wasm_browser))]
+            if member.policy.building.is_none() {
+                for target in bypass_targets {
+                    if self.state.maybe_open_physical_bypass_path(
+                        id,
+                        state,
+                        &conn,
+                        target,
+                        interfaces.as_ref(),
+                    ) {
+                        if let Some(member) = state.member_paths.as_mut() {
+                            member.udp_probes.record_physical_bypass_attempt(target, now);
+                        }
+                    }
+                }
+            }
             return;
         };
         let advertise = local_candidates
@@ -1203,6 +1439,8 @@ impl RemoteStateActor {
             .collect();
         update_qnt_candidates(&conn, &advertise, interfaces.as_ref(), peer_ip);
         let mut started = [false; 2];
+        let count_private_lan_upgrade = direct.only_hairpin_public
+            || (!direct.good_private_lan_udp && (direct.good_udp || direct.healthy_tcp));
         for ipv6 in [false, true] {
             let Some(attempt) = member.udp_probes.next_exchange(
                 ipv6,
@@ -1238,7 +1476,24 @@ impl RemoteStateActor {
             if exchange.is_ok() {
                 started[usize::from(ipv6)] = true;
                 self.state.metrics.holepunch_attempts.inc();
-                member.udp_probes.exchange_started(ipv6, attempt);
+                #[cfg(not(wasm_browser))]
+                for target in attempt.remote_candidates.iter().copied() {
+                    if member_udp::private_lan_target(target.ip(), interfaces.as_ref())
+                        && (!verified.contains(&target)
+                            || interfaces.as_ref().is_some_and(|ifs| {
+                                ifs.physical_bypass_for_tunnel_routed_private(target).is_some()
+                            }))
+                        && !bypass_targets.contains(&target)
+                        && member
+                            .udp_probes
+                            .has_physical_bypass_attempts_remaining(&target)
+                    {
+                        bypass_targets.push(target);
+                    }
+                }
+                member
+                    .udp_probes
+                    .exchange_started(ipv6, attempt, count_private_lan_upgrade);
                 trace!(
                     stable_id = id.0,
                     ipv6, "member QNT candidate exchange on original connection"
@@ -1250,6 +1505,35 @@ impl RemoteStateActor {
             .needs_enhanced_udp(std::array::from_fn(|family| {
                 !started[family] && fallback[family]
             }));
+        #[cfg(not(wasm_browser))]
+        if member.policy.building.is_none() {
+            // Also drive bounded physical-bypass retries for any tunnel-hijacked private
+            // target in `known`, `verified`, or sibling connections (e.g. when the unpinned
+            // path was verified as Overlay over Tailscale, closed as scope_mismatched, or
+            // absent from an older server's QNT announcements).
+            for (remote, _) in bypass_seed_targets {
+                if conn.side().is_client()
+                    && !update.paused[usize::from(remote.is_ipv6())]
+                    && !bypass_targets.contains(&remote)
+                    && member.udp_probes.can_attempt_physical_bypass(&remote, now)
+                {
+                    bypass_targets.push(remote);
+                }
+            }
+            for target in bypass_targets {
+                if self.state.maybe_open_physical_bypass_path(
+                    id,
+                    state,
+                    &conn,
+                    target,
+                    interfaces.as_ref(),
+                ) {
+                    if let Some(member) = state.member_paths.as_mut() {
+                        member.udp_probes.record_physical_bypass_attempt(target, now);
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn refresh_member_idle(&mut self, conn_id: ConnId, now: Instant) {
@@ -1457,6 +1741,245 @@ impl State {
         Some(self.interface_state.clone().get())
     }
 
+    pub(super) fn local_reflexive_ips(&self) -> BTreeSet<IpAddr> {
+        self.local_direct_addrs
+            .peek()
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.typ,
+                    crate::socket::DirectAddrType::Qad
+                        | crate::socket::DirectAddrType::Portmapped
+                        | crate::socket::DirectAddrType::Qad4LocalPort
+                )
+            })
+            .map(|d| d.addr.ip().to_canonical())
+            .collect()
+    }
+
+    /// Ensures a connection-owned interface-pinned physical-bypass `PoolSocket`
+    /// exists for the physical NIC that bypasses a tunnel-hijacked `PrivateLan`
+    /// target (for both QUIC client and server roles so its local port can be
+    /// advertised in QNT `ADD_ADDRESS` / `REACH_OUT` and punched by the peer).
+    ///
+    /// Strictly capped to at most 2 physical-bypass `PoolSocket`s per connection
+    /// (at most 1 IPv4 + 1 IPv6).
+    #[cfg(not(wasm_browser))]
+    pub(super) fn ensure_physical_bypass_socket(
+        &mut self,
+        conn_id: ConnId,
+        conn_state: &mut ConnectionState,
+        conn: &noq::Connection,
+        remote: SocketAddr,
+        interfaces: Option<&netwatch::interfaces::State>,
+    ) -> Option<(Arc<transports::PoolSocket>, u32, IpAddr)> {
+        if conn.close_reason().is_some() || is_excluded_virtual_ip(remote.ip()) {
+            return None;
+        }
+        let (if_idx, if_name, phys_src_ip) =
+            interfaces.and_then(|ifs| ifs.physical_bypass_for_tunnel_routed_private(remote))?;
+        let phys_src_ip = phys_src_ip.to_canonical();
+        if phys_src_ip.is_unspecified()
+            || is_excluded_virtual_ip(phys_src_ip)
+            || phys_src_ip.is_ipv6() != remote.is_ipv6()
+        {
+            return None;
+        }
+        conn_state.udp_sockets.retain(|socket| socket.is_live());
+        if let Some(socket) = conn_state.udp_sockets.iter().find_map(|entry| {
+            (entry.pinned_interface_index() == Some(if_idx)
+                && entry.is_pinned()
+                && entry.binding().local_addr.ip().to_canonical() == phys_src_ip)
+                .then(|| entry.socket.clone())
+        }) {
+            return Some((socket, if_idx, phys_src_ip));
+        }
+        let bypass_count = conn_state
+            .udp_sockets
+            .iter()
+            .filter(|s| s.physical_bypass && s.is_live())
+            .count();
+        let same_family_bypass = conn_state.udp_sockets.iter().any(|s| {
+            s.physical_bypass
+                && s.is_live()
+                && s.binding().local_addr.is_ipv6() == remote.is_ipv6()
+        });
+        if bypass_count >= 2 || same_family_bypass {
+            return None;
+        }
+        let socket = match self.mapped_addrs.udp_socket_pool.bind_on_interface(
+            Some(phys_src_ip),
+            Some((if_idx, Some(if_name))),
+            self.endpoint_id,
+            conn_state.connection_id,
+            self.metrics.clone(),
+        ) {
+            Ok(socket) => socket,
+            Err(err) => {
+                debug!(
+                    %conn_id,
+                    %remote,
+                    if_idx,
+                    %phys_src_ip,
+                    ?err,
+                    "failed to bind physical-bypass UDP pool socket"
+                );
+                return None;
+            }
+        };
+        if socket.pinned_interface_index() != Some(if_idx) {
+            socket.close();
+            return None;
+        }
+        if let Err(err) = socket.pin(socket.binding().local_addr) {
+            debug!(
+                %conn_id,
+                %remote,
+                ?err,
+                "failed to pin physical-bypass UDP pool socket"
+            );
+            socket.close();
+            return None;
+        }
+        socket.retain();
+        conn_state.udp_sockets.push(ConnectionSocket {
+            socket: socket.clone(),
+            physical_bypass: true,
+        });
+        Some((socket, if_idx, phys_src_ip))
+    }
+
+    /// When the OS routing table hijacks a `PrivateLan` target (e.g. `192.168.4.5`) into a
+    /// `Tunnel` (Tailscale / Cisco AnyConnect) while an active physical NIC is present,
+    /// open a secondary connection-owned interface-pinned `PoolSocket` path directly out the
+    /// physical NIC alongside the normal OS-routed probe.
+    ///
+    /// Strictly capped to at most 2 physical-bypass `PoolSocket`s per connection (1 IPv4 + 1 IPv6).
+    #[cfg(not(wasm_browser))]
+    pub(super) fn maybe_open_physical_bypass_path(
+        &mut self,
+        conn_id: ConnId,
+        conn_state: &mut ConnectionState,
+        conn: &noq::Connection,
+        remote: SocketAddr,
+        interfaces: Option<&netwatch::interfaces::State>,
+    ) -> bool {
+        if !conn.side().is_client()
+            || conn.close_reason().is_some()
+            || is_excluded_virtual_ip(remote.ip())
+        {
+            return false;
+        }
+        let Some(ifs) = interfaces else {
+            return false;
+        };
+        let Some((if_idx, _if_name, phys_src_ip)) =
+            ifs.physical_bypass_for_tunnel_routed_private(remote)
+        else {
+            return false;
+        };
+        let phys_src_ip = phys_src_ip.to_canonical();
+        if phys_src_ip.is_unspecified()
+            || is_excluded_virtual_ip(phys_src_ip)
+            || phys_src_ip.is_ipv6() != remote.is_ipv6()
+        {
+            return false;
+        }
+        // Prefer primary source-routed physical bypass when the OS routes
+        // `(remote, Some(phys_src_ip))` directly out a non-tunnel physical NIC
+        // (e.g. Windows `GetBestRoute2` with `IP_PKTINFO` bypassing a Tailscale
+        // subnet route): this reuses the advertised primary UDP port so any
+        // stateful router pinhole punched by the peer (including older servers)
+        // matches without allocating an unpunched ephemeral port.
+        let (phys_binding, local_socket_id) =
+            if ifs.source_routed_physical_bypass_works(remote, phys_src_ip) {
+                (
+                    transports::PathBinding::new(
+                        transports::FourTuple::Ip {
+                            remote,
+                            local: Some(phys_src_ip),
+                        },
+                        None,
+                    ),
+                    0u64,
+                )
+            } else {
+                let Some((socket, _, _)) = self.ensure_physical_bypass_socket(
+                    conn_id,
+                    conn_state,
+                    conn,
+                    remote,
+                    interfaces,
+                ) else {
+                    return false;
+                };
+                (
+                    transports::PathBinding::new(
+                        transports::FourTuple::Ip {
+                            remote,
+                            local: Some(phys_src_ip),
+                        },
+                        socket.id.to_noq(),
+                    ),
+                    socket.id.get(),
+                )
+            };
+        if conn_state
+            .paths
+            .iter()
+            .any(|(id, addr)| addr == &phys_binding && conn.path(*id).is_some())
+            || conn.network_paths().iter().any(|(_, live)| {
+                self.mapped_addrs.to_transport_tuple(live).as_ref() == Some(&phys_binding)
+            })
+        {
+            return false;
+        }
+        // Peer-wide `pending_open_paths` skips `member_paths` IP entries and
+        // `requires_path_ack` paths, and rejects `Control` unless explicit.
+        let explicit_request = conn_state.purpose == ConnectionPurpose::Control
+            || conn_state.member_paths.is_some()
+            || conn_state.requires_path_ack(&phys_binding);
+        let result = self.open_path_inner(
+            conn_id,
+            conn_state,
+            conn,
+            &phys_binding,
+            explicit_request,
+            false,
+        );
+        let opened_or_queued = match &result {
+            Ok(Some(_)) => true,
+            Ok(None) => {
+                conn.network_paths().iter().any(|(_, live)| {
+                    self.mapped_addrs.to_transport_tuple(live).as_ref() == Some(&phys_binding)
+                }) || self.pending_open_paths.contains(&phys_binding)
+            }
+            Err(_) => false,
+        };
+        if opened_or_queued {
+            tracing::info!(
+                %conn_id,
+                %remote,
+                if_idx,
+                %phys_src_ip,
+                local_socket_id,
+                "opened physical-bypass dual-egress UDP path"
+            );
+            true
+        } else {
+            tracing::info!(
+                %conn_id,
+                %remote,
+                if_idx,
+                %phys_src_ip,
+                local_socket_id,
+                result = ?result.as_ref().map(|path| path.as_ref().map(|path| path.id())),
+                "failed to open physical-bypass dual-egress UDP path"
+            );
+            false
+        }
+    }
+
     pub(super) fn may_bootstrap_on(&self, path: &transports::PathBinding) -> bool {
         !excluded_remote_path(path)
             && !path.is_connection_bound_udp()
@@ -1637,14 +2160,54 @@ impl State {
 }
 
 impl ConnectionState {
+    #[cfg(not(wasm_browser))]
+    pub(super) fn live_physical_bypass_addrs(&self) -> BTreeSet<SocketAddr> {
+        self.udp_sockets
+            .iter()
+            .filter(|socket| socket.physical_bypass && socket.is_live() && socket.is_pinned())
+            .map(|socket| socket.binding().local_addr)
+            .filter(|addr| {
+                addr.port() != 0
+                    && !addr.ip().is_unspecified()
+                    && !is_excluded_virtual_ip(addr.ip())
+            })
+            .collect()
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(super) fn pinned_interface_index_for_noq_socket(
+        &self,
+        sock_id: noq::LocalSocketId,
+    ) -> Option<u32> {
+        let local_id = transports::LocalSocketId::from_noq(sock_id);
+        self.udp_sockets
+            .iter()
+            .find(|socket| socket.id == local_id)
+            .and_then(|socket| socket.pinned_interface_index())
+            .or_else(|| transports::PoolSocket::pinned_interface_for_noq_socket(sock_id))
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(super) fn pinned_interface_index_for_binding(
+        &self,
+        binding: &transports::PathBinding,
+    ) -> Option<u32> {
+        binding
+            .local_socket
+            .and_then(|sock_id| self.pinned_interface_index_for_noq_socket(sock_id))
+    }
+
     pub(super) fn direct_path_health(
         &self,
         conn: &noq::Connection,
         member: &MemberPaths,
         interfaces: Option<&netwatch::interfaces::State>,
+        local_reflexive_ips: Option<&BTreeSet<IpAddr>>,
     ) -> DirectPaths {
         let mut good_direct = false;
         let mut good_private_lan_udp = false;
+        let mut has_hairpin_public = false;
+        let mut has_non_hairpin_udp = false;
         let mut healthy_direct = Vec::new();
         let mut primary_scope = None;
         let mut selected_primary_scope = None;
@@ -1675,11 +2238,28 @@ impl ConnectionState {
                 verified.insert(remote);
                 let is_good = healthy && stats.rtt <= GOOD_ENOUGH_LATENCY;
                 good_direct |= is_good;
-                let scope = member_udp::scope_with_state(local, remote.ip(), interfaces);
+                #[cfg(not(wasm_browser))]
+                let pinned_ifindex = self.pinned_interface_index_for_binding(binding);
+                #[cfg(wasm_browser)]
+                let pinned_ifindex: Option<u32> = None;
+                let scope = member_udp::scope_with_routed_state(
+                    local,
+                    pinned_ifindex,
+                    remote.ip(),
+                    interfaces,
+                );
                 if scope == Some(netwatch::AddressScope::PrivateLan) {
                     good_private_lan_udp |= is_good;
                 }
                 if healthy {
+                    let is_hairpin_public = scope == Some(netwatch::AddressScope::Public)
+                        && local_reflexive_ips
+                            .is_some_and(|ips| ips.contains(&remote.ip().to_canonical()));
+                    if is_hairpin_public {
+                        has_hairpin_public = true;
+                    } else {
+                        has_non_hairpin_udp = true;
+                    }
                     if self.path_state.selected_id() == Some(*path_id) {
                         selected_primary_scope = scope;
                     } else if primary_scope.is_none() {
@@ -1694,9 +2274,12 @@ impl ConnectionState {
                     && let Some(remote_sa) = decoder(remote)
                 {
                     let local_ip = local.as_ref().and_then(|l| decoder(l)).map(|sa| sa.ip());
-                    if let Some(scope) =
-                        member_udp::scope_with_state(local_ip, remote_sa.ip(), interfaces)
-                    {
+                    if let Some(scope) = member_udp::scope_with_routed_state(
+                        local_ip,
+                        None,
+                        remote_sa.ip(),
+                        interfaces,
+                    ) {
                         best_tcp_scope = Some(match best_tcp_scope {
                             Some(prev)
                                 if member_udp::scope_tier_rank(prev)
@@ -1728,6 +2311,7 @@ impl ConnectionState {
             verified,
             good_udp: good_direct,
             good_private_lan_udp,
+            only_hairpin_public: has_hairpin_public && !has_non_hairpin_udp,
             healthy_tcp,
             best_tcp_scope,
         }
@@ -2011,6 +2595,22 @@ impl<'a> PathSelectionContext<'a> {
             Some(interfaces) => interfaces.classify_remote_ip_scope(ip),
             None => netwatch::interfaces::classify_ip_scope(ip),
         }
+    }
+
+    /// Classifies a concrete path into the unified three-tier [`netwatch::AddressScope`],
+    /// consulting live OS egress routing and any pinned interface index when available.
+    pub fn classify_path_scope(
+        &self,
+        local_ip: Option<IpAddr>,
+        pinned_interface_index: Option<u32>,
+        remote_ip: IpAddr,
+    ) -> Option<netwatch::AddressScope> {
+        member_udp::scope_with_routed_state(
+            local_ip,
+            pinned_interface_index,
+            remote_ip,
+            self.interfaces,
+        )
     }
 
     /// Whether the connection being evaluated is the QUIC client (`Some(true)`) or
@@ -2859,7 +3459,15 @@ impl RemoteStateActor {
 
         if is_major || families.iter().any(|changed| *changed) {
             let now = Instant::now();
+            #[cfg(not(wasm_browser))]
+            let interfaces = self.state.interfaces_snapshot();
             for state in self.connections.values_mut() {
+                #[cfg(not(wasm_browser))]
+                Self::evict_stale_physical_bypass_sockets(
+                    state,
+                    interfaces.as_ref(),
+                    &mut self.state.pending_open_paths,
+                );
                 if let Some(member) = &mut state.member_paths {
                     #[cfg(not(wasm_browser))]
                     let valid_probes: std::collections::HashSet<_> = {
@@ -2978,8 +3586,50 @@ impl RemoteStateActor {
                 if let Some(path) = conn.path(id)
                     && Self::register_established_path(&mut self.state, conn_id, conn_state, &path)
                 {
+                    let established_private_lan_remote = conn_state.paths.get(&id).and_then(
+                        |binding| match &binding.address {
+                            transports::FourTuple::Ip { local, remote } => {
+                                #[cfg(not(wasm_browser))]
+                                let pinned_ifindex =
+                                    conn_state.pinned_interface_index_for_binding(binding);
+                                #[cfg(wasm_browser)]
+                                let pinned_ifindex: Option<u32> = None;
+                                let interfaces = self.state.interfaces_snapshot();
+                                (member_udp::scope_with_routed_state(
+                                    *local,
+                                    pinned_ifindex,
+                                    remote.ip(),
+                                    interfaces.as_ref(),
+                                ) == Some(netwatch::AddressScope::PrivateLan))
+                                .then_some(*remote)
+                            }
+                            _ => None,
+                        },
+                    );
                     self.select_path();
                     self.update_member_udp(conn_id, false);
+                    if let Some(remote) = established_private_lan_remote {
+                        let siblings: Vec<ConnId> = self
+                            .connections
+                            .iter()
+                            .filter_map(|(&other_id, other_state)| {
+                                (other_id != conn_id && other_state.member_paths.is_some())
+                                    .then_some(other_id)
+                            })
+                            .collect();
+                        for sibling_id in siblings {
+                            if let Some(member) = self
+                                .connections
+                                .get_mut(&sibling_id)
+                                .and_then(|state| state.member_paths.as_mut())
+                            {
+                                member
+                                    .udp_probes
+                                    .notify_sibling_private_lan_established(remote);
+                            }
+                            self.update_member_udp(sibling_id, false);
+                        }
+                    }
                 }
             }
             NoqPathEvent::Abandoned { id, reason, .. } => {
@@ -3182,11 +3832,90 @@ impl RemoteStateActor {
     }
 
     #[cfg(not(wasm_browser))]
+    fn evict_stale_physical_bypass_sockets(
+        conn_state: &mut ConnectionState,
+        interfaces: Option<&netwatch::interfaces::State>,
+        pending_open_paths: &mut VecDeque<transports::PathBinding>,
+    ) {
+        if !conn_state.udp_sockets.iter().any(|s| s.physical_bypass) {
+            return;
+        }
+        let conn = conn_state.handle.upgrade();
+        let network_paths = conn
+            .as_ref()
+            .map(|conn| conn.network_paths())
+            .unwrap_or_default();
+        let live_path_sockets: BTreeSet<transports::LocalSocketId> = network_paths
+            .iter()
+            .filter_map(|(_, path)| {
+                path.local_socket_id()
+                    .map(transports::LocalSocketId::from_noq)
+            })
+            .collect();
+        let mut evicted_ids = BTreeSet::new();
+        for socket in &conn_state.udp_sockets {
+            if !socket.physical_bypass {
+                continue;
+            }
+            let has_live_or_pending_path = live_path_sockets.contains(&socket.id)
+                || pending_open_paths.iter().any(|binding| {
+                    binding
+                        .local_socket
+                        .map(transports::LocalSocketId::from_noq)
+                        == Some(socket.id)
+                });
+            let interface_ok = physical_bypass_interface_valid(
+                socket.pinned_interface_index(),
+                socket.binding().local_addr.ip(),
+                socket.is_live(),
+                interfaces,
+            );
+            if !interface_ok || !has_live_or_pending_path {
+                evicted_ids.insert(socket.id);
+            }
+        }
+        if evicted_ids.is_empty() {
+            return;
+        }
+        if let Some(conn) = conn.as_ref() {
+            for (path_id, network_path) in &network_paths {
+                if network_path
+                    .local_socket_id()
+                    .map(transports::LocalSocketId::from_noq)
+                    .is_some_and(|sock_id| evicted_ids.contains(&sock_id))
+                    && let Some(path) = conn.path(*path_id)
+                {
+                    let _ = path.close();
+                }
+            }
+        }
+        pending_open_paths.retain(|binding| {
+            binding
+                .local_socket
+                .map(transports::LocalSocketId::from_noq)
+                .is_none_or(|sock_id| !evicted_ids.contains(&sock_id))
+        });
+        conn_state
+            .udp_sockets
+            .retain(|socket| !evicted_ids.contains(&socket.id));
+        debug!(
+            connection_id = conn_state.connection_id,
+            evicted = evicted_ids.len(),
+            "evicted stale physical-bypass UDP pool sockets on network change"
+        );
+    }
+
+    #[cfg(not(wasm_browser))]
     fn release_discarded_sockets(
         conn_state: &mut ConnectionState,
         network_paths: &[(PathId, noq_proto::FourTuple)],
     ) {
         // Draining paths still own their physical binding until discarded.
+        // Keep connection-owned physical-bypass PoolSockets alive across timed-out
+        // unpunched probes on member connections so their QNT-advertised local port
+        // remains open for peer punches and bounded PrivateLan upgrade retries
+        // (reclaimed on PrivateLan validation, network change, or connection close).
+        let keep_physical_bypass = conn_state.member_paths.is_some();
         let live_bindings = network_paths
             .iter()
             .filter_map(|(_, path)| {
@@ -3194,9 +3923,11 @@ impl RemoteStateActor {
                     .map(transports::LocalSocketId::from_noq)
             })
             .collect::<BTreeSet<_>>();
-        conn_state
-            .udp_sockets
-            .retain(|socket| !socket.has_used_path() || live_bindings.contains(&socket.id));
+        conn_state.udp_sockets.retain(|socket| {
+            !socket.has_used_path()
+                || live_bindings.contains(&socket.id)
+                || (keep_physical_bypass && socket.physical_bypass && socket.is_live())
+        });
     }
 
     /// Selects the preferred path by invoking the configured [`PathSelector`].
@@ -3278,21 +4009,7 @@ impl RemoteStateActor {
     pub(super) fn apply_selected_path(&mut self) {
         let now = Instant::now();
         let interfaces = self.state.interfaces_snapshot();
-        let local_reflexive_ips: BTreeSet<IpAddr> = self
-            .state
-            .local_direct_addrs
-            .peek()
-            .iter()
-            .filter(|d| {
-                matches!(
-                    d.typ,
-                    crate::socket::DirectAddrType::Qad
-                        | crate::socket::DirectAddrType::Portmapped
-                        | crate::socket::DirectAddrType::Qad4LocalPort
-                )
-            })
-            .map(|d| d.addr.ip().to_canonical())
-            .collect();
+        let local_reflexive_ips = self.state.local_reflexive_ips();
         let health_interval = self
             .state
             .reevaluation_interval
@@ -3335,7 +4052,16 @@ impl RemoteStateActor {
                 .and_then(|sel| conn_state.paths.get(&sel))
                 .and_then(|binding| match &binding.address {
                     transports::FourTuple::Ip { local, remote } => {
-                        member_udp::scope_with_state(*local, remote.ip(), interfaces.as_ref())
+                        #[cfg(not(wasm_browser))]
+                        let pinned_ifindex = conn_state.pinned_interface_index_for_binding(binding);
+                        #[cfg(wasm_browser)]
+                        let pinned_ifindex: Option<u32> = None;
+                        member_udp::scope_with_routed_state(
+                            *local,
+                            pinned_ifindex,
+                            remote.ip(),
+                            interfaces.as_ref(),
+                        )
                     }
                     _ => None,
                 });
@@ -3431,22 +4157,29 @@ impl RemoteStateActor {
                                 }
                                 if let transports::FourTuple::Ip { local, remote } =
                                     &path_fourtuple.address
-                                    && let Some(member) = &mut conn_state.member_paths
                                 {
-                                    let closed_scope = member_udp::scope_with_state(
-                                        *local,
-                                        remote.ip(),
-                                        interfaces.as_ref(),
-                                    );
-                                    let scope_mismatch = closed_scope
-                                        == Some(netwatch::AddressScope::Overlay)
-                                        || (selected_scope.is_some()
-                                            && closed_scope != selected_scope);
-                                    member.udp_probes.secondary_closed(
-                                        *remote,
-                                        scope_mismatch,
-                                        now,
-                                    );
+                                    #[cfg(not(wasm_browser))]
+                                    let pinned_ifindex = conn_state
+                                        .pinned_interface_index_for_binding(path_fourtuple);
+                                    #[cfg(wasm_browser)]
+                                    let pinned_ifindex: Option<u32> = None;
+                                    if let Some(member) = &mut conn_state.member_paths {
+                                        let closed_scope = member_udp::scope_with_routed_state(
+                                            *local,
+                                            pinned_ifindex,
+                                            remote.ip(),
+                                            interfaces.as_ref(),
+                                        );
+                                        let scope_mismatch = closed_scope
+                                            == Some(netwatch::AddressScope::Overlay)
+                                            || (selected_scope.is_some()
+                                                && closed_scope != selected_scope);
+                                        member.udp_probes.secondary_closed(
+                                            *remote,
+                                            scope_mismatch,
+                                            now,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -3784,19 +4517,138 @@ impl SuspectPath {
 
 #[cfg(not(wasm_browser))]
 #[derive(Debug)]
-pub(super) struct ConnectionSocket(pub(super) Arc<transports::PoolSocket>);
+pub(super) struct ConnectionSocket {
+    pub(super) socket: Arc<transports::PoolSocket>,
+    pub(super) physical_bypass: bool,
+}
 #[cfg(not(wasm_browser))]
 impl std::ops::Deref for ConnectionSocket {
     type Target = transports::PoolSocket;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.socket
     }
 }
 #[cfg(not(wasm_browser))]
 impl Drop for ConnectionSocket {
     fn drop(&mut self) {
-        self.0.close();
+        self.socket.close();
     }
+}
+
+#[cfg(not(wasm_browser))]
+fn physical_bypass_interface_valid(
+    pinned_interface_index: Option<u32>,
+    bound_ip: IpAddr,
+    is_live: bool,
+    interfaces: Option<&netwatch::interfaces::State>,
+) -> bool {
+    if !is_live {
+        return false;
+    }
+    let Some(if_idx) = pinned_interface_index.filter(|&idx| idx != 0) else {
+        return false;
+    };
+    let Some(interfaces) = interfaces else {
+        return false;
+    };
+    let bound_ip = bound_ip.to_canonical();
+    let is_ipv6 = bound_ip.is_ipv6();
+    interfaces.interfaces.values().any(|iface| {
+        iface.index() == if_idx
+            && iface.is_up()
+            && !iface.is_tunnel()
+            && !netwatch::interfaces::is_excluded_virtual_interface(iface)
+            && iface.addrs().any(|net| {
+                let addr = net.addr().to_canonical();
+                addr.is_ipv6() == is_ipv6
+                    && netwatch::interfaces::is_advertisable_ip(addr)
+                    && !is_excluded_virtual_ip(addr)
+                    && (bound_ip.is_unspecified() || addr == bound_ip)
+            })
+    })
+}
+
+#[cfg(all(test, not(wasm_browser)))]
+#[test]
+fn physical_bypass_interface_valid_evicts_down_tunnel_or_readdressed_nic() {
+    use netwatch::interfaces::{Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net, State};
+    use std::net::Ipv4Addr;
+
+    let wifi_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 5, 165));
+    let new_wifi_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 10, 20));
+    let state = State::from_interfaces(
+        vec![
+            Interface::from_spec(InterfaceSpec {
+                name: "wifi0".to_string(),
+                index: 12,
+                is_up: true,
+                addrs: vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(192, 168, 5, 165), 24).unwrap())],
+                kind: InterfaceKind::Regular,
+                is_default_route: true,
+                ..Default::default()
+            }),
+            Interface::from_spec(InterfaceSpec {
+                name: "eth0".to_string(),
+                index: 13,
+                is_up: false,
+                addrs: vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 5), 24).unwrap())],
+                kind: InterfaceKind::Regular,
+                ..Default::default()
+            }),
+            Interface::from_spec(InterfaceSpec {
+                name: "tailscale0".to_string(),
+                index: 14,
+                is_up: true,
+                addrs: vec![IpNet::V4(Ipv4Net::new(Ipv4Addr::new(100, 64, 0, 5), 32).unwrap())],
+                kind: InterfaceKind::Tunnel,
+                ..Default::default()
+            }),
+        ],
+        Some("wifi0".to_string()),
+    );
+
+    assert!(physical_bypass_interface_valid(
+        Some(12),
+        wifi_ip,
+        true,
+        Some(&state),
+    ));
+    assert!(!physical_bypass_interface_valid(
+        Some(12),
+        wifi_ip,
+        false,
+        Some(&state),
+    ));
+    assert!(!physical_bypass_interface_valid(
+        None,
+        wifi_ip,
+        true,
+        Some(&state),
+    ));
+    assert!(!physical_bypass_interface_valid(
+        Some(99),
+        wifi_ip,
+        true,
+        Some(&state),
+    ));
+    assert!(!physical_bypass_interface_valid(
+        Some(12),
+        new_wifi_ip,
+        true,
+        Some(&state),
+    ));
+    assert!(!physical_bypass_interface_valid(
+        Some(13),
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+        true,
+        Some(&state),
+    ));
+    assert!(!physical_bypass_interface_valid(
+        Some(14),
+        IpAddr::V4(Ipv4Addr::new(100, 64, 0, 5)),
+        true,
+        Some(&state),
+    ));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

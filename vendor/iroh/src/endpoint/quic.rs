@@ -181,7 +181,14 @@ impl QuicTransportConfigBuilder {
             else {
                 return noq_proto::EgressMtuHint::NotApplicable;
             };
-            match netwatch::egress_udp_payload_cap(remote, tuple.local_ip()) {
+            let cap = tuple
+                .local_socket_id()
+                .and_then(crate::socket::transports::PoolSocket::pinned_interface_for_noq_socket)
+                .and_then(|ifindex| {
+                    netwatch::egress_udp_payload_cap_for_interface(ifindex, remote.is_ipv6())
+                })
+                .or_else(|| netwatch::egress_udp_payload_cap(remote, tuple.local_ip()));
+            match cap {
                 Some(cap) => noq_proto::EgressMtuHint::Known(cap),
                 None => noq_proto::EgressMtuHint::Unknown,
             }

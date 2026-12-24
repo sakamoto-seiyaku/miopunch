@@ -170,7 +170,10 @@ fn home_router_from_interface(
     gateway_v4: &[Ipv4Addr],
     gateway_v6: &[std::net::Ipv6Addr],
 ) -> Option<super::HomeRouter> {
-    if is_excluded_virtual_interface(iface) || iface.is_tunnel() || iface.is_virtual_bridge() {
+    if is_excluded_virtual_interface(iface)
+        || iface.is_tunnel()
+        || (iface.is_virtual_bridge() && !iface.is_default_route())
+    {
         return None;
     }
     if let Some(&gw) = gateway_v4
@@ -216,7 +219,9 @@ pub(super) fn home_router() -> Option<super::HomeRouter> {
             Some(gw) => (gw.ipv4.clone(), gw.ipv6.clone()),
             None => return None,
         };
-        let converted = to_interface(default_iface);
+        let mut converted = to_interface(default_iface);
+        // `netdev::get_default_interface()` may resolve via fallback without setting `default = true`.
+        converted.is_default_route = true;
         return home_router_from_interface(&converted, &gw_v4, &gw_v6);
     }
     let gateway = netdev::get_default_gateway().ok()?;
@@ -306,23 +311,31 @@ mod tests {
             ..Default::default()
         });
 
-        let make_iface = |name: &str, kind: InterfaceKind, addrs: Vec<IpNet>| {
+        let make_iface = |name: &str,
+                          friendly_name: Option<&str>,
+                          description: Option<&str>,
+                          kind: InterfaceKind,
+                          is_default_route: bool,
+                          addrs: Vec<IpNet>| {
             Interface::from_spec(InterfaceSpec {
                 name: name.to_string(),
-                friendly_name: None,
-                description: None,
+                friendly_name: friendly_name.map(str::to_string),
+                description: description.map(str::to_string),
                 index: 1,
                 is_up: true,
                 mac_addr: None,
                 addrs,
                 kind,
-                is_default_route: true,
+                is_default_route,
             })
         };
 
         let physical = make_iface(
             "eth0",
+            None,
+            None,
             InterfaceKind::Regular,
+            true,
             vec![
                 IpNet::V4(Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 5), 24).unwrap()),
                 IpNet::V4(Ipv4Net::new(Ipv4Addr::new(192, 168, 50, 22), 24).unwrap()),
@@ -337,25 +350,58 @@ mod tests {
             Some(IpAddr::V4(Ipv4Addr::new(192, 168, 50, 22)))
         );
 
-        // Tunnel, virtual bridge, and registered virtual interfaces must be rejected outright.
-        for (name, kind) in [
-            ("miocube0", InterfaceKind::Tunnel),
-            ("wg0", InterfaceKind::Tunnel),
-            ("docker0", InterfaceKind::VirtualBridge),
-            ("custom-virt0", InterfaceKind::Regular),
+        // Tunnel, non-default virtual bridge, and registered virtual interfaces must be rejected.
+        for (name, friendly, desc, kind, is_default) in [
+            ("miocube0", None, None, InterfaceKind::Tunnel, true),
+            ("wg0", None, None, InterfaceKind::Tunnel, true),
+            ("docker0", None, None, InterfaceKind::VirtualBridge, false),
+            (
+                "{GUID-WSL}",
+                Some("vEthernet (WSL)"),
+                Some("Hyper-V Virtual Ethernet Adapter"),
+                InterfaceKind::VirtualBridge,
+                false,
+            ),
+            ("custom-virt0", None, None, InterfaceKind::Regular, true),
         ] {
             let virt = make_iface(
                 name,
+                friendly,
+                desc,
                 kind,
+                is_default,
                 vec![IpNet::V4(
                     Ipv4Net::new(Ipv4Addr::new(192, 168, 50, 22), 24).unwrap(),
                 )],
             );
             assert!(
                 home_router_from_interface(&virt, &[Ipv4Addr::new(192, 168, 50, 1)], &[]).is_none(),
-                "virtual interface {name} must be rejected"
+                "virtual interface {name} ({friendly:?}) must be rejected"
             );
         }
+
+        // Default-route external virtual bridge (e.g. Hyper-V external switch) MUST be accepted.
+        let default_bridge = make_iface(
+            "{GUID-BRIDGE}",
+            Some("vEthernet (bridge)"),
+            Some("Hyper-V Virtual Ethernet Adapter"),
+            InterfaceKind::VirtualBridge,
+            true,
+            vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(192, 168, 5, 165), 24).unwrap(),
+            )],
+        );
+        let bridge_router =
+            home_router_from_interface(&default_bridge, &[Ipv4Addr::new(192, 168, 5, 1)], &[])
+                .expect("default-route vEthernet (bridge) should be accepted");
+        assert_eq!(
+            bridge_router.gateway,
+            IpAddr::V4(Ipv4Addr::new(192, 168, 5, 1))
+        );
+        assert_eq!(
+            bridge_router.my_ip,
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 5, 165)))
+        );
 
         // Excluded virtual gateway IP (registered 100.126.250.0/24) must be rejected.
         assert!(
@@ -365,7 +411,10 @@ mod tests {
         // Link-local / loopback / excluded virtual source IPs must never be chosen as my_ip.
         let bad_ips = make_iface(
             "enp3s0",
+            None,
+            None,
             InterfaceKind::Regular,
+            true,
             vec![
                 IpNet::V4(Ipv4Net::new(Ipv4Addr::LOCALHOST, 8).unwrap()),
                 IpNet::V4(Ipv4Net::new(Ipv4Addr::new(169, 254, 1, 10), 16).unwrap()),
