@@ -22,8 +22,9 @@ pub const DEFAULT_MIN_VBV_BITS: u32 = 2_000_000;
 /// Upper bound for VBV buffer size in bits (64 Mbits = 8 MiB) so up to 200 Mbps
 /// custom LAN streams retain the full 250ms VBV window (50 Mbits) unclamped.
 pub const MAX_VBV_BUFFER_BITS: u32 = 64 * 1024 * 1024;
-/// Safe minimum QP bound across H.264/HEVC/AV1 so flat/static desktop regions
-/// do not waste bits chasing imperceptible quantization noise.
+/// Minimum QP bound (`5`) preserving crisp LAN text on NVENC, QSV, and software
+/// encoders. AMD AMF enforces its own `>= 18` static-repeat floor inside
+/// `ffmpeg_bridge.c` so identical desktop frames do not waste idle bandwidth.
 pub const DEFAULT_MIN_QP: u32 = 5;
 
 /// Compute the long GOP interval (in frames) for `fps`: at least `fps * 30` and
@@ -405,6 +406,7 @@ mod tests {
         assert_eq!(parameters.fps, 60);
         assert_eq!(parameters.gop, 1800);
         assert_eq!(parameters.bitrate_kbps, 2777);
+        assert_eq!(DEFAULT_MIN_QP, 5);
         assert_eq!(parameters.min_qp, DEFAULT_MIN_QP);
         assert_eq!(parameters.vbv_buffer_bits, vbv_buffer_bits_for_ceiling(2777));
         assert_eq!(parameters.vbv_buffer_bits, DEFAULT_MIN_VBV_BITS);

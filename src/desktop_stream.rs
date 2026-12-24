@@ -82,6 +82,81 @@ pub use audio_session::{
 pub mod cursor_sync;
 pub use cursor_sync::CursorUpdate;
 pub(crate) mod diag_log;
+
+/// Opt the current Windows process out of Windows 11
+/// `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` throttling so windowless
+/// Session-0 services honor explicit `timeBeginPeriod(1)` requests instead of
+/// being pinned to the 15.625 ms (64 Hz) OS timer tick. Without 1 ms wake
+/// granularity, `noq-proto`'s `Pacer` (`TARGET_BURST_INTERVAL = 2 ms`,
+/// `MAX_BURST_INTERVAL = 10 ms`) discards excess refill tokens past its 10 ms
+/// `maximum_lateness` window and caps QUIC egress to ~7-12 Mbps even on a
+/// lossless 7 ms LAN.
+#[cfg(windows)]
+pub(crate) fn disable_windows_timer_resolution_throttling() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+        };
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        };
+        // SAFETY: `state` is a valid `PROCESS_POWER_THROTTLING_STATE` for the
+        // current process. Pre-Win11-22H2 kernels safely return an error which
+        // we ignore because legacy Windows already honors `timeBeginPeriod(1)`.
+        unsafe {
+            let _ = SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(),
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+        }
+    });
+}
+
+/// Scoped RAII 1 ms OS timer resolution guard for active Windows QUIC media
+/// and throughput sessions so `noq-proto`'s `Pacer` (2 ms burst / 10 ms max
+/// lateness) wakes promptly instead of stalling on 15.625 ms Session-0 ticks.
+#[cfg(windows)]
+pub(crate) struct WindowsHighResTimerGuard {
+    active: bool,
+}
+
+#[cfg(windows)]
+impl WindowsHighResTimerGuard {
+    pub(crate) fn acquire() -> Self {
+        disable_windows_timer_resolution_throttling();
+        const TIMERR_NOERROR: u32 = 0;
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(uperiod: u32) -> u32;
+        }
+        // SAFETY: Paired 1:1 with `timeEndPeriod(1)` in `Drop` when `active` is true.
+        let active = unsafe { timeBeginPeriod(1) == TIMERR_NOERROR };
+        Self { active }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsHighResTimerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeEndPeriod(uperiod: u32) -> u32;
+            }
+            // SAFETY: Paired 1:1 with the successful `timeBeginPeriod(1)` in `acquire`.
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
 pub mod display_routing;
 pub mod immersive_keys;
 pub mod rate_control;
@@ -160,22 +235,25 @@ const CLOSE_BUDGET: Duration = Duration::from_secs(5);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 const MEDIA_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_BACKLOG_BUDGET: Duration = Duration::from_millis(200);
-const MAX_ADAPTIVE_BACKLOG_BUDGET: Duration = Duration::from_millis(300);
+const MIN_ADAPTIVE_BACKLOG_BUDGET: Duration = Duration::from_millis(200);
+const MAX_ADAPTIVE_BACKLOG_BUDGET: Duration = Duration::from_millis(320);
 
 /// Compute the active media in-flight backlog budget.
 /// Explicit smaller budgets (used by unit/integration tests) are preserved
-/// verbatim; production budgets scale gently with selected-path RTT up to
-/// `MAX_ADAPTIVE_BACKLOG_BUDGET` (300 ms) so transient Wi-Fi / BBR PROBE_RTT
-/// spikes do not cascade into EpochReset storms.
+/// verbatim; production budgets floor at `MIN_ADAPTIVE_BACKLOG_BUDGET` (200 ms)
+/// for crisp LAN/Wi-Fi interactive latency and scale gently with selected-path
+/// RTT (`2 * rtt + 100 ms`) up to `MAX_ADAPTIVE_BACKLOG_BUDGET` (320 ms) so
+/// higher-RTT links do not cascade into false `EpochReset` / IDR storms.
 fn effective_backlog_budget(configured: Duration, rtt_ms: Option<u64>) -> Duration {
     if configured < DEFAULT_BACKLOG_BUDGET {
         return configured;
     }
-    let Some(rtt_ms) = rtt_ms else {
-        return configured;
+    let dynamic = match rtt_ms {
+        Some(rtt_ms) => Duration::from_millis(rtt_ms.saturating_mul(2).saturating_add(100))
+            .clamp(MIN_ADAPTIVE_BACKLOG_BUDGET, MAX_ADAPTIVE_BACKLOG_BUDGET),
+        None => MIN_ADAPTIVE_BACKLOG_BUDGET,
     };
-    let dynamic = Duration::from_millis(rtt_ms.saturating_mul(2).saturating_add(100));
-    configured.max(dynamic.min(MAX_ADAPTIVE_BACKLOG_BUDGET))
+    configured.max(dynamic)
 }
 const CONTROL_IDLE: Duration = Duration::from_secs(6);
 const VIDEO_IDLE: Duration = Duration::from_secs(6);
@@ -1382,6 +1460,8 @@ impl HostSession {
         mut controls: Option<mpsc::Receiver<HostControlItem>>,
         input: impl FnMut(ViewerEvent) -> io::Result<()>,
     ) -> io::Result<()> {
+        #[cfg(windows)]
+        let _high_res_timer = WindowsHighResTimerGuard::acquire();
         let _session_done_guard = self.session_done.clone().drop_guard();
         if initial.codec != self.initial_settings.codec {
             return Err(io::Error::new(
@@ -3096,6 +3176,8 @@ pub struct ViewerVideo {
     _session_guard: Arc<tokio_util::sync::DropGuard>,
     _registration: Arc<ViewerRegistration>,
     _transport: ServiceTransport,
+    #[cfg(windows)]
+    _high_res_timer: WindowsHighResTimerGuard,
 }
 
 impl ViewerVideo {
@@ -5067,6 +5149,8 @@ impl NativeClient {
             _session_guard: session_guard,
             _registration: registration,
             _transport: transport.clone(),
+            #[cfg(windows)]
+            _high_res_timer: WindowsHighResTimerGuard::acquire(),
         };
         let input = ViewerInput {
             writer,
@@ -5289,16 +5373,16 @@ mod ctrl_alt_del_tests {
             effective_backlog_budget(Duration::from_millis(80), Some(150)),
             Duration::from_millis(80)
         );
-        // Default production budget (200ms) stays 200ms at low LAN RTT.
+        // Production budgets floor at 200ms for crisp LAN interactive latency.
         assert_eq!(
             effective_backlog_budget(DEFAULT_BACKLOG_BUDGET, None),
-            DEFAULT_BACKLOG_BUDGET
+            MIN_ADAPTIVE_BACKLOG_BUDGET
         );
         assert_eq!(
             effective_backlog_budget(DEFAULT_BACKLOG_BUDGET, Some(5)),
-            DEFAULT_BACKLOG_BUDGET
+            MIN_ADAPTIVE_BACKLOG_BUDGET
         );
-        // Transient Wi-Fi RTT inflation widens budget smoothly up to 300ms cap.
+        // Elevated Wi-Fi RTT (80ms) expands to 2*80 + 100 = 260ms.
         assert_eq!(
             effective_backlog_budget(DEFAULT_BACKLOG_BUDGET, Some(80)),
             Duration::from_millis(260)
@@ -5307,10 +5391,10 @@ mod ctrl_alt_del_tests {
             effective_backlog_budget(DEFAULT_BACKLOG_BUDGET, Some(200)),
             MAX_ADAPTIVE_BACKLOG_BUDGET
         );
-        // Explicit larger budget (> 300ms) never panics and is preserved verbatim.
+        // Explicit larger budget (> 320ms) never panics and is preserved verbatim.
         assert_eq!(
-            effective_backlog_budget(Duration::from_millis(450), Some(200)),
-            Duration::from_millis(450)
+            effective_backlog_budget(Duration::from_millis(600), Some(200)),
+            Duration::from_millis(600)
         );
     }
 }

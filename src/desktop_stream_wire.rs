@@ -31,8 +31,7 @@ pub(crate) async fn read_media_header(input: &mut DataReader) -> io::Result<Medi
 
 pub(crate) async fn write_media_frame(out: &mut DataWriter, frame: &Frame) -> io::Result<()> {
     let header = frame.encode_header()?;
-    out.write_raw(&header).await?;
-    out.write_raw(&frame.data).await
+    out.write_raw_pair(&header, &frame.data).await
 }
 
 #[cfg(test)]
@@ -68,11 +67,7 @@ pub(crate) async fn read_audio_header(input: &mut DataReader) -> io::Result<Audi
 
 pub(crate) async fn write_audio_frame(out: &mut DataWriter, frame: &AudioFrame) -> io::Result<()> {
     let header = frame.encode_header()?;
-    out.write_raw(&header).await?;
-    if !frame.payload.is_empty() {
-        out.write_raw(&frame.payload).await?;
-    }
-    Ok(())
+    out.write_raw_pair(&header, &frame.payload).await
 }
 
 #[cfg(test)]
@@ -501,5 +496,186 @@ mod tests {
             let decoded: HostControl = serde_json::from_value(value).unwrap();
             assert_eq!(decoded, msg);
         }
+    }
+
+    #[tokio::test]
+    async fn media_frame_coalesced_write_round_trips_small_and_normal_payloads() {
+        let (client, mut server_read, mut server_write) = DataStream::local(16 * 1024);
+        let (mut writer, mut reader) = client.split();
+
+        let empty = Frame {
+            sequence: 0,
+            capture_us: 0,
+            random_access: false,
+            data: Vec::new(),
+        };
+        assert_eq!(
+            write_media_frame(&mut writer, &empty)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let small = Frame {
+            sequence: 1,
+            capture_us: 1_000,
+            random_access: false,
+            data: vec![0x42],
+        };
+        let normal = Frame {
+            sequence: 2,
+            capture_us: 17_667,
+            random_access: true,
+            data: (0..4096).map(|i| (i % 251) as u8).collect(),
+        };
+
+        write_media_frame(&mut writer, &small).await.unwrap();
+        write_media_frame(&mut writer, &normal).await.unwrap();
+        writer.finish().unwrap();
+
+        let mut wire = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut server_read, &mut wire)
+            .await
+            .unwrap();
+        assert_eq!(
+            wire.len(),
+            2 * MEDIA_FRAME_HEADER_BYTES + small.data.len() + normal.data.len()
+        );
+        assert_eq!(
+            &wire[..MEDIA_FRAME_HEADER_BYTES],
+            &small.encode_header().unwrap()
+        );
+        assert_eq!(
+            &wire[MEDIA_FRAME_HEADER_BYTES..MEDIA_FRAME_HEADER_BYTES + small.data.len()],
+            &small.data[..]
+        );
+
+        tokio::io::AsyncWriteExt::write_all(&mut server_write, &wire)
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::shutdown(&mut server_write)
+            .await
+            .unwrap();
+
+        assert_eq!(read_media_frame(&mut reader).await.unwrap(), Some(small));
+        assert_eq!(read_media_frame(&mut reader).await.unwrap(), Some(normal));
+        assert_eq!(read_media_frame(&mut reader).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn audio_frame_coalesced_write_round_trips_non_empty_and_empty_payloads() {
+        let (client, mut server_read, mut server_write) = DataStream::local(16 * 1024);
+        let (mut writer, mut reader) = client.split();
+
+        let header = AudioStreamHeader {
+            session_id: 77,
+            audio_epoch: 2,
+        };
+        let opus = AudioFrame::opus(10, 20_000, vec![0xaa, 0xbb, 0xcc, 0xdd, 0xee]);
+        let silence = AudioFrame::silence_heartbeat(11, 40_000);
+        let discontinuity = AudioFrame {
+            seq: 12,
+            timestamp_us: 60_000,
+            flags: AUDIO_FLAG_DISCONTINUITY,
+            payload: vec![0x11; 160],
+        };
+
+        write_audio_header(&mut writer, &header).await.unwrap();
+        write_audio_frame(&mut writer, &opus).await.unwrap();
+        write_audio_frame(&mut writer, &silence).await.unwrap();
+        write_audio_frame(&mut writer, &discontinuity)
+            .await
+            .unwrap();
+        writer.finish().unwrap();
+
+        let mut wire = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut server_read, &mut wire)
+            .await
+            .unwrap();
+        assert_eq!(
+            wire.len(),
+            AUDIO_HEADER_BYTES
+                + 3 * AUDIO_FRAME_HEADER_BYTES
+                + opus.payload.len()
+                + discontinuity.payload.len()
+        );
+
+        tokio::io::AsyncWriteExt::write_all(&mut server_write, &wire)
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::shutdown(&mut server_write)
+            .await
+            .unwrap();
+
+        assert_eq!(read_audio_header(&mut reader).await.unwrap(), header);
+        assert_eq!(read_audio_frame(&mut reader).await.unwrap(), Some(opus));
+        assert_eq!(read_audio_frame(&mut reader).await.unwrap(), Some(silence));
+        assert_eq!(
+            read_audio_frame(&mut reader).await.unwrap(),
+            Some(discontinuity)
+        );
+        assert_eq!(read_audio_frame(&mut reader).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn write_raw_pair_writes_cleanly_and_shrinks_oversized_scratch() {
+        const TWO_MIB: usize = 2 * 1024 * 1024;
+        let (client, mut server_read, _server_write) = DataStream::local(64 * 1024);
+        let (mut writer, _reader) = client.split();
+
+        let giant_head = [0x99u8; MEDIA_FRAME_HEADER_BYTES];
+        let giant_body = vec![0x7au8; TWO_MIB + 128];
+        let normal_head = [0x33u8; MEDIA_FRAME_HEADER_BYTES];
+        let normal_body = vec![0x44u8; 1024];
+
+        let expected: Vec<u8> = [
+            &normal_head[..],
+            &normal_body[..],
+            &b"HEADER_ONLY"[..],
+            &giant_head[..],
+            &giant_body[..],
+            &b"POST"[..],
+            &b"shrink"[..],
+        ]
+        .concat();
+
+        let send = async {
+            writer
+                .write_raw_pair(&normal_head, &normal_body)
+                .await
+                .unwrap();
+            let reused_cap = writer.raw_scratch_capacity();
+            assert!(reused_cap >= normal_head.len() + normal_body.len() && reused_cap <= TWO_MIB);
+
+            writer.write_raw_pair(b"HEADER_ONLY", &[]).await.unwrap();
+            assert_eq!(writer.raw_scratch_capacity(), reused_cap);
+
+            writer
+                .write_raw_pair(&giant_head, &giant_body)
+                .await
+                .unwrap();
+            assert_eq!(writer.raw_scratch_capacity(), 0);
+
+            writer.write_raw_pair(b"POST", b"shrink").await.unwrap();
+            let post_cap = writer.raw_scratch_capacity();
+            assert!(post_cap >= 10 && post_cap <= TWO_MIB);
+
+            writer.finish().unwrap();
+            assert_eq!(
+                writer.write_raw_pair(b"a", b"b").await.unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        };
+        let drain = async {
+            let mut wire = Vec::with_capacity(expected.len());
+            tokio::io::AsyncReadExt::read_to_end(&mut server_read, &mut wire)
+                .await
+                .unwrap();
+            wire
+        };
+
+        let ((), wire) = tokio::join!(send, drain);
+        assert_eq!(wire, expected);
     }
 }

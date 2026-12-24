@@ -1587,6 +1587,7 @@ fn service_main_inner() {
 
     // Remain in SERVICE_START_PENDING until the runtime finishes binding its pipes.
     reporter.report_start_pending(10_000);
+    crate::desktop_stream::disable_windows_timer_resolution_throttling();
 
     let logs_dir = bootstrap.config.logs_dir();
     let secured_state = prepare_machine_data(&bootstrap.config);

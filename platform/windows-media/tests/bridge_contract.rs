@@ -258,15 +258,32 @@ mod windows {
 
 #[test]
 fn parsec_vbr_peak_and_vbv_encoder_contract_is_preserved_in_ffmpeg_bridge() {
-    const BRIDGE: &str = include_str!("../native/ffmpeg_bridge.c");
+    assert_eq!(miocube_windows_media::DEFAULT_MIN_QP, 5);
     for required in [
+        "av_dict_set(options, \"usage\", \"ultralowlatency\", 0);",
         "av_dict_set(options, \"quality\", \"speed\", 0);",
         "av_dict_set(options, \"rc\", \"vbr_latency\", 0);",
         "av_dict_set(options, \"enforce_hrd\", \"1\", 0);",
         "av_dict_set(options, \"filler_data\", \"0\", 0);",
         "av_dict_set(options, \"frame_skipping\", \"0\", 0);",
         "av_dict_set(options, \"skip_frame\", \"0\", 0);",
+        "uint32_t effective_min_qp = min_qp;",
+        "uint64_t two_frame_vbv = (fps > 0) ? (((uint64_t)bitrate_kbps * 2000u) / (uint64_t)fps) : 0u;",
+        "uint64_t amd_vbv = (uint64_t)bitrate_kbps * 40u;",
+        "if (two_frame_vbv > amd_vbv) amd_vbv = two_frame_vbv;",
+        "if (amd_vbv < 256000u) amd_vbv = 256000u;",
+        "if (amd_vbv > 12000000u) amd_vbv = 12000000u;",
+        "effective_vbv = (uint32_t)amd_vbv;",
+        "context->rc_max_rate = context->bit_rate;",
+        "context->qmax = (codec == MIO_CODEC_AV1) ? 255 : 51;",
+        "uint32_t amd_min_qp_floor = (codec == MIO_CODEC_AV1) ? 72u : 18u;",
+        "if (effective_min_qp < amd_min_qp_floor) effective_min_qp = amd_min_qp_floor;",
+        "uint64_t max_au = (amd_vbv * 3u) / 4u;",
         "av_dict_set(&options, \"max_au_size\", max_au_buf, 0);",
+        "context->rc_buffer_size = (int)effective_vbv;",
+        "context->rc_initial_buffer_occupancy = (int)(((uint64_t)effective_vbv * 3u) / 4u);",
+        "context->gop_size = (vendor == MIO_HW_VENDOR_AMD) ? 0 : gop;",
+        "context->qmin = (int)effective_min_qp;",
         "av_dict_set(options, \"rc\", \"vbr\", 0);",
         "av_dict_set(options, \"tune\", \"ull\", 0);",
         "static int64_t peak_bitrate_bps(uint32_t bitrate_kbps)",
@@ -276,14 +293,75 @@ fn parsec_vbr_peak_and_vbv_encoder_contract_is_preserved_in_ffmpeg_bridge() {
         "encoder->codec->rc_max_rate = peak_bitrate_bps(bitrate_kbps);",
         "const uint64_t default_floor = 2000000u;",
         "const uint64_t max_vbv = 64u * 1024u * 1024u;",
+        "sc_desc.BufferCount = 3;",
     ] {
         assert!(
-            BRIDGE.contains(required),
+            NATIVE.contains(required),
             "missing Parsec VBR/VBV contract line in ffmpeg_bridge.c: {required}"
         );
     }
+    let open = function("open_encoder_on_device");
     assert!(
-        !BRIDGE.contains("av_dict_set(options, \"rc\", \"cbr\", 0);"),
+        open.find("context->rc_max_rate = peak_bitrate_bps(bitrate_kbps);")
+            .unwrap()
+            < open.find("if (vendor == MIO_HW_VENDOR_AMD) {").unwrap()
+    );
+    assert!(
+        open.find("if (vendor == MIO_HW_VENDOR_AMD) {").unwrap()
+            < open.find("context->rc_max_rate = context->bit_rate;").unwrap()
+    );
+    assert!(
+        open.find("if (two_frame_vbv > amd_vbv) amd_vbv = two_frame_vbv;")
+            .unwrap()
+            < open.find("if (amd_vbv < 256000u) amd_vbv = 256000u;").unwrap()
+    );
+    assert!(
+        open.find("if (vendor == MIO_HW_VENDOR_AMD) {").unwrap()
+            < open
+                .find("if (effective_min_qp < amd_min_qp_floor) effective_min_qp = amd_min_qp_floor;")
+                .unwrap()
+    );
+    assert!(
+        open.find("if (effective_min_qp < amd_min_qp_floor) effective_min_qp = amd_min_qp_floor;")
+            .unwrap()
+            < open.find("context->qmin = (int)effective_min_qp;").unwrap()
+    );
+    assert!(
+        !open.contains("if (max_au > 9000000u)"),
+        "max_au is already bounded to <= 9 Mbits by amd_vbv <= 12000000u"
+    );
+    let set_bitrate = function("mio_encoder_set_bitrate");
+    assert!(
+        set_bitrate
+            .find("if (encoder->vendor == MIO_HW_VENDOR_AMD)")
+            .unwrap()
+            < set_bitrate
+                .find("encoder->codec->rc_max_rate = peak_bitrate_bps(bitrate_kbps);")
+                .unwrap()
+    );
+    assert!(
+        !NATIVE.contains("av_dict_set(options, \"rc\", \"cbr\", 0);"),
         "strict CBR must not be configured on hardware encoders"
+    );
+}
+
+#[test]
+fn waitable_swapchain_drains_nonblocking_when_tearing_without_vsync() {
+    let present = function("presenter_do_present");
+    assert!(present.contains("if (presenter->frame_latency_waitable)"));
+    assert!(present.contains("if (vsync || !presenter->allow_tearing)"));
+    assert!(
+        present.contains("WaitForSingleObjectEx(presenter->frame_latency_waitable, 50, FALSE);")
+    );
+    assert!(
+        present.contains("WaitForSingleObjectEx(presenter->frame_latency_waitable, 0, FALSE);")
+    );
+    assert!(
+        present
+            .find("WaitForSingleObjectEx(presenter->frame_latency_waitable, 0, FALSE);")
+            .unwrap()
+            < present
+                .find("IDXGISwapChain1_Present(presenter->swap_chain, sync_interval, flags)")
+                .unwrap()
     );
 }

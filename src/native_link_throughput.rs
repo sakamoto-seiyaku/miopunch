@@ -544,6 +544,8 @@ impl Probes {
         resources: &ResourceEndpoint,
         mut stream: MemberStream,
     ) {
+        #[cfg(windows)]
+        let _high_res_timer = crate::desktop_stream::WindowsHighResTimerGuard::acquire();
         let mut pending = PendingStream(Some(stream.control()));
         let (send, recv) = stream.streams();
         let mut reader = MsgReader::new();
@@ -1159,6 +1161,8 @@ impl LinkThroughputRun {
             mode,
             cancel,
         } = self;
+        #[cfg(windows)]
+        let _high_res_timer = crate::desktop_stream::WindowsHighResTimerGuard::acquire();
         let peer = slot.peer;
         let mut result = LinkThroughputResult::empty(mode);
         let max_duration_ms = max_duration

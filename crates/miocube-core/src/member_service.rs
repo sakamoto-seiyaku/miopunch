@@ -151,12 +151,13 @@ impl MemberService {
 
     pub(crate) fn send_priority(self) -> i32 {
         match self {
-            Self::DesktopStream => 2,
+            Self::DesktopStream => 3,
             Self::Ping
             | Self::Terminal
             | Self::DesktopInput
             | Self::TerminalChannel
-            | Self::DesktopStreamAudio => 1,
+            | Self::DesktopStreamAudio => 2,
+            Self::DesktopStreamMedia => 1,
             Self::Files
             | Self::Clipboard
             | Self::TcpForward
@@ -164,7 +165,6 @@ impl MemberService {
             | Self::Web
             | Self::TcpChannel
             | Self::FileChannel
-            | Self::DesktopStreamMedia
             | Self::LinkThroughput
             | Self::LinkThroughputChannel
             | Self::ClipboardFileChannel
@@ -629,12 +629,21 @@ pub(crate) mod tests {
                 .unwrap();
         assert!(video_service == MemberService::DesktopStreamMedia);
 
-        assert_eq!(control.streams().0.priority().unwrap(), 2);
-        assert_eq!(remote_control.streams().0.priority().unwrap(), 2);
-        assert_eq!(audio.streams().0.priority().unwrap(), 1);
-        assert_eq!(remote_audio.streams().0.priority().unwrap(), 1);
-        assert_eq!(video.streams().0.priority().unwrap(), 0);
-        assert_eq!(remote_video.streams().0.priority().unwrap(), 0);
+        let mut bulk = MemberService::Files.open(&client).await.unwrap();
+        let (bulk_service, mut remote_bulk) =
+            MemberService::accept(server.incoming_bi().await.unwrap(), IO)
+                .await
+                .unwrap();
+        assert!(bulk_service == MemberService::Files);
+
+        assert_eq!(control.streams().0.priority().unwrap(), 3);
+        assert_eq!(remote_control.streams().0.priority().unwrap(), 3);
+        assert_eq!(audio.streams().0.priority().unwrap(), 2);
+        assert_eq!(remote_audio.streams().0.priority().unwrap(), 2);
+        assert_eq!(video.streams().0.priority().unwrap(), 1);
+        assert_eq!(remote_video.streams().0.priority().unwrap(), 1);
+        assert_eq!(bulk.streams().0.priority().unwrap(), 0);
+        assert_eq!(remote_bulk.streams().0.priority().unwrap(), 0);
 
         tokio::join!(client_endpoint.close(), server_endpoint.close());
     }

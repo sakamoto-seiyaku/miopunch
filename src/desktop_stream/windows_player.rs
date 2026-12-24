@@ -265,9 +265,9 @@ const MAX_DECODE_TIMINGS: usize = 64;
 /// Maximum interval between visible presents while draining a decode backlog.
 /// Normal frames (when the mailbox has no newer frame queued) present immediately
 /// with zero artificial throttle; during a burst backlog, intermediate frames
-/// run `decode_only` so the decoder skips straight to the freshest frame while
-/// still guaranteeing at least ~30 FPS visual progress if the burst persists.
-const CATCH_UP_PRESENT_MAX_INTERVAL: Duration = Duration::from_millis(33);
+/// run `decode_only` up to `10 ms` (< 1 60Hz VBlank) so 68-120 FPS -> 60 Hz VSync
+/// streams stay at full 60 FPS instead of stair-stepping down to 20-30 FPS.
+const CATCH_UP_PRESENT_MAX_INTERVAL: Duration = Duration::from_millis(10);
 
 fn should_skip_present_for_catch_up(
     mailbox_catch_up: bool,
@@ -284,7 +284,11 @@ fn should_skip_present_for_catch_up(
 /// allowing smooth 120 FPS -> 60 Hz VSync catch-up without stalling `receive`).
 const MAX_DECODE_QUEUE_FRAMES: usize = 64;
 const MAX_DECODE_QUEUE_BYTES: usize = 8 * 1024 * 1024;
-const MAX_DECODE_AGE: Duration = Duration::from_millis(150);
+/// Frames older than 150ms fast-forward via `decode_only` instead of dropping
+/// the GOP; only genuinely stalled frames (>= 500ms) trigger `require_keyframe`
+/// + `DecoderError` PLI so brief GPU/reopen hiccups never trigger IDR storms.
+const DECODE_FAST_FORWARD_AGE: Duration = Duration::from_millis(150);
+const MAX_DECODE_AGE: Duration = Duration::from_millis(500);
 
 /// Imperative viewer commands dispatched out-of-band from host UI (e.g. NSH panel).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1529,88 +1533,20 @@ fn open_and_validate_decoder<P: WindowsVideoPresenter>(
     Ok(decoder)
 }
 
-// Extract only Annex-B parameter sets (H.264 SPS/PPS; HEVC VPS/SPS/PPS) before
-// the first VCL/IDR slice within the leading 64 KiB. Dynamic SEI NALs (such as
-// pic_timing / buffering_period) are ignored so periodic mid-epoch IDRs never
-// trigger spurious decoder reopens, while any real SPS/PPS/VPS change is caught.
-fn decoder_prefix(codec: Codec, frame: &Frame) -> Option<Vec<u8>> {
-    if codec == Codec::Av1 || !frame.random_access {
-        return None;
-    }
-    super::wire::validate_first(codec, frame).ok()?;
-    let data = &frame.data;
-    let scan_end = data.len().min(64 * 1024);
-    let mut param_sets = Vec::new();
-    let mut pos = 0usize;
-    let mut found_idr = false;
-    while pos + 3 < scan_end {
-        let Some((sc_pos, sc_len)) = find_annex_b_start_code(data, pos, scan_end) else {
-            break;
-        };
-        let body = sc_pos + sc_len;
-        let next_sc = find_annex_b_start_code(data, body, scan_end).map(|(p, _)| p);
-        let nal_end = next_sc.unwrap_or(data.len());
-        if body < nal_end {
-            let header = data[body];
-            match codec {
-                Codec::H264 => {
-                    let nal_type = header & 0x1f;
-                    if matches!(nal_type, 7 | 8) {
-                        param_sets.extend_from_slice(&[0, 0, 0, 1]);
-                        param_sets.extend_from_slice(&data[body..nal_end]);
-                    } else if nal_type == 5 {
-                        found_idr = true;
-                        break;
-                    } else if matches!(nal_type, 1..=4) {
-                        break;
-                    }
-                }
-                Codec::Hevc => {
-                    let nal_type = (header >> 1) & 0x3f;
-                    if matches!(nal_type, 32..=34) {
-                        param_sets.extend_from_slice(&[0, 0, 0, 1]);
-                        param_sets.extend_from_slice(&data[body..nal_end]);
-                    } else if matches!(nal_type, 19 | 20) {
-                        found_idr = true;
-                        break;
-                    } else if nal_type < 32 {
-                        break;
-                    }
-                }
-                Codec::Av1 => return None,
-            }
-        }
-        match next_sc {
-            Some(next) => pos = next,
-            None => break,
-        }
-    }
-    if found_idr && !param_sets.is_empty() {
-        Some(param_sets)
-    } else {
-        None
-    }
-}
-
-fn find_annex_b_start_code(data: &[u8], from: usize, limit: usize) -> Option<(usize, usize)> {
-    let mut i = from;
-    while i + 2 < limit {
-        if data[i] == 0 && data[i + 1] == 0 {
-            if data[i + 2] == 1 {
-                return Some((i, 3));
-            }
-            if data[i + 2] == 0 && i + 3 < limit && data[i + 3] == 1 {
-                return Some((i, 4));
-            }
-        }
-        i += 1;
-    }
-    None
+// Verify that an Annex-B keyframe carries inline parameter sets (H.264 SPS/PPS;
+// HEVC VPS/SPS/PPS) before its first IDR slice so a reused D3D11VA decoder can
+// flush cleanly into a new epoch. In-band VUI/HRD parameter-set changes (such
+// as seamless bitrate reopens) are handled natively by FFmpeg
+// `h264_d3d11va`/`hevc_d3d11va` without comparing or copying header bytes; AV1
+// still reopens on epoch reset.
+fn has_parameter_sets(codec: Codec, frame: &Frame) -> bool {
+    codec != Codec::Av1
+        && frame.random_access
+        && super::wire::validate_first(codec, frame).is_ok()
 }
 
 struct DecodeWorkerState {
     rotation: Option<super::Rotation>,
-    headers: Option<Vec<u8>>,
     check_headers: bool,
     active_codec: Codec,
     current_generation: u64,
@@ -1620,6 +1556,11 @@ struct DecodeWorkerState {
     decode_timings: BTreeMap<u64, Instant>,
     first_input: Option<u64>,
     first_output: bool,
+    /// Tracks whether the currently open hardware decoder has ever produced a
+    /// valid frame. Unlike `first_output`, this is NOT cleared on `EpochReset`
+    /// so back-to-back `EpochReset`s (e.g. 36ms apart) keep reusing D3D11VA
+    /// instead of tearing down and recreating the hardware decoder.
+    decoder_has_decoded_any: bool,
     skipped_present_in_burst: bool,
     last_catch_up: Option<(u64, Instant)>,
     last_present_at: Option<Instant>,
@@ -1635,7 +1576,6 @@ impl DecodeWorkerState {
     ) -> Self {
         Self {
             rotation: None,
-            headers: None,
             check_headers: false,
             active_codec: codec,
             current_generation: generation,
@@ -1645,6 +1585,7 @@ impl DecodeWorkerState {
             decode_timings: BTreeMap::new(),
             first_input: None,
             first_output: true,
+            decoder_has_decoded_any: false,
             skipped_present_in_burst: false,
             last_catch_up: None,
             last_present_at: None,
@@ -1685,41 +1626,24 @@ impl DecodeWorkerState {
         presenter: &mut P,
         decoder: &mut Option<P::Decoder>,
     ) -> bool {
-        let headers = decoder_prefix(self.active_codec, frame);
-        if std::mem::take(&mut self.check_headers) {
-            let reopen = !(headers.is_some()
-                && headers.as_deref() == self.headers.as_deref()
-                && decoder
-                    .as_mut()
-                    .is_some_and(|active| active.flush_epoch(presenter).unwrap_or(false)));
-            self.headers = headers;
-            return reopen;
-        }
-        let Some(new_headers) = headers else {
+        if !std::mem::take(&mut self.check_headers) {
+            // Mid-epoch IDR (or initial epoch) with unchanged `(active_codec, expected_size)`:
+            // FFmpeg `hevc_d3d11va`/`h264_d3d11va` handles in-band VPS/SPS/VUI/HRD updates
+            // (such as seamless bitrate reopens) natively without tearing down D3D11VA.
             return false;
-        };
-        let changed = self
-            .headers
-            .as_deref()
-            .is_some_and(|previous| previous != new_headers.as_slice());
-        if changed && super::diag_log::enabled() {
-            super::diag_log::emit(
-                "viewer-player",
-                &format!(
-                    "\"event\":\"mid_epoch_headers_changed\",\"seq\":{},\"epoch\":{},\"old_len\":{},\"new_len\":{}",
-                    frame.sequence,
-                    self.current_epoch,
-                    self.headers.as_ref().map_or(0, Vec::len),
-                    new_headers.len(),
-                ),
-            );
         }
-        self.headers = Some(new_headers);
-        changed
+        // Codec, expected_size, rotation, and client_size were already verified
+        // identical in `handle_reset_epoch`. Do NOT byte-compare raw VPS/SPS
+        // (which vary on VUI HRD / bitrate reopens); flush the active D3D11VA
+        // decoder cleanly and only reopen if the IDR lacks parameter sets or
+        // `flush_epoch` fails.
+        !(has_parameter_sets(self.active_codec, frame)
+            && decoder
+                .as_mut()
+                .is_some_and(|active| active.flush_epoch(presenter).unwrap_or(false)))
     }
 
     fn reset_decode_tracking(&mut self) {
-        self.headers = None;
         self.check_headers = false;
         self.decode_timings.clear();
         self.first_input = None;
@@ -1756,6 +1680,7 @@ impl DecodeWorkerState {
             stop,
         )?);
         self.last_client_size = (w, h);
+        self.decoder_has_decoded_any = false;
         self.reset_decode_tracking();
         mailbox.require_keyframe(self.current_generation, true);
         keyframes.put(self.current_epoch, KeyframeReason::DecoderError);
@@ -1780,6 +1705,7 @@ impl DecodeWorkerState {
         // Drop the old decoder before opening the next codec on the same shared
         // D3D11VA device so the swap chain keeps its last frame intact.
         presenter.retire_candidate();
+        self.decoder_has_decoded_any = false;
         self.last_catch_up = None;
         self.skipped_present_in_burst = false;
         self.last_present_at = None;
@@ -1829,10 +1755,8 @@ impl DecodeWorkerState {
             && self.rotation == reset.rotation
             && reset.codec == self.active_codec
             && self.expected_size == reset.expected_size
-            && !self.first_output
-            && self.headers.is_some()
+            && self.decoder_has_decoded_any
             && self.last_client_size == client_size;
-        let headers = self.headers.take();
         self.rotation = reset.rotation;
         self.active_codec = reset.codec;
         self.current_generation = reset.generation;
@@ -1841,7 +1765,6 @@ impl DecodeWorkerState {
         self.reset_decode_tracking();
         if reuse {
             presenter.retire_candidate();
-            self.headers = headers;
             self.check_headers = true;
             return Ok(());
         }
@@ -2081,7 +2004,8 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         if generation != state.current_generation {
                             continue;
                         }
-                        if received.elapsed() >= MAX_DECODE_AGE {
+                        let frame_age = received.elapsed();
+                        if frame_age >= MAX_DECODE_AGE {
                             d_stale += 1;
                             if super::diag_log::enabled() {
                                 super::diag_log::emit(
@@ -2089,7 +2013,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                                     &format!(
                                         "\"event\":\"stale_drop\",\"seq\":{},\"age_ms\":{},\"epoch\":{}",
                                         frame.sequence,
-                                        received.elapsed().as_millis(),
+                                        frame_age.as_millis(),
                                         state.current_epoch
                                     ),
                                 );
@@ -2098,11 +2022,13 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             worker_keyframes.put(state.current_epoch, KeyframeReason::DecoderError);
                             continue;
                         }
-                        let catch_up_only = should_skip_present_for_catch_up(
-                            catch_up_only,
-                            state.last_present_at,
-                            Instant::now(),
-                        );
+                        let aged_fast_forward = catch_up_only && frame_age >= DECODE_FAST_FORWARD_AGE;
+                        let catch_up_only = aged_fast_forward
+                            || should_skip_present_for_catch_up(
+                                catch_up_only,
+                                state.last_present_at,
+                                Instant::now(),
+                            );
                         if catch_up_only {
                             d_catchup += 1;
                         }
@@ -2253,6 +2179,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         }
                     }
                     state.first_output = false;
+                    state.decoder_has_decoded_any = true;
                     if presented_seq.is_some_and(|p| picture.sequence <= p) {
                         continue;
                     }
@@ -3797,10 +3724,12 @@ mod tests {
     #[test]
     fn decoder_reuse_requires_rotation_prefix_and_successful_flush() {
         use super::super::Rotation::{R0, R90};
+        // In-band VPS/SPS VUI/HRD changes (change_prefix=true) still reuse the
+        // active D3D11VA decoder via `flush_epoch` when codec/size/rotation match.
         for (rotation, change_prefix, fail_flush, flushes, opens) in [
             (Some(R0), false, false, 1, 1),
             (Some(R0), false, true, 1, 2),
-            (Some(R0), true, false, 0, 2),
+            (Some(R0), true, false, 1, 1),
             (Some(R90), false, false, 0, 2),
             (None, false, false, 0, 2),
         ] {
@@ -3812,6 +3741,7 @@ mod tests {
             let mut state = DecodeWorkerState::new(Codec::H264, 1, 1, (1920, 1080), (1280, 720));
             state.rotation = Some(R0);
             state.first_output = false;
+            state.decoder_has_decoded_any = true;
             p.candidate = Some(8);
             let mut frame = test_frame(9, true);
             assert!(!state.bootstrap_needs_reopen(&frame, &mut p, &mut decoder));
@@ -3866,32 +3796,88 @@ mod tests {
     }
 
     #[test]
-    fn mid_epoch_idr_reopens_only_when_decoder_headers_change() {
+    fn mid_epoch_idr_reuses_decoder_across_vui_and_back_to_back_epoch_resets() {
+        use super::super::Rotation::R0;
         let mut p = MockPresenter::default();
         let mut decoder = Some(p.open_decoder(Codec::H264).unwrap());
         let mut state = DecodeWorkerState::new(Codec::H264, 1, 1, (1920, 1080), (1280, 720));
+        state.rotation = Some(R0);
+        state.first_output = false;
+        state.decoder_has_decoded_any = true;
 
-        // Initial IDR seeds cached parameter-set headers without reopening.
+        // Initial IDR + mid-epoch IDR with changed VUI/SPS bytes never reopen D3D11VA.
         let idr1 = test_frame(1, true);
         assert!(!state.bootstrap_needs_reopen(&idr1, &mut p, &mut decoder));
-        assert_eq!(p.flush_calls, 0);
-
-        // Mid-epoch IDR with identical SPS/PPS + dynamic SEI must NOT reopen.
-        let mut idr_with_sei = test_frame(2, true);
-        // Insert a changing H.264 SEI NAL (type 6) between PPS and IDR slice.
-        let idr_slice_pos = idr_with_sei.data.len() - 5;
-        idr_with_sei
-            .data
-            .splice(idr_slice_pos..idr_slice_pos, [0, 0, 1, 0x06, 0x01, 0x99]);
-        assert!(!state.bootstrap_needs_reopen(&idr_with_sei, &mut p, &mut decoder));
-        assert_eq!(p.flush_calls, 0);
-
-        // Mid-epoch IDR with changed SPS/PPS triggers decoder reopen and refreshes headers.
         let mut idr3 = test_frame(3, true);
         idr3.data[4] = 2;
-        assert!(state.bootstrap_needs_reopen(&idr3, &mut p, &mut decoder));
-        // Subsequent IDR matching the new SPS/PPS no longer reopens.
         assert!(!state.bootstrap_needs_reopen(&idr3, &mut p, &mut decoder));
+        assert_eq!(p.flush_calls, 0);
+
+        // Back-to-back EpochResets before any IDR output still reuse D3D11VA.
+        let status = PlaybackStatus::default();
+        let stop = CancellationToken::new();
+        let mailbox = DecodeMailbox::new(1, Codec::H264);
+        let requests = KeyframeRequestSlot::default();
+        for (gen_id, epoch) in [(2, 2), (3, 3)] {
+            mailbox.push_reset_with_rotation(Some(R0), gen_id, epoch, Codec::H264, (1920, 1080));
+            let NextDecodeWork::ResetEpoch(reset) = mailbox.recv_blocking() else {
+                panic!();
+            };
+            state
+                .handle_reset_epoch(
+                    reset,
+                    &mut p,
+                    &mut decoder,
+                    (1280, 720),
+                    false,
+                    &status,
+                    &stop,
+                    &mailbox,
+                    &requests,
+                )
+                .unwrap();
+        }
+        assert_eq!(p.open_codecs.lock().unwrap().len(), 1);
+        assert!(!state.bootstrap_needs_reopen(&idr3, &mut p, &mut decoder));
+        assert_eq!(p.flush_calls, 1);
+
+        // Post-reset IDR missing inline parameter sets must trigger reopen without calling flush.
+        mailbox.push_reset_with_rotation(Some(R0), 4, 4, Codec::H264, (1920, 1080));
+        let NextDecodeWork::ResetEpoch(reset) = mailbox.recv_blocking() else {
+            panic!();
+        };
+        state
+            .handle_reset_epoch(
+                reset,
+                &mut p,
+                &mut decoder,
+                (1280, 720),
+                false,
+                &status,
+                &stop,
+                &mailbox,
+                &requests,
+            )
+            .unwrap();
+        let idr_no_params = Frame {
+            sequence: 4,
+            capture_us: 33_332,
+            random_access: true,
+            data: vec![0, 0, 1, 0x65, 1],
+        };
+        assert!(!has_parameter_sets(Codec::H264, &idr_no_params));
+        assert!(has_parameter_sets(Codec::H264, &idr1));
+        assert!(!has_parameter_sets(
+            Codec::Av1,
+            &Frame {
+                sequence: 5,
+                capture_us: 41_665,
+                random_access: true,
+                data: super::super::session_tests::sample_keyframe(Codec::Av1),
+            }
+        ));
+        assert!(state.bootstrap_needs_reopen(&idr_no_params, &mut p, &mut decoder));
+        assert_eq!(p.flush_calls, 1);
     }
 
     #[test]
@@ -3910,12 +3896,12 @@ mod tests {
             t0 + Duration::from_millis(2),
         ));
 
-        // Backlog active: skip intermediate presents up to the 33ms (~30 FPS) safety floor.
+        // Backlog active: skip intermediate presents up to the 10ms (< 1 60Hz VBlank) floor.
         assert!(should_skip_present_for_catch_up(true, Some(t0), t0));
         assert!(should_skip_present_for_catch_up(
             true,
             Some(t0),
-            t0 + Duration::from_millis(32),
+            t0 + Duration::from_millis(9),
         ));
         assert!(!should_skip_present_for_catch_up(
             true,

@@ -864,11 +864,14 @@ static void configure_encoder_options(MioHwVendor vendor, int codec,
 {
     switch (vendor) {
     case MIO_HW_VENDOR_AMD:
-        // Verified against bundled FFmpeg 8.1 (avcodec-62.dll):
-        // On AMD RDNA3 VCN4 with usage=ultralowlatency, rc=vbr_latency +
-        // filler_data=0 + enforce_hrd=1 keeps static desktop bandwidth low
-        // (~6 Mbps @ 120 FPS) while proportional 40ms VBV + 50ms max_au_size
-        // strictly bound startup/recovery IDR sizes and scroll peaks.
+        // Verified on AMD RDNA3 VCN4 (780M) with bundled FFmpeg 8.1 (avcodec-62.dll):
+        // - usage=ultralowlatency is required for 5.5-8.5ms 3072x1920@120fps encoding
+        //   (usage=lowlatency took 17-19ms and capped capture at ~45 fps).
+        // - rc=vbr_latency + enforce_hrd=1 avoids ultralowlatency's 20M Peak/Target
+        //   ordering clamp (which broke vbr_peak > 20M) AND enforces max_au_size / VBV
+        //   (preventing 1.15 MB IDRs and 1.55 MB / 92 Mbps scene-change bursts seen
+        //   with enforce_hrd=0), while AMD qmin>=18 + filler_data=0 + qmax=51 +
+        //   gop_size=0 + max_au_size <= 3/4 * VBV keep static 120fps repeats ultra-light.
         // Note the FFmpeg 8.1 option name split for disabling RC frame skipping:
         // h264_amf uses "frame_skipping", while hevc_amf / av1_amf use "skip_frame".
         av_dict_set(options, "usage", "ultralowlatency", 0);
@@ -1068,35 +1071,47 @@ static int open_encoder_on_device(ID3D11Device *device, const DXGI_ADAPTER_DESC1
     context->time_base = (AVRational){1, 1000};
     context->framerate = (AVRational){fps, 1};
     uint32_t effective_vbv = clamp_vbv_bits(bitrate_kbps, vbv_buffer_bits);
+    uint32_t effective_min_qp = min_qp;
     context->bit_rate = (int64_t)bitrate_kbps * 1000;
+    context->rc_max_rate = peak_bitrate_bps(bitrate_kbps);
     if (vendor == MIO_HW_VENDOR_AMD) {
-        // Scale AMD AMF VBV (40ms, cap 16 Mbits to avoid upstream int32 fullness
-        // overflow in amfenc_*.c) and max_au_size (50ms on H.264/HEVC) directly
-        // with active target bitrate so startup/recovery IDRs and low-bitrate
-        // congestion cuts stay strictly within Wi-Fi budgets.
+        // Scale AMD AMF VBV strictly with ACTIVE target bitrate (40ms window,
+        // floored at >= 2 frames for <= 30 fps so max_au_size = 3/4 * VBV stays
+        // >= 1.5 average frames under enforce_hrd=1, clamped to [256 Kbits,
+        // 12 Mbits]) rather than user ceiling: AMD VCN4 uses VBV directly as its
+        // IDR and scene-change burst budget, so weak links stay tightly bounded
+        // while 50-200 Mbps LAN IDRs and fast-scroll frames avoid VBV clipping.
+        // Because amd_vbv <= 12 Mbits, max_au = (amd_vbv * 3) / 4 is bounded to
+        // <= 9 Mbits (1.125 MB) and avoids HRD contradictions. Enforce
+        // codec-scaled qmin floors specifically for AMD AMF (18 on 0..51 for
+        // H.264/HEVC, 72 on 0..255 for AV1) so static desktop repeats stay
+        // ultra-light without raising global DEFAULT_MIN_QP=5 for NVENC/QSV.
+        uint64_t two_frame_vbv = (fps > 0) ? (((uint64_t)bitrate_kbps * 2000u) / (uint64_t)fps) : 0u;
         uint64_t amd_vbv = (uint64_t)bitrate_kbps * 40u;
+        if (two_frame_vbv > amd_vbv) amd_vbv = two_frame_vbv;
         if (amd_vbv < 256000u) amd_vbv = 256000u;
-        if (amd_vbv > 16u * 1024u * 1024u) amd_vbv = 16u * 1024u * 1024u;
+        if (amd_vbv > 12000000u) amd_vbv = 12000000u;
         effective_vbv = (uint32_t)amd_vbv;
-        context->rc_max_rate = (int64_t)bitrate_kbps * 1100;
+        context->rc_max_rate = context->bit_rate;
+        context->qmax = (codec == MIO_CODEC_AV1) ? 255 : 51;
+        uint32_t amd_min_qp_floor = (codec == MIO_CODEC_AV1) ? 72u : 18u;
+        if (effective_min_qp < amd_min_qp_floor) effective_min_qp = amd_min_qp_floor;
         if (codec == MIO_CODEC_H264 || codec == MIO_CODEC_HEVC) {
-            uint64_t max_au = (uint64_t)bitrate_kbps * 50u;
-            if (max_au < 400000u) max_au = 400000u;
-            if (max_au > 4000000u) max_au = 4000000u;
+            uint64_t max_au = (amd_vbv * 3u) / 4u;
             char max_au_buf[32];
             snprintf(max_au_buf, sizeof(max_au_buf), "%llu", (unsigned long long)max_au);
             av_dict_set(&options, "max_au_size", max_au_buf, 0);
         }
-    } else {
-        context->rc_max_rate = peak_bitrate_bps(bitrate_kbps);
     }
     context->rc_buffer_size = (int)effective_vbv;
     context->rc_initial_buffer_occupancy = (int)(((uint64_t)effective_vbv * 3u) / 4u);
-    context->gop_size = gop;
+    // AMD AMF HEVC_GOP_SIZE valid range is 0..1000 (0 = infinite); passing
+    // long_gop_frames (1800..3600) silently fails SetProperty back to 300 (~4.5s IDRs).
+    context->gop_size = (vendor == MIO_HW_VENDOR_AMD) ? 0 : gop;
     context->max_b_frames = 0;
-    if (min_qp > 0 && min_qp <= (uint32_t)INT_MAX &&
-        (context->qmax <= 0 || (int)min_qp <= context->qmax)) {
-        context->qmin = (int)min_qp;
+    if (effective_min_qp > 0 && effective_min_qp <= (uint32_t)INT_MAX &&
+        (context->qmax <= 0 || (int)effective_min_qp <= context->qmax)) {
+        context->qmin = (int)effective_min_qp;
     }
     context->flags |= AV_CODEC_FLAG_LOW_DELAY;
     context->color_range = AVCOL_RANGE_MPEG;
@@ -1954,7 +1969,7 @@ static int presenter_init_device_and_swapchain(MioPresenter *presenter,
     sc_desc.SampleDesc.Count = 1;
     sc_desc.SampleDesc.Quality = 0;
     sc_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sc_desc.BufferCount = 2;
+    sc_desc.BufferCount = 3;
     sc_desc.Scaling = DXGI_SCALING_STRETCH;
     sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sc_desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
@@ -2054,6 +2069,21 @@ static int presenter_ensure_video_processor(MioPresenter *presenter,
 static int presenter_do_present(MioPresenter *presenter, int vsync, uint32_t *presented,
                                 char *error, size_t size)
 {
+    /* Wait on frame-latency waitable object OUTSIDE the D3D11VA device lock and
+       only right before calling Present(), so an early blit/GetBuffer error can
+       never consume a semaphore token before Present() is reached (which would
+       lock all future frames into the 50ms timeout). Pass bAlertable=FALSE since
+       this thread does not service APCs (avoids unhandled WAIT_IO_COMPLETION
+       wakeups). When tearing is active and vsync is off, perform a 0ms
+       non-blocking drain so signaled DXGI tokens do not accumulate and drift if
+       vsync is toggled on later, with zero latency stall. */
+    if (presenter->frame_latency_waitable) {
+        if (vsync || !presenter->allow_tearing) {
+            WaitForSingleObjectEx(presenter->frame_latency_waitable, 50, FALSE);
+        } else {
+            WaitForSingleObjectEx(presenter->frame_latency_waitable, 0, FALSE);
+        }
+    }
     UINT sync_interval = vsync ? 1u : 0u;
     UINT flags = (!vsync && presenter->allow_tearing) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
     HRESULT hr = IDXGISwapChain1_Present(presenter->swap_chain, sync_interval, flags);
@@ -2127,11 +2157,6 @@ static int presenter_blit_and_present_frame(MioPresenter *presenter, AVFrame *fr
 
     LARGE_INTEGER t0 = {0}, t1 = {0};
     QueryPerformanceCounter(&t0);
-
-    /* Wait on frame-latency waitable object OUTSIDE the D3D11VA device lock. */
-    if (presenter->frame_latency_waitable) {
-        WaitForSingleObjectEx(presenter->frame_latency_waitable, 50, TRUE);
-    }
 
     ID3D11Texture2D *backbuffer = NULL;
     int cache_slice = src_desc.ArraySize > 1 && array_slice < ARRAYSIZE(presenter->slice_views);
@@ -2343,9 +2368,6 @@ int mio_presenter_clear(void *opaque, int vsync, char *error, size_t size)
     }
 
     AVD3D11VADeviceContext *d3d = device_context(presenter->device);
-    if (presenter->frame_latency_waitable) {
-        WaitForSingleObjectEx(presenter->frame_latency_waitable, 50, TRUE);
-    }
 
     ID3D11Texture2D *backbuffer = NULL;
     ID3D11RenderTargetView *rtv = NULL;

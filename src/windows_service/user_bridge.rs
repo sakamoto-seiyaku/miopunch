@@ -6230,6 +6230,7 @@ impl UserBridgeHub {
         let (up_tx, mut up_rx) = mpsc::channel::<QueuedCommand<UpstreamViewerCmd>>(64);
         let mut tail = PointerTail(None);
         let (up_keyframe_tx, mut up_keyframe_rx) = watch::channel(None::<(u64, KeyframeReason)>);
+        let (up_presented_tx, mut up_presented_rx) = watch::channel(None::<(u64, u64, u64)>);
         let upstream_cancel = conn_cancel.clone();
         let upstream_egress = egress.clone();
         let upstream_kf_notify = Arc::clone(&keyframe_needed);
@@ -6374,6 +6375,25 @@ impl UserBridgeHub {
                             }
                         }
                     }
+                    changed = up_presented_rx.changed() => {
+                        if changed.is_err() {
+                            break ViewerCloseNotice::default();
+                        }
+                        let presented = *up_presented_rx.borrow_and_update();
+                        if let Some((generation, media_epoch, sequence)) = presented {
+                            if generation != upstream_egress.current_media_epoch() {
+                                continue;
+                            }
+                            let res = tokio::select! {
+                                biased;
+                                _ = upstream_cancel.cancelled() => break ViewerCloseNotice::default(),
+                                res = input.send(ViewerEvent::Presented { media_epoch, sequence }) => res,
+                            };
+                            if let Err(err) = res {
+                                break ViewerCloseNotice::from_io(&err);
+                            }
+                        }
+                    }
                 }
             };
             (input, shadow_held, close_notice)
@@ -6464,7 +6484,13 @@ impl UserBridgeHub {
                                 }
                                 video_paused = paused;
                             }
-                            if !matches!(msg, UserViewerClientMessage::Input { event: ViewerEvent::Pointer { .. } }) {
+                            if !matches!(
+                                msg,
+                                UserViewerClientMessage::Input {
+                                    event: ViewerEvent::Pointer { .. }
+                                        | ViewerEvent::Presented { .. }
+                                }
+                            ) {
                                 tail.0 = None;
                             }
                             if video_paused {
@@ -6515,6 +6541,18 @@ impl UserBridgeHub {
                                     {
                                         continue;
                                     }
+                                    if let ViewerEvent::Presented {
+                                        media_epoch,
+                                        sequence,
+                                    } = event
+                                    {
+                                        up_presented_tx.send_replace(Some((
+                                            geometry_generation,
+                                            media_epoch,
+                                            sequence,
+                                        )));
+                                        continue;
+                                    }
                                     let pointer = matches!(event, ViewerEvent::Pointer { .. })
                                         .then_some(geometry_generation);
                                     let cmd = UpstreamViewerCmd::Input(geometry_generation, event);
@@ -6552,6 +6590,7 @@ impl UserBridgeHub {
         conn_cancel.cancel();
         drop(up_tx);
         drop(up_keyframe_tx);
+        drop(up_presented_tx);
         if let Some(task) = upstream_task.take() {
             if let Ok(Ok((mut input, shadow_held, _))) =
                 tokio::time::timeout(Duration::from_millis(500), task).await

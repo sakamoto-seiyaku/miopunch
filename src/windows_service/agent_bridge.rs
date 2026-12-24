@@ -63,7 +63,8 @@ use crate::native_desktop_input::{
 
 const STREAM_START_TIMEOUT: Duration = Duration::from_secs(10);
 const STREAM_TELEMETRY_INTERVAL: Duration = Duration::from_millis(250);
-const STREAM_FRAME_BUFFER: usize = 16;
+const STREAM_FRAME_BUFFER: usize = 24;
+const MAX_PENDING_VIDEO_AGE: Duration = Duration::from_millis(220);
 const PENDING_VIDEO_KF_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 const STREAM_CONTROL_BUFFER: usize = 32;
 const STREAM_AUDIO_BUFFER: usize = 32;
@@ -221,9 +222,9 @@ impl PendingVideo {
             _ => self.frames.get(1),
         });
         if oldest
-            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= Duration::from_millis(150))
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= MAX_PENDING_VIDEO_AGE)
         {
-            self.shed_dependents("expired_150ms");
+            self.shed_dependents("expired_220ms");
             return true;
         }
         false
@@ -3339,6 +3340,34 @@ mod generation_state_tests {
             })
             .collect();
         assert_eq!(seqs, vec![10, 11, 12]);
+    }
+
+    #[test]
+    fn pending_video_expires_stale_pframes_at_max_age() {
+        let mut pending = PendingVideo::default();
+        let t0 = Instant::now();
+        let make = |sequence, random_access| {
+            HostStreamItem::Frame(crate::desktop_stream_wire::Frame {
+                sequence,
+                capture_us: 0,
+                random_access,
+                data: vec![1],
+            })
+        };
+        assert_eq!(pending.push(make(1, true), t0), PushOutcome::default());
+        assert_eq!(pending.push(make(2, false), t0), PushOutcome::default());
+        // Just before 220ms threshold: still fresh, no shed.
+        assert_eq!(
+            pending.push(make(3, false), t0 + Duration::from_millis(219)),
+            PushOutcome::default()
+        );
+        assert!(!pending.waiting);
+        // At 220ms threshold: oldest dependent P-frame expires, sheds dependents and requests IDR.
+        let expired = pending.push(make(4, false), t0 + MAX_PENDING_VIDEO_AGE);
+        assert!(expired.signal_backlog);
+        assert!(expired.request_keyframe);
+        assert!(pending.waiting);
+        assert_eq!(pending.frames.len(), 1);
     }
 
     #[tokio::test]

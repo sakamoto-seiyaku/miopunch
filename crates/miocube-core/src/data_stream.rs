@@ -14,6 +14,8 @@ const CONTROL_BYTES: usize = 4096;
 /// Default records stay at [`CHUNK_BYTES`]; only validated, bounded messages
 /// (a High-DPI cursor shape) may opt in to more.
 pub(crate) const CONTROL_LIMITED_MAX_BYTES: usize = 384 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const RAW_SCRATCH_MAX_CAPACITY: usize = 2 * 1024 * 1024;
 
 pub struct DataStream {
     send: DataWriter,
@@ -24,6 +26,8 @@ pub struct DataWriter {
     inner: Option<Writer>,
     finished: Option<FinishedWriter>,
     terminated: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    raw_scratch: Vec<u8>,
 }
 pub struct DataReader(Reader, ReadRecord);
 #[derive(Default)]
@@ -77,11 +81,7 @@ fn transport(error: impl std::fmt::Display) -> io::Error {
 impl DataStream {
     pub fn from_parts(send: SendStream, recv: RecvStream) -> Self {
         Self {
-            send: DataWriter {
-                inner: Some(Writer::Quic(send)),
-                finished: None,
-                terminated: false,
-            },
+            send: DataWriter::new(Writer::Quic(send)),
             recv: DataReader(Reader::Quic(recv), ReadRecord::default()),
         }
     }
@@ -106,11 +106,7 @@ impl DataStream {
         let (write, recv) = tokio::io::duplex(capacity);
         (
             Self {
-                send: DataWriter {
-                    inner: Some(Writer::Local(Some(send))),
-                    finished: None,
-                    terminated: false,
-                },
+                send: DataWriter::new(Writer::Local(Some(send))),
                 recv: DataReader(Reader::Local(Some(recv)), ReadRecord::default()),
             },
             read,
@@ -256,6 +252,16 @@ impl DeltaFlight {
 }
 
 impl DataWriter {
+    fn new(inner: Writer) -> Self {
+        Self {
+            inner: Some(inner),
+            finished: None,
+            terminated: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            raw_scratch: Vec::new(),
+        }
+    }
+
     pub fn delivery_monitor(&self) -> Option<DeliveryMonitor> {
         match &self.inner {
             Some(Writer::Quic(stream)) => Some(DeliveryMonitor(stream.control())),
@@ -395,10 +401,18 @@ impl DataWriter {
             None => Err(io::ErrorKind::BrokenPipe.into()),
         };
         self.terminated = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.raw_scratch = Vec::new();
+        }
         result
     }
     pub fn cancel(&mut self) {
         self.terminated = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.raw_scratch = Vec::new();
+        }
         if let Some(mut writer) = self.inner.take() {
             writer.cancel();
         }
@@ -410,6 +424,7 @@ impl DataWriter {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn reset(&mut self, code: u32) {
         self.terminated = true;
+        self.raw_scratch = Vec::new();
         if let Some(writer) = self.inner.take() {
             match writer {
                 Writer::Quic(mut stream) => {
@@ -438,6 +453,59 @@ impl DataWriter {
             }
             Some(Writer::Local(None)) | None => Err(io::ErrorKind::BrokenPipe.into()),
         }
+    }
+
+    /// Coalesce a header and payload into a single underlying write, reusing a
+    /// bounded scratch buffer to avoid splitting frames across two QUIC writes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn write_raw_pair(&mut self, head: &[u8], body: &[u8]) -> io::Result<()> {
+        if self.terminated {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if self.raw_scratch.capacity() > RAW_SCRATCH_MAX_CAPACITY {
+            self.raw_scratch = Vec::new();
+        }
+        if body.is_empty() {
+            return self.write_raw(head).await;
+        }
+        if head.is_empty() {
+            return self.write_raw(body).await;
+        }
+        let total = head.len().checked_add(body.len()).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "raw write pair too large")
+        })?;
+        self.raw_scratch.clear();
+        if self.raw_scratch.capacity() < total {
+            if total > RAW_SCRATCH_MAX_CAPACITY {
+                self.raw_scratch.reserve_exact(total);
+            } else if self.raw_scratch.capacity().saturating_mul(2) > RAW_SCRATCH_MAX_CAPACITY {
+                self.raw_scratch.reserve_exact(RAW_SCRATCH_MAX_CAPACITY);
+            } else {
+                self.raw_scratch.reserve(total);
+            }
+        }
+        self.raw_scratch.extend_from_slice(head);
+        self.raw_scratch.extend_from_slice(body);
+        let result = match &mut self.inner {
+            Some(Writer::Quic(stream)) => stream
+                .write_all(&self.raw_scratch)
+                .await
+                .map_err(Into::into),
+            Some(Writer::Local(Some(stream))) => {
+                use tokio::io::AsyncWriteExt;
+                stream.write_all(&self.raw_scratch).await
+            }
+            Some(Writer::Local(None)) | None => Err(io::ErrorKind::BrokenPipe.into()),
+        };
+        if self.raw_scratch.capacity() > RAW_SCRATCH_MAX_CAPACITY {
+            self.raw_scratch = Vec::new();
+        }
+        result
+    }
+
+    #[cfg(all(any(test, feature = "miocube-test-hooks"), not(target_arch = "wasm32")))]
+    pub fn raw_scratch_capacity(&self) -> usize {
+        self.raw_scratch.capacity()
     }
 }
 
@@ -646,11 +714,7 @@ pub(crate) mod tests {
     fn local_pair(capacity: usize) -> (DataStream, DataStream) {
         let (client, read, write) = DataStream::local(capacity);
         let peer = DataStream {
-            send: DataWriter {
-                inner: Some(Writer::Local(Some(write))),
-                finished: None,
-                terminated: false,
-            },
+            send: DataWriter::new(Writer::Local(Some(write))),
             recv: DataReader(Reader::Local(Some(read)), ReadRecord::default()),
         };
         (client, peer)
@@ -1036,5 +1100,120 @@ pub(crate) mod tests {
         incoming.close(0u32.into(), b"done");
         client.close().await;
         server.close().await;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn write_raw_pair_coalesces_reuses_and_shrinks_oversized_scratch() {
+        let (stream, mut outbound, _peer) = DataStream::local(64 * 1024);
+        let (mut writer, _reader) = stream.split();
+        let big_body = vec![0x5a; RAW_SCRATCH_MAX_CAPACITY + 64];
+
+        let expected: Vec<u8> = [
+            &b"HEAD1"[..],
+            &[0x11; 256][..],
+            &b"HD"[..],
+            &b"small"[..],
+            &b"EMPTY_BODY"[..],
+            &b"EMPTY_HEAD"[..],
+            &b"GIANT"[..],
+            &big_body[..],
+            &b"TAIL"[..],
+            &b"ok"[..],
+        ]
+        .concat();
+
+        let send = async {
+            writer.write_raw_pair(b"HEAD1", &[0x11; 256]).await.unwrap();
+            let cap = writer.raw_scratch_capacity();
+            assert!(cap >= 5 + 256 && cap <= RAW_SCRATCH_MAX_CAPACITY);
+
+            writer.write_raw_pair(b"HD", b"small").await.unwrap();
+            assert_eq!(writer.raw_scratch_capacity(), cap);
+
+            writer.write_raw_pair(b"EMPTY_BODY", &[]).await.unwrap();
+            assert_eq!(writer.raw_scratch_capacity(), cap);
+
+            writer.write_raw_pair(&[], b"EMPTY_HEAD").await.unwrap();
+            assert_eq!(writer.raw_scratch_capacity(), cap);
+
+            writer.write_raw_pair(b"GIANT", &big_body).await.unwrap();
+            assert_eq!(writer.raw_scratch_capacity(), 0);
+
+            writer.write_raw_pair(b"TAIL", b"ok").await.unwrap();
+            let tail_cap = writer.raw_scratch_capacity();
+            assert!(tail_cap >= 6 && tail_cap <= RAW_SCRATCH_MAX_CAPACITY);
+
+            writer.finish().unwrap();
+            assert_eq!(writer.raw_scratch_capacity(), 0);
+            assert_eq!(
+                writer.write_raw_pair(b"a", b"b").await.unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+        };
+        let drain = async {
+            let mut wire = Vec::with_capacity(expected.len());
+            outbound.read_to_end(&mut wire).await.unwrap();
+            wire
+        };
+
+        let ((), wire) = tokio::join!(send, drain);
+        assert_eq!(wire, expected);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn write_raw_pair_clamps_growth_at_max_capacity_and_shrinks_after_cancel() {
+        let (stream, mut outbound, _peer) = DataStream::local(64 * 1024);
+        let (mut writer, _reader) = stream.split();
+        let body_1m = vec![0x22; 1024 * 1024 + 64];
+        let body_1_25m = vec![0x33; 1280 * 1024];
+        let body_1_75m = vec![0x44; 1792 * 1024];
+
+        let send = async {
+            writer.write_raw_pair(b"A", &body_1m).await.unwrap();
+            let cap1 = writer.raw_scratch_capacity();
+            assert!(cap1 >= 1 + body_1m.len() && cap1 <= RAW_SCRATCH_MAX_CAPACITY);
+
+            writer.write_raw_pair(b"B", &body_1_25m).await.unwrap();
+            assert_eq!(writer.raw_scratch_capacity(), RAW_SCRATCH_MAX_CAPACITY);
+
+            writer.write_raw_pair(b"C", &body_1_75m).await.unwrap();
+            assert_eq!(writer.raw_scratch_capacity(), RAW_SCRATCH_MAX_CAPACITY);
+
+            writer.finish().unwrap();
+        };
+        let drain = async {
+            let mut wire = Vec::new();
+            outbound.read_to_end(&mut wire).await.unwrap();
+            wire.len()
+        };
+        let ((), total_read) = tokio::join!(send, drain);
+        assert_eq!(total_read, 3 + body_1m.len() + body_1_25m.len() + body_1_75m.len());
+
+        // A cancelled `.await` on an oversized write must still shrink on the next call.
+        let (stream, mut outbound, _peer) = DataStream::local(64);
+        let (mut writer, _reader) = stream.split();
+        let big_body = vec![0x77; RAW_SCRATCH_MAX_CAPACITY + 128];
+        tokio::select! {
+            biased;
+            res = writer.write_raw_pair(b"GIANT", &big_body) => {
+                panic!("expected backpressure on 64-byte duplex pipe, got {res:?}");
+            }
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(writer.raw_scratch_capacity() > RAW_SCRATCH_MAX_CAPACITY);
+
+        let send_small = async {
+            writer.write_raw_pair(b"SM", b"ok").await.unwrap();
+            let cap = writer.raw_scratch_capacity();
+            assert!(cap >= 4 && cap <= RAW_SCRATCH_MAX_CAPACITY);
+            writer.finish().unwrap();
+        };
+        let drain_small = async {
+            let mut wire = Vec::new();
+            outbound.read_to_end(&mut wire).await.unwrap();
+        };
+        tokio::join!(send_small, drain_small);
     }
 }

@@ -1759,6 +1759,269 @@ async fn conn2_view_only_preserves_presentation_without_forwarding_controls() {
 }
 
 #[tokio::test]
+async fn viewer_presented_flood_coalesces_without_filling_input_queue_or_starving_controls() {
+    use tokio::sync::oneshot;
+
+    struct GatedProxiedInput {
+        tx: mpsc::UnboundedSender<RecordedInputCall>,
+        entered_tx: Option<oneshot::Sender<()>>,
+        release_rx: Option<oneshot::Receiver<()>>,
+    }
+
+    impl ProxiedViewerInput for GatedProxiedInput {
+        fn send<'a>(
+            &'a mut self,
+            event: ViewerEvent,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                if let Some(entered_tx) = self.entered_tx.take() {
+                    let _ = entered_tx.send(());
+                }
+                if let Some(release_rx) = self.release_rx.take() {
+                    let _ = release_rx.await;
+                }
+                let _ = self.tx.send(RecordedInputCall::Event(event));
+                Ok(())
+            })
+        }
+
+        fn update_settings<'a>(
+            &'a mut self,
+            settings: StreamSettings,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                let _ = self.tx.send(RecordedInputCall::UpdateSettings(settings));
+                Ok(())
+            })
+        }
+
+        fn set_audio_enabled<'a>(
+            &'a mut self,
+            enabled: bool,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                let _ = self.tx.send(RecordedInputCall::SetAudioEnabled(enabled));
+                Ok(())
+            })
+        }
+
+        fn request_keyframe<'a>(
+            &'a mut self,
+            media_epoch: u64,
+            reason: KeyframeReason,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                let _ = self.tx.send(RecordedInputCall::RequestKeyframe {
+                    media_epoch,
+                    reason,
+                });
+                Ok(())
+            })
+        }
+
+        fn release_and_finish<'a>(
+            &'a mut self,
+            held: &'a HeldControls,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+            let releases: Vec<ViewerEvent> = held.releases().collect();
+            Box::pin(async move {
+                let _ = self
+                    .tx
+                    .send(RecordedInputCall::ReleaseAndFinish { releases });
+                Ok(())
+            })
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().to_path_buf();
+    let config = ServiceConfig::new(
+        Some("MioCubePresentedCoalesce".to_owned()),
+        Some(data_dir.clone()),
+    )
+    .expect("service config");
+    let agent_hub = new_test_agent_hub();
+    let leases = LeaseRegistry::new();
+    let backend = MockControlBackend::new(Arc::clone(&agent_hub), data_dir);
+    let (mut session, _harness) = MockViewerOpener::session(None);
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel();
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    session.input = Box::new(GatedProxiedInput {
+        tx: input_tx,
+        entered_tx: Some(entered_tx),
+        release_rx: Some(release_rx),
+    });
+    let opener = Arc::new(MockViewerOpener {
+        pending: Mutex::new(Some(session)),
+    });
+    let hub = UserBridgeHub::new(
+        config,
+        agent_hub,
+        leases.clone(),
+        ServiceLinkLog::Inactive,
+        backend as Arc<dyn UserControlBackend>,
+        opener as Arc<dyn UserViewerSessionOpener>,
+    );
+
+    let cancel = CancellationToken::new();
+    let (ctrl_io, ctrl_task) = spawn_hub_connection(&hub, 5113, 1, cancel.clone());
+    let ctrl_client = UserControlClient::connect_stream(ctrl_io, 5113, 1)
+        .await
+        .expect("Conn #1 connect");
+    let peer_vk = SigningKey::generate().verifying_key();
+    let native = start_viewer_input(&hub, &cancel);
+    let window = ctrl_client
+        .acquire_viewer_input(*peer_vk.as_bytes())
+        .await
+        .expect("acquire viewer input");
+    let (viewer_io, viewer_task) = spawn_hub_connection(&hub, 5113, 1, cancel.clone());
+    let viewer = UserViewerClient::open_stream(
+        viewer_io,
+        5113,
+        1,
+        peer_vk.to_string(),
+        StreamSettings::default(),
+    )
+    .await
+    .expect("Conn #2 open_stream");
+    let epoch = viewer.info().media_epoch;
+    let (video, mut input, audio, _route_rx) = viewer.into_parts();
+
+    // Stall the upstream writer task inside `ProxiedViewerInput::send`.
+    input
+        .send(ViewerEvent::KeepAlive)
+        .await
+        .expect("send initial keepalive");
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .expect("upstream task did not enter send")
+        .expect("entered_tx dropped");
+
+    // Flood far more `Presented` updates than `up_tx`'s bounded capacity (64),
+    // interleaved with regular input and a keyframe request while upstream is blocked.
+    const PRESENTED_FLOOD: u64 = 256;
+    for seq in 1..=128 {
+        input
+            .send(ViewerEvent::Presented {
+                media_epoch: epoch,
+                sequence: seq,
+            })
+            .await
+            .expect("Presented flood must not fail or close Conn #2");
+    }
+    input
+        .send(ViewerEvent::Key {
+            usage: 4,
+            down: true,
+        })
+        .await
+        .expect("key down during Presented flood");
+    input
+        .send(ViewerEvent::Key {
+            usage: 4,
+            down: false,
+        })
+        .await
+        .expect("key up during Presented flood");
+    input
+        .request_keyframe(epoch, KeyframeReason::Explicit)
+        .await
+        .expect("request_keyframe during Presented flood");
+    for seq in 129..=PRESENTED_FLOOD {
+        input
+            .send(ViewerEvent::Presented {
+                media_epoch: epoch,
+                sequence: seq,
+            })
+            .await
+            .expect("second Presented flood must not fail or close Conn #2");
+    }
+
+    // Give the local duplex pipe loop a brief window to ingest the flood while upstream is stalled.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !viewer_task.is_finished(),
+        "Presented flood must not tear down Conn #2 with upstream queue full"
+    );
+
+    // Unblock upstream `send` and verify ordered controls + coalesced latest `Presented`.
+    release_tx.send(()).expect("release upstream gate");
+
+    let mut saw_keepalive = false;
+    let mut saw_key_down = false;
+    let mut saw_key_up = false;
+    let mut saw_keyframe = false;
+    let mut presented_seqs = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !(saw_keepalive
+            && saw_key_down
+            && saw_key_up
+            && saw_keyframe
+            && presented_seqs.last() == Some(&PRESENTED_FLOOD))
+        {
+            let call = input_rx
+                .recv()
+                .await
+                .expect("upstream input channel unexpectedly closed");
+            match call {
+                RecordedInputCall::Event(ViewerEvent::KeepAlive) => saw_keepalive = true,
+                RecordedInputCall::Event(ViewerEvent::Key {
+                    usage: 4,
+                    down: true,
+                }) => saw_key_down = true,
+                RecordedInputCall::Event(ViewerEvent::Key {
+                    usage: 4,
+                    down: false,
+                }) => saw_key_up = true,
+                RecordedInputCall::RequestKeyframe {
+                    media_epoch,
+                    reason: KeyframeReason::Explicit,
+                } if media_epoch == epoch => saw_keyframe = true,
+                RecordedInputCall::Event(ViewerEvent::Presented {
+                    media_epoch,
+                    sequence,
+                }) => {
+                    assert_eq!(media_epoch, epoch);
+                    presented_seqs.push(sequence);
+                }
+                other => panic!("unexpected upstream input call: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for unblocked controls and coalesced Presented");
+
+    assert_eq!(presented_seqs.last(), Some(&PRESENTED_FLOOD));
+    assert!(
+        presented_seqs.len() < 64,
+        "expected Presented flood ({PRESENTED_FLOOD}) to coalesce, got {} deliveries: {presented_seqs:?}",
+        presented_seqs.len()
+    );
+
+    let held = HeldControls::default();
+    input
+        .release_and_finish(&held)
+        .await
+        .expect("release_and_finish after Presented flood");
+    drop(video);
+    drop(audio);
+    drop(input);
+    tokio::time::timeout(Duration::from_secs(2), viewer_task)
+        .await
+        .expect("viewer_task timed out")
+        .expect("viewer_task panicked");
+    drop(window);
+    expect_viewer_input_restored(&leases, &native).await;
+    ctrl_client.disconnect();
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), ctrl_task)
+        .await
+        .expect("ctrl_task timed out")
+        .expect("ctrl_task panicked");
+}
+
+#[tokio::test]
 async fn viewer_conn2_coexists_with_conn1_and_roundtrips_media_audio_cursor_and_ctrl_alt_del() {
     let temp = tempfile::tempdir().expect("tempdir");
     let data_dir = temp.path().to_path_buf();

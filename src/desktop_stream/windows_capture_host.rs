@@ -961,6 +961,51 @@ fn should_rebase_constant_fps(active_fps: u32, display_refresh_hz: u32) -> bool 
     display_refresh_hz > 0 && active_fps >= display_refresh_hz && active_fps % display_refresh_hz == 0
 }
 
+/// Three-tier resolution- and refresh-aware `constant_fps` synthetic repeat rate:
+/// - Severe starvation (`target_bitrate_kbps <= severe_kbps`): ease static repeats
+///   to `15 fps` (bounded by `active_fps`) so high-res duplicate frames cannot burn
+///   the tight budget.
+/// - Moderate congestion with super-refresh target (`active_fps > display_refresh_hz`
+///   and `target_bitrate_kbps < super_refresh_kbps`): cap redundant synthetic repeats
+///   to physical `display_refresh_hz`.
+/// - Ample headroom: honor `active_fps`.
+fn effective_constant_fps_repeat_rate(
+    active_fps: u32,
+    display_refresh_hz: u32,
+    target_bitrate_kbps: u32,
+    frame_pixels: u64,
+) -> u32 {
+    let active_fps = active_fps.max(1);
+    let pixels = if frame_pixels == 0 {
+        1920 * 1080
+    } else {
+        frame_pixels
+    };
+    let refresh = display_refresh_hz.max(1);
+    let base_fps = active_fps.min(refresh).min(60).max(1);
+    let severe_kbps = ((pixels
+        .saturating_mul(u64::from(base_fps))
+        .saturating_mul(16))
+        / 1_000_000)
+        .clamp(4_000, 12_000) as u32;
+    if target_bitrate_kbps <= severe_kbps {
+        return active_fps.min(15).max(1);
+    }
+    let super_refresh_kbps = u32::try_from(
+        ((pixels
+            .saturating_mul(u64::from(active_fps))
+            .saturating_mul(35))
+            / 1_000_000)
+            .max(u64::from(severe_kbps).saturating_add(1_000)),
+    )
+    .unwrap_or(u32::MAX);
+    if active_fps > refresh && target_bitrate_kbps < super_refresh_kbps {
+        refresh.max(1)
+    } else {
+        active_fps.max(1)
+    }
+}
+
 /// Choose the repeat deadline for `constant_fps` capture.
 /// When `active_fps` is an integer multiple of `display_refresh_hz` (e.g. 120 FPS
 /// on a 60 Hz panel, or 60 FPS on 60 Hz) and a real VBlank arrived recently, extend
@@ -1029,6 +1074,64 @@ fn capture_deadline(
     } else {
         (previous + period).min(captured + period)
     }
+}
+
+fn constant_fps_repeat_base(
+    next: Instant,
+    next_repeat: Instant,
+    active_fps: u32,
+    repeat_fps: u32,
+) -> Instant {
+    if repeat_fps == active_fps {
+        next
+    } else {
+        next_repeat.max(next)
+    }
+}
+
+/// Advance real-frame (`next`, paced by `period = 1 / active_fps`) and synthetic
+/// static-repeat (`next_repeat`, paced by `repeat_period = 1 / repeat_fps`)
+/// deadlines independently so throttling static repeats under congestion never
+/// throttles real DXGI motion frames in the `down_stepping` wait loop.
+#[allow(clippy::too_many_arguments)]
+fn advance_constant_fps_deadlines(
+    next: Instant,
+    next_repeat: Instant,
+    paced_at: Instant,
+    period: Duration,
+    repeat_period: Duration,
+    active_fps: u32,
+    repeat_fps: u32,
+    display_refresh_hz: u32,
+    constant_fps: bool,
+    need_keyframe: bool,
+    is_repeat: bool,
+) -> (Instant, Instant) {
+    let next = capture_deadline(
+        next,
+        paced_at,
+        period,
+        need_keyframe,
+        constant_fps
+            && !is_repeat
+            && should_rebase_constant_fps(active_fps, display_refresh_hz),
+        constant_fps && is_repeat,
+    );
+    let next_repeat = if repeat_fps == active_fps {
+        next
+    } else if constant_fps && !is_repeat && !need_keyframe {
+        paced_at + repeat_period
+    } else {
+        capture_deadline(
+            next_repeat,
+            paced_at,
+            repeat_period,
+            need_keyframe,
+            false,
+            constant_fps && is_repeat,
+        )
+    };
+    (next, next_repeat)
 }
 
 /// Parsec-style `0.7x -> 0.92x` hysteresis frame-rate gate for newly captured
@@ -1490,6 +1593,7 @@ where
                 let mut sequence = 0u64;
                 let mut transition_streak = 0u32;
                 let mut next = clock;
+                let mut next_repeat = clock;
                 let mut last_vblank_at: Option<Instant> = None;
                 let mut frame_gate = FrameRateGate::new();
                 let mut last_telemetry = clock;
@@ -1643,6 +1747,7 @@ where
                             applied_settings = updated;
                             if constant_fps_enabled {
                                 next = Instant::now();
+                                next_repeat = next;
                             }
                             if request_changed {
                                 switch = Some(updated.display_id);
@@ -1826,6 +1931,7 @@ where
                             initial_frame = InitialFrameWaiter::new(Instant::now());
                             frame_gate.reset();
                             next = now;
+                            next_repeat = now;
                             next_poll = now + DISPLAY_POLL_INTERVAL;
                         } else if let Some(updated) = ordinary {
                             let (next_w, next_h) = wire::encode_dimensions_for_cap(
@@ -1913,6 +2019,7 @@ where
                                             target: prev.and_then(|p| p.target),
                                         });
                                         next = now;
+                                        next_repeat = now;
                                     }
                                     ReconfigureOutcome::Recoverable(error) => {
                                         record_recoverable_rebind(
@@ -1989,6 +2096,7 @@ where
                                                 target: prev.and_then(|p| p.target),
                                             });
                                             next = now;
+                                            next_repeat = now;
                                         } else {
                                             pending_displays = Some(rollback_topology);
                                         }
@@ -2105,6 +2213,7 @@ where
                                                 });
                                             }
                                             next = now;
+                                            next_repeat = now;
                                         }
                                         ReconfigureOutcome::Recoverable(error) => {
                                             record_recoverable_rebind(
@@ -2157,7 +2266,7 @@ where
                         if observed_resets != seen_media_backlog_resets {
                             d_backlog_seen += observed_resets.saturating_sub(seen_media_backlog_resets);
                             seen_media_backlog_resets = observed_resets;
-                            rate_ctrl.on_backlog_reset(now);
+                            rate_ctrl.on_media_backlog_reset(now);
                             poll_rate_ctrl = true;
                         }
                         if now.duration_since(last_telemetry) >= TELEMETRY_INTERVAL {
@@ -2342,6 +2451,7 @@ where
                                                 });
                                             }
                                             next = now;
+                                            next_repeat = now;
                                         }
                                         ReconfigureOutcome::Recoverable(error) => {
                                             record_recoverable_rebind(
@@ -2453,6 +2563,23 @@ where
                         let constant_fps = applied_settings.constant_fps;
                         let display_refresh_hz = display.refresh_hz.max(1);
                         let down_stepping = active_fps.as_u32() < display_refresh_hz;
+                        let repeat_fps = effective_constant_fps_repeat_rate(
+                            active_fps.as_u32(),
+                            display_refresh_hz,
+                            rate_ctrl.target_bitrate_kbps(),
+                            u64::from(active_width).saturating_mul(u64::from(active_height)),
+                        );
+                        let repeat_period = if repeat_fps == active_fps.as_u32() {
+                            period
+                        } else {
+                            Duration::from_secs_f64(1.0 / f64::from(repeat_fps))
+                        };
+                        let repeat_base = constant_fps_repeat_base(
+                            next,
+                            next_repeat,
+                            active_fps.as_u32(),
+                            repeat_fps,
+                        );
                         if !need_keyframe
                             && down_stepping
                             && let Some(wait) = next.checked_duration_since(Instant::now())
@@ -2500,9 +2627,9 @@ where
                             }
                         } else if constant_fps {
                             let repeat_deadline = constant_fps_repeat_deadline(
-                                next,
+                                repeat_base,
                                 last_vblank_at,
-                                active_fps.as_u32(),
+                                repeat_fps,
                                 display_refresh_hz,
                             );
                             match capture.next_frame_constant(
@@ -2623,7 +2750,7 @@ where
                         if constant_fps
                             && is_repeat
                             && !need_keyframe
-                            && let Some(sub_ms) = next.checked_duration_since(Instant::now())
+                            && let Some(sub_ms) = repeat_base.checked_duration_since(Instant::now())
                         {
                             pacer.wait(sub_ms);
                         }
@@ -2642,18 +2769,18 @@ where
                             break;
                         }
                         // An early recovery attempt consumes no future ordinary slot.
-                        next = capture_deadline(
+                        (next, next_repeat) = advance_constant_fps_deadlines(
                             next,
+                            next_repeat,
                             paced_at,
                             period,
+                            repeat_period,
+                            active_fps.as_u32(),
+                            repeat_fps,
+                            display_refresh_hz,
+                            constant_fps,
                             need_keyframe,
-                            constant_fps
-                                && !is_repeat
-                                && should_rebase_constant_fps(
-                                    active_fps.as_u32(),
-                                    display_refresh_hz,
-                                ),
-                            constant_fps && is_repeat,
+                            is_repeat,
                         );
                         let pts_ms =
                             i64::try_from(paced_at.duration_since(clock).as_millis())
@@ -2852,7 +2979,9 @@ where
                                 rc_window_bytes =
                                     rc_window_bytes.saturating_add(encoded_bytes as u64);
                                 if force_random_access && emitted_random_access {
-                                    next = Instant::now() + period;
+                                    let emitted_at = Instant::now();
+                                    next = emitted_at + period;
+                                    next_repeat = emitted_at + repeat_period;
                                 }
                                 initial_frame.mark_emitted();
                             }
@@ -2868,7 +2997,9 @@ where
                             // video queue during IDR recovery so a static desktop never
                             // spins at hundreds of Hz while the media loop drains.
                             pacer.wait(period);
-                            next = Instant::now() + period;
+                            let backed_off = Instant::now();
+                            next = backed_off + period;
+                            next_repeat = backed_off + repeat_period;
                         }
                     }
                     Ok::<_, io::Error>(())
@@ -3200,6 +3331,132 @@ mod tests {
             constant_fps_repeat_deadline(start + period, Some(start), 120, 144),
             start + period
         );
+    }
+
+    #[test]
+    fn congestion_caps_redundant_constant_fps_repeats_to_physical_refresh() {
+        let px_1080p = 1920u64 * 1080;
+        let px_3k = 3072u64 * 1920;
+
+        // 1920x1080 @ 60Hz panel: severe <= 4_000 kbps, super-refresh < 8_709 kbps.
+        assert_eq!(effective_constant_fps_repeat_rate(120, 60, 50_000, px_1080p), 120);
+        assert_eq!(effective_constant_fps_repeat_rate(120, 60, 18_000, px_1080p), 120);
+        assert_eq!(effective_constant_fps_repeat_rate(120, 60, 6_000, px_1080p), 60);
+        assert_eq!(effective_constant_fps_repeat_rate(120, 60, 4_000, px_1080p), 15);
+        assert_eq!(effective_constant_fps_repeat_rate(60, 60, 3_000, px_1080p), 15);
+        assert_eq!(effective_constant_fps_repeat_rate(10, 60, 2_000, px_1080p), 10);
+
+        // 3072x1920 @ 60Hz panel: severe <= 5_662 kbps, super-refresh < 24_772 kbps.
+        assert_eq!(effective_constant_fps_repeat_rate(120, 60, 50_000, px_3k), 120);
+        assert_eq!(effective_constant_fps_repeat_rate(120, 60, 18_000, px_3k), 60);
+        assert_eq!(effective_constant_fps_repeat_rate(60, 60, 18_000, px_3k), 60);
+        assert_eq!(effective_constant_fps_repeat_rate(120, 60, 4_705, px_3k), 15);
+        assert_eq!(effective_constant_fps_repeat_rate(60, 60, 4_705, px_3k), 15);
+        assert_eq!(effective_constant_fps_repeat_rate(10, 60, 2_000, px_3k), 10);
+
+        // Zero frame_pixels normalizes to 1920x1080 defaults.
+        assert_eq!(effective_constant_fps_repeat_rate(120, 60, 18_000, 0), 120);
+        assert_eq!(effective_constant_fps_repeat_rate(120, 60, 6_000, 0), 60);
+        assert_eq!(effective_constant_fps_repeat_rate(120, 60, 4_000, 0), 15);
+
+        // 144Hz 3K@120 caps severe_kbps base_fps at 60 (severe_kbps = 5_662, not 11_324):
+        // an uncongested 10 Mbps preset stays at 120 (refresh >= active_fps), while <= 5_662 drops to 15.
+        assert_eq!(effective_constant_fps_repeat_rate(120, 144, 10_000, px_3k), 120);
+        assert_eq!(effective_constant_fps_repeat_rate(120, 144, 5_663, px_3k), 120);
+        assert_eq!(effective_constant_fps_repeat_rate(120, 144, 5_662, px_3k), 15);
+
+        // Zero active_fps never returns 0 across all branches.
+        assert_eq!(effective_constant_fps_repeat_rate(0, 60, 2_000, px_1080p), 1);
+        assert_eq!(effective_constant_fps_repeat_rate(0, 60, 50_000, px_1080p), 1);
+    }
+
+    #[test]
+    fn constant_fps_throttled_repeats_do_not_throttle_real_motion_under_down_stepping() {
+        let start = Instant::now();
+
+        // 1. 144Hz panel down-stepping to 60fps with severe repeat throttling (15fps):
+        // real motion (!is_repeat) must keep `next` paced at 60fps (`16.67ms`), NEVER `66.67ms`,
+        // while static repeats stay spaced by `66.67ms` (15fps).
+        let period_60 = Duration::from_secs_f64(1.0 / 60.0);
+        let repeat_15 = Duration::from_secs_f64(1.0 / 15.0);
+        let mut next = start;
+        let mut next_repeat = start;
+        let mut t = start;
+        for _ in 0..60 {
+            let sleep_wait = next.saturating_duration_since(t);
+            assert!(
+                sleep_wait <= period_60 + Duration::from_micros(50),
+                "down_stepping real motion slept {sleep_wait:?} > period {period_60:?}"
+            );
+            t = t.max(next);
+            (next, next_repeat) = advance_constant_fps_deadlines(
+                next,
+                next_repeat,
+                t,
+                period_60,
+                repeat_15,
+                60,
+                15,
+                144,
+                true,
+                false,
+                false,
+            );
+            assert_eq!(next_repeat, t + repeat_15);
+            t += period_60;
+        }
+        let motion_fps = 60.0 / t.duration_since(start).as_secs_f64();
+        assert!(
+            (59.5..=60.5).contains(&motion_fps),
+            "144Hz->60fps real motion throttled to {motion_fps} fps"
+        );
+
+        // Screen goes static after last real frame: repeats fire at exact 15fps (`repeat_15`).
+        let static_start = next_repeat - repeat_15;
+        let mut last_rep = static_start;
+        for _ in 0..15 {
+            let base = constant_fps_repeat_base(next, next_repeat, 60, 15);
+            let dl = constant_fps_repeat_deadline(base, Some(static_start), 15, 144);
+            assert_eq!(dl, next_repeat);
+            last_rep = dl;
+            (next, next_repeat) = advance_constant_fps_deadlines(
+                next,
+                next_repeat,
+                last_rep,
+                period_60,
+                repeat_15,
+                60,
+                15,
+                144,
+                true,
+                false,
+                true,
+            );
+        }
+        let static_fps = 15.0 / last_rep.duration_since(static_start).as_secs_f64();
+        assert!(
+            (14.8..=15.2).contains(&static_fps),
+            "static repeat rate drifted to {static_fps} fps"
+        );
+
+        // 2. 60Hz panel down-stepping to 30fps with 15fps static repeat throttling:
+        // real motion keeps `next` at 30fps (`33.33ms`), not `66.67ms`.
+        let period_30 = Duration::from_secs_f64(1.0 / 30.0);
+        let (next_30, repeat_30) = advance_constant_fps_deadlines(
+            start,
+            start,
+            start,
+            period_30,
+            repeat_15,
+            30,
+            15,
+            60,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(next_30, start + period_30);
+        assert_eq!(repeat_30, start + repeat_15);
     }
 
     #[test]
