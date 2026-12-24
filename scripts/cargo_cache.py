@@ -597,14 +597,17 @@ def _is_ignored_deps_artifact(filename):
     return any(filename.endswith(suffix) for suffix in _IGNORED_DEPS_SUFFIXES)
 
 
+MANAGED_PROFILES = ("debug", "release", "release-fast")
+
+
 def incremental_directories(target, known_targets=None):
     if known_targets is None:
         _, known_targets = _read_active_units(Path(target) / ACTIVE_UNITS_FILE, strict=False)
-    candidates = [target / profile / "incremental" for profile in ("debug", "release")]
+    candidates = [target / profile / "incremental" for profile in MANAGED_PROFILES]
     for triple in target.iterdir() if target.exists() else ():
         if _is_managed_target_dir(triple, known_targets):
             known = triple.name in MANAGED_TARGET_TRIPLES or triple.name in known_targets
-            for profile in ("debug", "release"):
+            for profile in MANAGED_PROFILES:
                 prof = triple / profile
                 if known or _profile_has_cargo_lock(prof):
                     candidates.append(prof / "incremental")
@@ -637,11 +640,11 @@ def active_compilers(root):
 def profile_directories(target, known_targets=None):
     if known_targets is None:
         _, known_targets = _read_active_units(Path(target) / ACTIVE_UNITS_FILE, strict=False)
-    profiles = [target / p for p in ("debug", "release")]
+    profiles = [target / p for p in MANAGED_PROFILES]
     for entry in sorted(target.iterdir()) if target.exists() else ():
         if _is_managed_target_dir(entry, known_targets):
             known = entry.name in MANAGED_TARGET_TRIPLES or entry.name in known_targets
-            for profile in ("debug", "release"):
+            for profile in MANAGED_PROFILES:
                 prof = entry / profile
                 if known or _profile_has_cargo_lock(prof):
                     profiles.append(prof)

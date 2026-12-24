@@ -62,6 +62,8 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_const", const="check", dest="mode", help="fast type/resource check without PE linking")
     mode.add_argument("--debug", action="store_const", const="debug", dest="mode", help="build both debug executables (default)")
+    mode.add_argument("--fast-release", action="store_const", const="release-fast", dest="mode",
+                      help="build both optimized incremental executables (profile.release-fast: opt-level=2, no LTO)")
     mode.add_argument("--release", action="store_const", const="release", dest="mode", help="build both release executables")
     parser.set_defaults(mode="debug")
     args = parser.parse_args()
@@ -139,13 +141,15 @@ def pin_nsh_bundle(mode, exe, cli, shell_dll, runtime, wintun):
 def build(args, target, output):
     max_cache = None if args.max_cache_gib is None else int(args.max_cache_gib * GIB)
     subcommand = "check" if args.mode == "check" else "build"
-    profile_dir = "release" if args.mode == "release" else "debug"
+    profile_dir = args.mode if args.mode in ("release", "release-fast") else "debug"
     common_args = [
         subcommand, "--locked", "--offline",
         "--target", WINDOWS_TARGET, "--jobs", str(args.jobs),
     ]
     if args.mode == "release":
         common_args.append("--release")
+    elif args.mode == "release-fast":
+        common_args.extend(["--profile", "release-fast"])
     cargo_args = common_args + [
         "--manifest-path", str(ROOT / "platform/nsh-onboarding/Cargo.toml"),
         "--bin", "MioCube-Onboarding",

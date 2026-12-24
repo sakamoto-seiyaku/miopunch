@@ -72,10 +72,19 @@ incremental = true
 [profile.release]
 opt-level = "s"
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 incremental = false
 strip = "symbols"
 panic = "unwind"
+
+# Fast optimized profile for throughput/FPS iteration: opt-level = 2, parallel
+# codegen units, incremental IR enabled, and no ThinLTO.
+[profile.release-fast]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16
+incremental = true
 
 # Link host Linux binaries and test executables with mold without changing crate RUSTFLAGS.
 [target.x86_64-unknown-linux-gnu]

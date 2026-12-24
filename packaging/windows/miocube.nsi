@@ -2,8 +2,7 @@ Unicode true
 RequestExecutionLevel admin
 ManifestDPIAware true
 ManifestDPIAwareness PerMonitorV2,PerMonitor
-SetCompressor /SOLID lzma
-SetCompressorDictSize 32
+SetCompressor zlib
 Name "MioCube"
 OutFile "${OUTPUT}"
 InstallDir "$PROGRAMFILES64\MioCube"

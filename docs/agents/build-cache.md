@@ -90,9 +90,10 @@ rtk proxy python3 scripts/cargo_cache.py run -- \
   fetch --target x86_64-unknown-linux-gnu --target wasm32-unknown-unknown
 
 # Windows MioCube-Onboarding.exe via host mingw-w64 + lld (no Docker required):
-# Use --debug for daily functional debugging/verification; reserve --release for
-# throughput/FPS performance measurements or final release sign-off.
+# Use --debug for daily functional debugging/verification; --fast-release for
+# incremental opt-level=2 performance/FPS experiments; --release for final sign-off.
 rtk proxy python3 scripts/build_nsh_windows.py --debug
+rtk proxy python3 scripts/build_nsh_windows.py --fast-release
 rtk proxy python3 scripts/build_nsh_windows.py --release
 
 # Pre-commit full check matrix (default workspace tests + dynamically discovered
@@ -163,7 +164,16 @@ Keep `CARGO_INCREMENTAL=1` across routine dev/test/check commands and lanes:
 `SCCACHE_ALLOW_INCREMENTAL=1` leaves incremental compilations uncached while
 allowing matching non-incremental dependencies to hit the shared cache. Explicit
 `--release` builds pass `CARGO_INCREMENTAL=0` so `[profile.release]` ThinLTO
-(`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`) runs cleanly without
+(`lto = "thin"`, `codegen-units = 16`, `strip = "symbols"`) runs cleanly without
+disabling ThinLTO. `--fast-release` uses `[profile.release-fast]` (`opt-level = 2`,
+`lto = false`, `codegen-units = 16`, `incremental = true`) for fast optimized
+performance iteration.
+
+> Known size debt (`--fast-release` without ThinLTO): `miocube-cli` currently depends
+> directly on the monolithic `miocube-native` crate, causing unpruned `.text` growth
+> (`miocube.exe` 4.9 MB → 70 MB, `MioCube-Onboarding.exe` 48 MB → 124 MB) when LTO is
+> disabled. Follow-up refactor: split `miocube-native` into thinner domain/IPC crates
+> so CLI and desktop host do not pull unused modules without LTO.
 invalidating debug/check incremental caches.
 Different targets, features or compiler inputs can still require compilation.
 Cargo's Fresh count and sccache hits measure different things.
