@@ -116,6 +116,7 @@ pub(super) fn onboarding_view(
                             .p(px(24.0))
                             .rounded(px(18.0))
                             .bg(p.bg_card)
+                            .text_color(p.text_1)
                             .border_1()
                             .border_color(p.border)
                             .shadow([BoxShadow {
@@ -525,6 +526,7 @@ fn join_screen(
                                             view()
                                                 .p(px(8.0))
                                                 .rounded(px(12.0))
+                                                // Keep white quiet-zone for QR scannability in dark mode.
                                                 .bg(Color::rgba(255, 255, 255, 255))
                                                 .border_1()
                                                 .border_color(p.border)

@@ -708,7 +708,7 @@ fn is_opaque_secret_blob(value: &str) -> bool {
 }
 
 pub(crate) fn strip(ui: Ui) -> AnyElement {
-    let p = ui_kit::UiPalette::light();
+    let p = ui.palette();
     let summary = computed(move || ui.state.with(Summary::from_snapshot));
     #[cfg(target_os = "android")]
     return element::when(
@@ -750,8 +750,7 @@ fn compact_strip(ui: Ui, summary: Memo<Summary>, p: ui_kit::UiPalette) -> AnyEle
                     p.text_2,
                     p,
                     move || {
-                        ui.overlay.set(Some(crate::Overlay::Diag));
-                        ui.send(crate::node::Action::RunNetcheck);
+                        ui.open_diag(None);
                     },
                 ))
                 .child(ui_kit::action_button_xs(
@@ -835,8 +834,7 @@ fn desktop_strip(ui: Ui, summary: Memo<Summary>, p: ui_kit::UiPalette) -> AnyEle
                     ButtonVariant::Secondary,
                     p,
                     move || {
-                        ui.overlay.set(Some(crate::Overlay::Diag));
-                        ui.send(crate::node::Action::RunNetcheck);
+                        ui.open_diag(None);
                     },
                 )),
         )
@@ -884,7 +882,7 @@ pub(crate) fn open_log(ui: Ui) {
 
 /// Offer the redacted report even when live developer diagnostics are hidden.
 pub(crate) fn diagnostics_panel(ui: Ui) -> AnyElement {
-    let palette = ui_kit::palette(false);
+    let palette = ui.palette();
     let summary = computed(move || ui.state.with(Summary::from_snapshot));
 
     let header = view()

@@ -66,6 +66,17 @@ unsafe extern "system" {
 static SUPPORTED_CODEC_CACHE: LazyLock<Mutex<BTreeMap<i64, Vec<Codec>>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
+/// Baseline probe resolution (`1280x720@30`): width is 64-px aligned and height
+/// is 16-px aligned (`1280 % 64 == 0`, `720 % 16 == 0`), matching all NVENC,
+/// QSV, and AMD AMF hardware encoders. In particular, `ffmpeg_bridge.c` enforces
+/// 16-px height alignment for non-1080p AMD `av1_amf` frames, so a `640x360`
+/// probe (`360 % 16 == 8`) would falsely fail and negative-cache AV1 on Radeon
+/// 780M / RDNA3 GPUs.
+const CODEC_PROBE_WIDTH: u32 = 1280;
+const CODEC_PROBE_HEIGHT: u32 = 720;
+const CODEC_PROBE_FPS: u32 = 30;
+const CODEC_PROBE_BITRATE_KBPS: u32 = 4_000;
+
 fn probe_supported_codecs_with<F, E>(
     luid: i64,
     open_codec: &F,
@@ -90,9 +101,14 @@ where
         if cancel.is_cancelled() {
             return supported;
         }
-        let Ok(params) =
-            EncoderConfig::desktop_stream(media_codec(codec), 640, 360, 30, 2_000).parameters()
-        else {
+        let Ok(params) = EncoderConfig::desktop_stream(
+            media_codec(codec),
+            CODEC_PROBE_WIDTH,
+            CODEC_PROBE_HEIGHT,
+            CODEC_PROBE_FPS,
+            CODEC_PROBE_BITRATE_KBPS,
+        )
+        .parameters() else {
             cacheable = false;
             continue;
         };
@@ -100,8 +116,8 @@ where
             Ok(probe_enc) => {
                 let qualified = qualify_capture(
                     codec,
-                    640,
-                    360,
+                    CODEC_PROBE_WIDTH,
+                    CODEC_PROBE_HEIGHT,
                     TargetFps::Fps30,
                     probe_enc.hardware_session(),
                 )
@@ -116,7 +132,7 @@ where
                 return supported;
             }
             Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-                // Definitive hardware unsupport at 640x360@30 baseline.
+                // Definitive hardware unsupport at 1280x720@30 baseline.
             }
             Err(_) => {
                 // Transient / non-Unsupported failure (e.g., NVENC concurrent session limit):
@@ -3753,6 +3769,11 @@ mod tests {
         let probed = probe_supported_codecs_with(
             luid_cacheable,
             &|params| {
+                // Probe baseline must be 1280x720@30 (64-px width, 16-px height aligned).
+                assert_eq!((params.width, params.height), (1280, 720));
+                assert_eq!(params.width % 64, 0);
+                assert_eq!(params.height % 16, 0);
+                assert_eq!(params.fps, 30);
                 open_count.fetch_add(1, Ordering::SeqCst);
                 let prev = active.fetch_add(1, Ordering::SeqCst);
                 let current = prev + 1;
@@ -3835,6 +3856,63 @@ mod tests {
         );
         assert!(second.is_empty());
         assert_eq!(transient_calls.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn probe_supported_codecs_uses_1280x720_aligned_for_amd_av1_amf() {
+        let policy = DesktopSwitchPolicy::standalone();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let luid_amd = 0x5013_i64;
+
+        let probed = probe_supported_codecs_with(
+            luid_amd,
+            &|params| {
+                assert_eq!((params.width, params.height), (1280, 720));
+                assert_eq!(params.width % 64, 0);
+                assert_eq!(params.height % 16, 0);
+                // Mirror ffmpeg_bridge.c: AMD av1_amf rejects non-1080p heights not aligned to 16.
+                if params.codec == miocube_windows_media::Codec::Av1
+                    && params.height != 1080
+                    && params.height % 16 != 0
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "av1_amf requires 16-px height alignment",
+                    ));
+                }
+                active.fetch_add(1, Ordering::SeqCst);
+                let implementation = match params.codec {
+                    miocube_windows_media::Codec::Av1 => "av1_amf",
+                    miocube_windows_media::Codec::Hevc => "hevc_amf",
+                    miocube_windows_media::Codec::H264 => "h264_amf",
+                };
+                Ok(StubProbeEncoder {
+                    info: HardwareSessionInfo {
+                        codec: params.codec,
+                        implementation: implementation.into(),
+                        adapter: AdapterInfo {
+                            name: "AMD Radeon 780M".into(),
+                            luid: luid_amd,
+                            vendor_id: VENDOR_AMD,
+                            device_id: 1,
+                        },
+                        ffmpeg_version: String::new(),
+                        hardware_frame_format: "d3d11/nv12".into(),
+                        visible_width: params.width,
+                        visible_height: params.height,
+                        coded_width: params.width,
+                        coded_height: params.height,
+                        alignment: String::new(),
+                    },
+                    active_sessions: active.clone(),
+                })
+            },
+            &policy,
+            &cancel,
+        );
+        assert_eq!(probed, vec![Codec::Av1, Codec::Hevc, Codec::H264]);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
     }
 
     #[test]

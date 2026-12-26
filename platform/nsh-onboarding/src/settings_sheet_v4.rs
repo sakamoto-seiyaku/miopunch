@@ -1,5 +1,8 @@
 //! Apple-style single-layer Settings Sheet (v4) with 5 subpages:
 //! `Root`, `LocalServices`, `Relay`, `Backup`, and `Advanced`.
+//!
+//! Also hosts shared, platform-neutral settings state/action helpers reused by
+//! `settings_win11_v4` (Windows 11 Fluent 2) and `settings_android_v4` (Android 16 M3 Expressive).
 
 use std::{path::PathBuf, rc::Rc};
 
@@ -12,8 +15,7 @@ use miocube_types::{
         VirtualNetworkSelectorDto,
     },
 };
-use nsh_base::input;
-use nsh_base::button;
+use nsh_base::{button, input};
 use nsh_core::{
     Color,
     element::{dynamic, each, pick_paths, pick_save_path, when},
@@ -29,6 +31,8 @@ use crate::{
         RecoveryCardSource, Snapshot, VerifyRecoveryOutcome,
     },
     recovery_v3::{button_row, recovery_save_view},
+    terminal_launch::TERMINAL_APP_OPTIONS,
+    theme_v4::{AccentPreset, AppearanceMode, ThemeConfig},
     ui_icons::{UiIcon, icon_view},
     ui_kit::{
         ButtonVariant, ProgressTone, Tone, UiPalette, action_button, action_button_sm,
@@ -38,15 +42,16 @@ use crate::{
     },
 };
 
-/// Render the single-layer Settings Sheet for the active subpage.
+pub(crate) const DEV_SERVICE_ORDER: &[AclService] = &[
+    AclService::TcpForward,
+    AclService::UdpForward,
+    AclService::Terminal,
+    AclService::Web,
+];
+
+/// Render the single-layer AppleDesktop Settings Sheet for the active subpage.
 pub(crate) fn render(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyElement {
-    let title = match page {
-        SettingsSheetPage::Root => "设置",
-        SettingsSheetPage::LocalServices => "开发与私网本机服务",
-        SettingsSheetPage::Relay | SettingsSheetPage::RelayFromDiag => "网络中继",
-        SettingsSheetPage::Backup => "安全、备份与退出网络",
-        SettingsSheetPage::Advanced => "进阶能力与调试",
-    };
+    let title = page_title(page);
 
     let back: Option<(String, Rc<dyn Fn()>)> = match page {
         SettingsSheetPage::Root => None,
@@ -58,7 +63,7 @@ pub(crate) fn render(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyElemen
             "连接体检".to_owned(),
             Rc::new(move || ui.overlay.set(Some(Overlay::Diag))),
         )),
-        _ => Some((
+        SettingsSheetPage::Backup | SettingsSheetPage::Advanced => Some((
             "设置".to_owned(),
             Rc::new(move || ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Root)))),
         )),
@@ -78,15 +83,40 @@ pub(crate) fn render(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyElemen
 }
 
 // ---------------------------------------------------------------------------
-// Subpage 1: Root (1 card × 3 rows + subtle Advanced entry at bottom)
+// Shared cross-platform business data & action helpers
 // ---------------------------------------------------------------------------
 
-fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
-    let state = ui.state;
-    let editing_name = signal(false);
-    let name_draft = signal(String::new());
+pub(crate) const fn page_title(page: SettingsSheetPage) -> &'static str {
+    match page {
+        SettingsSheetPage::Root => "设置",
+        SettingsSheetPage::LocalServices => "开发与私网本机服务",
+        SettingsSheetPage::Relay | SettingsSheetPage::RelayFromDiag => "网络中继",
+        SettingsSheetPage::Backup => "安全、备份与退出网络",
+        SettingsSheetPage::Advanced => "进阶能力与调试",
+    }
+}
 
-    let display_name = computed(move || {
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PeerChoice {
+    pub(crate) id: NodeId,
+    pub(crate) name: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct VnSummary {
+    pub(crate) loaded: bool,
+    pub(crate) supported: bool,
+    pub(crate) enabled: bool,
+    pub(crate) can_manage_local: bool,
+    pub(crate) vip_label: Option<String>,
+    pub(crate) unsupported_reason: Option<String>,
+    pub(crate) vip_rule_count: usize,
+    pub(crate) acl_loaded: bool,
+    pub(crate) local_site_count: usize,
+}
+
+pub(crate) fn display_name_memo(state: Signal<Snapshot>) -> Memo<String> {
+    computed(move || {
         state.with(|s| {
             s.display_name
                 .as_deref()
@@ -95,10 +125,11 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
                 .map(str::to_owned)
                 .unwrap_or_else(|| "本机".to_owned())
         })
-    });
-    let has_alias = computed(move || state.with(|s| s.has_device_alias));
+    })
+}
 
-    let advanced_summary_text = computed(move || {
+pub(crate) fn advanced_summary_memo(ui: Ui) -> Memo<String> {
+    computed(move || {
         let mut active = Vec::new();
         if ui.dev_lens_enabled.get() {
             active.push("远程开发");
@@ -114,7 +145,421 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
         } else {
             active.join(" · ")
         }
+    })
+}
+
+pub(crate) fn relay_summary_memo(ui: Ui) -> Memo<String> {
+    computed(move || {
+        ui.state.with(|s| match &s.netcheck {
+            NetcheckState::Ready(report) => preferred_relay_brief(report),
+            _ => relay_state_brief(s),
+        })
+    })
+}
+
+pub(crate) fn services_memo(state: Signal<Snapshot>) -> Memo<Vec<AclServiceSummary>> {
+    computed(move || {
+        state.with(|s| {
+            s.host_features
+                .as_ref()
+                .and_then(|f| f.local_acl.as_ref())
+                .map(|acl| acl.services.clone())
+                .unwrap_or_default()
+        })
+    })
+}
+
+pub(crate) fn peers_memo(state: Signal<Snapshot>) -> Memo<Vec<PeerChoice>> {
+    computed(move || {
+        state.with(|s| {
+            s.devices
+                .iter()
+                .filter(|d| !d.own)
+                .filter_map(|d| {
+                    Some(PeerChoice {
+                        id: d.id.parse().ok()?,
+                        name: device_name(d),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+    })
+}
+
+pub(crate) fn local_verifying_key(s: &Snapshot) -> Option<VerifyingKeyId> {
+    s.devices
+        .iter()
+        .find(|d| d.own)
+        .and_then(|d| d.id.parse::<NodeId>().ok())
+        .map(|nid| VerifyingKeyId::from_bytes(*nid.as_bytes()))
+}
+
+pub(crate) fn acl_peer_allowed(
+    members_default_allow: bool,
+    peer_rules: &std::collections::BTreeMap<NodeId, bool>,
+    peer: &NodeId,
+) -> bool {
+    if members_default_allow {
+        peer_rules.get(peer) != Some(&false)
+    } else {
+        peer_rules.get(peer) == Some(&true)
+    }
+}
+
+pub(crate) fn is_daily_service(service: AclService) -> bool {
+    matches!(
+        service,
+        AclService::DesktopStream
+            | AclService::DesktopInput
+            | AclService::Clipboard
+            | AclService::Files
+            | AclService::Notifications
+    )
+}
+
+pub(crate) fn local_service_meta(service: AclService) -> (UiIcon, &'static str, &'static str) {
+    match service {
+        AclService::DesktopStream => (
+            UiIcon::Monitor,
+            "桌面串流",
+            "开启即默认放行同网正式成员观看本机画面与音频，可对单设备单独禁止",
+        ),
+        AclService::DesktopInput => (
+            UiIcon::CrossScreen,
+            "跨屏键鼠",
+            "开启即默认放行同网正式成员无缝移入键鼠控制，可对单设备单独禁止",
+        ),
+        AclService::Clipboard => (
+            UiIcon::Clipboard,
+            "剪贴板同步",
+            "开启即默认与同网正式成员同步文本与图片剪贴板，可对单设备单独禁止",
+        ),
+        AclService::Files => (
+            UiIcon::File,
+            "文件接收",
+            "开启即默认接收同网正式成员发送的文件，可对单设备单独禁止",
+        ),
+        AclService::Notifications => (
+            UiIcon::Mobile,
+            "通知同步",
+            "开启即默认与同网正式成员同步本机通知，可对单设备单独禁止",
+        ),
+        AclService::TcpForward => (UiIcon::Link, "TCP 端口转发", "向授权设备开放白名单中的 TCP 端口"),
+        AclService::UdpForward => (UiIcon::Link, "UDP 端口转发", "向授权设备开放白名单中的 UDP 端口"),
+        AclService::Terminal => (UiIcon::Terminal, "远程终端", "允许授权设备打开本机命令行"),
+        AclService::Web => (UiIcon::Server, "本地 Web 服务", "允许授权设备访问本机开放的网页服务"),
+    }
+}
+
+pub(crate) fn mount_vn_acl_autoload_effect(ui: Ui) {
+    let state = ui.state;
+    let vn_acl_requested = signal(false);
+    effect(move || {
+        let mesh_on = ui.mesh_lens_enabled.get();
+        let (enabled, needs_refresh) = state.with(|s| {
+            if !mesh_on {
+                return (false, false);
+            }
+            let Some(vn) = s.virtual_network.as_ref() else {
+                return (false, false);
+            };
+            if !vn.enabled {
+                return (false, false);
+            }
+            let local_vk = local_verifying_key(s);
+            let has_local_rules = s
+                .acl_view()
+                .rules()
+                .is_some_and(|acl| Some(acl.provider) == local_vk);
+            (true, !has_local_rules)
+        });
+        if !enabled {
+            vn_acl_requested.set(false);
+        } else if needs_refresh && !vn_acl_requested.get_untracked() {
+            vn_acl_requested.set(true);
+            ui.send(Action::RefreshVirtualNetworkAcl { provider: None });
+        }
     });
+}
+
+pub(crate) fn serve_port_count_memo(ui: Ui, service: AclService) -> Memo<usize> {
+    computed(move || {
+        if !matches!(service, AclService::TcpForward | AclService::UdpForward) {
+            return 0usize;
+        }
+        ui.state.with(|s| {
+            s.host_features
+                .as_ref()
+                .and_then(|f| f.serve_rules.as_deref())
+                .map(|rules| {
+                    rules
+                        .iter()
+                        .filter(|r| {
+                            r.enabled
+                                && match service {
+                                    AclService::TcpForward => {
+                                        r.protocol != ServeRuleProtocol::Udp
+                                    }
+                                    AclService::UdpForward => {
+                                        r.protocol == ServeRuleProtocol::Udp
+                                    }
+                                    _ => false,
+                                }
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        })
+    })
+}
+
+pub(crate) fn vn_summary_memo(state: Signal<Snapshot>) -> Memo<VnSummary> {
+    computed(move || {
+        state.with(|s| {
+            let local_vk = local_verifying_key(s);
+            let Some(vn) = s.virtual_network.as_ref() else {
+                return VnSummary {
+                    loaded: false,
+                    supported: false,
+                    enabled: false,
+                    can_manage_local: false,
+                    vip_label: None,
+                    unsupported_reason: None,
+                    vip_rule_count: 0,
+                    acl_loaded: false,
+                    local_site_count: 0,
+                };
+            };
+            let local_rules = s
+                .acl_view()
+                .rules()
+                .filter(|acl| Some(acl.provider) == local_vk);
+            let acl_loaded = local_rules.is_some();
+            let vip_rule_count = local_rules.map(|acl| acl.virtual_ip_rules.len()).unwrap_or(0);
+            let local_site_count = vn
+                .routes
+                .iter()
+                .filter(|route| {
+                    route.offers.iter().any(|o| {
+                        Some(o.provider) == local_vk
+                            && matches!(
+                                o.approval,
+                                SubnetOfferApproval::Approved | SubnetOfferApproval::Pending
+                            )
+                    })
+                })
+                .count();
+            let vip_label = vn.local_ipv4.clone().or_else(|| vn.local_ipv6.clone());
+            VnSummary {
+                loaded: true,
+                supported: vn.supported,
+                enabled: vn.enabled,
+                can_manage_local: vn.can_manage_local,
+                vip_label,
+                unsupported_reason: vn.unsupported_reason.clone(),
+                vip_rule_count,
+                acl_loaded,
+                local_site_count,
+            }
+        })
+    })
+}
+
+pub(crate) fn clear_local_vip_rules(ui: Ui) {
+    let rules = ui.state.with_untracked(|s| {
+        let local_vk = local_verifying_key(s);
+        s.acl_view()
+            .rules()
+            .filter(|acl| Some(acl.provider) == local_vk)
+            .map(|acl| acl.virtual_ip_rules.clone())
+            .unwrap_or_default()
+    });
+    for rule in rules {
+        ui.send(Action::SetVirtualIpRule {
+            provider: None,
+            peers: vec![rule.peer],
+            selector: rule.selector,
+            effect: None,
+        });
+    }
+    ui.show_toast("已清空本机 VIP 入站规则，恢复严格隔离".to_owned());
+}
+
+pub(crate) fn allow_peers_ping_ssh(ui: Ui, peers: Memo<Vec<PeerChoice>>) {
+    let target_peers: Vec<VerifyingKeyId> = peers.with_untracked(|ps| {
+        ps.iter()
+            .map(|peer| VerifyingKeyId::from_bytes(*peer.id.as_bytes()))
+            .collect()
+    });
+    if !target_peers.is_empty() {
+        ui.send(Action::SetVirtualIpRule {
+            provider: None,
+            peers: target_peers.clone(),
+            selector: VirtualNetworkSelectorDto {
+                proto: Some(VirtualNetworkProto::Icmp),
+                port_start: None,
+                port_end: None,
+            },
+            effect: Some(VirtualNetworkRuleEffect::Allow),
+        });
+        ui.send(Action::SetVirtualIpRule {
+            provider: None,
+            peers: target_peers,
+            selector: VirtualNetworkSelectorDto {
+                proto: Some(VirtualNetworkProto::Tcp),
+                port_start: Some(22),
+                port_end: Some(22),
+            },
+            effect: Some(VirtualNetworkRuleEffect::Allow),
+        });
+        ui.show_toast("已放行所有成员 Ping 与 SSH (:22) 访问本机 VIP".to_owned());
+    }
+}
+
+pub(crate) fn allow_peers_all_ports(ui: Ui, peers: Memo<Vec<PeerChoice>>) {
+    let target_peers: Vec<VerifyingKeyId> = peers.with_untracked(|ps| {
+        ps.iter()
+            .map(|peer| VerifyingKeyId::from_bytes(*peer.id.as_bytes()))
+            .collect()
+    });
+    if !target_peers.is_empty() {
+        ui.send(Action::SetVirtualIpRule {
+            provider: None,
+            peers: target_peers,
+            selector: VirtualNetworkSelectorDto {
+                proto: None,
+                port_start: None,
+                port_end: None,
+            },
+            effect: Some(VirtualNetworkRuleEffect::Allow),
+        });
+        ui.show_toast("已放行所有成员访问本机全部私网端口".to_owned());
+    }
+}
+
+pub(crate) fn open_dev_ports(ui: Ui) {
+    if !ui.dev_lens_enabled.get_untracked() {
+        ui.set_dev_lens_enabled(true);
+    }
+    ui.close_overlay();
+    ui.navigate(Route::Dev);
+}
+
+pub(crate) fn dispatch_leave_local_network(ui: Ui, close_overlay: bool) {
+    let target = ui.state.with_untracked(|s| {
+        s.devices.iter().find(|d| d.own).and_then(|d| {
+            let ok = !d.administrator || s.holds_genesis;
+            ok.then(|| d.id.clone())
+        })
+    });
+    if let Some(id) = target {
+        ui.send(Action::Manage(id, DeviceAction::Leave));
+        if close_overlay {
+            ui.close_overlay();
+        }
+    }
+}
+
+pub(crate) fn member_relay_status_memo(ui: Ui) -> Memo<Option<Option<bool>>> {
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    {
+        computed(move || {
+            ui.state.with(|s| {
+                let line = s.links.diagnostic(&s.devices).link_line;
+                match line.rsplit_once(" · ").map(|(_, tail)| tail) {
+                    Some("中继开") => Some(Some(true)),
+                    Some("中继关") => Some(Some(false)),
+                    Some("中继禁用") => Some(None),
+                    _ => None,
+                }
+            })
+        })
+    }
+    #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+    {
+        let _ = ui;
+        computed(|| None)
+    }
+}
+
+pub(crate) const fn member_relay_supported() -> bool {
+    cfg!(any(windows, test, not(feature = "host-runtime")))
+}
+
+pub(crate) fn set_member_relay_enabled(ui: Ui, next: bool) {
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    {
+        ui.send(Action::MemberDataRelayEnabled(next));
+    }
+    #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+    {
+        let _ = (ui, next);
+    }
+}
+
+pub(crate) fn theme_accent_swatch(preset: AccentPreset) -> Color {
+    rgb(preset.preview_rgb()).to_packed()
+}
+
+/// Soft paired secondary tone for Android 16 Material 3 two-tone color discs.
+pub(crate) fn theme_accent_secondary_swatch(preset: AccentPreset) -> Color {
+    let hex = match preset {
+        AccentPreset::Blue => 0x8ec5ff,
+        AccentPreset::Indigo => 0xb3b2f8,
+        AccentPreset::Teal => 0x79d2d8,
+        AccentPreset::Green => 0x8ad69b,
+        AccentPreset::Amber => 0xf6c27a,
+        AccentPreset::Coral => 0xf49b9c,
+    };
+    rgb(hex).to_packed()
+}
+
+pub(crate) fn switch_theme_appearance(ui: Ui, mode: AppearanceMode) {
+    let mut next = ui.theme_config.get_untracked();
+    if next.appearance != mode {
+        next.appearance = mode;
+        ui.set_theme_config(next);
+    }
+}
+
+pub(crate) fn switch_theme_accent(ui: Ui, accent: AccentPreset) {
+    let mut next = ui.theme_config.get_untracked();
+    if next.accent != accent || next.use_dynamic_system_accent {
+        next.accent = accent;
+        next.use_dynamic_system_accent = false;
+        ui.set_theme_config(next);
+    }
+}
+
+pub(crate) fn toggle_dynamic_accent(ui: Ui, enabled: bool) {
+    let mut next = ui.theme_config.get_untracked();
+    if next.use_dynamic_system_accent != enabled {
+        next.use_dynamic_system_accent = enabled;
+        ui.set_theme_config(next);
+    }
+}
+
+pub(crate) fn appearance_summary(cfg: ThemeConfig) -> String {
+    let accent_label = if cfg.use_dynamic_system_accent {
+        "动态系统色"
+    } else {
+        cfg.accent.label()
+    };
+    format!("{} · {}", cfg.appearance.label(), accent_label)
+}
+
+// ---------------------------------------------------------------------------
+// Subpage 1: Root (macOS Sequoia / AppleDesktop Sheet)
+// ---------------------------------------------------------------------------
+
+fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
+    let state = ui.state;
+    let editing_name = signal(false);
+    let name_draft = signal(String::new());
+
+    let display_name = display_name_memo(state);
+    let has_alias = computed(move || state.with(|s| s.has_device_alias));
+    let advanced_summary_text = advanced_summary_memo(ui);
 
     // Row 1: Local device name (inline rename + reset to system default)
     let row_name = view()
@@ -228,13 +673,28 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
     // Row 2: Close to tray (desktop) / auto-start on boot (Android)
     let row_tray = tray_or_boot_row(ui, p);
 
-    // Row 3: Security, backup & leave network
+    // Row 3: Background sync & pause/resume connection
+    let row_sync = sync_pause_row(ui, p);
+
+    // Appearance section (macOS System Settings style: miniature desktop cards + accent dots)
+    let appearance_section = apple_appearance_section(ui, p);
+
+    // Security & diagnostics card
     let row_backup = nav_row(
         "安全、备份与退出网络",
         Some("加密备份、离线恢复卡校验与退出当前网络"),
         || "备份与恢复".to_owned(),
-        true,
+        false,
         move || ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Backup))),
+        p,
+    );
+
+    let row_diag = nav_row(
+        "连接体检",
+        Some("检查本机网络路径、穿透能力与服务健康状态"),
+        || "开始检测".to_owned(),
+        true,
+        move || ui.open_diag(None),
         p,
     );
 
@@ -271,6 +731,8 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
                 .child(text("›").text_size(px(15.0)).text_color(p.text_3)),
         );
 
+    let quit_section = desktop_quit_card(ui, p);
+
     view()
         .flex_col()
         .gap(px(12.0))
@@ -278,9 +740,213 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
             apple_group_card(p)
                 .child(row_name)
                 .child(row_tray)
-                .child(row_backup),
+                .child(row_sync),
         )
+        .child(appearance_section)
+        .child(apple_group_card(p).child(row_backup).child(row_diag))
         .child(advanced_entry)
+        .child(quit_section)
+        .into_element()
+}
+
+fn apple_appearance_section(ui: Ui, p: UiPalette) -> View {
+    view()
+        .flex_col()
+        .gap(px(6.0))
+        .child(section_block_header("外观", p))
+        .child(
+            apple_group_card(p)
+                // Miniature desktop theme cards (System / Light / Dark)
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(row_title("主题模式", p))
+                                .child(
+                                    text(move || ui.theme_config.get().appearance.label())
+                                        .text_size(px(12.0))
+                                        .text_color(p.text_3),
+                                ),
+                        )
+                        .child(dynamic(move || {
+                            let active_mode = ui.theme_config.get().appearance;
+                            AppearanceMode::ALL.into_iter().fold(
+                                view().flex_row().items_stretch().gap(px(10.0)).w_full(),
+                                |row, mode| {
+                                    row.child(apple_theme_preview_card(
+                                        mode,
+                                        active_mode == mode,
+                                        p,
+                                        move || switch_theme_appearance(ui, mode),
+                                    ))
+                                },
+                            )
+                        })),
+                )
+                // Accent color row: 6 glossy color dots with center pip when selected
+                .child(
+                    apple_list_row(p, true)
+                        .child(
+                            view()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(row_title("强调色", p))
+                                .child(
+                                    text(move || ui.theme_config.get().accent.label())
+                                        .text_size(px(12.0))
+                                        .text_color(p.text_2),
+                                ),
+                        )
+                        .child(dynamic(move || {
+                            let active_accent = ui.theme_config.get().accent;
+                            AccentPreset::ALL.into_iter().fold(
+                                view().flex_row().items_center().gap(px(8.0)),
+                                |row, preset| {
+                                    let selected = active_accent == preset;
+                                    let swatch = theme_accent_swatch(preset);
+                                    row.child(
+                                        button()
+                                            .accessibility_label(Some(SharedString::from(
+                                                preset.label(),
+                                            )))
+                                            .size(px(24.0))
+                                            .rounded_full()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(selected, |b| {
+                                                b.border_2().border_color(p.accent).p(px(2.0))
+                                            })
+                                            .on_press(move || switch_theme_accent(ui, preset))
+                                            .child(
+                                                view()
+                                                    .size(px(if selected { 16.0 } else { 20.0 }))
+                                                    .rounded_full()
+                                                    .bg(swatch)
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(selected.then(|| {
+                                                        view()
+                                                            .size(px(6.0))
+                                                            .rounded_full()
+                                                            .bg(p.on_accent)
+                                                    })),
+                                            ),
+                                    )
+                                },
+                            )
+                        })),
+                ),
+        )
+}
+
+fn apple_theme_preview_card(
+    mode: AppearanceMode,
+    selected: bool,
+    p: UiPalette,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let light_p = UiPalette::light();
+    let dark_p = UiPalette::dark();
+
+    let preview_half = |half_p: UiPalette| {
+        view()
+            .flex_1()
+            .h_full()
+            .bg(half_p.bg_canvas)
+            .flex_col()
+            .p(px(5.0))
+            .gap(px(3.0))
+            .child(
+                view()
+                    .h(px(6.0))
+                    .w_full()
+                    .rounded(px(2.0))
+                    .bg(half_p.bg_card)
+                    .border_1()
+                    .border_color(half_p.border),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .w_full()
+                    .flex_row()
+                    .gap(px(3.0))
+                    .child(view().w(px(12.0)).h_full().rounded(px(2.0)).bg(half_p.bg_rail))
+                    .child(
+                        view()
+                            .flex_1()
+                            .h_full()
+                            .rounded(px(2.0))
+                            .bg(half_p.bg_card)
+                            .border_1()
+                            .border_color(half_p.border),
+                    ),
+            )
+    };
+
+    let thumbnail = match mode {
+        AppearanceMode::Light => view()
+            .w_full()
+            .h(px(46.0))
+            .rounded(px(8.0))
+            .overflow_hidden()
+            .flex_row()
+            .child(preview_half(light_p)),
+        AppearanceMode::Dark => view()
+            .w_full()
+            .h(px(46.0))
+            .rounded(px(8.0))
+            .overflow_hidden()
+            .flex_row()
+            .child(preview_half(dark_p)),
+        AppearanceMode::System => view()
+            .w_full()
+            .h(px(46.0))
+            .rounded(px(8.0))
+            .overflow_hidden()
+            .flex_row()
+            .child(preview_half(light_p))
+            .child(preview_half(dark_p)),
+    };
+
+    button()
+        .accessibility_label(Some(SharedString::from(mode.label())))
+        .flex_1()
+        .flex_col()
+        .items_center()
+        .gap(px(5.0))
+        .p(px(4.0))
+        .rounded(px(10.0))
+        .bg(Color::TRANSPARENT)
+        .hover(|s| s.bg(p.bg_hover))
+        .on_press(on_press)
+        .child(
+            view()
+                .w_full()
+                .rounded(px(9.0))
+                .when(selected, |v| v.border_2().border_color(p.accent))
+                .when(!selected, |v| v.border_1().border_color(p.border_strong))
+                .overflow_hidden()
+                .child(thumbnail),
+        )
+        .child(
+            text(mode.label())
+                .text_size(px(11.5))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if selected { p.accent } else { p.text_2 }),
+        )
         .into_element()
 }
 
@@ -389,6 +1055,92 @@ fn tray_or_boot_row(ui: Ui, p: UiPalette) -> View {
     }
 }
 
+fn sync_pause_row(ui: Ui, p: UiPalette) -> View {
+    let paused = computed(move || ui.state.with(|s| s.network_paused));
+    apple_list_row(p, true)
+        .child(
+            view()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(row_title("后台保活与同步", p))
+                .child(
+                    text(move || {
+                        if paused.get() {
+                            "联网协作已暂停，保留本机身份与配置，可随时恢复连接。"
+                        } else {
+                            "保持后台在线并同步跨设备协作通道。"
+                        }
+                    })
+                    .text_size(px(12.0))
+                    .text_color(p.text_2),
+                ),
+        )
+        .child(ios_switch(
+            Some(SharedString::from("后台保活与同步")),
+            move || !paused.get(),
+            false,
+            false,
+            move |active| {
+                ui.send(if active {
+                    Action::ResumeNetwork
+                } else {
+                    Action::PauseNetwork
+                });
+            },
+            p,
+        ))
+}
+
+fn desktop_quit_card(ui: Ui, p: UiPalette) -> Option<AnyElement> {
+    #[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
+    {
+        let mode = computed(move || ui.state.with(|s| s.runtime_mode.clone()));
+        Some(
+            apple_group_card(p)
+                .child(dynamic(move || {
+                    let blocker = ui.state.with(|s| s.desktop_exit_blocker());
+                    let is_service = mode.get().is_service_attached();
+                    let (detail, label) = if is_service {
+                        (
+                            "关闭桌面界面后，底层服务将继续保持基础连接；重新打开 MioCube 即恢复。",
+                            "退出应用",
+                        )
+                    } else {
+                        ("停止本机节点并断开当前网络连接。", "退出 MioCube")
+                    };
+                    let btn = if blocker.is_some() {
+                        crate::ui_kit::action_button_sm_disabled(label, ButtonVariant::Danger, p)
+                    } else {
+                        action_button_sm(label, ButtonVariant::Danger, p, move || ui.quit())
+                    };
+                    apple_list_row(p, false)
+                        .child(
+                            view()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(2.0))
+                                .child(row_title("退出应用", p))
+                                .child(
+                                    text(blocker.unwrap_or(detail))
+                                        .text_size(px(12.0))
+                                        .text_color(p.text_2),
+                                ),
+                        )
+                        .child(btn)
+                }))
+                .into_element(),
+        )
+    }
+    #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-gui"))))]
+    {
+        let _ = (ui, p);
+        None
+    }
+}
+
 fn nav_row(
     title: &'static str,
     subtitle: Option<&'static str>,
@@ -423,11 +1175,7 @@ fn nav_row(
                         .flex_shrink_0()
                         .items_center()
                         .gap(px(6.0))
-                        .child(
-                            text(trailing)
-                                .text_size(px(12.0))
-                                .text_color(p.text_3),
-                        )
+                        .child(text(trailing).text_size(px(12.0)).text_color(p.text_3))
                         .child(text("›").text_size(px(16.0)).text_color(p.text_3)),
                 ),
         )
@@ -435,106 +1183,18 @@ fn nav_row(
 }
 
 // ---------------------------------------------------------------------------
-// Subpage 2: LocalServices (Daily 5 + Dev 4, inline peer pills, host mute)
+// Subpage 2: LocalServices (Dev 4 + Virtual Network inbound rules)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, Eq)]
-struct PeerChoice {
-    id: NodeId,
-    name: String,
-}
-
-fn local_verifying_key(s: &Snapshot) -> Option<VerifyingKeyId> {
-    s.devices
-        .iter()
-        .find(|d| d.own)
-        .and_then(|d| d.id.parse::<NodeId>().ok())
-        .map(|nid| VerifyingKeyId::from_bytes(*nid.as_bytes()))
-}
-
-pub(crate) fn acl_peer_allowed(
-    members_default_allow: bool,
-    peer_rules: &std::collections::BTreeMap<NodeId, bool>,
-    peer: &NodeId,
-) -> bool {
-    if members_default_allow {
-        peer_rules.get(peer) != Some(&false)
-    } else {
-        peer_rules.get(peer) == Some(&true)
-    }
-}
-
-fn is_daily_service(service: AclService) -> bool {
-    matches!(
-        service,
-        AclService::DesktopStream
-            | AclService::DesktopInput
-            | AclService::Clipboard
-            | AclService::Files
-            | AclService::Notifications
-    )
-}
-
 fn local_services_page(ui: Ui, p: UiPalette) -> AnyElement {
-    use AclService::*;
     let state = ui.state;
-    let services = computed(move || {
-        state.with(|s| {
-            s.host_features
-                .as_ref()
-                .and_then(|f| f.local_acl.as_ref())
-                .map(|acl| acl.services.clone())
-                .unwrap_or_default()
-        })
-    });
-    let peers = computed(move || {
-        state.with(|s| {
-            s.devices
-                .iter()
-                .filter(|d| !d.own)
-                .filter_map(|d| {
-                    Some(PeerChoice {
-                        id: d.id.parse().ok()?,
-                        name: device_name(d),
-                    })
-                })
-                .collect::<Vec<_>>()
-        })
-    });
+    let services = services_memo(state);
+    let peers = peers_memo(state);
     let live = computed(move || state.with(host_ready));
 
-    // Auto-load local virtual network ACL only when Mesh lens & virtual network are enabled.
-    let vn_acl_requested = signal(false);
-    effect(move || {
-        let mesh_on = ui.mesh_lens_enabled.get();
-        let (enabled, needs_refresh) = state.with(|s| {
-            if !mesh_on {
-                return (false, false);
-            }
-            let Some(vn) = s.virtual_network.as_ref() else {
-                return (false, false);
-            };
-            if !vn.enabled {
-                return (false, false);
-            }
-            let local_vk = local_verifying_key(s);
-            let has_local_rules = s
-                .acl_view()
-                .rules()
-                .is_some_and(|acl| Some(acl.provider) == local_vk);
-            (true, !has_local_rules)
-        });
-        if !enabled {
-            vn_acl_requested.set(false);
-        } else if needs_refresh && !vn_acl_requested.get_untracked() {
-            vn_acl_requested.set(true);
-            ui.send(Action::RefreshVirtualNetworkAcl { provider: None });
-        }
-    });
+    mount_vn_acl_autoload_effect(ui);
 
     let expanded_limit_service: Signal<Option<AclService>> = signal(None);
-
-    let dev_order: &'static [AclService] = &[TcpForward, UdpForward, Terminal, Web];
 
     view()
         .flex_col()
@@ -564,20 +1224,14 @@ fn local_services_page(ui: Ui, p: UiPalette) -> AnyElement {
                 (ui.dev_lens_enabled.get() || ui.mesh_lens_enabled.get())
                     && services.with(Vec::is_empty)
             },
-            move || {
-                inline_note(
-                    "正在同步本机服务列表…",
-                    Tone::Neutral,
-                    p,
-                )
-            },
+            move || inline_note("正在同步本机服务列表…", Tone::Neutral, p),
         ))
         .child(when(
             move || ui.dev_lens_enabled.get(),
             move || {
                 service_group_section(
                     "远程开发服务",
-                    dev_order,
+                    DEV_SERVICE_ORDER,
                     ui,
                     services,
                     peers,
@@ -671,34 +1325,7 @@ fn service_item_row(
         })
     });
     let is_limit_expanded = computed(move || expanded_limit_service.get() == Some(service));
-    let serve_port_count = computed(move || {
-        if !matches!(service, AclService::TcpForward | AclService::UdpForward) {
-            return 0usize;
-        }
-        ui.state.with(|s| {
-            s.host_features
-                .as_ref()
-                .and_then(|f| f.serve_rules.as_deref())
-                .map(|rules| {
-                    rules
-                        .iter()
-                        .filter(|r| {
-                            r.enabled
-                                && match service {
-                                    AclService::TcpForward => {
-                                        r.protocol != ServeRuleProtocol::Udp
-                                    }
-                                    AclService::UdpForward => {
-                                        r.protocol == ServeRuleProtocol::Udp
-                                    }
-                                    _ => false,
-                                }
-                        })
-                        .count()
-                })
-                .unwrap_or(0)
-        })
-    });
+    let serve_port_count = serve_port_count_memo(ui, service);
 
     view()
         .flex_col()
@@ -774,10 +1401,6 @@ fn service_item_row(
                     )
                 })),
         )
-        // Per-device ACL rules whenever the service is enabled:
-        // - Daily 5 with `members_default_allow`: subtractive summary + denied recovery pills +
-        //   on-demand expandable drawer for limiting specific peers.
-        // - Legacy whitelist mode (`!members_default_allow`) or Dev 4: inline peer pills.
         .child(when(
             move || enabled_sig.get(),
             move || {
@@ -786,342 +1409,342 @@ fn service_item_row(
                     .gap(px(8.0))
                     .px(px(14.0))
                     .pb(px(12.0))
-                    .child(
-                        when(
-                            move || is_subtractive.get(),
-                            move || {
-                                view()
-                                    .flex_col()
-                                    .gap(px(8.0))
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.0))
-                                            .child(
-                                                text("已对同网正式成员自动开启")
-                                                    .text_size(px(11.5))
-                                                    .text_color(p.text_2),
-                                            )
-                                            .child(dynamic(move || {
-                                                let expanded = is_limit_expanded.get();
-                                                action_button_xs(
-                                                    if expanded {
-                                                        "收起"
-                                                    } else {
-                                                        "限制特定设备 ›"
-                                                    },
-                                                    ButtonVariant::Ghost,
-                                                    p,
-                                                    move || {
-                                                        if expanded {
-                                                            expanded_limit_service.set(None);
-                                                        } else {
-                                                            expanded_limit_service
-                                                                .set(Some(service));
-                                                        }
-                                                    },
-                                                )
-                                            })),
-                                    )
-                                    .child(
-                                        when(
-                                            move || denied_peers.with(Vec::is_empty),
-                                            move || {
-                                                text("当前无单独限制的设备")
-                                                    .text_size(px(11.5))
-                                                    .text_color(p.text_3)
-                                                    .into_element()
-                                            },
-                                        )
-                                        .otherwise(move || {
-                                            view()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(each(
-                                                    denied_peers,
-                                                    |peer| peer.id,
-                                                    move |peer, _| {
-                                                        let peer_id =
-                                                            peer.with_untracked(|x| x.id);
-                                                        let peer_name =
-                                                            peer.with_untracked(|x| x.name.clone());
-                                                        dynamic(move || {
-                                                            let editable = can_edit.get();
-                                                            button()
-                                                                .accessibility_label(Some(
-                                                                    SharedString::from(format!(
-                                                                        "恢复允许 {peer_name} 使用{name}"
-                                                                    )),
-                                                                ))
-                                                                .px(px(10.0))
-                                                                .py(px(4.0))
-                                                                .rounded_full()
-                                                                .border_1()
-                                                                .border_color(p.red_border)
-                                                                .bg(p.red_soft)
-                                                                .disabled(!editable)
-                                                                .on_press(move || {
-                                                                    ui.send(
-                                                                        Action::SetLocalServicePeerRule {
-                                                                            service,
-                                                                            peer: peer_id,
-                                                                            allowed: true,
-                                                                        },
-                                                                    );
-                                                                })
-                                                                .child(
-                                                                    text(format!(
-                                                                        "✕ {peer_name} · 点击恢复"
-                                                                    ))
-                                                                    .text_size(px(12.0))
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .text_color(p.red_ink),
-                                                                )
-                                                        })
-                                                    },
-                                                ))
-                                                .into_element()
-                                        }),
-                                    )
-                                    .child(when(
-                                        move || is_limit_expanded.get(),
-                                        move || {
-                                            view()
-                                                .flex_col()
-                                                .gap(px(6.0))
-                                                .pt(px(8.0))
-                                                .border_t_1()
-                                                .border_t_color(p.border)
-                                                .child(
-                                                    text("点击下方同网成员可单独禁止其使用此服务：")
-                                                        .text_size(px(11.5))
-                                                        .text_color(p.text_3),
-                                                )
-                                                .child(when(
-                                                    move || peers.with(Vec::is_empty),
-                                                    move || {
-                                                        text("暂无其他成员设备")
-                                                            .text_size(px(11.5))
-                                                            .text_color(p.text_3)
-                                                    },
-                                                ))
-                                                .child(when(
-                                                    move || {
-                                                        !peers.with(Vec::is_empty)
-                                                            && allowed_peers.with(Vec::is_empty)
-                                                    },
-                                                    move || {
-                                                        text("其余同网成员均已在上方单独限制")
-                                                            .text_size(px(11.5))
-                                                            .text_color(p.text_3)
-                                                    },
-                                                ))
-                                                .child(when(
-                                                    move || !allowed_peers.with(Vec::is_empty),
-                                                    move || {
-                                                        view()
-                                                            .flex_row()
-                                                            .flex_wrap()
-                                                            .items_center()
-                                                            .gap(px(6.0))
-                                                            .child(each(
-                                                                allowed_peers,
-                                                                |peer| peer.id,
-                                                                move |peer, _| {
-                                                                    let peer_id = peer
-                                                                        .with_untracked(|x| x.id);
-                                                                    let peer_name = peer
-                                                                        .with_untracked(|x| {
-                                                                            x.name.clone()
-                                                                        });
-                                                                    dynamic(move || {
-                                                                        let editable =
-                                                                            can_edit.get();
-                                                                        button()
-                                                                            .accessibility_label(
-                                                                                Some(
-                                                                                    SharedString::from(
-                                                                                        format!(
-                                                                                            "禁止 {peer_name} 使用{name}"
-                                                                                        ),
-                                                                                    ),
-                                                                                ),
-                                                                            )
-                                                                            .px(px(10.0))
-                                                                            .py(px(4.0))
-                                                                            .rounded_full()
-                                                                            .border_1()
-                                                                            .border_color(p.border)
-                                                                            .bg(p.bg_subtle)
-                                                                            .disabled(!editable)
-                                                                            .on_press(move || {
-                                                                                ui.send(
-                                                                                    Action::SetLocalServicePeerRule {
-                                                                                        service,
-                                                                                        peer: peer_id,
-                                                                                        allowed: false,
-                                                                                    },
-                                                                                );
-                                                                            })
-                                                                            .child(
-                                                                                text(format!(
-                                                                                    "禁止 {peer_name}"
-                                                                                ))
-                                                                                .text_size(px(12.0))
-                                                                                .text_color(
-                                                                                    p.text_2,
-                                                                                ),
-                                                                            )
-                                                                    })
-                                                                },
-                                                            ))
-                                                    },
-                                                ))
-                                        },
-                                    ))
-                                    .into_element()
-                            },
-                        )
-                        .otherwise(move || {
-                            view()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .child(
-                                    text(move || {
-                                        if is_daily_service(service) {
-                                            "当前为白名单模式，点击下方设备可放行或收回权限："
-                                        } else {
-                                            "点击下方设备放行或收回权限："
-                                        }
-                                    })
-                                    .text_size(px(11.5))
-                                    .text_color(p.text_3),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(when(
-                                            move || peers.with(Vec::is_empty),
-                                            move || {
-                                                text("暂无其他成员设备")
-                                                    .text_size(px(11.5))
-                                                    .text_color(p.text_3)
-                                            },
-                                        ))
-                                        .child(each(
-                                            peers,
-                                            |peer| peer.id,
-                                            move |peer, _| {
-                                                let peer_id = peer.with_untracked(|x| x.id);
-                                                let peer_name =
-                                                    peer.with_untracked(|x| x.name.clone());
-                                                let peer_state = computed(move || {
-                                                    row.with(|r| {
-                                                        let allowed = acl_peer_allowed(
-                                                            r.members_default_allow,
-                                                            &r.peer_rules,
-                                                            &peer_id,
-                                                        );
-                                                        let subtractive_denied =
-                                                            r.members_default_allow
-                                                                && r.peer_rules.get(&peer_id)
-                                                                    == Some(&false);
-                                                        (allowed, subtractive_denied)
-                                                    })
-                                                });
-                                                dynamic(move || {
-                                                    let (is_allowed, is_denied) = peer_state.get();
-                                                    let editable = can_edit.get();
-                                                    let label = if is_allowed {
-                                                        format!("✓ {peer_name}")
-                                                    } else if is_denied {
-                                                        format!("✕ {peer_name} · 已禁止")
-                                                    } else {
-                                                        peer_name.clone()
-                                                    };
-                                                    button()
-                                                        .accessibility_label(Some(
-                                                            SharedString::from(if is_allowed {
-                                                                format!(
-                                                                    "禁止 {peer_name} 使用{name}"
-                                                                )
-                                                            } else {
-                                                                format!(
-                                                                    "放行 {peer_name} 使用{name}"
-                                                                )
-                                                            }),
-                                                        ))
-                                                        .px(px(10.0))
-                                                        .py(px(4.0))
-                                                        .rounded_full()
-                                                        .border_1()
-                                                        .border_color(if is_allowed {
-                                                            p.accent_border
-                                                        } else if is_denied {
-                                                            p.red_border
-                                                        } else {
-                                                            p.border
-                                                        })
-                                                        .bg(if is_allowed {
-                                                            p.accent_soft
-                                                        } else if is_denied {
-                                                            p.red_soft
-                                                        } else {
-                                                            p.bg_subtle
-                                                        })
-                                                        .disabled(!editable)
-                                                        .on_press(move || {
-                                                            ui.send(
-                                                                Action::SetLocalServicePeerRule {
-                                                                    service,
-                                                                    peer: peer_id,
-                                                                    allowed: !is_allowed,
-                                                                },
-                                                            );
-                                                        })
-                                                        .child(
-                                                            text(label)
-                                                                .text_size(px(12.0))
-                                                                .font_weight(
-                                                                    if is_allowed || is_denied {
-                                                                        FontWeight::MEDIUM
-                                                                    } else {
-                                                                        FontWeight::NORMAL
-                                                                    },
-                                                                )
-                                                                .text_color(if is_allowed {
-                                                                    p.accent
-                                                                } else if is_denied {
-                                                                    p.red_ink
-                                                                } else {
-                                                                    p.text_2
-                                                                }),
-                                                        )
-                                                })
-                                            },
-                                        )),
-                                )
-                                .into_element()
-                        }),
-                    )
-                    .child(serve_ports_manage_subrow(ui, service, serve_port_count, p))
+                    .child(service_acl_body(
+                        ui,
+                        service,
+                        name,
+                        row,
+                        peers,
+                        can_edit,
+                        is_subtractive,
+                        denied_peers,
+                        allowed_peers,
+                        is_limit_expanded,
+                        expanded_limit_service,
+                        true,
+                        p,
+                    ))
+                    .child(serve_ports_manage_subrow(ui, service, serve_port_count, true, p))
                     .child(desktop_stream_host_mute_subrow(ui, service, p))
             },
         ))
         .into_element()
 }
 
-fn serve_ports_manage_subrow(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn service_acl_body(
+    ui: Ui,
+    service: AclService,
+    name: &'static str,
+    row: ReadSignal<AclServiceSummary>,
+    peers: Memo<Vec<PeerChoice>>,
+    can_edit: Memo<bool>,
+    is_subtractive: Memo<bool>,
+    denied_peers: Memo<Vec<PeerChoice>>,
+    allowed_peers: Memo<Vec<PeerChoice>>,
+    is_limit_expanded: Memo<bool>,
+    expanded_limit_service: Signal<Option<AclService>>,
+    show_chevron: bool,
+    p: UiPalette,
+) -> AnyElement {
+    when(
+        move || is_subtractive.get(),
+        move || {
+            view()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            text("已对同网正式成员自动开启")
+                                .text_size(px(11.5))
+                                .text_color(p.text_2),
+                        )
+                        .child(dynamic(move || {
+                            let expanded = is_limit_expanded.get();
+                            action_button_xs(
+                                if expanded {
+                                    "收起"
+                                } else if show_chevron {
+                                    "限制特定设备 ›"
+                                } else {
+                                    "限制特定设备"
+                                },
+                                ButtonVariant::Ghost,
+                                p,
+                                move || {
+                                    if expanded {
+                                        expanded_limit_service.set(None);
+                                    } else {
+                                        expanded_limit_service.set(Some(service));
+                                    }
+                                },
+                            )
+                        })),
+                )
+                .child(
+                    when(
+                        move || denied_peers.with(Vec::is_empty),
+                        move || {
+                            text("当前无单独限制的设备")
+                                .text_size(px(11.5))
+                                .text_color(p.text_3)
+                                .into_element()
+                        },
+                    )
+                    .otherwise(move || {
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(each(
+                                denied_peers,
+                                |peer| peer.id,
+                                move |peer, _| {
+                                    let peer_id = peer.with_untracked(|x| x.id);
+                                    let peer_name = peer.with_untracked(|x| x.name.clone());
+                                    dynamic(move || {
+                                        let editable = can_edit.get();
+                                        button()
+                                            .accessibility_label(Some(SharedString::from(format!(
+                                                "恢复允许 {peer_name} 使用{name}"
+                                            ))))
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(p.red_border)
+                                            .bg(p.red_soft)
+                                            .disabled(!editable)
+                                            .on_press(move || {
+                                                ui.send(Action::SetLocalServicePeerRule {
+                                                    service,
+                                                    peer: peer_id,
+                                                    allowed: true,
+                                                });
+                                            })
+                                            .child(
+                                                text(format!("✕ {peer_name} · 点击恢复"))
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.red_ink),
+                                            )
+                                    })
+                                },
+                            ))
+                            .into_element()
+                    }),
+                )
+                .child(when(
+                    move || is_limit_expanded.get(),
+                    move || {
+                        view()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .pt(px(8.0))
+                            .border_t_1()
+                            .border_t_color(p.border)
+                            .child(
+                                text("点击下方同网成员可单独禁止其使用此服务：")
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_3),
+                            )
+                            .child(when(
+                                move || peers.with(Vec::is_empty),
+                                move || {
+                                    text("暂无其他成员设备")
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_3)
+                                },
+                            ))
+                            .child(when(
+                                move || {
+                                    !peers.with(Vec::is_empty) && allowed_peers.with(Vec::is_empty)
+                                },
+                                move || {
+                                    text("其余同网成员均已在上方单独限制")
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_3)
+                                },
+                            ))
+                            .child(when(
+                                move || !allowed_peers.with(Vec::is_empty),
+                                move || {
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(each(
+                                            allowed_peers,
+                                            |peer| peer.id,
+                                            move |peer, _| {
+                                                let peer_id = peer.with_untracked(|x| x.id);
+                                                let peer_name =
+                                                    peer.with_untracked(|x| x.name.clone());
+                                                dynamic(move || {
+                                                    let editable = can_edit.get();
+                                                    button()
+                                                        .accessibility_label(Some(
+                                                            SharedString::from(format!(
+                                                                "禁止 {peer_name} 使用{name}"
+                                                            )),
+                                                        ))
+                                                        .px(px(10.0))
+                                                        .py(px(4.0))
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(p.border)
+                                                        .bg(p.bg_subtle)
+                                                        .disabled(!editable)
+                                                        .on_press(move || {
+                                                            ui.send(
+                                                                Action::SetLocalServicePeerRule {
+                                                                    service,
+                                                                    peer: peer_id,
+                                                                    allowed: false,
+                                                                },
+                                                            );
+                                                        })
+                                                        .child(
+                                                            text(format!("禁止 {peer_name}"))
+                                                                .text_size(px(12.0))
+                                                                .text_color(p.text_2),
+                                                        )
+                                                })
+                                            },
+                                        ))
+                                },
+                            ))
+                    },
+                ))
+                .into_element()
+        },
+    )
+    .otherwise(move || {
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                text(move || {
+                    if is_daily_service(service) {
+                        "当前为白名单模式，点击下方设备可放行或收回权限："
+                    } else {
+                        "点击下方设备放行或收回权限："
+                    }
+                })
+                .text_size(px(11.5))
+                .text_color(p.text_3),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(when(
+                        move || peers.with(Vec::is_empty),
+                        move || {
+                            text("暂无其他成员设备")
+                                .text_size(px(11.5))
+                                .text_color(p.text_3)
+                        },
+                    ))
+                    .child(each(
+                        peers,
+                        |peer| peer.id,
+                        move |peer, _| {
+                            let peer_id = peer.with_untracked(|x| x.id);
+                            let peer_name = peer.with_untracked(|x| x.name.clone());
+                            let peer_state = computed(move || {
+                                row.with(|r| {
+                                    let allowed = acl_peer_allowed(
+                                        r.members_default_allow,
+                                        &r.peer_rules,
+                                        &peer_id,
+                                    );
+                                    let subtractive_denied = r.members_default_allow
+                                        && r.peer_rules.get(&peer_id) == Some(&false);
+                                    (allowed, subtractive_denied)
+                                })
+                            });
+                            dynamic(move || {
+                                let (is_allowed, is_denied) = peer_state.get();
+                                let editable = can_edit.get();
+                                let label = if is_allowed {
+                                    format!("✓ {peer_name}")
+                                } else if is_denied {
+                                    format!("✕ {peer_name} · 已禁止")
+                                } else {
+                                    peer_name.clone()
+                                };
+                                button()
+                                    .accessibility_label(Some(SharedString::from(if is_allowed {
+                                        format!("禁止 {peer_name} 使用{name}")
+                                    } else {
+                                        format!("放行 {peer_name} 使用{name}")
+                                    })))
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(if is_allowed {
+                                        p.accent_border
+                                    } else if is_denied {
+                                        p.red_border
+                                    } else {
+                                        p.border
+                                    })
+                                    .bg(if is_allowed {
+                                        p.accent_soft
+                                    } else if is_denied {
+                                        p.red_soft
+                                    } else {
+                                        p.bg_subtle
+                                    })
+                                    .disabled(!editable)
+                                    .on_press(move || {
+                                        ui.send(Action::SetLocalServicePeerRule {
+                                            service,
+                                            peer: peer_id,
+                                            allowed: !is_allowed,
+                                        });
+                                    })
+                                    .child(
+                                        text(label)
+                                            .text_size(px(12.0))
+                                            .font_weight(if is_allowed || is_denied {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_allowed {
+                                                p.accent
+                                            } else if is_denied {
+                                                p.red_ink
+                                            } else {
+                                                p.text_2
+                                            }),
+                                    )
+                            })
+                        },
+                    )),
+            )
+            .into_element()
+    })
+    .into_element()
+}
+
+pub(crate) fn serve_ports_manage_subrow(
     ui: Ui,
     service: AclService,
     serve_port_count: Memo<usize>,
+    show_chevron: bool,
     p: UiPalette,
 ) -> Option<AnyElement> {
     if !matches!(service, AclService::TcpForward | AclService::UdpForward) {
@@ -1145,16 +1768,14 @@ fn serve_ports_manage_subrow(
                 .text_color(p.text_3),
             )
             .child(action_button_xs(
-                "管理开放端口 ›",
+                if show_chevron {
+                    "管理开放端口 ›"
+                } else {
+                    "管理开放端口"
+                },
                 ButtonVariant::Ghost,
                 p,
-                move || {
-                    if !ui.dev_lens_enabled.get_untracked() {
-                        ui.set_dev_lens_enabled(true);
-                    }
-                    ui.close_overlay();
-                    ui.navigate(Route::Dev);
-                },
+                move || open_dev_ports(ui),
             ))
             .into_element(),
     )
@@ -1167,46 +1788,8 @@ fn virtual_network_inbound_section(
     p: UiPalette,
 ) -> AnyElement {
     let state = ui.state;
-    let vn_summary = computed(move || {
-        state.with(|s| {
-            let local_vk = local_verifying_key(s);
-            let Some(vn) = s.virtual_network.as_ref() else {
-                return (false, false, false, false, None::<String>, None::<String>, 0usize, false, 0usize);
-            };
-            let local_rules = s
-                .acl_view()
-                .rules()
-                .filter(|acl| Some(acl.provider) == local_vk);
-            let acl_loaded = local_rules.is_some();
-            let vip_rule_count = local_rules.map(|acl| acl.virtual_ip_rules.len()).unwrap_or(0);
-            let local_site_count = vn
-                .routes
-                .iter()
-                .filter(|route| {
-                    route.offers.iter().any(|o| {
-                        Some(o.provider) == local_vk
-                            && matches!(
-                                o.approval,
-                                SubnetOfferApproval::Approved | SubnetOfferApproval::Pending
-                            )
-                    })
-                })
-                .count();
-            let vip_label = vn.local_ipv4.clone().or_else(|| vn.local_ipv6.clone());
-            (
-                true,
-                vn.supported,
-                vn.enabled,
-                vn.can_manage_local,
-                vip_label,
-                vn.unsupported_reason.clone(),
-                vip_rule_count,
-                acl_loaded,
-                local_site_count,
-            )
-        })
-    });
-    let vn_enabled = computed(move || vn_summary.with(|t| t.2));
+    let vn_summary = vn_summary_memo(state);
+    let vn_enabled = computed(move || vn_summary.with(|t| t.enabled));
     let can_save_local_acl = computed(move || state.with(|s| s.acl_view().can_save(None).is_ok()));
 
     let row_vn_switch = apple_list_row(p, false)
@@ -1235,43 +1818,17 @@ fn virtual_network_inbound_section(
                         .gap(px(2.0))
                         .child(row_title("虚拟私网总开关与本机 VIP", p))
                         .child(
-                            text(move || {
-                                vn_summary.with(
-                                    |(
-                                        loaded,
-                                        supported,
-                                        enabled,
-                                        _,
-                                        vip,
-                                        unsupported_reason,
-                                        _,
-                                        _,
-                                        _,
-                                    )| {
-                                        if !*loaded {
-                                            "等待宿主同步虚拟私网状态…".to_owned()
-                                        } else if !*supported {
-                                            unsupported_reason
-                                                .clone()
-                                                .unwrap_or_else(|| "当前宿主不支持虚拟私网".to_owned())
-                                        } else if !*enabled {
-                                            "未启用虚拟网卡".to_owned()
-                                        } else if let Some(addr) = vip {
-                                            format!("已启用 · 本机 VIP：{addr}")
-                                        } else {
-                                            "已启用 · 正在分配本机虚拟 IP".to_owned()
-                                        }
-                                    },
-                                )
-                            })
-                            .text_size(px(12.0))
-                            .text_color(p.text_2),
+                            text(move || vn_summary.with(vn_status_description))
+                                .text_size(px(12.0))
+                                .text_color(p.text_2),
                         ),
                 ),
         )
         .child(dynamic(move || {
-            let (loaded, supported, enabled, can_manage_local, ..) = vn_summary.get();
-            let disabled = !live.get() || !loaded || !supported || !can_manage_local;
+            let summary = vn_summary.get();
+            let disabled =
+                !live.get() || !summary.loaded || !summary.supported || !summary.can_manage_local;
+            let enabled = summary.enabled;
             ios_switch(
                 Some(SharedString::from("虚拟私网总开关")),
                 move || enabled,
@@ -1298,144 +1855,22 @@ fn virtual_network_inbound_section(
                     .gap(px(8.0))
                     .child(row_title("本机 VIP 快捷入站档位", p))
                     .child(dynamic(move || {
-                        let (_, _, _, _, _, _, rule_cnt, acl_loaded, _) = vn_summary.get();
-                        if !acl_loaded {
+                        let summary = vn_summary.get();
+                        if !summary.acl_loaded {
                             badge("同步中", Tone::Neutral, p)
-                        } else if rule_cnt == 0 {
+                        } else if summary.vip_rule_count == 0 {
                             badge("严格隔离", Tone::Blue, p)
                         } else {
-                            badge(format!("{rule_cnt} 条入站规则"), Tone::Green, p)
+                            badge(format!("{} 条入站规则", summary.vip_rule_count), Tone::Green, p)
                         }
                     })),
             )
             .child(
-                text(move || {
-                    vn_summary.with(|(_, _, _, _, _, _, rule_cnt, acl_loaded, site_cnt)| {
-                        if !*acl_loaded {
-                            "正在同步本机私网访问规则…".to_owned()
-                        } else if *rule_cnt == 0 && *site_cnt == 0 {
-                            "严格隔离（0 条入站规则）".to_owned()
-                        } else if *rule_cnt == 0 {
-                            format!("严格隔离（0 条入站规则 · 发布 {site_cnt} 个局域网出口）")
-                        } else if *site_cnt == 0 {
-                            format!("自定义（已配置 {rule_cnt} 条入站规则）")
-                        } else {
-                            format!(
-                                "自定义（已配置 {rule_cnt} 条入站规则 · 发布 {site_cnt} 个局域网出口）"
-                            )
-                        }
-                    })
-                })
-                .text_size(px(12.0))
-                .text_color(p.text_2),
+                text(move || vn_summary.with(vn_rules_description))
+                    .text_size(px(12.0))
+                    .text_color(p.text_2),
             )
-            .child(dynamic(move || {
-                let can_edit = can_save_local_acl.get();
-                let has_peers = !peers.with(Vec::is_empty);
-                let rule_cnt = vn_summary.with(|t| t.6);
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        action_button_xs(
-                            "严格隔离（清空入站）",
-                            ButtonVariant::Secondary,
-                            p,
-                            move || {
-                                let rules = state.with_untracked(|s| {
-                                    let local_vk = local_verifying_key(s);
-                                    s.acl_view()
-                                        .rules()
-                                        .filter(|acl| Some(acl.provider) == local_vk)
-                                        .map(|acl| acl.virtual_ip_rules.clone())
-                                        .unwrap_or_default()
-                                });
-                                for rule in rules {
-                                    ui.send(Action::SetVirtualIpRule {
-                                        provider: None,
-                                        peers: vec![rule.peer],
-                                        selector: rule.selector,
-                                        effect: None,
-                                    });
-                                }
-                                ui.show_toast("已清空本机 VIP 入站规则，恢复严格隔离".to_owned());
-                            },
-                        )
-                        .disabled(!can_edit || rule_cnt == 0),
-                    )
-                    .child(
-                        action_button_xs(
-                            "允许成员 Ping + SSH",
-                            ButtonVariant::Soft,
-                            p,
-                            move || {
-                                let target_peers: Vec<VerifyingKeyId> = peers.with_untracked(|ps| {
-                                    ps.iter()
-                                        .map(|peer| VerifyingKeyId::from_bytes(*peer.id.as_bytes()))
-                                        .collect()
-                                });
-                                if !target_peers.is_empty() {
-                                    ui.send(Action::SetVirtualIpRule {
-                                        provider: None,
-                                        peers: target_peers.clone(),
-                                        selector: VirtualNetworkSelectorDto {
-                                            proto: Some(VirtualNetworkProto::Icmp),
-                                            port_start: None,
-                                            port_end: None,
-                                        },
-                                        effect: Some(VirtualNetworkRuleEffect::Allow),
-                                    });
-                                    ui.send(Action::SetVirtualIpRule {
-                                        provider: None,
-                                        peers: target_peers,
-                                        selector: VirtualNetworkSelectorDto {
-                                            proto: Some(VirtualNetworkProto::Tcp),
-                                            port_start: Some(22),
-                                            port_end: Some(22),
-                                        },
-                                        effect: Some(VirtualNetworkRuleEffect::Allow),
-                                    });
-                                    ui.show_toast(
-                                        "已放行所有成员 Ping 与 SSH (:22) 访问本机 VIP".to_owned(),
-                                    );
-                                }
-                            },
-                        )
-                        .disabled(!can_edit || !has_peers),
-                    )
-                    .child(
-                        action_button_xs(
-                            "允许成员全端口访问",
-                            ButtonVariant::Secondary,
-                            p,
-                            move || {
-                                let target_peers: Vec<VerifyingKeyId> = peers.with_untracked(|ps| {
-                                    ps.iter()
-                                        .map(|peer| VerifyingKeyId::from_bytes(*peer.id.as_bytes()))
-                                        .collect()
-                                });
-                                if !target_peers.is_empty() {
-                                    ui.send(Action::SetVirtualIpRule {
-                                        provider: None,
-                                        peers: target_peers,
-                                        selector: VirtualNetworkSelectorDto {
-                                            proto: None,
-                                            port_start: None,
-                                            port_end: None,
-                                        },
-                                        effect: Some(VirtualNetworkRuleEffect::Allow),
-                                    });
-                                    ui.show_toast(
-                                        "已放行所有成员访问本机全部私网端口".to_owned(),
-                                    );
-                                }
-                            },
-                        )
-                        .disabled(!can_edit || !has_peers),
-                    )
-            }))
+            .child(vip_preset_buttons(ui, peers, vn_summary, can_save_local_acl, p))
     });
 
     let row_jump_mesh_rules = nav_row(
@@ -1458,6 +1893,88 @@ fn virtual_network_inbound_section(
                 .child(row_jump_mesh_rules),
         )
         .into_element()
+}
+
+pub(crate) fn vn_status_description(s: &VnSummary) -> String {
+    if !s.loaded {
+        "等待宿主同步虚拟私网状态…".to_owned()
+    } else if !s.supported {
+        s.unsupported_reason
+            .clone()
+            .unwrap_or_else(|| "当前宿主不支持虚拟私网".to_owned())
+    } else if !s.enabled {
+        "未启用虚拟网卡".to_owned()
+    } else if let Some(addr) = &s.vip_label {
+        format!("已启用 · 本机 VIP：{addr}")
+    } else {
+        "已启用 · 正在分配本机虚拟 IP".to_owned()
+    }
+}
+
+pub(crate) fn vn_rules_description(s: &VnSummary) -> String {
+    if !s.acl_loaded {
+        "正在同步本机私网访问规则…".to_owned()
+    } else if s.vip_rule_count == 0 && s.local_site_count == 0 {
+        "严格隔离（0 条入站规则）".to_owned()
+    } else if s.vip_rule_count == 0 {
+        format!(
+            "严格隔离（0 条入站规则 · 发布 {} 个局域网出口）",
+            s.local_site_count
+        )
+    } else if s.local_site_count == 0 {
+        format!("自定义（已配置 {} 条入站规则）", s.vip_rule_count)
+    } else {
+        format!(
+            "自定义（已配置 {} 条入站规则 · 发布 {} 个局域网出口）",
+            s.vip_rule_count, s.local_site_count
+        )
+    }
+}
+
+pub(crate) fn vip_preset_buttons(
+    ui: Ui,
+    peers: Memo<Vec<PeerChoice>>,
+    vn_summary: Memo<VnSummary>,
+    can_save_local_acl: Memo<bool>,
+    p: UiPalette,
+) -> AnyElement {
+    dynamic(move || {
+        let can_edit = can_save_local_acl.get();
+        let has_peers = !peers.with(Vec::is_empty);
+        let rule_cnt = vn_summary.with(|t| t.vip_rule_count);
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                action_button_xs(
+                    "严格隔离（清空入站）",
+                    ButtonVariant::Secondary,
+                    p,
+                    move || clear_local_vip_rules(ui),
+                )
+                .disabled(!can_edit || rule_cnt == 0),
+            )
+            .child(
+                action_button_xs(
+                    "允许成员 Ping + SSH",
+                    ButtonVariant::Soft,
+                    p,
+                    move || allow_peers_ping_ssh(ui, peers),
+                )
+                .disabled(!can_edit || !has_peers),
+            )
+            .child(
+                action_button_xs(
+                    "允许成员全端口访问",
+                    ButtonVariant::Secondary,
+                    p,
+                    move || allow_peers_all_ports(ui, peers),
+                )
+                .disabled(!can_edit || !has_peers),
+            )
+    })
 }
 
 fn desktop_stream_host_mute_subrow(ui: Ui, service: AclService, p: UiPalette) -> Option<AnyElement> {
@@ -1520,47 +2037,12 @@ fn desktop_stream_host_mute_subrow(ui: Ui, service: AclService, p: UiPalette) ->
     }
 }
 
-fn local_service_meta(service: AclService) -> (UiIcon, &'static str, &'static str) {
-    match service {
-        AclService::DesktopStream => (
-            UiIcon::Monitor,
-            "桌面串流",
-            "开启即默认放行同网正式成员观看本机画面与音频，可对单设备单独禁止",
-        ),
-        AclService::DesktopInput => (
-            UiIcon::CrossScreen,
-            "跨屏键鼠",
-            "开启即默认放行同网正式成员无缝移入键鼠控制，可对单设备单独禁止",
-        ),
-        AclService::Clipboard => (
-            UiIcon::Clipboard,
-            "剪贴板同步",
-            "开启即默认与同网正式成员同步文本与图片剪贴板，可对单设备单独禁止",
-        ),
-        AclService::Files => (
-            UiIcon::File,
-            "文件接收",
-            "开启即默认接收同网正式成员发送的文件，可对单设备单独禁止",
-        ),
-        AclService::Notifications => (
-            UiIcon::Mobile,
-            "通知同步",
-            "开启即默认与同网正式成员同步本机通知，可对单设备单独禁止",
-        ),
-        AclService::TcpForward => (UiIcon::Link, "TCP 端口转发", "向授权设备开放白名单中的 TCP 端口"),
-        AclService::UdpForward => (UiIcon::Link, "UDP 端口转发", "向授权设备开放白名单中的 UDP 端口"),
-        AclService::Terminal => (UiIcon::Terminal, "远程终端", "允许授权设备打开本机命令行"),
-        AclService::Web => (UiIcon::Server, "本地 Web 服务", "允许授权设备访问本机开放的网页服务"),
-    }
-}
-
 // ---------------------------------------------------------------------------
-// Subpage 3: Relay (global transport note + readonly status + real toggle)
+// Subpage 3: Relay (global transport note + realtime probe + member relay toggle)
 // ---------------------------------------------------------------------------
 
-fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
-    let state = ui.state;
-    let netcheck_card = dynamic(move || {
+pub(crate) fn netcheck_relay_status_view(state: Signal<Snapshot>, p: UiPalette) -> AnyElement {
+    dynamic(move || {
         state.with(|s| match &s.netcheck {
             NetcheckState::Idle => view()
                 .flex_col()
@@ -1600,7 +2082,11 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                             .justify_between()
                             .gap(px(8.0))
                             .child(row_title("当前中继运行状态", p))
-                            .child(badge(netcheck_summary_badge(report), netcheck_summary_tone(report), p)),
+                            .child(badge(
+                                netcheck_summary_badge(report),
+                                netcheck_summary_tone(report),
+                                p,
+                            )),
                     );
                 if report.relays.is_empty() {
                     rows = rows.child(
@@ -1644,8 +2130,11 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                 rows
             }
         })
-    });
+    })
+}
 
+fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
+    let netcheck_card = netcheck_relay_status_view(ui.state, p);
     let member_relay_card = member_relay_toggle_card(ui, p);
 
     view()
@@ -1671,10 +2160,7 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                             "连接体检 ›",
                             ButtonVariant::Secondary,
                             p,
-                            move || {
-                                ui.overlay.set(Some(Overlay::Diag));
-                                ui.send(Action::RunNetcheck);
-                            },
+                            move || ui.open_diag(None),
                         )),
                 ),
         )
@@ -1683,69 +2169,8 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
 }
 
 fn member_relay_toggle_card(ui: Ui, p: UiPalette) -> AnyElement {
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
-    {
-        // `links::Snapshot::diagnostic` derives the tail segment directly from
-        // `MemberLinksDto.member_data_relay_available` & `member_data_relay_enabled`.
-        let status = computed(move || {
-            ui.state.with(|s| {
-                let line = s.links.diagnostic(&s.devices).link_line;
-                match line.rsplit_once(" · ").map(|(_, tail)| tail) {
-                    Some("中继开") => Some(Some(true)),
-                    Some("中继关") => Some(Some(false)),
-                    Some("中继禁用") => Some(None),
-                    _ => None,
-                }
-            })
-        });
-        apple_group_card(p)
-            .child(
-                apple_list_row(p, false)
-                    .child(
-                        view()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .gap(px(2.0))
-                            .child(row_title("允许本机临时协助转发", p))
-                            .child(
-                                text(move || match status.get() {
-                                    Some(Some(_)) => {
-                                        "当其他成员设备直连受限时，允许借道本机转发加密数据。"
-                                    }
-                                    Some(None) => "本机资源策略已禁用成员协助转发。",
-                                    None => "等待链路模块就绪后读取协助转发状态。",
-                                })
-                                .text_size(px(12.0))
-                                .text_color(p.text_2),
-                            ),
-                    )
-                    .child(dynamic(move || match status.get() {
-                        Some(Some(enabled)) => ios_switch(
-                            Some(SharedString::from("允许本机临时协助转发")),
-                            move || enabled,
-                            false,
-                            false,
-                            move |next| ui.send(Action::MemberDataRelayEnabled(next)),
-                            p,
-                        ),
-                        _ => ios_switch(
-                            Some(SharedString::from("允许本机临时协助转发")),
-                            || false,
-                            true,
-                            false,
-                            |_| (),
-                            p,
-                        ),
-                    })),
-            )
-            .into_element()
-    }
-
-    #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
-    {
-        let _ = ui;
-        apple_group_card(p)
+    if !member_relay_supported() {
+        return apple_group_card(p)
             .child(
                 apple_list_row(p, false).child(
                     view()
@@ -1760,8 +2185,52 @@ fn member_relay_toggle_card(ui: Ui, p: UiPalette) -> AnyElement {
                         ),
                 ),
             )
-            .into_element()
+            .into_element();
     }
+
+    let status = member_relay_status_memo(ui);
+    apple_group_card(p)
+        .child(
+            apple_list_row(p, false)
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(row_title("允许本机临时协助转发", p))
+                        .child(
+                            text(move || match status.get() {
+                                Some(Some(_)) => {
+                                    "当其他成员设备直连受限时，允许借道本机转发加密数据。"
+                                }
+                                Some(None) => "本机资源策略已禁用成员协助转发。",
+                                None => "等待链路模块就绪后读取协助转发状态。",
+                            })
+                            .text_size(px(12.0))
+                            .text_color(p.text_2),
+                        ),
+                )
+                .child(dynamic(move || match status.get() {
+                    Some(Some(enabled)) => ios_switch(
+                        Some(SharedString::from("允许本机临时协助转发")),
+                        move || enabled,
+                        false,
+                        false,
+                        move |next| set_member_relay_enabled(ui, next),
+                        p,
+                    ),
+                    _ => ios_switch(
+                        Some(SharedString::from("允许本机临时协助转发")),
+                        || false,
+                        true,
+                        false,
+                        |_| (),
+                        p,
+                    ),
+                })),
+        )
+        .into_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -1790,11 +2259,8 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
     let send_backup = send.clone();
     let send_recovery = send.clone();
     let send_verify = send.clone();
-    let send_leave = send.clone();
 
-    // Card 1: Encrypted Backup, Genesis Recovery Card Export, Segmented Verification
     let card_backup = apple_group_card(p)
-        // Row 1: Encrypted backup export
         .child(
             view()
                 .flex_col()
@@ -1844,7 +2310,6 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                     },
                 )),
         )
-        // Row 2: Genesis custody & offline recovery card export
         .child(
             view()
                 .flex_col()
@@ -1912,7 +2377,6 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                     },
                 )),
         )
-        // Row 3: Offline recovery card verification (Encrypted File | Paper Card segmented)
         .child(
             view()
                 .flex_col()
@@ -1963,7 +2427,6 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                 )),
         );
 
-    // Card 2: Honest read-only CLI guidance for Replacement / Import / Rotation
     let card_cli_ops = apple_group_card(p).child(
         view()
             .flex_col()
@@ -1985,7 +2448,6 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
             })),
     );
 
-    // Card 3: Centered red "退出当前网络…" with in-place warning confirmation
     let card_leave = when(
         move || local_device.with(Option::is_some),
         move || {
@@ -1995,11 +2457,9 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                         .is_some_and(|d| !d.administrator || holds_genesis.get())
                 })
             });
-            let send_leave = send_leave.clone();
             apple_group_card(p)
                 .border_color(p.red_border)
                 .child(dynamic(move || {
-                    let send_leave = send_leave.clone();
                     if !leave_confirm_open.get() {
                         view()
                             .flex_col()
@@ -2075,17 +2535,8 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                                         ButtonVariant::Danger,
                                         p,
                                         move || {
-                                            let target = state.with_untracked(|s| {
-                                                s.devices.iter().find(|d| d.own).and_then(|d| {
-                                                    let ok = !d.administrator || s.holds_genesis;
-                                                    ok.then(|| d.id.clone())
-                                                })
-                                            });
                                             leave_confirm_open.set(false);
-                                            if let Some(id) = target {
-                                                send_leave(Action::Manage(id, DeviceAction::Leave));
-                                                ui.close_overlay();
-                                            }
+                                            dispatch_leave_local_network(ui, true);
                                         },
                                     )),
                             )
@@ -2104,7 +2555,7 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
         .into_element()
 }
 
-fn encrypted_backup_form(
+pub(crate) fn encrypted_backup_form(
     state: Signal<Snapshot>,
     send: Rc<dyn Fn(Action)>,
     close: impl Fn() + Copy + 'static,
@@ -2193,7 +2644,7 @@ fn encrypted_backup_form(
         .into_element()
 }
 
-fn segmented_verify_form(
+pub(crate) fn segmented_verify_form(
     state: Signal<Snapshot>,
     send: Rc<dyn Fn(Action)>,
     close: impl Fn() + Copy + 'static,
@@ -2338,16 +2789,11 @@ fn segmented_verify_form(
 }
 
 // ---------------------------------------------------------------------------
-// Subpage 5: Advanced (Intro text + 3 switches + Network Relay entry)
+// Subpage 5: Advanced (Intro text + 3 switches + Preferred terminal + Relay & ACL)
 // ---------------------------------------------------------------------------
 
 fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
-    let relay_summary_text = computed(move || {
-        ui.state.with(|s| match &s.netcheck {
-            NetcheckState::Ready(report) => preferred_relay_brief(report),
-            _ => relay_state_brief(s),
-        })
-    });
+    let relay_summary_text = relay_summary_memo(ui);
 
     view()
         .flex_col()
@@ -2359,7 +2805,6 @@ fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
         )
         .child(
             apple_group_card(p)
-                // Switch 1: Remote Dev (blue)
                 .child(
                     apple_list_row(p, false)
                         .child(
@@ -2384,7 +2829,6 @@ fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
                             p,
                         )),
                 )
-                // Switch 2: Virtual Private Network / Mesh (blue)
                 .child(
                     apple_list_row(p, true)
                         .child(
@@ -2409,7 +2853,6 @@ fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
                             p,
                         )),
                 )
-                // Switch 3: Developer live diagnostics strip (green)
                 .child(
                     apple_list_row(p, true)
                         .child(
@@ -2435,6 +2878,44 @@ fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
                         )),
                 ),
         )
+        .child(when(
+            move || ui.dev_lens_enabled.get(),
+            move || {
+                apple_group_card(p).child(
+                    view()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .px(px(14.0))
+                        .py(px(12.0))
+                        .child(row_title("首选终端应用", p))
+                        .child(
+                            text("点击设备或工作区时唤起的系统原生终端程序。")
+                                .text_size(px(12.0))
+                                .text_color(p.text_2),
+                        )
+                        .child(dynamic(move || {
+                            let cur = ui.preferred_terminal.get();
+                            TERMINAL_APP_OPTIONS.iter().fold(
+                                view().flex_row().flex_wrap().gap(px(6.0)),
+                                |row, (id, label)| {
+                                    let active = cur == *id;
+                                    let next_id = (*id).to_owned();
+                                    row.child(action_button_xs(
+                                        *label,
+                                        if active {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Secondary
+                                        },
+                                        p,
+                                        move || ui.set_preferred_terminal(next_id.clone()),
+                                    ))
+                                },
+                            )
+                        })),
+                )
+            },
+        ))
         .child(
             apple_group_card(p)
                 .child(nav_row(
@@ -2467,7 +2948,7 @@ fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
 }
 
 // ---------------------------------------------------------------------------
-// Shared private helpers
+// Shared helpers (secrets, inputs, badges, formatting)
 // ---------------------------------------------------------------------------
 
 fn row_title(label: &'static str, p: UiPalette) -> Text {
@@ -2477,7 +2958,7 @@ fn row_title(label: &'static str, p: UiPalette) -> Text {
         .text_color(p.text_1)
 }
 
-fn style_input(input: nsh_base::Input, p: UiPalette) -> nsh_base::Input {
+pub(crate) fn style_input(input: nsh_base::Input, p: UiPalette) -> nsh_base::Input {
     input
         .w_full()
         .h(px(34.0))
@@ -2506,7 +2987,7 @@ fn secret_pair_matches(first: Signal<LocalApiSecret>, second: Signal<LocalApiSec
     })
 }
 
-fn secret_job_running(state: Signal<Snapshot>) -> bool {
+pub(crate) fn secret_job_running(state: Signal<Snapshot>) -> bool {
     state.with(|s| s.recovery_verification_running || s.backup_export == BackupExportState::Saving)
 }
 
@@ -2572,7 +3053,7 @@ fn password_pair_box(
         ))
 }
 
-fn backup_status_note(state: &BackupExportState, p: UiPalette) -> Option<View> {
+pub(crate) fn backup_status_note(state: &BackupExportState, p: UiPalette) -> Option<View> {
     Some(match state {
         BackupExportState::Idle => return None,
         BackupExportState::Saving => inline_note("正在生成并写入加密备份包…", Tone::Blue, p),
@@ -2585,7 +3066,7 @@ fn backup_status_note(state: &BackupExportState, p: UiPalette) -> Option<View> {
     })
 }
 
-fn verification_result_view(state: Signal<Snapshot>, p: UiPalette) -> AnyElement {
+pub(crate) fn verification_result_view(state: Signal<Snapshot>, p: UiPalette) -> AnyElement {
     let status = computed(move || {
         state.with(|s| {
             (
@@ -2623,7 +3104,7 @@ fn verification_outcome_note(result: &VerifyRecoveryOutcome, p: UiPalette) -> Vi
     inline_note(message, Tone::Red, p)
 }
 
-fn netcheck_summary_badge(report: &NetcheckReport) -> &'static str {
+pub(crate) fn netcheck_summary_badge(report: &NetcheckReport) -> &'static str {
     match report.summary_code {
         LocalApiNetcheckSummary::DirectReady => "直连就绪",
         LocalApiNetcheckSummary::SymmetricNatRelayFallback => "对称 NAT · 中继兜底",
@@ -2633,7 +3114,7 @@ fn netcheck_summary_badge(report: &NetcheckReport) -> &'static str {
     }
 }
 
-fn netcheck_summary_tone(report: &NetcheckReport) -> Tone {
+pub(crate) fn netcheck_summary_tone(report: &NetcheckReport) -> Tone {
     match report.summary_code {
         LocalApiNetcheckSummary::DirectReady => Tone::Green,
         LocalApiNetcheckSummary::SymmetricNatRelayFallback
@@ -2666,7 +3147,7 @@ fn preferred_relay_brief(report: &NetcheckReport) -> String {
     }
 }
 
-fn sanitize_relay_name(raw: &str, idx: usize) -> String {
+pub(crate) fn sanitize_relay_name(raw: &str, idx: usize) -> String {
     let clean = crate::sanitize_diagnostic_text(raw);
     if !clean.is_empty()
         && clean.parse::<std::net::IpAddr>().is_err()

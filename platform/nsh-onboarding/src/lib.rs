@@ -17,10 +17,12 @@ mod dev_lens_v4;
 mod device_detail_v3;
 mod device_services_v3;
 mod devices_v3;
+pub(crate) mod diag_slots;
 mod diagnostics;
 pub use diagnostics::sanitize_diagnostic_text;
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 mod file_picker;
+pub(crate) mod inspector_win11_v4;
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 pub mod launch;
 #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
@@ -31,13 +33,19 @@ mod node;
 mod notifications_v3;
 mod onboarding_v3;
 mod recovery_v3;
+pub(crate) mod settings_android_v4;
 mod settings_sheet_v4;
 mod settings_v3;
+pub(crate) mod settings_win11_v4;
+pub(crate) mod sheet_android_v4;
+pub(crate) mod shell_android_v4;
 mod shell_overlays_v4;
+pub(crate) mod shell_win11_v4;
 pub use node::{RuntimeMode, WorkerOptions, configure_worker_options};
 #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
 mod shares;
 mod terminal_launch;
+pub(crate) mod theme_v4;
 mod ui_icons;
 mod ui_kit;
 mod ui_preferences;
@@ -123,48 +131,58 @@ const QR: QrCallbacks = QrCallbacks {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Ui {
-    worker: &'static Worker,
-    scope: node::NodeEpoch,
-    owner: Owner,
-    state: Signal<Snapshot>,
-    message: Signal<String>,
-    route: Signal<Route>,
+    pub(crate) worker: &'static Worker,
+    pub(crate) scope: node::NodeEpoch,
+    pub(crate) owner: Owner,
+    pub(crate) state: Signal<Snapshot>,
+    pub(crate) message: Signal<String>,
+    pub(crate) route: Signal<Route>,
     cross_tab: Signal<cross_v3::CrossTab>,
     network_tab: Signal<NetworkTab>,
     detail_tab: Signal<DeviceDetailTab>,
-    devices_home: DevicesHomeState,
+    pub(crate) devices_home: DevicesHomeState,
     delivered_join_link: Signal<Option<String>>,
     pending_deep_link: Signal<Option<String>>,
-    pairing_draft: Signal<String>,
-    confirm_entry: Signal<bool>,
-    overlay: Signal<Option<Overlay>>,
-    notifications: notifications_v3::Panel,
-    close_to_tray: Signal<bool>,
+    pub(crate) pairing_draft: Signal<String>,
+    pub(crate) confirm_entry: Signal<bool>,
+    pub(crate) overlay: Signal<Option<Overlay>>,
+    pub(crate) notifications: notifications_v3::Panel,
+    pub(crate) close_to_tray: Signal<bool>,
     netcheck_expanded: Signal<bool>,
-    developer_debug: Signal<bool>,
-    dev_lens_enabled: Signal<bool>,
-    mesh_lens_enabled: Signal<bool>,
+    pub(crate) developer_debug: Signal<bool>,
+    pub(crate) dev_lens_enabled: Signal<bool>,
+    pub(crate) mesh_lens_enabled: Signal<bool>,
     pub(crate) mesh_bookmarks: Signal<Vec<ui_preferences::MeshSiteBookmark>>,
     pub(crate) mesh_l1_guide_dismissed: Signal<bool>,
     pub(crate) mesh_rules_open_request: Signal<Option<Option<miocube_types::VerifyingKeyId>>>,
-    preferred_terminal: Signal<String>,
+    pub(crate) preferred_terminal: Signal<String>,
     pub(crate) hidden_daily_cards: Signal<std::collections::BTreeSet<node::AclService>>,
     pending_hide_disable: Signal<std::collections::BTreeSet<node::AclService>>,
     toast_message: Signal<Option<String>>,
     toast_undo: Signal<Option<(node::AclService, bool)>>,
     toast_gen: Signal<u64>,
     preferences: Signal<Option<ui_preferences::UiPreferencesStore>>,
+    pub(crate) theme_config: Signal<theme_v4::ThemeConfig>,
+    pub(crate) system_dark: Signal<bool>,
+    pub(crate) system_accent_rgb: Signal<Option<u32>>,
+    pub(crate) skin_override: Signal<Option<theme_v4::PlatformSkin>>,
+    pub(crate) selected_inspector_peer: Signal<Option<String>>,
+    pub(crate) inspector_inbound_subpage: Signal<bool>,
+    pub(crate) diag_focus_peer: Signal<Option<String>>,
+    pub(crate) dismissed_slow_peers: Signal<std::collections::BTreeSet<String>>,
+    pub(crate) dismissed_capability_faults: Signal<std::collections::BTreeSet<String>>,
+    pub(crate) dismissed_global_banners: Signal<std::collections::BTreeSet<String>>,
     #[cfg(windows)]
     external_share: Signal<Option<PendingExternalShare>>,
     #[cfg(windows)]
     quitting: Signal<bool>,
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
-    desktop_input: desktop_input::Panel,
+    pub(crate) desktop_input: desktop_input::Panel,
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
-    desktop_stream: desktop_stream::Panel,
+    pub(crate) desktop_stream: desktop_stream::Panel,
     last_stream_issue_at: Signal<Option<miocube_types::desktop_stream::IssueTime>>,
     #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
-    links: links::Panel,
+    pub(crate) links: links::Panel,
 }
 
 #[cfg(windows)]
@@ -174,11 +192,13 @@ struct PendingExternalShare {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-enum Route {
+pub(crate) enum Route {
     #[default]
     Devices,
+    LocalHost,
     Dev,
     Mesh,
+    SettingsPage(SettingsSheetPage),
     Device(String),
     Cross,
     Network,
@@ -208,13 +228,16 @@ const NAVIGATION: [(&str, UiIcon, Route); 4] = [
 ];
 
 impl Route {
-    fn root(&self) -> Self {
+    pub(crate) fn root(&self) -> Self {
         match self {
             Self::Device(_) => Self::Devices,
             #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
             Self::Files(_) => Self::Devices,
             #[cfg(any(windows, test, not(feature = "host-runtime")))]
             Self::Stream => Self::Devices,
+            Self::SettingsPage(sub) if *sub != SettingsSheetPage::Root => {
+                Self::SettingsPage(SettingsSheetPage::Root)
+            }
             Self::Diagnostics => Self::Settings,
             #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
             Self::Links => Self::Settings,
@@ -386,6 +409,16 @@ impl Ui {
             toast_undo: signal(None),
             toast_gen: signal(0),
             preferences: signal(None),
+            theme_config: signal(theme_v4::ThemeConfig::default()),
+            system_dark: signal(theme_v4::detect_system_dark()),
+            system_accent_rgb: signal(theme_v4::detect_system_accent_rgb()),
+            skin_override: signal(None),
+            selected_inspector_peer: signal(None),
+            inspector_inbound_subpage: signal(false),
+            diag_focus_peer: signal(None),
+            dismissed_slow_peers: signal(std::collections::BTreeSet::new()),
+            dismissed_capability_faults: signal(std::collections::BTreeSet::new()),
+            dismissed_global_banners: signal(std::collections::BTreeSet::new()),
             #[cfg(windows)]
             external_share: signal(None),
             #[cfg(windows)]
@@ -400,7 +433,7 @@ impl Ui {
         }
     }
 
-    fn send(&self, action: Action) {
+    pub(crate) fn send(&self, action: Action) {
         #[cfg(windows)]
         if !matches!(&action, Action::Quit(_))
             && (self.quitting.get_untracked() || self.state.with_untracked(|s| s.exit_pending))
@@ -512,18 +545,191 @@ impl Ui {
         });
     }
 
-    fn close_overlay(self) {
+    pub(crate) fn close_overlay(self) {
         self.overlay.set(None);
         self.pairing_draft.set(String::new());
     }
 
-    fn navigate(self, route: Route) {
+    pub(crate) fn navigate(self, route: Route) {
         element::batch(|| {
             self.close_overlay();
             if self.route.with_untracked(|current| current != &route) {
                 self.route.set(route);
             }
         });
+    }
+
+    pub(crate) fn skin(self) -> theme_v4::PlatformSkin {
+        self.skin_override
+            .get()
+            .unwrap_or_else(theme_v4::PlatformSkin::current)
+    }
+
+    pub(crate) fn palette_and_dark(self) -> (bool, UiPalette) {
+        let skin = self.skin();
+        let cfg = self.theme_config.get();
+        cfg.resolve_palette(skin, self.system_dark.get(), self.system_accent_rgb.get())
+    }
+
+    pub(crate) fn palette(self) -> UiPalette {
+        self.palette_and_dark().1
+    }
+
+    pub(crate) fn is_dark(self) -> bool {
+        self.palette_and_dark().0
+    }
+
+    pub(crate) fn set_theme_config(self, next: theme_v4::ThemeConfig) {
+        self.theme_config.set(next);
+        let (dark, palette) = next.resolve_palette(
+            self.skin(),
+            self.system_dark.get_untracked(),
+            self.system_accent_rgb.get_untracked(),
+        );
+        ui_kit::apply_v3_theme(dark);
+        let _ = palette;
+        theme_v4::sync_native_window_theme(dark);
+        if self.preferences.with_untracked(Option::is_some) {
+            self.save_preference(|prefs| {
+                prefs.appearance_mode = next.appearance;
+                prefs.accent_preset = next.accent;
+                prefs.use_dynamic_system_accent = next.use_dynamic_system_accent;
+            });
+        }
+    }
+
+    pub(crate) fn open_diag(self, focus_peer: Option<String>) {
+        self.diag_focus_peer.set(focus_peer);
+        self.overlay.set(Some(Overlay::Diag));
+        self.send(Action::RunNetcheck);
+    }
+
+    pub(crate) fn is_slow_peer_dismissed(self, peer_id: &str) -> bool {
+        self.dismissed_slow_peers.with(|set| set.contains(peer_id))
+    }
+
+    pub(crate) fn dismiss_slow_peer(self, peer_id: String) {
+        if peer_id.trim().is_empty() {
+            return;
+        }
+        let mut changed = false;
+        self.dismissed_slow_peers.update(|set| {
+            changed = set.insert(peer_id.clone());
+        });
+        if changed && self.preferences.with_untracked(Option::is_some) {
+            let next = self.dismissed_slow_peers.get_untracked();
+            self.save_preference(|prefs| {
+                prefs.dismissed_slow_peers = next;
+            });
+        }
+    }
+
+    pub(crate) fn clear_slow_peer_dismissal(self, peer_id: &str) {
+        let mut changed = false;
+        self.dismissed_slow_peers.update(|set| {
+            changed = set.remove(peer_id);
+        });
+        if changed && self.preferences.with_untracked(Option::is_some) {
+            let next = self.dismissed_slow_peers.get_untracked();
+            self.save_preference(|prefs| {
+                prefs.dismissed_slow_peers = next;
+            });
+        }
+    }
+
+    pub(crate) fn is_capability_fault_dismissed(self, key: &str) -> bool {
+        self.dismissed_capability_faults
+            .with(|set| set.contains(key))
+    }
+
+    pub(crate) fn dismiss_capability_fault(self, key: String) {
+        if key.trim().is_empty() {
+            return;
+        }
+        let mut changed = false;
+        self.dismissed_capability_faults.update(|set| {
+            changed = set.insert(key.clone());
+        });
+        if changed && self.preferences.with_untracked(Option::is_some) {
+            let next = self.dismissed_capability_faults.get_untracked();
+            self.save_preference(|prefs| {
+                prefs.dismissed_capability_faults = next;
+            });
+        }
+    }
+
+    pub(crate) fn clear_capability_fault_dismissal(self, key: &str) {
+        let mut changed = false;
+        self.dismissed_capability_faults.update(|set| {
+            changed = set.remove(key);
+        });
+        if changed && self.preferences.with_untracked(Option::is_some) {
+            let next = self.dismissed_capability_faults.get_untracked();
+            self.save_preference(|prefs| {
+                prefs.dismissed_capability_faults = next;
+            });
+        }
+    }
+
+    pub(crate) fn is_global_banner_dismissed(self, key: &str) -> bool {
+        self.dismissed_global_banners.with(|set| set.contains(key))
+    }
+
+    pub(crate) fn dismiss_global_banner(self, key: String) {
+        self.dismissed_global_banners.update(|set| {
+            set.insert(key);
+        });
+    }
+
+    pub(crate) fn clear_global_banner_dismissal(self, key: &str) {
+        self.dismissed_global_banners.update(|set| {
+            set.remove(key);
+        });
+    }
+
+    pub(crate) fn open_device_options(self, peer_id: String, governance: bool) {
+        if !governance && self.skin() == theme_v4::PlatformSkin::FluentWin11 {
+            self.inspector_inbound_subpage.set(false);
+            self.selected_inspector_peer.set(Some(peer_id));
+        } else {
+            self.overlay.set(Some(Overlay::DeviceSheet {
+                id: peer_id,
+                governance,
+            }));
+        }
+    }
+
+    pub(crate) fn peer_stream_caps(
+        self,
+        peer_id: &str,
+    ) -> miocube_types::desktop_stream::PeerStreamCaps {
+        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+        {
+            self.state.with(|s| s.desktop_stream.peer_caps(peer_id))
+        }
+        #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
+        {
+            let _ = peer_id;
+            miocube_types::desktop_stream::PeerStreamCaps::default()
+        }
+    }
+
+    pub(crate) fn set_peer_stream_caps(
+        self,
+        peer_id: String,
+        patch: miocube_types::desktop_stream::PeerStreamCapsPatch,
+    ) {
+        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+        {
+            self.send(Action::DesktopStream(desktop_stream::Action::UpdatePeerCaps {
+                peer: peer_id,
+                patch,
+            }));
+        }
+        #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
+        {
+            let _ = (peer_id, patch);
+        }
     }
 
     fn open_detail(self, id: String, tab: DeviceDetailTab) {
@@ -664,7 +870,7 @@ impl Ui {
             let ui = Self { scope, ..self };
             #[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
             if pending {
-                let p = UiPalette::light();
+                let p = ui.palette();
                 return view()
                     .flex_col()
                     .items_center()
@@ -695,80 +901,95 @@ impl Ui {
     fn screen_region(self) -> AnyElement {
         self.watch_stream_issues();
         self.watch_daily_card_ghosts();
-        let p = UiPalette::light();
-        let gallery = computed(move || self.shows_onboarding());
-        #[cfg(target_os = "android")]
-        let compact =
-            computed(move || ui_kit::compact_android(true, self.devices_home.width.get()));
-        #[cfg(not(target_os = "android"))]
-        let compact = computed(move || false);
-
-        let main_area = when(gallery, move || {
-            onboarding_v3::onboarding_view(
-                self,
-                move || {
-                    if !self.state.with_untracked(onboarding_v3::needs_onboarding) {
-                        element::batch(|| {
-                            self.delivered_join_link.set(None);
-                            self.confirm_entry.set(false);
-                            self.route_deep_link();
-                        });
+        dynamic(move || {
+            let p = self.palette();
+            let skin = self.skin();
+            let gallery = computed(move || self.shows_onboarding());
+            if !gallery.get() {
+                match skin {
+                    theme_v4::PlatformSkin::FluentWin11 => {
+                        return shell_win11_v4::render_screen(self, p);
                     }
-                },
-                QR,
-                p,
-            )
-        })
-        .otherwise(move || {
+                    theme_v4::PlatformSkin::Material3Android => {
+                        return shell_android_v4::render_screen(self, p);
+                    }
+                    theme_v4::PlatformSkin::AppleDesktop => {}
+                }
+            }
+            #[cfg(target_os = "android")]
+            let compact =
+                computed(move || ui_kit::compact_android(true, self.devices_home.width.get()));
+            #[cfg(not(target_os = "android"))]
+            let compact = computed(move || false);
+
+            let main_area = when(gallery, move || {
+                onboarding_v3::onboarding_view(
+                    self,
+                    move || {
+                        if !self.state.with_untracked(onboarding_v3::needs_onboarding) {
+                            element::batch(|| {
+                                self.delivered_join_link.set(None);
+                                self.confirm_entry.set(false);
+                                self.route_deep_link();
+                            });
+                        }
+                    },
+                    QR,
+                    p,
+                )
+            })
+            .otherwise(move || {
+                view()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .child(dynamic(move || self.route_page(self.route.get(), p)))
+                    .into_element()
+            });
+
+            let body = view()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .bg(p.bg_canvas)
+                .child(self.unified_titlebar(gallery, p))
+                .child(main_area)
+                .child(when(
+                    move || !gallery.get() && self.developer_debug.get(),
+                    move || diagnostics::strip(self),
+                ));
+
             view()
+                .relative()
                 .flex_col()
                 .flex_1()
                 .min_h(px(0.0))
-                .overflow_hidden()
-                .child(dynamic(move || self.route_page(self.route.get(), p)))
+                .bg(p.bg_canvas)
+                .child(body)
+                .child(when(
+                    move || {
+                        !gallery.get()
+                            && compact.get()
+                            && (self.dev_lens_enabled.get() || self.mesh_lens_enabled.get())
+                    },
+                    move || self.adaptive_mobile_tabbar(p),
+                ))
+                .child(when(
+                    move || !gallery.get(),
+                    move || shell_overlays_v4::render_live_pill(self, p),
+                ))
+                .child(self.floating_toast(p))
+                .child(self.global_privacy_layer(p))
+                .child(dynamic(move || {
+                    self.overlay
+                        .get()
+                        .map(|overlay| self.overlay_view(overlay, p))
+                }))
                 .into_element()
-        });
-
-        let body = view()
-            .flex_col()
-            .flex_1()
-            .min_w(px(0.0))
-            .min_h(px(0.0))
-            .bg(p.bg_canvas)
-            .child(self.unified_titlebar(gallery, p))
-            .child(main_area)
-            .child(when(
-                move || !gallery.get() && self.developer_debug.get(),
-                move || diagnostics::strip(self),
-            ));
-
-        view()
-            .relative()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.0))
-            .bg(p.bg_canvas)
-            .child(body)
-            .child(when(
-                move || {
-                    !gallery.get()
-                        && compact.get()
-                        && (self.dev_lens_enabled.get() || self.mesh_lens_enabled.get())
-                },
-                move || self.adaptive_mobile_tabbar(p),
-            ))
-            .child(when(
-                move || !gallery.get(),
-                move || shell_overlays_v4::render_live_pill(self, p),
-            ))
-            .child(self.floating_toast(p))
-            .child(self.global_privacy_layer(p))
-            .child(dynamic(move || {
-                self.overlay
-                    .get()
-                    .map(|overlay| self.overlay_view(overlay, p))
-            }))
-            .into_element()
+        })
+        .into_element()
     }
 
     fn render_rail(self, p: UiPalette) -> View {
@@ -956,61 +1177,73 @@ impl Ui {
     fn workbench(self) -> AnyElement {
         self.watch_stream_issues();
         self.watch_daily_card_ghosts();
-        let p = UiPalette::light();
-        let never_gallery = computed(|| false);
-        #[cfg(target_os = "android")]
-        let compact =
-            computed(move || ui_kit::compact_android(true, self.devices_home.width.get()));
-        #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
-        let compact = computed(move || self.devices_home.width.get() < 600.0);
-        #[cfg(not(any(
-            target_os = "android",
-            all(target_arch = "wasm32", feature = "web-host")
-        )))]
-        let compact = computed(move || false);
+        dynamic(move || {
+            let p = self.palette();
+            match self.skin() {
+                theme_v4::PlatformSkin::FluentWin11 => {
+                    return shell_win11_v4::render_screen(self, p);
+                }
+                theme_v4::PlatformSkin::Material3Android => {
+                    return shell_android_v4::render_screen(self, p);
+                }
+                theme_v4::PlatformSkin::AppleDesktop => {}
+            }
+            let never_gallery = computed(|| false);
+            #[cfg(target_os = "android")]
+            let compact =
+                computed(move || ui_kit::compact_android(true, self.devices_home.width.get()));
+            #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+            let compact = computed(move || self.devices_home.width.get() < 600.0);
+            #[cfg(not(any(
+                target_os = "android",
+                all(target_arch = "wasm32", feature = "web-host")
+            )))]
+            let compact = computed(move || false);
 
-        let body = view()
-            .flex_col()
-            .flex_1()
-            .min_w(px(0.0))
-            .min_h(px(0.0))
-            .bg(p.bg_canvas)
-            .child(self.unified_titlebar(never_gallery, p))
-            .child(
-                view()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_hidden()
-                    .child(dynamic(move || self.route_page(self.route.get(), p))),
-            )
-            .child(when(self.developer_debug, move || diagnostics::strip(self)));
+            let body = view()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .bg(p.bg_canvas)
+                .child(self.unified_titlebar(never_gallery, p))
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_hidden()
+                        .child(dynamic(move || self.route_page(self.route.get(), p))),
+                )
+                .child(when(self.developer_debug, move || diagnostics::strip(self)));
 
-        view()
-            .relative()
-            .flex_col()
-            .flex_1()
-            .min_h(px(0.0))
-            .bg(p.bg_canvas)
-            .child(body)
-            .child(when(
-                move || {
-                    compact.get() && (self.dev_lens_enabled.get() || self.mesh_lens_enabled.get())
-                },
-                move || self.adaptive_mobile_tabbar(p),
-            ))
-            .child(shell_overlays_v4::render_live_pill(self, p))
-            .child(self.floating_toast(p))
-            .child(self.global_privacy_layer(p))
-            .child(dynamic(move || {
-                self.overlay
-                    .get()
-                    .map(|overlay| self.overlay_view(overlay, p))
-            }))
-            .into_element()
+            view()
+                .relative()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .bg(p.bg_canvas)
+                .child(body)
+                .child(when(
+                    move || {
+                        compact.get() && (self.dev_lens_enabled.get() || self.mesh_lens_enabled.get())
+                    },
+                    move || self.adaptive_mobile_tabbar(p),
+                ))
+                .child(shell_overlays_v4::render_live_pill(self, p))
+                .child(self.floating_toast(p))
+                .child(self.global_privacy_layer(p))
+                .child(dynamic(move || {
+                    self.overlay
+                        .get()
+                        .map(|overlay| self.overlay_view(overlay, p))
+                }))
+                .into_element()
+        })
+        .into_element()
     }
 
-    fn floating_toast(self, p: UiPalette) -> AnyElement {
+    pub(crate) fn floating_toast(self, p: UiPalette) -> AnyElement {
         let active_text = computed(move || {
             let toast = self.toast_message.get();
             if let Some(msg) = toast.filter(|m| !m.trim().is_empty()) {
@@ -1097,7 +1330,7 @@ impl Ui {
         .into_element()
     }
 
-    fn global_privacy_layer(self, p: UiPalette) -> AnyElement {
+    pub(crate) fn global_privacy_layer(self, p: UiPalette) -> AnyElement {
         #[cfg(any(windows, test, not(feature = "host-runtime")))]
         {
             let active_viewer = computed(move || {
@@ -1183,47 +1416,55 @@ impl Ui {
         });
 
         let status_info = computed(move || {
-            self.state.with(|s| {
-                if in_onboarding.get() {
+            if in_onboarding.get() {
+                return self.state.with(|s| {
                     if matches!(s.stage, Stage::Removed) {
-                        return ("已离开或被移出网络".to_owned(), p.amber, false, 0usize);
+                        (
+                            "已离开或被移出网络".to_owned(),
+                            p.amber,
+                            false,
+                            diag_slots::DiagStepTone::Amber,
+                        )
+                    } else {
+                        (
+                            "仅本机".to_owned(),
+                            p.dot_offline,
+                            false,
+                            diag_slots::DiagStepTone::Muted,
+                        )
                     }
-                    return ("仅本机".to_owned(), p.dot_offline, false, 0usize);
-                }
-                let mut faults = 0usize;
-                if s.service_last_error.is_some() {
-                    faults += 1;
-                }
-                if matches!(
-                    s.runtime_mode,
-                    RuntimeMode::ServiceAttached {
-                        pipe_connected: false,
-                        ..
-                    }
-                ) {
-                    faults += 1;
-                }
-                if matches!(s.stage, Stage::Down) {
-                    faults += 1;
-                }
-                if faults > 0 {
-                    return (format!("连接异常 ({faults}) · 点此体检"), p.amber, true, faults);
-                }
-                if s.network_paused {
-                    return ("同步已暂停".to_owned(), p.amber, false, 0);
-                }
+                });
+            }
+            let health = diag_slots::evaluate_topbar_health(self);
+            if !health.has_blocking_fault {
                 #[cfg(any(windows, test, not(feature = "host-runtime")))]
-                if let Some(target) = s.desktop_input.status().controlling {
-                    let name = peer_label(&s.devices, &target.to_string());
-                    return (format!("正在跨屏 · {name}"), p.accent, false, 0);
+                if let Some(name) = self.state.with(|s| {
+                    s.desktop_input
+                        .status()
+                        .controlling
+                        .map(|target| peer_label(&s.devices, &target.to_string()))
+                }) {
+                    return (
+                        format!("正在跨屏 · {name}"),
+                        p.accent,
+                        false,
+                        diag_slots::DiagStepTone::BlueInfo,
+                    );
                 }
-                let online_count = s
-                    .devices
-                    .iter()
-                    .filter(|d| !d.own && devices_v3::device_connection(s, d).1)
-                    .count();
-                (format!("{online_count} 台在线"), p.green, false, 0)
-            })
+            }
+            let dot_color = match health.tone {
+                diag_slots::DiagStepTone::Green => p.green,
+                diag_slots::DiagStepTone::BlueInfo => p.accent,
+                diag_slots::DiagStepTone::Amber => p.amber,
+                diag_slots::DiagStepTone::Red => p.red,
+                diag_slots::DiagStepTone::Muted => p.dot_offline,
+            };
+            (
+                health.pill_label,
+                dot_color,
+                health.has_blocking_fault,
+                health.tone,
+            )
         });
 
         let status_slot = dynamic(move || {
@@ -1275,7 +1516,15 @@ impl Ui {
                 }
             }
 
-            let (label, dot_color, is_fault, _) = status_info.get();
+            let (label, dot_color, is_fault, tone) = status_info.get();
+            let (pill_bg, pill_border, pill_text) = if is_fault {
+                match tone {
+                    diag_slots::DiagStepTone::Red => (p.red_soft, p.red_border, p.red),
+                    _ => (p.amber_soft, p.amber_border, p.amber),
+                }
+            } else {
+                (p.bg_subtle, p.border, p.text_2)
+            };
             button()
                 .accessibility_label(Some(SharedString::from("状态与快捷控制")))
                 .flex_row()
@@ -1284,13 +1533,12 @@ impl Ui {
                 .px(px(10.0))
                 .py(px(4.0))
                 .rounded_full()
-                .bg(if is_fault { p.amber_soft } else { p.bg_subtle })
+                .bg(pill_bg)
                 .border_1()
-                .border_color(if is_fault { p.amber_border } else { p.border })
+                .border_color(pill_border)
                 .on_press(move || {
                     if is_fault {
-                        self.overlay.set(Some(Overlay::Diag));
-                        self.send(Action::RunNetcheck);
+                        self.open_diag(None);
                     } else if self.overlay.get_untracked() == Some(Overlay::StatusPopover) {
                         self.overlay.set(None);
                     } else {
@@ -1302,7 +1550,7 @@ impl Ui {
                     text(label)
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_fault { p.amber } else { p.text_2 }),
+                        .text_color(pill_text),
                 )
                 .into_element()
         });
@@ -1721,11 +1969,29 @@ impl Ui {
     }
 
     #[cfg(not(all(target_arch = "wasm32", feature = "web-host")))]
-    fn route_page(self, route: Route, p: UiPalette) -> AnyElement {
+    pub(crate) fn route_page(self, route: Route, p: UiPalette) -> AnyElement {
         match route {
             Route::Devices => daily_lens_v4::render(self, p),
+            Route::LocalHost => match self.skin() {
+                theme_v4::PlatformSkin::FluentWin11 => {
+                    shell_win11_v4::render_local_host_page(self, p)
+                }
+                theme_v4::PlatformSkin::Material3Android => {
+                    shell_android_v4::render_local_host_page(self, p)
+                }
+                theme_v4::PlatformSkin::AppleDesktop => daily_lens_v4::render(self, p),
+            },
             Route::Dev => dev_lens_v4::render(self, p),
             Route::Mesh => mesh_lens_v4::render(self, p),
+            Route::SettingsPage(page) => match self.skin() {
+                theme_v4::PlatformSkin::FluentWin11 => {
+                    settings_win11_v4::render_page(self, page, p)
+                }
+                theme_v4::PlatformSkin::Material3Android => {
+                    settings_android_v4::render_page(self, page, p)
+                }
+                theme_v4::PlatformSkin::AppleDesktop => settings_sheet_v4::render(self, page, p),
+            },
             Route::Device(id) => device_detail_v3::device_detail_view(
                 self.state,
                 id,
@@ -1857,7 +2123,7 @@ impl Ui {
             .into_element()
     }
 
-    fn overlay_view(self, overlay: Overlay, p: UiPalette) -> AnyElement {
+    pub(crate) fn overlay_view(self, overlay: Overlay, p: UiPalette) -> AnyElement {
         let close = move || self.close_overlay();
         match overlay {
             Overlay::Notifications => self.notification_drawer(p),
@@ -1880,7 +2146,11 @@ impl Ui {
                 daily_sheets_v4::render_confirm_hide_sheet(self, service, reason, p)
             }
             Overlay::DeviceSheet { id, governance } => {
-                daily_sheets_v4::render_device_sheet(self, id, governance, p)
+                if self.skin() == theme_v4::PlatformSkin::Material3Android {
+                    sheet_android_v4::render_device_bottom_sheet(self, id, governance, p)
+                } else {
+                    daily_sheets_v4::render_device_sheet(self, id, governance, p)
+                }
             }
             Overlay::SendFile { peer } => daily_sheets_v4::render_send_file_sheet(self, peer, p),
             Overlay::DevNewTerminal { peer } => dev_lens_v4::render_new_terminal_sheet(self, peer, p),
@@ -1945,6 +2215,22 @@ impl Ui {
                 .set(prefs.mesh_l1_guide_dismissed);
             self.preferred_terminal.set(prefs.preferred_terminal);
             self.hidden_daily_cards.set(prefs.hidden_daily_cards);
+            self.dismissed_slow_peers.set(prefs.dismissed_slow_peers);
+            self.dismissed_capability_faults
+                .set(prefs.dismissed_capability_faults);
+            let loaded_theme = theme_v4::ThemeConfig {
+                appearance: prefs.appearance_mode,
+                accent: prefs.accent_preset,
+                use_dynamic_system_accent: prefs.use_dynamic_system_accent,
+            };
+            self.theme_config.set(loaded_theme);
+            let (dark, _) = loaded_theme.resolve_palette(
+                self.skin(),
+                self.system_dark.get_untracked(),
+                self.system_accent_rgb.get_untracked(),
+            );
+            ui_kit::apply_v3_theme(dark);
+            theme_v4::sync_native_window_theme(dark);
             self.preferences.set(Some(store));
             self.set_muted_until_ms(prefs.notif_muted_until_ms);
             self.sync_hidden_daily_cards_with_snapshot();
@@ -1959,7 +2245,7 @@ impl Ui {
         self.toast_undo.set(None);
     }
 
-    fn show_toast(self, message: String) {
+    pub(crate) fn show_toast(self, message: String) {
         self.toast_gen.update(|g| *g = g.wrapping_add(1));
         self.toast_undo.set(None);
         self.toast_message.set(Some(message));
@@ -2344,7 +2630,10 @@ impl Ui {
         self.show_toast("已更新首选终端应用".into());
     }
 
-    fn save_preference(self, update: impl FnOnce(&mut ui_preferences::UiPreferences)) -> bool {
+    pub(crate) fn save_preference(
+        self,
+        update: impl FnOnce(&mut ui_preferences::UiPreferences),
+    ) -> bool {
         let Some(store) = self.preferences.get_untracked() else {
             self.message.set("应用设置目录不可用。".into());
             return false;
@@ -2709,7 +2998,11 @@ pub fn App(_props: AppProps) -> impl IntoElement {
     }
     #[cfg(target_os = "android")]
     ui.mount_back_navigation(_props.view_id, android_bridge::back_availability_changed);
-    ui_kit::apply_v3_theme(false);
+    effect(move || {
+        let (dark, _) = ui.palette_and_dark();
+        ui_kit::apply_v3_theme(dark);
+        theme_v4::sync_native_window_theme(dark);
+    });
     effect(move || {
         let win = element::window();
         ui.devices_home.width.set(win.width.0);
@@ -2793,14 +3086,13 @@ pub fn App(_props: AppProps) -> impl IntoElement {
         }
     });
 
-    let p = UiPalette::light();
     view()
         .flex_1()
         .flex_col()
         .min_h(px(0.0))
         .p_safe_area()
-        .bg(p.bg_canvas)
-        .text_color(p.text_1)
+        .bg(move || ui.palette().bg_canvas)
+        .text_color(move || ui.palette().text_1)
         .text_size(px(13.5))
         .child(ui.scoped_screen())
 }
@@ -2809,6 +3101,7 @@ pub fn App(_props: AppProps) -> impl IntoElement {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrayMenuAction {
     Open,
+    OpenDiag,
     PauseNetwork,
     ResumeNetwork,
     StartService,
@@ -2824,6 +3117,7 @@ pub fn tray_menu_descriptors(
     if background_controls {
         vec![
             ("打开 MioCube", TrayMenuAction::Open),
+            ("连接体检", TrayMenuAction::OpenDiag),
             if paused {
                 ("恢复节点（重新连接）", TrayMenuAction::ResumeNetwork)
             } else {
@@ -2836,6 +3130,7 @@ pub fn tray_menu_descriptors(
     } else {
         vec![
             ("打开 MioCube", TrayMenuAction::Open),
+            ("连接体检", TrayMenuAction::OpenDiag),
             ("退出 MioCube", TrayMenuAction::Quit),
         ]
     }
@@ -2883,6 +3178,10 @@ fn apply_tray_menu(ui: Ui, background_controls: bool, paused: bool, can_quit: bo
         })
         .map(|(label, action)| match action {
             TrayMenuAction::Open => MenuItem::new(label).on_select(|| main_window().focus()),
+            TrayMenuAction::OpenDiag => MenuItem::new(label).on_select(move || {
+                main_window().focus();
+                ui.open_diag(None);
+            }),
             TrayMenuAction::PauseNetwork => {
                 MenuItem::new(label).on_select(move || ui.send(Action::PauseNetwork))
             }

@@ -61,6 +61,42 @@ use crate::{
     ui_kit::{self, ButtonVariant, Tone},
 };
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PeerPathFacts {
+    pub(crate) connected: bool,
+    pub(crate) selected_path: bool,
+    pub(crate) kind: Option<MemberPathKind>,
+    pub(crate) address_scope: Option<String>,
+    pub(crate) relay_via: Option<NodeId>,
+    pub(crate) rtt_ms: Option<u64>,
+    pub(crate) lost_packets: Option<u64>,
+    pub(crate) ping_in_flight: bool,
+    pub(crate) last_ping_failed: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FleetLinkFacts {
+    pub(crate) ready: bool,
+    pub(crate) connected_peers: usize,
+    pub(crate) lan_direct_peers: usize,
+    pub(crate) wan_or_relay_peers: usize,
+    pub(crate) member_data_relay_available: bool,
+    pub(crate) member_data_relay_enabled: bool,
+}
+
+impl Default for FleetLinkFacts {
+    fn default() -> Self {
+        Self {
+            ready: false,
+            connected_peers: 0,
+            lan_direct_peers: 0,
+            wan_or_relay_peers: 0,
+            member_data_relay_available: true,
+            member_data_relay_enabled: true,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Snapshot {
     current: Option<MemberLinksDto>,
@@ -576,6 +612,78 @@ impl Snapshot {
         Self::route_label(link, |path| path_label(path, devices, false))
     }
 
+    pub(crate) fn peer_path_facts(&self, peer_id: &str) -> PeerPathFacts {
+        let Ok(peer) = peer_id.parse::<NodeId>() else {
+            return PeerPathFacts::default();
+        };
+        let ping = self.pings.get(&peer);
+        let ping_in_flight = ping.is_some_and(|p| p.active_run.is_some());
+        let last_ping_failed = ping.is_some_and(|p| {
+            p.control_error.is_some() || p.last.as_ref().is_some_and(|r| r.failure.is_some())
+        });
+        let Some(link) = self
+            .current
+            .as_ref()
+            .and_then(|current| current.peers.iter().find(|row| row.peer == peer))
+        else {
+            return PeerPathFacts {
+                ping_in_flight,
+                last_ping_failed,
+                ..PeerPathFacts::default()
+            };
+        };
+        let Some(session) = &link.session else {
+            return PeerPathFacts {
+                ping_in_flight,
+                last_ping_failed,
+                ..PeerPathFacts::default()
+            };
+        };
+        let selected = session.paths.iter().find(|path| path.selected);
+        PeerPathFacts {
+            connected: true,
+            selected_path: selected.is_some(),
+            kind: selected.map(|p| p.kind),
+            address_scope: selected.and_then(|p| p.address_scope.clone()),
+            relay_via: selected.and_then(|p| p.relay_via),
+            rtt_ms: selected.and_then(|p| p.rtt_us).map(|us| (us + 500) / 1000),
+            lost_packets: selected.and_then(|p| p.lost_packets),
+            ping_in_flight,
+            last_ping_failed,
+        }
+    }
+
+    pub(crate) fn fleet_link_facts(&self) -> FleetLinkFacts {
+        let Some(current) = &self.current else {
+            return FleetLinkFacts::default();
+        };
+        let mut connected_peers = 0usize;
+        let mut lan_direct_peers = 0usize;
+        let mut wan_or_relay_peers = 0usize;
+        for link in &current.peers {
+            if let Some(session) = &link.session {
+                connected_peers += 1;
+                if let Some(sel) = session.paths.iter().find(|p| p.selected) {
+                    if sel.kind == MemberPathKind::Direct
+                        && sel.address_scope.as_deref() == Some("private-lan")
+                    {
+                        lan_direct_peers += 1;
+                    } else {
+                        wan_or_relay_peers += 1;
+                    }
+                }
+            }
+        }
+        FleetLinkFacts {
+            ready: true,
+            connected_peers,
+            lan_direct_peers,
+            wan_or_relay_peers,
+            member_data_relay_available: current.member_data_relay_available,
+            member_data_relay_enabled: current.member_data_relay_enabled,
+        }
+    }
+
     pub(super) fn card_routes(
         &self,
         labels: &BTreeMap<NodeId, String>,
@@ -1004,6 +1112,27 @@ fn send_probe(
     action: impl FnOnce(NetworkId, NodeId) -> node::Action,
 ) {
     ui.send(action(network, peer));
+}
+
+pub(crate) fn start_peer_ping(ui: Ui, peer_id: &str) -> bool {
+    let target = ui.state.with_untracked(|s| {
+        let facts = s.links.peer_path_facts(peer_id);
+        if facts.ping_in_flight {
+            return None;
+        }
+        let peer = peer_id.parse::<NodeId>().ok()?;
+        let current = s.links.current.as_ref()?;
+        current
+            .peers
+            .iter()
+            .any(|row| row.peer == peer)
+            .then_some((current.network, peer))
+    });
+    let Some((network, peer)) = target else {
+        return false;
+    };
+    send_probe(ui, network, peer, node::Action::StartPing);
+    true
 }
 
 #[derive(Clone, Copy)]

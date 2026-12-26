@@ -29,14 +29,14 @@ impl Default for CrossTab {
 
 #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
 pub(crate) fn render(ui: Ui, _: Signal<CrossTab>) -> AnyElement {
-    cross_page(ui, None, clipboard::panel(ui), UiPalette::light())
+    cross_page(ui, None, clipboard::panel(ui), ui.palette())
 }
 
 /// Render inside the shell's scrolling content. The shell owns the tab signal
 /// and the single diagnostic strip, including its `复制诊断摘要` action.
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 pub(crate) fn render(ui: Ui, active_tab: Signal<CrossTab>) -> AnyElement {
-    let p = UiPalette::light();
+    let p = ui.palette();
     let input_active = computed(move || active_tab.get() == CrossTab::Input);
     effect(move || {
         if input_active.get() {

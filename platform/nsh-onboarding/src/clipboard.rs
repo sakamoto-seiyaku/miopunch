@@ -192,7 +192,7 @@ impl Panel {
 }
 
 pub(crate) fn panel(ui: Ui) -> AnyElement {
-    let p = UiPalette::light();
+    let p = ui.palette();
     let available = computed(move || {
         ui.state.with(|state| {
             state

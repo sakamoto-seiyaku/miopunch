@@ -2007,6 +2007,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         let frame_age = received.elapsed();
                         if frame_age >= MAX_DECODE_AGE {
                             d_stale += 1;
+                            decode_status.record_decode_drop();
                             if super::diag_log::enabled() {
                                 super::diag_log::emit(
                                     "viewer-player",
@@ -2031,6 +2032,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                             );
                         if catch_up_only {
                             d_catchup += 1;
+                            decode_status.record_decode_drop();
                         }
                         d_decoded += 1;
                         d_bytes += frame.data.len() as u64;
@@ -2479,6 +2481,7 @@ async fn play_attempt<P: WindowsVideoPresenter>(
                         return std::future::pending::<io::Result<()>>().await;
                     }
                     if overflowed {
+                        status.record_decode_drop();
                         keyframes.put(receive_epoch, KeyframeReason::DecoderError);
                     } else if random_access {
                         first_frame_deadline = None;

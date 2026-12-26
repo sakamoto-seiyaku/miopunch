@@ -66,7 +66,7 @@ fn main() -> std::process::ExitCode {
         app_id: miocube_onboarding::APP_ID.into(),
         title: "MioCube".into(),
         size: (1240, 780),
-        appearance: Appearance::Light,
+        appearance: Appearance::System,
         schemes: vec!["miocube-onboarding".into()],
         single_instance: true,
         ..Default::default()
@@ -96,6 +96,7 @@ fn main() -> std::process::ExitCode {
             .or_else(|| std::env::var_os("LOCALAPPDATA"))
             .map(|path| std::path::PathBuf::from(path).join(&options.app_id))
     });
+    options.appearance = preload_window_appearance(data_dir.as_deref());
     if let Some(data_dir) = data_dir {
         install_panic_hook(Some(data_dir.join("logs")));
     }
@@ -112,12 +113,12 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     }
-    // Unified Apple-style title bar: the app draws the 52pt lens/control bar
-    // up to the top edge while Windows keeps native caption controls & Snap Layouts.
+    // Unified Win11 Fluent 2 title bar: the app draws the 38pt chrome bar up to
+    // the top edge while Windows keeps native caption controls & Snap Layouts.
     let mut window_options = MainWindowOptions::default();
     let mut title_bar = TitleBarOptions::default();
     title_bar.style = TitleBarStyle::Hidden;
-    title_bar.height = Some(Points(52.0));
+    title_bar.height = Some(Points(38.0));
     window_options.attributes.title_bar = Some(title_bar);
     window_options.attributes.min_size = Some(Some(Size::new(Points(640.0), Points(480.0))));
     if launch.mode == LaunchMode::Tray && !launch.host_only {
@@ -128,6 +129,36 @@ fn main() -> std::process::ExitCode {
         .main_window(window_options);
     nsh_platform_windows::set_ui_sets(vec![miocube_onboarding::ui_registry()]);
     nsh_platform_windows::run_app(nsh_platform_windows::AppSource::Rust(root), options)
+}
+
+#[cfg(windows)]
+fn preload_window_appearance(data_dir: Option<&std::path::Path>) -> nsh_core::prelude::Appearance {
+    use nsh_core::prelude::Appearance;
+
+    let mut candidates = Vec::new();
+    if let Some(dir) = data_dir {
+        candidates.push(dir.join("ui-preferences.json"));
+        candidates.push(dir.join("config").join("ui-preferences.json"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty()) {
+        let base = std::path::PathBuf::from(local).join(miocube_onboarding::APP_ID);
+        candidates.push(base.join("ui-preferences.json"));
+        candidates.push(base.join("config").join("ui-preferences.json"));
+    }
+    for path in candidates {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        return match json["appearance_mode"].as_str() {
+            Some("light") => Appearance::Light,
+            Some("dark") => Appearance::Dark,
+            _ => Appearance::System,
+        };
+    }
+    Appearance::System
 }
 
 #[cfg(windows)]

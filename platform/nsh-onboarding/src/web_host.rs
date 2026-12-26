@@ -92,11 +92,13 @@ fn exchange_result(replies: &Value, peer: &str, protocol: &str) -> String {
 
 impl Ui {
     pub(super) fn screen_region(self) -> AnyElement {
-        let p = UiPalette::light();
         let phase = computed(move || self.state.with(|s| s.stage.clone()));
-        dynamic(move || match phase.get() {
-            Stage::Ready => self.workbench(),
-            stage => self.scrolling_page(self.entry(stage, p).into_element()),
+        dynamic(move || {
+            let p = self.palette();
+            match phase.get() {
+                Stage::Ready => self.workbench(),
+                stage => self.scrolling_page(self.entry(stage, p).into_element()),
+            }
         })
         .into_element()
     }
@@ -1111,7 +1113,7 @@ mod tests {
                 .child(text(move || {
                     ui.state.with(|s| s.terminal_output.to_string())
                 }))
-                .child(ui.transfers(UiPalette::light()))
+                .child(ui.transfers(ui.palette()))
         }
 
         let clock = Clock::manual(SystemTime::UNIX_EPOCH);

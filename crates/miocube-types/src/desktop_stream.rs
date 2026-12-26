@@ -966,6 +966,16 @@ impl ViewerPrefs {
         self
     }
 
+    /// Projects per-peer custom FPS/bitrate caps onto this copy of viewer prefs
+    /// and safely clamps `Custom(_)` back to `120 FPS` / `50M` when the target
+    /// peer does not configure a custom upper slot.
+    pub fn with_peer_caps(mut self, caps: PeerStreamCaps) -> Self {
+        let caps = caps.normalized();
+        self.custom_max_fps = caps.custom_max_fps;
+        self.custom_max_bitrate_mbps = caps.custom_max_bitrate_mbps;
+        self.normalized()
+    }
+
     pub fn stream_settings(self) -> StreamSettings {
         StreamSettings {
             codec: self.codec,
@@ -1091,6 +1101,49 @@ impl ViewerPrefsPatch {
                         .map(MaxBitrate::CustomMbps)
                         .unwrap_or(MaxBitrate::Mbps50);
                 }
+            }
+        }
+    }
+}
+
+/// Per-peer viewer custom upper FPS/bitrate slots persisted by `NodeId`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerStreamCaps {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_max_fps: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_max_bitrate_mbps: Option<u16>,
+}
+
+impl PeerStreamCaps {
+    pub fn normalized(self) -> Self {
+        Self {
+            custom_max_fps: normalize_custom_max_fps(self.custom_max_fps),
+            custom_max_bitrate_mbps: normalize_custom_max_bitrate_mbps(
+                self.custom_max_bitrate_mbps,
+            ),
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        let n = self.normalized();
+        n.custom_max_fps.is_none() && n.custom_max_bitrate_mbps.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PeerStreamCapsPatch {
+    CustomMaxFps(Option<u16>),
+    CustomMaxBitrateMbps(Option<u16>),
+}
+
+impl PeerStreamCapsPatch {
+    pub fn apply(self, caps: &mut PeerStreamCaps) {
+        match self {
+            Self::CustomMaxFps(fps) => caps.custom_max_fps = normalize_custom_max_fps(fps),
+            Self::CustomMaxBitrateMbps(mbps) => {
+                caps.custom_max_bitrate_mbps = normalize_custom_max_bitrate_mbps(mbps);
             }
         }
     }

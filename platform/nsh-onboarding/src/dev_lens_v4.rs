@@ -641,7 +641,7 @@ fn workstation_card(
     } else if item.workspaces.loading {
         p.amber
     } else {
-        Color::rgba(148, 163, 184, 125)
+        p.terminal_muted
     };
 
     let stage_top_clickable = button()
@@ -695,7 +695,7 @@ fn workstation_card(
                     .text_color(if item.workspaces.error.is_some() {
                         p.amber
                     } else {
-                        Color::rgba(148, 163, 184, 165)
+                        p.terminal_muted
                     }),
                 ),
         );
@@ -718,10 +718,10 @@ fn workstation_card(
                 .h(px(24.0))
                 .px(px(9.0))
                 .rounded(px(8.0))
-                .bg(Color::rgba(255, 255, 255, 22))
+                .bg(p.terminal_header)
                 .border_1()
-                .border_color(Color::rgba(255, 255, 255, 38))
-                .hover(|s| s.bg(Color::rgba(255, 255, 255, 36)))
+                .border_color(p.terminal_border)
+                .hover(|s| s.bg(p.terminal_border))
                 .on_press(move || launch_terminal_action(ui, &target_default, None))
                 .child(
                     text("打开终端")
@@ -737,14 +737,14 @@ fn workstation_card(
             let target_peer = name.clone();
             let is_primary = idx == 0;
             let bg = if is_primary {
-                Color::rgba(255, 255, 255, 30)
+                p.terminal_border
             } else {
-                Color::rgba(255, 255, 255, 16)
+                p.terminal_header
             };
             let border = if is_primary {
-                Color::rgba(255, 255, 255, 48)
+                p.terminal_muted
             } else {
-                Color::rgba(255, 255, 255, 28)
+                p.terminal_border
             };
             let mut pill = button()
                 .accessibility_label(Some(SharedString::from(format!(
@@ -759,7 +759,13 @@ fn workstation_card(
                 .bg(bg)
                 .border_1()
                 .border_color(border)
-                .hover(|s| s.bg(Color::rgba(255, 255, 255, 42)))
+                .hover(|s| {
+                    if is_primary {
+                        s.opacity(0.88)
+                    } else {
+                        s.bg(p.terminal_border)
+                    }
+                })
                 .on_press(move || launch_terminal_action(ui, &target_peer, Some(&ws_open)));
             if is_primary {
                 pill = pill.child(
@@ -791,10 +797,10 @@ fn workstation_card(
                     .h(px(24.0))
                     .px(px(7.0))
                     .rounded(px(8.0))
-                    .bg(Color::rgba(255, 255, 255, 16))
+                    .bg(p.terminal_header)
                     .border_1()
-                    .border_color(Color::rgba(255, 255, 255, 28))
-                    .hover(|s| s.bg(Color::rgba(255, 255, 255, 32)))
+                    .border_color(p.terminal_border)
+                    .hover(|s| s.bg(p.terminal_border))
                     .on_press(move || {
                         ui.send(Action::ListTerminalWorkspaces {
                             peer: peer_for_more.clone(),

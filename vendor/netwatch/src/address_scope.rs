@@ -498,6 +498,8 @@ pub(crate) fn is_tunnel_interface_name(
             "cf-warp",
             "wintun",
             "sing-box",
+            "clash",
+            "mihomo",
             "nebula",
             "hamachi",
             "easytier",
@@ -542,6 +544,8 @@ pub(crate) fn is_tunnel_interface_name(
             "tun adapter",
             "ppp adapter",
             "sing-box",
+            "clash",
+            "mihomo",
         ];
         KEYWORDS.iter().any(|kw| lower.contains(kw))
     }
@@ -603,6 +607,7 @@ pub(crate) fn is_virtual_bridge_interface_name(
         const KEYWORDS: &[&str] = &[
             "hyper-v virtual ethernet",
             "vmware virtual ethernet",
+            "vmware network adapter",
             "virtualbox host-only",
             "virtual switch",
             "default switch",
@@ -612,7 +617,7 @@ pub(crate) fn is_virtual_bridge_interface_name(
         KEYWORDS.iter().any(|kw| lower.contains(kw))
     }
 
-    if has_bridge_name(name) {
+    if has_bridge_name(name) || has_bridge_keyword(name) {
         return true;
     }
     if let Some(friendly) = friendly_name
@@ -1398,6 +1403,33 @@ impl State {
             .map(|c| c.ip)
             .collect()
     }
+
+    /// Returns advertisable local IP addresses residing on up, non-excluded
+    /// physical regular interfaces (`InterfaceKind::Regular`), ordered by
+    /// canonical address-scope priority.
+    ///
+    /// Excludes virtual bridges (WSL2/Hyper-V/Docker/VMware/etc.), virtual
+    /// tunnels (Tailscale/WireGuard/Clash/MioCube/etc.), loopback, APIPA
+    /// (`169.254.0.0/16`), link-local (`fe80::/10`), and Fake-IP (`198.18.0.0/15`).
+    pub fn physical_regular_ips(&self) -> Vec<IpAddr> {
+        let regular_ifaces: Vec<&Interface> = self
+            .interfaces
+            .values()
+            .filter(|i| {
+                i.is_up()
+                    && i.kind() == InterfaceKind::Regular
+                    && !is_excluded_virtual_interface(i)
+            })
+            .collect();
+        order_interface_candidates(
+            &regular_ifaces,
+            self.default_route_interface.as_deref(),
+            None,
+        )
+        .into_iter()
+        .map(|c| c.ip)
+        .collect()
+    }
 }
 
 fn interface_private_lan_tier(is_default_route: bool, is_virtual_bridge: bool) -> u8 {
@@ -1983,6 +2015,8 @@ mod tests {
                 Some("Cisco AnyConnect Secure Mobility Client Virtual Miniport Adapter"),
             ),
             ("{GUID}", Some("sing-box"), Some("sing-box Tun Adapter")),
+            ("clash0", Some("Clash"), Some("Clash Tunnel")),
+            ("mihomo0", Some("Mihomo"), None),
         ] {
             assert!(
                 is_tunnel_interface_name(name, friendly, desc),
@@ -2023,6 +2057,7 @@ mod tests {
                 Some("vEthernet (WSL)"),
                 Some("Hyper-V Virtual Ethernet Adapter"),
             ),
+            ("{GUID}", Some("VMware Network Adapter VMnet8"), None),
         ] {
             assert!(
                 is_virtual_bridge_interface_name(name, friendly, desc),
@@ -2619,5 +2654,206 @@ mod tests {
         assert!(!state.source_routed_physical_bypass_works_with(peer_dst, wifi_ip, |_, _| {
             EgressLookup::Unknown
         }));
+    }
+
+    #[test]
+    fn physical_regular_ips_excludes_virtual_adapters_apipa_and_fake_ip() {
+        let make_iface = |name: &str,
+                          friendly: Option<&str>,
+                          desc: Option<&str>,
+                          index: u32,
+                          kind: InterfaceKind,
+                          is_up: bool,
+                          addrs: Vec<IpNet>| {
+            Interface::from_spec(InterfaceSpec {
+                name: name.to_string(),
+                friendly_name: friendly.map(str::to_string),
+                description: desc.map(str::to_string),
+                index,
+                is_up,
+                mac_addr: None,
+                addrs,
+                kind,
+                is_default_route: false,
+            })
+        };
+
+        let virtual_and_offline_only = vec![
+            make_iface(
+                "{GUID-WSL}",
+                Some("vEthernet (WSL)"),
+                Some("Hyper-V Virtual Ethernet Adapter"),
+                10,
+                InterfaceKind::Regular,
+                true,
+                vec![IpNet::V4(
+                    Ipv4Net::new(Ipv4Addr::new(172, 24, 16, 1), 20).unwrap(),
+                )],
+            ),
+            make_iface(
+                "docker0",
+                None,
+                None,
+                11,
+                InterfaceKind::Regular,
+                true,
+                vec![IpNet::V4(
+                    Ipv4Net::new(Ipv4Addr::new(172, 17, 0, 1), 16).unwrap(),
+                )],
+            ),
+            make_iface(
+                "{GUID-VMWARE}",
+                Some("VMware Network Adapter VMnet8"),
+                None,
+                12,
+                InterfaceKind::Regular,
+                true,
+                vec![IpNet::V4(
+                    Ipv4Net::new(Ipv4Addr::new(192, 168, 88, 1), 24).unwrap(),
+                )],
+            ),
+            make_iface(
+                "tailscale0",
+                Some("Tailscale"),
+                Some("Tailscale Tunnel"),
+                13,
+                InterfaceKind::Regular,
+                true,
+                vec![
+                    IpNet::V4(Ipv4Net::new(Ipv4Addr::new(100, 64, 0, 10), 32).unwrap()),
+                    IpNet::V6 {
+                        net: Ipv6Net::new("fd7a:115c:a1e0::1".parse::<Ipv6Addr>().unwrap(), 128)
+                            .unwrap(),
+                        scope_id: 0,
+                        flags: Ipv6AddrFlags::default(),
+                    },
+                ],
+            ),
+            make_iface(
+                "wg0",
+                None,
+                Some("WireGuard Tunnel"),
+                14,
+                InterfaceKind::Regular,
+                true,
+                vec![IpNet::V4(
+                    Ipv4Net::new(Ipv4Addr::new(10, 8, 0, 2), 24).unwrap(),
+                )],
+            ),
+            make_iface(
+                "clash0",
+                Some("Clash"),
+                None,
+                15,
+                InterfaceKind::Regular,
+                true,
+                vec![
+                    IpNet::V4(Ipv4Net::new(Ipv4Addr::new(198, 18, 0, 1), 15).unwrap()),
+                    IpNet::V4(Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 1), 24).unwrap()),
+                ],
+            ),
+            make_iface(
+                "miocube0",
+                Some("MioCube"),
+                Some("MioCube Wintun Tunnel"),
+                16,
+                InterfaceKind::Tunnel,
+                true,
+                vec![IpNet::V4(
+                    Ipv4Net::new(Ipv4Addr::new(10, 200, 0, 1), 24).unwrap(),
+                )],
+            ),
+            make_iface(
+                "lo",
+                None,
+                None,
+                1,
+                InterfaceKind::Regular,
+                true,
+                vec![
+                    IpNet::V4(Ipv4Net::new(Ipv4Addr::LOCALHOST, 8).unwrap()),
+                    IpNet::V6 {
+                        net: Ipv6Net::new(Ipv6Addr::LOCALHOST, 128).unwrap(),
+                        scope_id: 0,
+                        flags: Ipv6AddrFlags::default(),
+                    },
+                ],
+            ),
+            // Unplugged physical Ethernet (down)
+            make_iface(
+                "eth0",
+                Some("Ethernet"),
+                Some("Intel(R) Ethernet Controller"),
+                2,
+                InterfaceKind::Regular,
+                false,
+                vec![IpNet::V4(
+                    Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 50), 24).unwrap(),
+                )],
+            ),
+            // Physical Wi-Fi up with only APIPA, Fake-IP, and link-local IPv6
+            make_iface(
+                "wlan0",
+                Some("Wi-Fi"),
+                Some("Intel(R) Wi-Fi 6E AX211"),
+                3,
+                InterfaceKind::Regular,
+                true,
+                vec![
+                    IpNet::V4(Ipv4Net::new(Ipv4Addr::new(169, 254, 10, 20), 16).unwrap()),
+                    IpNet::V4(Ipv4Net::new(Ipv4Addr::new(198, 18, 0, 7), 15).unwrap()),
+                    IpNet::V6 {
+                        net: Ipv6Net::new("fe80::1".parse::<Ipv6Addr>().unwrap(), 64).unwrap(),
+                        scope_id: 3,
+                        flags: Ipv6AddrFlags::default(),
+                    },
+                ],
+            ),
+        ];
+
+        let offline_state = State::from_interfaces(virtual_and_offline_only.clone(), None);
+        assert!(
+            offline_state.physical_regular_ips().is_empty(),
+            "virtual bridges, tunnels, APIPA, Fake-IP, loopback, and down NICs must not report physical local IPs"
+        );
+        // Existing `LocalAddresses.regular` keeps its candidate/routing semantics intact.
+        assert!(!offline_state.local_addresses.regular.is_empty());
+
+        let mut online_ifaces = virtual_and_offline_only;
+        online_ifaces.push(make_iface(
+            "enp3s0",
+            Some("Ethernet 2"),
+            Some("Realtek PCIe GbE Family Controller"),
+            4,
+            InterfaceKind::Regular,
+            true,
+            vec![
+                IpNet::V4(Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 50), 24).unwrap()),
+                IpNet::V4(Ipv4Net::new(Ipv4Addr::new(169, 254, 1, 2), 16).unwrap()),
+                IpNet::V4(Ipv4Net::new(Ipv4Addr::new(198, 18, 0, 8), 15).unwrap()),
+                IpNet::V6 {
+                    net: Ipv6Net::new("fe80::2".parse::<Ipv6Addr>().unwrap(), 64).unwrap(),
+                    scope_id: 4,
+                    flags: Ipv6AddrFlags::default(),
+                },
+                IpNet::V6 {
+                    net: Ipv6Net::new(
+                        "2408:8409:1823:b0c::5".parse::<Ipv6Addr>().unwrap(),
+                        64,
+                    )
+                    .unwrap(),
+                    scope_id: 0,
+                    flags: Ipv6AddrFlags::default(),
+                },
+            ],
+        ));
+        let online_state = State::from_interfaces(online_ifaces, Some("enp3s0".to_string()));
+        assert_eq!(
+            online_state.physical_regular_ips(),
+            vec![
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+                IpAddr::V6("2408:8409:1823:b0c::5".parse::<Ipv6Addr>().unwrap()),
+            ]
+        );
     }
 }

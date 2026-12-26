@@ -1960,6 +1960,7 @@ mod transport {
         let client = android_bridge::running_client().ok_or("MioCube 节点未运行。")?;
         let peer_id = peer.to_string();
         let (prefs_store, has_persisted_prefs) = open_android_prefs_store();
+        let prefs_store = prefs_store.map(|store| store.for_peer(&peer_id));
         let (offer_tx, offer_rx) = tokio::sync::oneshot::channel();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let handle = android_bridge::with_running_client(&client, || {
@@ -3397,6 +3398,100 @@ mod transport {
             assert_eq!(tel[10], 0);
             assert_eq!(tel[11], 1);
             assert_eq!(session2.initial_prefs().0, ViewerPrefs::default());
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn peer_scoped_prefs_store_isolates_android_sessions_and_tracks_live_cap_updates() {
+            use miocube_types::desktop_stream::{PeerStreamCaps, PeerStreamCapsPatch};
+
+            let dir = std::env::temp_dir().join(format!(
+                "miocube-android-stream-peer-caps-test-{}-{}",
+                std::process::id(),
+                NEXT_HANDLE.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let store = ViewerPrefsStore::open(dir.clone());
+            store
+                .apply_peer_caps_patch("PEER-240", PeerStreamCapsPatch::CustomMaxFps(Some(240)))
+                .unwrap();
+            store
+                .apply_peer_caps_patch(
+                    "PEER-240",
+                    PeerStreamCapsPatch::CustomMaxBitrateMbps(Some(200)),
+                )
+                .unwrap();
+
+            let scoped_a = store.for_peer("peer-240");
+            let mut rx_a = scoped_a.subscribe();
+            let session_a = AndroidStreamSession::new_with_prefs_store(
+                10,
+                Weak::new(),
+                Some(FORMAT),
+                ViewerInputIntent::Interactive,
+                Some(scoped_a),
+                true,
+            );
+            {
+                let mut state = session_a.state.lock().unwrap();
+                state.settings = Some(StreamSettings::with_codec(Codec::H264));
+                state.supported_codecs = vec![Codec::H264, Codec::Hevc, Codec::Av1];
+            }
+            session_a.patch_prefs(Codec::Hevc as i32, -1, 240, 200, -1, -1, -1);
+            let tel_a = session_a.telemetry_snapshot();
+            assert_eq!(tel_a[6], 240);
+            assert_eq!(tel_a[8], 200);
+            assert_eq!(tel_a[15], 240);
+            assert_eq!(tel_a[16], 200);
+
+            // Opening a second peer with default caps clamps back to 120 FPS / 50M without leaking custom slots.
+            let scoped_b = store.for_peer("peer-default");
+            let mut rx_b = scoped_b.subscribe();
+            let session_b = AndroidStreamSession::new_with_prefs_store(
+                11,
+                Weak::new(),
+                Some(FORMAT),
+                ViewerInputIntent::Interactive,
+                Some(scoped_b),
+                true,
+            );
+            let (prefs_b, _) = session_b.initial_prefs();
+            assert_eq!(prefs_b.custom_max_fps, None);
+            assert_eq!(prefs_b.custom_max_bitrate_mbps, None);
+            assert_eq!(prefs_b.target_fps, TargetFps::Fps120);
+            assert_eq!(prefs_b.max_bitrate, MaxBitrate::Mbps50);
+            let tel_b = session_b.telemetry_snapshot();
+            assert_eq!(tel_b[15], 0);
+            assert_eq!(tel_b[16], 0);
+
+            // Persisted peer_caps survived patch_prefs on disk.
+            let reopened = ViewerPrefsStore::open(dir.clone());
+            assert_eq!(
+                reopened.peer_caps("peer-240"),
+                PeerStreamCaps {
+                    custom_max_fps: Some(240),
+                    custom_max_bitrate_mbps: Some(200),
+                }
+            );
+
+            // Clearing peer-240 caps wakes only peer-240's watcher and clamps the active session.
+            let _ = rx_a.borrow_and_update();
+            let _ = rx_b.borrow_and_update();
+            store
+                .apply_peer_caps_patch("peer-240", PeerStreamCapsPatch::CustomMaxFps(None))
+                .unwrap();
+            store
+                .apply_peer_caps_patch("peer-240", PeerStreamCapsPatch::CustomMaxBitrateMbps(None))
+                .unwrap();
+            assert!(rx_a.has_changed().unwrap());
+            let latest_a = rx_a.borrow_and_update().1;
+            session_a.sync_custom_bounds_from_prefs(latest_a);
+            let tel_a_after = session_a.telemetry_snapshot();
+            assert_eq!(tel_a_after[6], 120);
+            assert_eq!(tel_a_after[8], 6);
+            assert_eq!(tel_a_after[15], 0);
+            assert_eq!(tel_a_after[16], 0);
 
             let _ = std::fs::remove_dir_all(&dir);
         }

@@ -6,26 +6,30 @@
 
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     rc::Rc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use miocube_types::host_ipc::{LocalApiAccessTier, LocalApiNetcheckSummary, LocalApiSecret};
-use nsh_base::input;
+use miocube_types::host_ipc::{LocalApiAccessTier, LocalApiSecret};
 use nsh_base::button;
+use nsh_base::input;
 use nsh_core::{
-    Color,
+    Color, LineHeight,
     element::{clipboard_string, dynamic, each, set_clipboard, set_interval, when},
     prelude::*,
 };
 
 use crate::{
-    AddDeviceSheetPage, Overlay, Route, SettingsSheetPage, Ui,
-    devices_v3::device_connection,
+    AddDeviceSheetPage, NotifSheetPage, Overlay, Route, SettingsSheetPage, Ui,
+    diag_slots::{
+        DiagActionKind, DiagStepRow, DiagStepTone, evaluate_global_checkup, evaluate_peer_checkup,
+        evaluate_topbar_health,
+    },
     diagnostics::{self, Summary},
     node::{
         AclService, Action, HostFeaturesSnapshot, NetcheckState, OneShotSecretKind, PrecodeState,
-        RuntimeMode, Snapshot,
+        Snapshot,
     },
     onboarding_v3::{QrCallbacks, camera_button, load_qr_button, received_link},
     recovery_v3::button_row,
@@ -36,6 +40,8 @@ use crate::{
         copy_local_only_secret, inline_note, section_block_header, short_node_id, status_dot,
     },
 };
+#[cfg(windows)]
+use crate::node::RuntimeMode;
 
 // ===========================================================================
 // 1. Status Popover (`render_status_popover`)
@@ -55,36 +61,7 @@ pub(crate) fn render_status_popover(ui: Ui, p: UiPalette) -> AnyElement {
         })
     });
     let paused = computed(move || state.with(|s| s.network_paused));
-    let status_meta = computed(move || {
-        state.with(|s| {
-            let reconnecting = matches!(
-                s.runtime_mode,
-                RuntimeMode::ServiceAttached {
-                    pipe_connected: false,
-                    ..
-                }
-            );
-            if reconnecting {
-                return ("后台服务重连中".to_owned(), Tone::Red);
-            }
-            if s.network_paused {
-                return ("同步已暂停".to_owned(), Tone::Amber);
-            }
-            let online = s
-                .devices
-                .iter()
-                .filter(|d| !d.own && device_connection(s, d).1)
-                .count();
-            let total = s.devices.iter().filter(|d| !d.own).count();
-            if total == 0 {
-                ("仅本机 · 尚未添加其他设备".to_owned(), Tone::Neutral)
-            } else if online > 0 {
-                (format!("{online} 台设备在线"), Tone::Green)
-            } else {
-                ("当前无其他在线设备".to_owned(), Tone::Neutral)
-            }
-        })
-    });
+    let topbar_health = computed(move || evaluate_topbar_health(ui));
 
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     let controlling_target = computed(move || {
@@ -96,6 +73,17 @@ pub(crate) fn render_status_popover(ui: Ui, p: UiPalette) -> AnyElement {
         })
     });
 
+    let popover_radius = match ui.skin() {
+        crate::theme_v4::PlatformSkin::FluentWin11 => 8.0,
+        crate::theme_v4::PlatformSkin::AppleDesktop => 14.0,
+        crate::theme_v4::PlatformSkin::Material3Android => 16.0,
+    };
+    let popover_shadow = if p.is_dark() {
+        Color::rgba(0, 0, 0, 140)
+    } else {
+        Color::rgba(15, 23, 42, 48)
+    };
+
     let popover_card = view()
         .absolute()
         .top(px(56.0))
@@ -105,17 +93,17 @@ pub(crate) fn render_status_popover(ui: Ui, p: UiPalette) -> AnyElement {
         .flex_col()
         .gap(px(10.0))
         .p(px(12.0))
-        .rounded(px(16.0))
+        .rounded(px(popover_radius))
         .bg(p.bg_canvas)
         .border_1()
         .border_color(p.border_strong)
         .shadow([BoxShadow {
             offset_y: px(16.0),
             blur: px(40.0),
-            color: Color::rgba(15, 23, 42, 48),
+            color: popover_shadow,
             ..BoxShadow::default()
         }])
-        // Header: self device name + online/paused subtitle + status dot
+        // Header: self device name + unified health headline/subline + status dot
         .child(
             view()
                 .flex_row()
@@ -136,12 +124,22 @@ pub(crate) fn render_status_popover(ui: Ui, p: UiPalette) -> AnyElement {
                                 .text_color(p.text_1),
                         )
                         .child(
-                            text(move || status_meta.get().0)
+                            text(move || topbar_health.with(|h| h.popover_headline.clone()))
                                 .text_size(px(12.0))
                                 .text_color(p.text_2),
-                        ),
+                        )
+                        .child(dynamic(move || {
+                            let sub = topbar_health.with(|h| h.popover_subline.clone());
+                            (!sub.is_empty()).then(|| {
+                                text(sub)
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_3)
+                            })
+                        })),
                 )
-                .child(dynamic(move || status_dot(Some(status_meta.get().1), p))),
+                .child(dynamic(move || {
+                    status_dot(Some(diag_tone_to_kit(topbar_health.with(|h| h.tone))), p)
+                })),
         );
 
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
@@ -173,8 +171,7 @@ pub(crate) fn render_status_popover(ui: Ui, p: UiPalette) -> AnyElement {
                 .bg(Color::TRANSPARENT)
                 .hover(|s| s.bg(p.bg_hover))
                 .on_press(move || {
-                    ui.overlay.set(Some(Overlay::Diag));
-                    ui.send(Action::RunNetcheck);
+                    ui.open_diag(None);
                 })
                 .child(
                     apple_list_row(p, false)
@@ -308,164 +305,552 @@ pub(crate) fn render_status_popover(ui: Ui, p: UiPalette) -> AnyElement {
 // 2. Self-Diagnostics Sheet (`render_diag_sheet`)
 // ===========================================================================
 
-#[derive(Clone, PartialEq, Eq)]
-enum DiagFix {
-    ResumeNetwork,
-    #[cfg(not(windows))]
-    RetryConnect,
-    #[cfg(windows)]
-    StartBackgroundService,
-    #[cfg(windows)]
-    RestartBackgroundService,
-    RunNetcheck,
-    OpenRelaySettings,
+fn diag_tone_to_kit(tone: DiagStepTone) -> Tone {
+    match tone {
+        DiagStepTone::Green => Tone::Green,
+        DiagStepTone::BlueInfo => Tone::Blue,
+        DiagStepTone::Amber => Tone::Amber,
+        DiagStepTone::Red => Tone::Red,
+        DiagStepTone::Muted => Tone::Neutral,
+    }
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct DiagIssue {
-    tone: Tone,
-    title: String,
-    detail: String,
-    fix: Option<(&'static str, DiagFix)>,
+fn diag_verdict_visual(tone: DiagStepTone, p: UiPalette) -> (UiIcon, Color, Color) {
+    match tone {
+        DiagStepTone::Green => (UiIcon::Check, p.green_soft, p.green),
+        DiagStepTone::BlueInfo => (UiIcon::Activity, p.accent_soft, p.accent),
+        DiagStepTone::Amber => (UiIcon::Warning, p.amber_soft, p.amber),
+        DiagStepTone::Red => (UiIcon::Warning, p.red_soft, p.red),
+        DiagStepTone::Muted => (UiIcon::Activity, p.bg_subtle, p.text_3),
+    }
 }
 
-/// 620px three-tier funnel self-diagnostics sheet.
+fn render_diag_step_indicator(tone: DiagStepTone, p: UiPalette) -> View {
+    let base = view()
+        .size(px(22.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .items_center()
+        .justify_center();
+    match tone {
+        DiagStepTone::Green => base.bg(p.green_soft).child(icon_view(UiIcon::Check, 13.0, p.green)),
+        DiagStepTone::BlueInfo => base
+            .bg(p.accent_soft)
+            .child(view().size(px(8.0)).rounded_full().bg(p.accent)),
+        DiagStepTone::Amber => base.bg(p.amber_soft).child(
+            text("!")
+                .text_size(px(12.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(p.amber),
+        ),
+        DiagStepTone::Red => base.bg(p.red_soft).child(icon_view(UiIcon::Close, 12.0, p.red)),
+        DiagStepTone::Muted => base
+            .bg(p.bg_subtle)
+            .child(view().size(px(7.0)).rounded_full().bg(p.dot_offline)),
+    }
+}
+
+fn render_diag_steps_card(steps: [DiagStepRow; 3], p: UiPalette) -> View {
+    let mut card = apple_group_card(p);
+    for (idx, step) in steps.into_iter().enumerate() {
+        let detail_color = match step.tone {
+            DiagStepTone::Red => p.red_ink,
+            DiagStepTone::Amber => p.amber_ink,
+            DiagStepTone::BlueInfo => p.note_blue_ink,
+            DiagStepTone::Green => p.text_2,
+            DiagStepTone::Muted => p.text_3,
+        };
+        card = card.child(
+            apple_list_row(p, idx > 0)
+                .items_start()
+                .gap(px(10.0))
+                .child(render_diag_step_indicator(step.tone, p))
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            text(step.title)
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_1),
+                        )
+                        .child(
+                            text(step.detail)
+                                .text_size(px(12.0))
+                                .line_height(LineHeight::Multiple(1.45))
+                                .text_color(detail_color),
+                        ),
+                ),
+        );
+    }
+    card
+}
+
+fn capability_service_label(service: AclService) -> &'static str {
+    match service {
+        AclService::DesktopInput => "共享键鼠",
+        AclService::DesktopStream => "远程桌面",
+        AclService::Clipboard => "通用剪贴板",
+        AclService::Notifications => "通知同步",
+        AclService::Files => "接收文件",
+        AclService::Terminal => "远程终端",
+        AclService::TcpForward => "TCP 转发",
+        AclService::UdpForward => "UDP 转发",
+        AclService::Web => "网页服务",
+    }
+}
+
+fn open_capability_service_overlay(ui: Ui, service: AclService) {
+    let overlay = match service {
+        AclService::DesktopInput => Overlay::DeskMat,
+        AclService::DesktopStream => Overlay::RemoteDesktopOpts,
+        AclService::Clipboard => Overlay::ClipboardOpts,
+        AclService::Notifications => Overlay::NotifOpts(NotifSheetPage::Root),
+        AclService::Files => Overlay::FilesOpts,
+        AclService::Terminal
+        | AclService::TcpForward
+        | AclService::UdpForward
+        | AclService::Web => Overlay::Settings(SettingsSheetPage::LocalServices),
+    };
+    ui.overlay.set(Some(overlay));
+}
+
+fn trigger_peer_probe(ui: Ui, peer_id: &str) -> bool {
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+    {
+        crate::links::start_peer_ping(ui, peer_id)
+    }
+    #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
+    {
+        let _ = (ui, peer_id);
+        false
+    }
+}
+
+fn execute_diag_action(ui: Ui, summary: Memo<Summary>, kind: DiagActionKind) {
+    match kind {
+        DiagActionKind::RunNetcheck => {
+            ui.send(Action::RunNetcheck);
+        }
+        DiagActionKind::PingPeer(peer_id) => {
+            let _ = trigger_peer_probe(ui, &peer_id);
+            ui.send(Action::RunNetcheck);
+        }
+        DiagActionKind::DismissSlowPeer(peer_id) => {
+            ui.dismiss_slow_peer(peer_id);
+            ui.close_overlay();
+        }
+        DiagActionKind::CopySummary => {
+            set_clipboard(summary.with_untracked(Summary::to_clipboard_text));
+            ui.show_toast("已复制排障摘要".to_owned());
+        }
+        DiagActionKind::ResumeNetwork => {
+            ui.send(Action::ResumeNetwork);
+        }
+        DiagActionKind::StartOrReconnectService => {
+            #[cfg(windows)]
+            {
+                let pipe_connected = ui.state.with_untracked(|s| {
+                    matches!(
+                        s.runtime_mode,
+                        RuntimeMode::ServiceAttached {
+                            pipe_connected: true,
+                            ..
+                        }
+                    )
+                });
+                if pipe_connected {
+                    ui.send(Action::RestartBackgroundService);
+                } else {
+                    ui.send(Action::ControlBackgroundService(true));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                ui.send(Action::Retry);
+            }
+        }
+        DiagActionKind::EnableDataRelay => {
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            {
+                ui.send(Action::MemberDataRelayEnabled(true));
+            }
+            #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+            {
+                ui.send(Action::RunNetcheck);
+            }
+        }
+    }
+}
+
+/// 620px dual-perspective (Single-Peer / Global) minimalist self-diagnostics sheet.
 pub(crate) fn render_diag_sheet(ui: Ui, p: UiPalette) -> AnyElement {
     let state = ui.state;
     let details_open = signal(false);
+    let auto_pinged_peers: Signal<BTreeSet<String>> = signal(BTreeSet::new());
     let summary = computed(move || state.with(Summary::from_snapshot));
-    let issues = computed(move || state.with(collect_diag_issues));
     let netcheck_running = computed(move || state.with(|s| s.netcheck == NetcheckState::Running));
 
-    // Tier 1: Verdict card + real issue list
-    let verdict_card = dynamic(move || {
-        let current_issues = issues.get();
-        let has_red = current_issues.iter().any(|i| i.tone == Tone::Red);
-        let has_any = !current_issues.is_empty();
-        let (icon, tone, headline) = if has_red {
-            (
-                UiIcon::Warning,
-                Tone::Red,
-                format!("检测到 {} 项连接或服务异常", current_issues.len()),
-            )
-        } else if has_any {
-            (
-                UiIcon::Activity,
-                Tone::Amber,
-                format!("发现 {} 项可优化提示", current_issues.len()),
-            )
-        } else {
-            (UiIcon::Check, Tone::Green, "连接状态良好".to_owned())
+    // Single-fire auto probe when entering an offline peer's checkup view.
+    effect(move || {
+        let Some(peer_id) = ui.diag_focus_peer.get() else {
+            return;
         };
-        let (icon_bg, icon_fg) = match tone {
-            Tone::Green => (p.green_soft, p.green),
-            Tone::Amber => (p.amber_soft, p.amber),
-            Tone::Red => (p.red_soft, p.red),
-            _ => (p.accent_soft, p.accent),
-        };
-        let mode_line = summary.with(|s| s.mode_line().to_owned());
-        let link_line = summary.with(|s| s.link_line().to_owned());
-        let running = netcheck_running.get();
-
-        apple_group_card(p).child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .p(px(14.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(
-                            view()
-                                .size(px(40.0))
-                                .flex_shrink_0()
-                                .rounded(px(12.0))
-                                .bg(icon_bg)
-                                .items_center()
-                                .justify_center()
-                                .child(icon_view(icon, 20.0, icon_fg)),
-                        )
-                        .child(
-                            view()
-                                .flex_col()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .gap(px(3.0))
-                                .child(
-                                    text(headline)
-                                        .text_size(px(15.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text_1),
-                                )
-                                .child(text(mode_line).text_size(px(12.0)).text_color(p.text_2))
-                                .child(text(link_line).text_size(px(11.5)).text_color(p.text_3)),
-                        ),
-                )
-                .child(
-                    action_button_sm(
-                        if running { "体检中…" } else { "重新体检" },
-                        ButtonVariant::Primary,
-                        p,
-                        move || ui.send(Action::RunNetcheck),
-                    )
-                    .disabled(running),
-                ),
-        )
+        if auto_pinged_peers.with_untracked(|set| set.contains(&peer_id)) {
+            return;
+        }
+        let report = evaluate_peer_checkup(ui, &peer_id);
+        if report.auto_ping_needed {
+            auto_pinged_peers.update(|set| {
+                set.insert(peer_id.clone());
+            });
+            let _ = trigger_peer_probe(ui, &peer_id);
+        }
     });
 
-    let issues_list = dynamic(move || {
-        let current = issues.get();
-        if current.is_empty() {
-            return None;
+    // Tier 1: Dual-perspective minimalist checkup body (Single-Peer or Global Overview)
+    let primary_body = dynamic(move || {
+        let running = netcheck_running.get();
+        if let Some(peer_id) = ui.diag_focus_peer.get() {
+            render_peer_checkup_body(ui, &peer_id, running, summary, p)
+        } else {
+            render_global_checkup_body(ui, running, summary, p)
         }
-        let mut list = view().flex_col().gap(px(8.0));
-        for issue in current {
-            let border = match issue.tone {
-                Tone::Red => p.red_border,
-                Tone::Amber => p.amber_border,
-                _ => p.border,
-            };
-            let bg = match issue.tone {
-                Tone::Red => p.red_soft,
-                Tone::Amber => p.amber_soft,
-                _ => p.bg_card,
-            };
-            let fix_btn = issue.fix.map(|(label, fix)| {
-                action_button_xs(label, ButtonVariant::Secondary, p, move || match fix {
-                    DiagFix::ResumeNetwork => ui.send(Action::ResumeNetwork),
-                    #[cfg(not(windows))]
-                    DiagFix::RetryConnect => ui.send(Action::Retry),
-                    #[cfg(windows)]
-                    DiagFix::StartBackgroundService => {
-                        ui.send(Action::ControlBackgroundService(true))
-                    }
-                    #[cfg(windows)]
-                    DiagFix::RestartBackgroundService => {
-                        ui.send(Action::RestartBackgroundService)
-                    }
-                    DiagFix::RunNetcheck => ui.send(Action::RunNetcheck),
-                    DiagFix::OpenRelaySettings => {
-                        ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::RelayFromDiag)))
-                    }
-                })
-            });
-            list = list.child(
-                view()
+    });
+
+    // Tier 2: Subtle collapsed technical drawer toggle (default collapsed)
+    let toggle_details = dynamic(move || {
+        let open = details_open.get();
+        view()
+            .flex_row()
+            .justify_center()
+            .pt(px(2.0))
+            .child(
+                button()
+                    .accessibility_label(Some(SharedString::from("技术参数")))
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .p(px(12.0))
-                    .rounded(px(12.0))
+                    .gap(px(4.0))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(Color::TRANSPARENT)
+                    .hover(|s| s.bg(p.bg_hover))
+                    .on_press(move || details_open.set(!open))
+                    .child(
+                        text(if open { "收起技术参数" } else { "技术参数" })
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_3),
+                    )
+                    .child(
+                        text(if open { "▴" } else { "▾" })
+                            .text_size(px(11.5))
+                            .text_color(p.text_3),
+                    ),
+            )
+    });
+
+    // Tier 3: L2 technical parameters + redacted logs & detailed probe tools
+    let expanded_body = when(
+        move || details_open.get(),
+        move || {
+            let tech_lines_block = dynamic(move || {
+                let mut lines = if let Some(peer_id) = ui.diag_focus_peer.get() {
+                    evaluate_peer_checkup(ui, &peer_id).tech_lines
+                } else {
+                    evaluate_global_checkup(ui).tech_lines
+                };
+                let err_line = summary.with(Summary::error_line);
+                if err_line != "最近错误：无" && !lines.iter().any(|l| l == &err_line) {
+                    lines.push(err_line);
+                }
+                if lines.is_empty() {
+                    return None;
+                }
+                let mut box_view = view()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(p.bg_subtle)
                     .border_1()
-                    .border_color(border)
-                    .bg(bg)
+                    .border_color(p.border);
+                for line in lines {
+                    box_view = box_view.child(
+                        text(line)
+                            .text_size(px(11.5))
+                            .line_height(LineHeight::Multiple(1.45))
+                            .text_color(p.text_2),
+                    );
+                }
+                Some(box_view)
+            });
+
+            view()
+                .flex_col()
+                .gap(px(12.0))
+                .child(tech_lines_block)
+                .child(diag_details_section(ui, summary, p))
+        },
+    );
+
+    apple_sheet("连接体检与自诊断", 620.0, None, move || ui.close_overlay(), p)
+        .child(primary_body)
+        .child(toggle_details)
+        .child(expanded_body)
+        .into_element()
+}
+
+fn render_peer_checkup_body(
+    ui: Ui,
+    peer_id: &str,
+    running: bool,
+    summary: Memo<Summary>,
+    p: UiPalette,
+) -> AnyElement {
+    let report = evaluate_peer_checkup(ui, peer_id);
+    let (icon, icon_bg, icon_fg) = diag_verdict_visual(report.tone, p);
+
+    let top_bar = view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(
+            button()
+                .accessibility_label(Some(SharedString::from("查看全网概况")))
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(8.0))
+                .bg(Color::TRANSPARENT)
+                .hover(|s| s.bg(p.bg_hover))
+                .on_press(move || ui.diag_focus_peer.set(None))
+                .child(
+                    text("← 查看全网概况")
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.accent),
+                ),
+        )
+        .child(
+            text(report.peer_name)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_3),
+        );
+
+    let verdict_card = apple_group_card(p).child(
+        view()
+            .flex_row()
+            .items_start()
+            .gap(px(12.0))
+            .p(px(14.0))
+            .child(
+                view()
+                    .size(px(40.0))
+                    .flex_shrink_0()
+                    .rounded(px(12.0))
+                    .bg(icon_bg)
+                    .items_center()
+                    .justify_center()
+                    .child(icon_view(icon, 20.0, icon_fg)),
+            )
+            .child(
+                view()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap(px(4.0))
+                    .child(
+                        text(report.headline)
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_height(LineHeight::Multiple(1.35))
+                            .text_color(p.text_1),
+                    )
+                    .child((!report.body.is_empty()).then(|| {
+                        text(report.body)
+                            .text_size(px(12.5))
+                            .line_height(LineHeight::Multiple(1.5))
+                            .text_color(p.text_2)
+                    })),
+            ),
+    );
+
+    let steps_card = render_diag_steps_card(report.steps, p);
+
+    let (pri_label, pri_kind) = report.primary_action;
+    let pri_running =
+        running && matches!(pri_kind, DiagActionKind::RunNetcheck | DiagActionKind::PingPeer(_));
+    let pri_btn_label = if pri_running { "探测中…" } else { pri_label };
+
+    let mut actions_row = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(8.0));
+    if let Some((sec_label, sec_kind)) = report.secondary_action {
+        actions_row = actions_row.child(action_button_sm(
+            sec_label,
+            ButtonVariant::Secondary,
+            p,
+            move || execute_diag_action(ui, summary, sec_kind.clone()),
+        ));
+    }
+    actions_row = actions_row.child(
+        action_button_sm(pri_btn_label, ButtonVariant::Primary, p, move || {
+            execute_diag_action(ui, summary, pri_kind.clone())
+        })
+        .disabled(pri_running),
+    );
+
+    view()
+        .flex_col()
+        .gap(px(12.0))
+        .child(top_bar)
+        .child(verdict_card)
+        .child(steps_card)
+        .child(actions_row)
+        .into_element()
+}
+
+fn render_global_checkup_body(
+    ui: Ui,
+    running: bool,
+    summary: Memo<Summary>,
+    p: UiPalette,
+) -> AnyElement {
+    let report = evaluate_global_checkup(ui);
+    let (icon, icon_bg, icon_fg) = diag_verdict_visual(report.tone, p);
+    let (pri_label, pri_kind) = report.primary_action;
+    let pri_running = running && matches!(pri_kind, DiagActionKind::RunNetcheck);
+    let pri_btn_label = if pri_running { "体检中…" } else { pri_label };
+
+    let verdict_card = apple_group_card(p).child(
+        view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .p(px(14.0))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        view()
+                            .size(px(40.0))
+                            .flex_shrink_0()
+                            .rounded(px(12.0))
+                            .bg(icon_bg)
+                            .items_center()
+                            .justify_center()
+                            .child(icon_view(icon, 20.0, icon_fg)),
+                    )
+                    .child(
+                        view()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(3.0))
+                            .child(
+                                text(report.headline)
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .line_height(LineHeight::Multiple(1.35))
+                                    .text_color(p.text_1),
+                            )
+                            .child((!report.subtitle.is_empty()).then(|| {
+                                text(report.subtitle)
+                                    .text_size(px(12.0))
+                                    .line_height(LineHeight::Multiple(1.45))
+                                    .text_color(p.text_2)
+                            })),
+                    ),
+            )
+            .child(
+                action_button_sm(pri_btn_label, ButtonVariant::Primary, p, move || {
+                    execute_diag_action(ui, summary, pri_kind.clone())
+                })
+                .disabled(pri_running),
+            ),
+    );
+
+    let steps_card = render_diag_steps_card(report.steps, p);
+
+    let peers_section = (!report.peer_rows.is_empty()).then(|| {
+        let mut card = apple_group_card(p);
+        for (idx, row) in report.peer_rows.into_iter().enumerate() {
+            let target_id = row.peer_id;
+            let row_tone = diag_tone_to_kit(row.tone);
+            card = card.child(
+                button()
+                    .accessibility_label(Some(SharedString::from(format!(
+                        "查看 {} 连接体检",
+                        row.peer_name
+                    ))))
+                    .w_full()
+                    .bg(Color::TRANSPARENT)
+                    .hover(|s| s.bg(p.bg_hover))
+                    .on_press(move || ui.diag_focus_peer.set(Some(target_id.clone())))
+                    .child(
+                        apple_list_row(p, idx > 0)
+                            .w_full()
+                            .child(
+                                text(row.peer_name)
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_1),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(badge(row.badge, row_tone, p))
+                                    .child(
+                                        text("›")
+                                            .text_size(px(14.5))
+                                            .text_color(p.text_3),
+                                    ),
+                            ),
+                    ),
+            );
+        }
+        view()
+            .flex_col()
+            .gap(px(6.0))
+            .child(section_block_header("设备连接状态", p))
+            .child(card)
+    });
+
+    let capability_section = (!report.capability_faults.is_empty()).then(|| {
+        let mut card = apple_group_card(p);
+        for (idx, (service, fault)) in report.capability_faults.into_iter().enumerate() {
+            let fault_key = fault.fault_key;
+            let action_btn = (!fault.action_label.is_empty()).then(|| {
+                action_button_xs(fault.action_label, ButtonVariant::Secondary, p, move || {
+                    open_capability_service_overlay(ui, service)
+                })
+            });
+            card = card.child(
+                apple_list_row(p, idx > 0)
+                    .gap(px(10.0))
                     .child(
                         view()
                             .flex_col()
@@ -473,68 +858,54 @@ pub(crate) fn render_diag_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                             .min_w(px(0.0))
                             .gap(px(2.0))
                             .child(
-                                text(issue.title)
+                                text(capability_service_label(service))
                                     .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.text_1),
                             )
                             .child(
-                                text(issue.detail)
+                                text(fault.summary)
                                     .text_size(px(12.0))
+                                    .line_height(LineHeight::Multiple(1.4))
                                     .text_color(p.text_2),
                             ),
                     )
-                    .child(fix_btn),
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(action_btn)
+                            .child(
+                                button()
+                                    .accessibility_label(Some(SharedString::from("忽略此提示")))
+                                    .size(px(24.0))
+                                    .rounded(px(6.0))
+                                    .bg(Color::TRANSPARENT)
+                                    .hover(|s| s.bg(p.bg_hover))
+                                    .items_center()
+                                    .justify_center()
+                                    .on_press(move || ui.dismiss_capability_fault(fault_key.clone()))
+                                    .child(icon_view(UiIcon::Close, 12.0, p.text_3)),
+                            ),
+                    ),
             );
         }
-        Some(list)
+        view()
+            .flex_col()
+            .gap(px(6.0))
+            .child(section_block_header("本机功能提示", p))
+            .child(card)
     });
 
-    // Tier 2: Expand/collapse toggle
-    let toggle_details = dynamic(move || {
-        let open = details_open.get();
-        button()
-            .accessibility_label(Some(SharedString::from("查看详细测速与诊断数据")))
-            .w_full()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .px(px(14.0))
-            .py(px(10.0))
-            .rounded(px(12.0))
-            .bg(p.bg_card)
-            .border_1()
-            .border_color(p.border)
-            .hover(|s| s.bg(p.bg_hover))
-            .on_press(move || details_open.set(!open))
-            .child(
-                text(if open {
-                    "收起详细测速与诊断数据"
-                } else {
-                    "查看详细测速与诊断数据"
-                })
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.accent),
-            )
-            .child(
-                text(if open { "▴" } else { "▾" })
-                    .text_size(px(13.0))
-                    .text_color(p.text_3),
-            )
-    });
-
-    // Tier 3: Expanded details (per-device links + Ping + 4-mode throughput + Netcheck + Relay + Service + Logs)
-    let expanded_body = when(
-        move || details_open.get(),
-        move || diag_details_section(ui, summary, p),
-    );
-
-    apple_sheet("连接体检与自诊断", 620.0, None, move || ui.close_overlay(), p)
+    view()
+        .flex_col()
+        .gap(px(12.0))
         .child(verdict_card)
-        .child(issues_list)
-        .child(toggle_details)
-        .child(expanded_body)
+        .child(steps_card)
+        .child(peers_section)
+        .child(capability_section)
         .into_element()
 }
 
@@ -705,7 +1076,7 @@ fn diag_details_section(ui: Ui, summary: Memo<Summary>, p: UiPalette) -> AnyElem
 fn diag_peer_links_section(ui: Ui, p: UiPalette) -> AnyElement {
     #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     {
-        let selected_peer = signal(None::<String>);
+        let selected_peer = signal(ui.diag_focus_peer.get_untracked());
         let peers = computed(move || {
             ui.state.with(|s| {
                 s.devices
@@ -794,100 +1165,6 @@ fn peer_filter_pill(
                 .text_color(if active { p.accent } else { p.text_2 }),
         )
         .into_element()
-}
-
-fn collect_diag_issues(state: &Snapshot) -> Vec<DiagIssue> {
-    let mut out = Vec::new();
-
-    if let RuntimeMode::ServiceAttached {
-        pipe_connected: false,
-        service_name,
-        ..
-    } = &state.runtime_mode
-    {
-        out.push(DiagIssue {
-            tone: Tone::Red,
-            title: format!("后台服务连接中断（{service_name}）"),
-            detail: "界面无法连接到后台服务，控制与同步功能暂停。".to_owned(),
-            #[cfg(windows)]
-            fix: Some(("启动后台服务", DiagFix::StartBackgroundService)),
-            #[cfg(not(windows))]
-            fix: Some(("立即重连", DiagFix::RetryConnect)),
-        });
-    } else if let RuntimeMode::ServiceAttached {
-        pipe_connected: true,
-        agent_active: false,
-        ..
-    } = &state.runtime_mode
-    {
-        out.push(DiagIssue {
-            tone: Tone::Amber,
-            title: "桌面交互代理当前离线".to_owned(),
-            detail: "后台网络服务在线，但跨屏键鼠/桌面画面代理尚未就绪。".to_owned(),
-            #[cfg(windows)]
-            fix: Some(("重启服务", DiagFix::RestartBackgroundService)),
-            #[cfg(not(windows))]
-            fix: Some(("立即重连", DiagFix::RetryConnect)),
-        });
-    }
-
-    if state.network_paused {
-        out.push(DiagIssue {
-            tone: Tone::Amber,
-            title: "全部同步已手动暂停".to_owned(),
-            detail: "当前不会与其他成员建立连接，也不会对外执行探测。".to_owned(),
-            fix: Some(("恢复联网", DiagFix::ResumeNetwork)),
-        });
-    }
-
-    match &state.netcheck {
-        NetcheckState::Failed(err) => out.push(DiagIssue {
-            tone: Tone::Red,
-            title: "网络体检执行失败".to_owned(),
-            detail: crate::sanitize_diagnostic_text(err),
-            fix: Some(("重跑体检", DiagFix::RunNetcheck)),
-        }),
-        NetcheckState::Ready(report) => match report.summary_code {
-            LocalApiNetcheckSummary::Offline => out.push(DiagIssue {
-                tone: Tone::Red,
-                title: "未观测到外网连接".to_owned(),
-                detail: "本机当前可能离线或出站网络被完全拦截。".to_owned(),
-                fix: Some(("重跑体检", DiagFix::RunNetcheck)),
-            }),
-            LocalApiNetcheckSummary::UdpRestricted => out.push(DiagIssue {
-                tone: Tone::Amber,
-                title: "UDP 流量受限".to_owned(),
-                detail: "当前网络限制 UDP 打洞，连接将依赖中继节点转发。".to_owned(),
-                fix: Some(("查看中继设置", DiagFix::OpenRelaySettings)),
-            }),
-            LocalApiNetcheckSummary::RelayOnly | LocalApiNetcheckSummary::SymmetricNatRelayFallback => {
-                out.push(DiagIssue {
-                    tone: Tone::Amber,
-                    title: "当前网络 NAT 较严格，可能回落中继".to_owned(),
-                    detail: "对称 NAT 或严格防火墙环境下将自动通过就近中继保障连通性。".to_owned(),
-                    fix: Some(("查看中继设置", DiagFix::OpenRelaySettings)),
-                })
-            }
-            LocalApiNetcheckSummary::DirectReady => {}
-        },
-        _ => {}
-    }
-
-    let summary = Summary::from_snapshot(state);
-    let err_line = summary.error_line();
-    if let Some(reason) = err_line.strip_prefix("最近错误：")
-        && reason != "无"
-        && !reason.is_empty()
-    {
-        out.push(DiagIssue {
-            tone: Tone::Red,
-            title: "节点或服务报告最近错误".to_owned(),
-            detail: reason.to_owned(),
-            fix: None,
-        });
-    }
-
-    out
 }
 
 // ===========================================================================
@@ -1158,6 +1435,7 @@ fn add_device_root(ui: Ui, qr: QrCallbacks, p: UiPalette) -> AnyElement {
                                 view()
                                     .p(px(10.0))
                                     .rounded(px(12.0))
+                                    // Keep white quiet-zone for QR scannability in dark mode.
                                     .bg(Color::rgba(255, 255, 255, 255))
                                     .border_1()
                                     .border_color(p.border)
@@ -2227,9 +2505,9 @@ pub(crate) fn render_live_pill(ui: Ui, p: UiPalette) -> AnyElement {
             || drawer_open.get()
     });
 
-    let pill_bg = Color::rgba(24, 24, 27, 242);
-    let pill_border = Color::rgba(255, 255, 255, 34);
-    let pill_subtle = Color::rgba(255, 255, 255, 22);
+    let pill_bg = p.terminal_bg;
+    let pill_border = p.terminal_border;
+    let pill_subtle = p.terminal_border;
 
     when(visible, move || {
         view()
@@ -2279,7 +2557,7 @@ pub(crate) fn render_live_pill(ui: Ui, p: UiPalette) -> AnyElement {
                                             text(format!("正在查看 {peer_name} 桌面"))
                                                 .text_size(px(12.5))
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(Color::rgba(255, 255, 255, 255)),
+                                                .text_color(p.toast_text),
                                         ),
                                 )
                                 .child(
@@ -2290,7 +2568,7 @@ pub(crate) fn render_live_pill(ui: Ui, p: UiPalette) -> AnyElement {
                                         .child(dark_pill_btn(
                                             "回到画面",
                                             p.accent,
-                                            Color::rgba(255, 255, 255, 255),
+                                            p.on_accent,
                                             move || {
                                                 #[cfg(any(
                                                     windows,
@@ -2303,7 +2581,7 @@ pub(crate) fn render_live_pill(ui: Ui, p: UiPalette) -> AnyElement {
                                         .child(dark_pill_btn(
                                             "断开",
                                             pill_subtle,
-                                            Color::rgba(255, 255, 255, 255),
+                                            p.terminal_text,
                                             move || {
                                                 #[cfg(any(
                                                     windows,
@@ -2347,7 +2625,7 @@ pub(crate) fn render_live_pill(ui: Ui, p: UiPalette) -> AnyElement {
                                             ))
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(Color::rgba(255, 255, 255, 255)),
+                                            .text_color(p.toast_text),
                                         ),
                                 )
                                 .child(
@@ -2358,7 +2636,7 @@ pub(crate) fn render_live_pill(ui: Ui, p: UiPalette) -> AnyElement {
                                         .child(dark_pill_btn(
                                             "拒收",
                                             pill_subtle,
-                                            Color::rgba(255, 255, 255, 255),
+                                            p.terminal_text,
                                             move || {
                                                 #[cfg(any(
                                                     windows,
@@ -2384,7 +2662,7 @@ pub(crate) fn render_live_pill(ui: Ui, p: UiPalette) -> AnyElement {
                                         .child(dark_pill_btn(
                                             "接收",
                                             p.accent,
-                                            Color::rgba(255, 255, 255, 255),
+                                            p.on_accent,
                                             move || {
                                                 #[cfg(any(
                                                     windows,
@@ -2462,7 +2740,7 @@ pub(crate) fn render_live_pill(ui: Ui, p: UiPalette) -> AnyElement {
                                             text(label)
                                                 .text_size(px(12.5))
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(Color::rgba(255, 255, 255, 255)),
+                                                .text_color(p.toast_text),
                                         ),
                                 )
                                 .child(dark_pill_btn(
@@ -2478,7 +2756,11 @@ pub(crate) fn render_live_pill(ui: Ui, p: UiPalette) -> AnyElement {
                                     } else {
                                         pill_subtle
                                     },
-                                    Color::rgba(255, 255, 255, 255),
+                                    if dot_tone == Tone::Red {
+                                        p.on_red
+                                    } else {
+                                        p.terminal_text
+                                    },
                                     move || drawer_open.set(!is_open),
                                 )),
                         )

@@ -1348,10 +1348,17 @@ impl WindowState {
     /// Overlay snapshot plus a redraw key covering telemetry, displays, codecs, and feedback.
     fn overlay_state(&self, prefs: ViewerPrefs) -> (ViewerStatus, String, Option<u32>) {
         let snapshot = self.shared.playback.snapshot();
+        let decode_drops = self.shared.playback.recent_decode_drops();
+        let lag_hint = self.overlay.borrow_mut().observe_stream_health(
+            &snapshot,
+            prefs,
+            decode_drops,
+            Instant::now(),
+        );
         let telemetry = format_overlay_telemetry(&snapshot, prefs.codec);
         let active = self.effective_display(&snapshot.displays);
         let key = format!(
-            "{telemetry}\u{1}{:?}\u{1}{active:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{}\u{1}{}\u{1}{}",
+            "{telemetry}\u{1}{lag_hint:?}\u{1}{:?}\u{1}{active:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{:?}\u{1}{}\u{1}{}\u{1}{}",
             snapshot.displays,
             snapshot.supported_codecs,
             prefs.codec,
@@ -1423,6 +1430,12 @@ impl WindowState {
             return;
         }
         self.release(Boundary::LocalControl);
+        if self.overlay.borrow_mut().handle_local_hit(hit) {
+            self.overlay_hovered.set(None);
+            self.overlay_pressed.set(None);
+            self.sync_overlay(video, true);
+            return;
+        }
         let prefs = self.current_prefs();
         if let Some(patch) = overlay_hit_patch(prefs, hit) {
             let updated_prefs = {
@@ -2275,6 +2288,7 @@ unsafe fn window_proc_inner(window: HWND, message: u32, wparam: WPARAM, lparam: 
             if state.generation.get() != generation {
                 state.release(Boundary::StreamEnded);
                 state.generation.set(generation);
+                state.overlay.borrow_mut().reset_lag_session();
                 unsafe {
                     SetWindowTextW(window, state.waiting_title.as_ptr());
                 }
@@ -5004,5 +5018,19 @@ mod tests {
             receiver.try_recv(),
             Ok(WindowSignal::UpdatePrefs(ViewerPrefsPatch::OsdEnabled(false)))
         ));
+
+        // Peer-projected custom cap changes invalidate the overlay redraw key.
+        let default_key = state.overlay_state(ViewerPrefs::default()).1;
+        let peer_240 = ViewerPrefs::default().with_peer_caps(
+            miocube_types::desktop_stream::PeerStreamCaps {
+                custom_max_fps: Some(240),
+                custom_max_bitrate_mbps: Some(200),
+            },
+        );
+        let custom_key = state.overlay_state(peer_240).1;
+        assert_ne!(
+            default_key, custom_key,
+            "peer-projected custom cap update must invalidate overlay redraw cache key"
+        );
     }
 }

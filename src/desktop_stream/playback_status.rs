@@ -15,11 +15,23 @@ use super::{
 
 pub type PlaybackSnapshot = ViewerStatus;
 
+const DECODE_DROP_WINDOW: Duration = Duration::from_secs(3);
+
 #[derive(Default)]
 struct Playback {
     status: ViewerStatus,
     received: VecDeque<(Instant, usize)>,
     presented: VecDeque<Instant>,
+    decode_drops: VecDeque<Instant>,
+}
+
+fn prune_decode_drops(drops: &mut VecDeque<Instant>, now: Instant) {
+    while drops
+        .front()
+        .is_some_and(|at| now.saturating_duration_since(*at) >= DECODE_DROP_WINDOW)
+    {
+        drops.pop_front();
+    }
 }
 
 #[derive(Clone, Default)]
@@ -177,6 +189,38 @@ impl PlaybackStatus {
         };
         state.received.clear();
         state.presented.clear();
+        if reset_session {
+            state.decode_drops.clear();
+        }
+    }
+
+    /// Records a real viewer-side decode backlog drop (catch-up present skip,
+    /// stale frame drop, or decode mailbox overflow) into the trailing 3-second
+    /// sliding window. Never called for normal VSync `Present` waits.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn record_decode_drop(&self) {
+        self.record_decode_drop_at(Instant::now());
+    }
+
+    /// Returns the number of real viewer-side decode drops observed within the
+    /// trailing 3 seconds.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn recent_decode_drops(&self) -> usize {
+        self.recent_decode_drops_at(Instant::now())
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn record_decode_drop_at(&self, now: Instant) {
+        let mut state = self.0.lock().unwrap();
+        prune_decode_drops(&mut state.decode_drops, now);
+        state.decode_drops.push_back(now);
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn recent_decode_drops_at(&self, now: Instant) -> usize {
+        let mut state = self.0.lock().unwrap();
+        prune_decode_drops(&mut state.decode_drops, now);
+        state.decode_drops.len()
     }
 
     pub fn set_audio_state(&self, audio_state: AudioHostState, host_muted: bool) {
@@ -269,6 +313,7 @@ impl PlaybackStatus {
         state.status.decode_present_ms = None;
         state.received.clear();
         state.presented.clear();
+        state.decode_drops.clear();
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -420,5 +465,46 @@ mod tests {
         let snap = status.snapshot();
         assert_eq!(snap.stream_width, None);
         assert_eq!(snap.stream_height, None);
+    }
+
+    #[test]
+    fn decode_drop_window_prunes_after_three_seconds_and_clears_on_session_reset() {
+        let status = PlaybackStatus::default();
+        let t0 = Instant::now();
+        assert_eq!(status.recent_decode_drops_at(t0), 0);
+
+        status.record_decode_drop_at(t0);
+        status.record_decode_drop_at(t0 + Duration::from_secs(1));
+        status.record_decode_drop_at(t0 + Duration::from_secs(2));
+        assert_eq!(
+            status.recent_decode_drops_at(t0 + Duration::from_millis(2_500)),
+            3
+        );
+        // First drop expires once 3 seconds have elapsed.
+        assert_eq!(
+            status.recent_decode_drops_at(t0 + Duration::from_secs(3)),
+            2
+        );
+        // All drops expire after 5 seconds.
+        assert_eq!(
+            status.recent_decode_drops_at(t0 + Duration::from_secs(5)),
+            0
+        );
+
+        // In-session Reconnecting preserves drops; Connecting and Closed clear them.
+        status.record_decode_drop();
+        status.record_decode_drop();
+        assert_eq!(status.recent_decode_drops(), 2);
+
+        status.transition(ViewerPhase::Reconnecting, None, None);
+        assert_eq!(status.recent_decode_drops(), 2);
+
+        status.transition(ViewerPhase::Connecting, None, None);
+        assert_eq!(status.recent_decode_drops(), 0);
+
+        status.record_decode_drop();
+        assert_eq!(status.recent_decode_drops(), 1);
+        status.transition(ViewerPhase::Closed, None, None);
+        assert_eq!(status.recent_decode_drops(), 0);
     }
 }

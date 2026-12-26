@@ -1,20 +1,23 @@
 //! Persistent-authorization, four-channel low-latency desktop stream over the
 //! admitted member QUIC connection.
 //!
-//! Channels:
-//! 1. Control stream (`MemberService::DesktopStream`, QUIC priority 2): versioned
+//! Capture uses event-driven DWM-native pacing with optional `constant_fps` GPU
+//! snapshot repeat cadence (no blind periodic polling).
+//!
+//! Channels (all prioritized above batch services at QUIC priority 0):
+//! 1. Control stream (`MemberService::DesktopStream`, QUIC priority 3): versioned
 //!    handshake, `Presented`, `RequestKeyframe`, `MediaReset`, `AudioReset`,
 //!    audio state, reliable input, leases and session heartbeat.
-//! 2. Versioned DS absolute motion / touch snapshots fenced by the last
-//!    reliable input sequence, with control-stream fallback.
+//! 2. Versioned `b"DS"` absolute motion / touch snapshots over QUIC DATAGRAM,
+//!    fenced by the last reliable input sequence, with control-stream fallback.
 //! 3. Resettable audio stream (`MemberService::DesktopStreamAudio`, QUIC
-//!    priority 1): host-opened per `audio_epoch` stream carrying 16-byte header
+//!    priority 2): host-opened per `audio_epoch` stream carrying 16-byte header
 //!    + framed Opus packets / silence heartbeats; reset on send backlog (`150 ms`)
 //!    independently from video `media_epoch`.
 //! 4. Resettable video media stream (`MemberService::DesktopStreamMedia`, QUIC
-//!    priority 0): host-opened per `media_epoch` stream carrying 25-byte header
-//!    + framed access units; reset on send backlog (`~200 ms`) or keyframe
-//!    request while keeping the control and audio streams alive.
+//!    priority 1): host-opened per `media_epoch` stream carrying 25-byte header
+//!    + framed access units; reset on send backlog (`200–320 ms` RTT-adaptive)
+//!    or keyframe request while keeping the control and audio streams alive.
 pub use miocube_types::desktop_stream::{
     CtrlAltDelFeedback, EncoderLabel, IssueTime, ViewerEvent, ViewerPhase, ViewerStatus,
 };

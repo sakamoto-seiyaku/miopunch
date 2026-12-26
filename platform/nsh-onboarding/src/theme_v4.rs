@@ -1,0 +1,1142 @@
+//! Cross-platform appearance mode, accent presets, and platform skin resolution.
+
+use nsh_core::Color;
+
+use crate::ui_kit::UiPalette;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppearanceMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl AppearanceMode {
+    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn from_str(raw: &str) -> Option<Self> {
+        match raw {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::System => "跟随系统",
+            Self::Light => "浅色",
+            Self::Dark => "暗色",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccentPreset {
+    #[default]
+    Blue,
+    Indigo,
+    Teal,
+    Green,
+    Amber,
+    Coral,
+}
+
+impl AccentPreset {
+    pub const ALL: [Self; 6] = [
+        Self::Blue,
+        Self::Indigo,
+        Self::Teal,
+        Self::Green,
+        Self::Amber,
+        Self::Coral,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Blue => "blue",
+            Self::Indigo => "indigo",
+            Self::Teal => "teal",
+            Self::Green => "green",
+            Self::Amber => "amber",
+            Self::Coral => "coral",
+        }
+    }
+
+    pub fn from_str(raw: &str) -> Option<Self> {
+        match raw {
+            "blue" => Some(Self::Blue),
+            "indigo" => Some(Self::Indigo),
+            "teal" => Some(Self::Teal),
+            "green" => Some(Self::Green),
+            "amber" => Some(Self::Amber),
+            "coral" => Some(Self::Coral),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Blue => "经典蓝",
+            Self::Indigo => "靛紫",
+            Self::Teal => "青碧",
+            Self::Green => "翠绿",
+            Self::Amber => "琥珀",
+            Self::Coral => "珊瑚",
+        }
+    }
+
+    pub const fn preview_rgb(self) -> u32 {
+        match self {
+            Self::Blue => 0x007aff,
+            Self::Indigo => 0x5856d6,
+            Self::Teal => 0x008b94,
+            Self::Green => 0x248a3d,
+            Self::Amber => 0xc96f00,
+            Self::Coral => 0xd9383a,
+        }
+    }
+
+    /// Platform-tuned accent color in `0xRRGGBB` for light or dark mode.
+    pub const fn resolved_rgb(self, skin: PlatformSkin, dark: bool) -> u32 {
+        match (self, skin, dark) {
+            // Classic Blue (skin-specific flagship shades)
+            (Self::Blue, PlatformSkin::FluentWin11, false) => 0x0067c0,
+            (Self::Blue, PlatformSkin::FluentWin11, true) => 0x60cdff,
+            (Self::Blue, PlatformSkin::Material3Android, false) => 0x0b57d0,
+            (Self::Blue, PlatformSkin::Material3Android, true) => 0xa8c7fa,
+            (Self::Blue, PlatformSkin::AppleDesktop, false) => 0x0066d6,
+            (Self::Blue, PlatformSkin::AppleDesktop, true) => 0x5ac8fa,
+
+            // Indigo
+            (Self::Indigo, _, false) => 0x4f46e5,
+            (Self::Indigo, _, true) => 0xa5b4fc,
+
+            // Teal
+            (Self::Teal, _, false) => 0x007982,
+            (Self::Teal, _, true) => 0x5de6f4,
+
+            // Green
+            (Self::Green, _, false) => 0x1e7e34,
+            (Self::Green, _, true) => 0x30d158,
+
+            // Amber
+            (Self::Amber, _, false) => 0xa85500,
+            (Self::Amber, _, true) => 0xffb340,
+
+            // Coral
+            (Self::Coral, _, false) => 0xc92a37,
+            (Self::Coral, _, true) => 0xff8a80,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlatformSkin {
+    FluentWin11,
+    Material3Android,
+    AppleDesktop,
+}
+
+impl PlatformSkin {
+    pub const fn current() -> Self {
+        #[cfg(windows)]
+        {
+            Self::FluentWin11
+        }
+        #[cfg(target_os = "android")]
+        {
+            Self::Material3Android
+        }
+        #[cfg(not(any(windows, target_os = "android")))]
+        {
+            Self::AppleDesktop
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemeConfig {
+    pub appearance: AppearanceMode,
+    pub accent: AccentPreset,
+    pub use_dynamic_system_accent: bool,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self::default_for(PlatformSkin::current())
+    }
+}
+
+impl ThemeConfig {
+    pub const fn default_for(skin: PlatformSkin) -> Self {
+        Self {
+            appearance: AppearanceMode::System,
+            accent: AccentPreset::Blue,
+            use_dynamic_system_accent: matches!(skin, PlatformSkin::Material3Android),
+        }
+    }
+
+    pub fn resolve_palette(
+        self,
+        skin: PlatformSkin,
+        system_dark: bool,
+        system_accent_rgb: Option<u32>,
+    ) -> (bool, UiPalette) {
+        let dark = match self.appearance {
+            AppearanceMode::System => system_dark,
+            AppearanceMode::Light => false,
+            AppearanceMode::Dark => true,
+        };
+        let accent_rgb = if self.use_dynamic_system_accent {
+            if let Some(raw_rgb) = system_accent_rgb {
+                normalize_dynamic_accent(raw_rgb & 0x00ff_ffff, skin, dark)
+            } else {
+                self.accent.resolved_rgb(skin, dark)
+            }
+        } else {
+            self.accent.resolved_rgb(skin, dark)
+        };
+        (dark, build_skin_palette(skin, dark, accent_rgb))
+    }
+}
+
+const fn hex_color(hex: u32) -> Color {
+    Color::rgba(
+        ((hex >> 16) & 0xff) as u8,
+        ((hex >> 8) & 0xff) as u8,
+        (hex & 0xff) as u8,
+        255,
+    )
+}
+
+const fn unpack_rgb(hex: u32) -> (u8, u8, u8) {
+    (
+        ((hex >> 16) & 0xff) as u8,
+        ((hex >> 8) & 0xff) as u8,
+        (hex & 0xff) as u8,
+    )
+}
+
+const fn pack_rgb(r: u8, g: u8, b: u8) -> u32 {
+    ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
+const fn color_rgb24(c: Color) -> u32 {
+    (c.0 >> 8) & 0x00ff_ffff
+}
+
+fn mix_rgb(base: u32, tint: u32, weight: f32) -> u32 {
+    let w = weight.clamp(0.0, 1.0);
+    let inv = 1.0 - w;
+    let (br, bg, bb) = unpack_rgb(base);
+    let (tr, tg, tb) = unpack_rgb(tint);
+    let blend = |a: u8, b: u8| -> u8 {
+        ((a as f32) * inv + (b as f32) * w)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    pack_rgb(blend(br, tr), blend(bg, tg), blend(bb, tb))
+}
+
+fn srgb_channel_linear(c: u8) -> f64 {
+    let v = c as f64 / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// WCAG 2.1 relative luminance in `0.0..=1.0`.
+#[allow(dead_code)]
+pub fn relative_luminance(color: Color) -> f64 {
+    let c = color.0;
+    let r = ((c >> 24) & 0xff) as u8;
+    let g = ((c >> 16) & 0xff) as u8;
+    let b = ((c >> 8) & 0xff) as u8;
+    0.2126 * srgb_channel_linear(r)
+        + 0.7152 * srgb_channel_linear(g)
+        + 0.0722 * srgb_channel_linear(b)
+}
+
+/// WCAG 2.1 contrast ratio in `1.0..=21.0`.
+#[allow(dead_code)]
+pub fn contrast_ratio(a: Color, b: Color) -> f64 {
+    let l1 = relative_luminance(a);
+    let l2 = relative_luminance(b);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn dark_on_accent_color(skin: PlatformSkin) -> Color {
+    match skin {
+        PlatformSkin::AppleDesktop => hex_color(0x1d1d1f),
+        PlatformSkin::FluentWin11 | PlatformSkin::Material3Android => hex_color(0x0e141b),
+    }
+}
+
+/// Picks `#FFFFFF` or a deep ink (`#0E141B` / `#1D1D1F`) for maximum WCAG AA legibility.
+#[allow(dead_code)]
+pub fn choose_on_accent(accent: Color, skin: PlatformSkin) -> Color {
+    let white = hex_color(0xffffff);
+    let dark_ink = dark_on_accent_color(skin);
+    if contrast_ratio(accent, dark_ink) > contrast_ratio(accent, white) {
+        dark_ink
+    } else {
+        white
+    }
+}
+
+fn rgb_to_hsl(rgb: u32) -> (f32, f32, f32) {
+    let (r8, g8, b8) = unpack_rgb(rgb);
+    let r = r8 as f32 / 255.0;
+    let g = g8 as f32 / 255.0;
+    let b = b8 as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let delta = max - min;
+    if delta < 1e-6 {
+        return (0.0, 0.0, l);
+    }
+    let s = if l > 0.5 {
+        delta / (2.0 - max - min)
+    } else {
+        delta / (max + min)
+    };
+    let mut h = if (max - r).abs() < 1e-6 {
+        ((g - b) / delta) + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() < 1e-6 {
+        ((b - r) / delta) + 2.0
+    } else {
+        ((r - g) / delta) + 4.0
+    };
+    h /= 6.0;
+    (h.rem_euclid(1.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> u32 {
+    let h = h.rem_euclid(1.0);
+    let s = s.clamp(0.0, 1.0);
+    let l = l.clamp(0.0, 1.0);
+    if s < 1e-6 {
+        let v = (l * 255.0).round().clamp(0.0, 255.0) as u8;
+        return pack_rgb(v, v, v);
+    }
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    let hue_to_rgb = |mut t: f32| -> f32 {
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    let r = (hue_to_rgb(h + 1.0 / 3.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+    let g = (hue_to_rgb(h) * 255.0).round().clamp(0.0, 255.0) as u8;
+    let b = (hue_to_rgb(h - 1.0 / 3.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+    pack_rgb(r, g, b)
+}
+
+/// Normalizes an arbitrary OS accent color so that it renders vibrantly in the
+/// active appearance and strictly satisfies WCAG AA (`>= 4.5:1`) against `on_accent`.
+fn normalize_dynamic_accent(raw_rgb: u32, skin: PlatformSkin, dark: bool) -> u32 {
+    let (h, s_raw, l_raw) = rgb_to_hsl(raw_rgb);
+    let s = if s_raw < 0.08 {
+        // Preserve grayscale system accents as clean neutral slate.
+        s_raw.min(0.06)
+    } else if dark {
+        s_raw.clamp(0.42, 0.88)
+    } else {
+        s_raw.clamp(0.45, 0.88)
+    };
+    let mut l = if dark {
+        l_raw.clamp(0.66, 0.78)
+    } else {
+        l_raw.clamp(0.28, 0.42)
+    };
+
+    let target_fg = if dark {
+        dark_on_accent_color(skin)
+    } else {
+        hex_color(0xffffff)
+    };
+    let mut candidate = hsl_to_rgb(h, s, l);
+    for _ in 0..24 {
+        if contrast_ratio(hex_color(candidate), target_fg) >= 4.55 {
+            break;
+        }
+        l = if dark {
+            (l + 0.025).min(0.92)
+        } else {
+            (l - 0.025).max(0.14)
+        };
+        candidate = hsl_to_rgb(h, s, l);
+    }
+    candidate
+}
+
+fn ensure_ink_contrast(ink_rgb: u32, surface: Color, dark: bool) -> u32 {
+    let (h, s, mut l) = rgb_to_hsl(ink_rgb);
+    let mut candidate = ink_rgb;
+    for _ in 0..24 {
+        if contrast_ratio(hex_color(candidate), surface) >= 4.6 {
+            break;
+        }
+        l = if dark {
+            (l + 0.03).min(0.95)
+        } else {
+            (l - 0.03).max(0.12)
+        };
+        candidate = hsl_to_rgb(h, s, l);
+    }
+    candidate
+}
+
+fn derive_accent_tokens(
+    accent_rgb: u32,
+    bg_card: Color,
+    skin: PlatformSkin,
+    dark: bool,
+) -> (Color, Color, Color, Color, Color, Color, Color) {
+    let card_rgb = color_rgb24(bg_card);
+    let accent = hex_color(accent_rgb);
+    let on_accent = choose_on_accent(accent, skin);
+    let accent_hover = if dark {
+        hex_color(mix_rgb(accent_rgb, 0xffffff, 0.14))
+    } else {
+        hex_color(mix_rgb(accent_rgb, 0x000000, 0.14))
+    };
+    let accent_soft = if dark {
+        hex_color(mix_rgb(card_rgb, accent_rgb, 0.18))
+    } else {
+        hex_color(mix_rgb(card_rgb, accent_rgb, 0.10))
+    };
+    let accent_border = if dark {
+        hex_color(mix_rgb(card_rgb, accent_rgb, 0.36))
+    } else {
+        hex_color(mix_rgb(card_rgb, accent_rgb, 0.28))
+    };
+    let accent_border_strong = if dark {
+        hex_color(mix_rgb(card_rgb, accent_rgb, 0.56))
+    } else {
+        hex_color(mix_rgb(card_rgb, accent_rgb, 0.48))
+    };
+    let raw_ink = if dark {
+        mix_rgb(accent_rgb, 0xffffff, 0.20)
+    } else {
+        mix_rgb(accent_rgb, 0x000000, 0.16)
+    };
+    let accent_ink = hex_color(ensure_ink_contrast(raw_ink, accent_soft, dark));
+    (
+        accent,
+        accent_hover,
+        accent_soft,
+        accent_border,
+        accent_border_strong,
+        accent_ink,
+        on_accent,
+    )
+}
+
+fn build_skin_palette(skin: PlatformSkin, dark: bool, accent_rgb: u32) -> UiPalette {
+    let mut p = match (skin, dark) {
+        (PlatformSkin::FluentWin11, false) => fluent_light_base(),
+        (PlatformSkin::FluentWin11, true) => fluent_dark_base(),
+        (PlatformSkin::Material3Android, false) => m3_light_base(accent_rgb),
+        (PlatformSkin::Material3Android, true) => m3_dark_base(accent_rgb),
+        (PlatformSkin::AppleDesktop, false) => apple_light_base(),
+        (PlatformSkin::AppleDesktop, true) => apple_dark_base(),
+    };
+
+    let (
+        accent,
+        accent_hover,
+        accent_soft,
+        accent_border,
+        accent_border_strong,
+        accent_ink,
+        on_accent,
+    ) = derive_accent_tokens(accent_rgb, p.bg_card, skin, dark);
+
+    p.accent = accent;
+    p.accent_hover = accent_hover;
+    p.accent_soft = accent_soft;
+    p.accent_border = accent_border;
+    p.accent_border_strong = accent_border_strong;
+    p.accent_ink = accent_ink;
+    p.on_accent = on_accent;
+    p.banner_blue_bg = accent_soft;
+    p.note_blue_ink = accent_ink;
+    p.terminal_prompt = if dark {
+        accent
+    } else {
+        hex_color(mix_rgb(accent_rgb, 0xffffff, 0.38))
+    };
+    p
+}
+
+fn fluent_light_base() -> UiPalette {
+    UiPalette {
+        bg_outer: hex_color(0xeaeaea),
+        bg_rail: hex_color(0xefefef),
+        bg_canvas: hex_color(0xf3f3f3),
+        bg_card: hex_color(0xffffff),
+        bg_subtle: hex_color(0xeaeaea),
+        bg_hover: hex_color(0xe5e5e5),
+        border: hex_color(0xe5e5e5),
+        border_strong: hex_color(0xcccccc),
+        card_hover_border: hex_color(0xbdbdbd),
+        text_1: hex_color(0x1a1a1a),
+        text_2: hex_color(0x5c5c5c),
+        text_3: hex_color(0x767676),
+        green: hex_color(0x0f7b0f),
+        green_soft: hex_color(0xdff6dd),
+        green_border: hex_color(0xb4e3b0),
+        green_ink: hex_color(0x0b5e0b),
+        amber: hex_color(0x9d5d00),
+        amber_soft: hex_color(0xfff4ce),
+        amber_border: hex_color(0xf2d28b),
+        amber_ink: hex_color(0x7a4700),
+        red: hex_color(0xc42b1c),
+        red_soft: hex_color(0xfde7e9),
+        red_border: hex_color(0xf3b7bd),
+        red_hover: hex_color(0xf9d1d5),
+        red_ink: hex_color(0x9a1d12),
+        on_red: hex_color(0xffffff),
+        dot_offline: hex_color(0xa6a6a6),
+        progress_track: hex_color(0xdfdfdf),
+        ..UiPalette::light()
+    }
+}
+
+fn fluent_dark_base() -> UiPalette {
+    UiPalette {
+        bg_outer: hex_color(0x181818),
+        bg_rail: hex_color(0x1c1c1c),
+        bg_canvas: hex_color(0x202020),
+        bg_card: hex_color(0x2b2b2b),
+        bg_subtle: hex_color(0x323232),
+        bg_hover: hex_color(0x3a3a3a),
+        border: Color::rgba(255, 255, 255, 22),
+        border_strong: Color::rgba(255, 255, 255, 36),
+        card_hover_border: Color::rgba(255, 255, 255, 52),
+        text_1: hex_color(0xffffff),
+        text_2: hex_color(0xcfcfcf),
+        text_3: hex_color(0x9e9e9e),
+        green: hex_color(0x6ccb5f),
+        green_soft: hex_color(0x1c3320),
+        green_border: hex_color(0x2e5634),
+        green_ink: hex_color(0xa5e39b),
+        amber: hex_color(0xffb900),
+        amber_soft: hex_color(0x3a2e14),
+        amber_border: hex_color(0x6b541f),
+        amber_ink: hex_color(0xffe28a),
+        red: hex_color(0xff99a4),
+        red_soft: hex_color(0x3e2226),
+        red_border: hex_color(0x753941),
+        red_hover: hex_color(0x522b31),
+        red_ink: hex_color(0xffc7ce),
+        on_red: hex_color(0x0e141b),
+        dot_offline: hex_color(0x757575),
+        progress_track: hex_color(0x454545),
+        toast_bg: hex_color(0x343438),
+        toast_text: hex_color(0xf8fafc),
+        ..UiPalette::dark()
+    }
+}
+
+fn m3_light_base(accent_rgb: u32) -> UiPalette {
+    // M3 5-step surface ladder with subtle 4%~6% accent tonal tinting.
+    UiPalette {
+        bg_outer: hex_color(mix_rgb(0xedf0f6, accent_rgb, 0.04)),
+        bg_rail: hex_color(mix_rgb(0xf0f3f8, accent_rgb, 0.05)),
+        bg_canvas: hex_color(mix_rgb(0xfaf9fd, accent_rgb, 0.04)),
+        bg_card: hex_color(0xffffff),
+        bg_subtle: hex_color(mix_rgb(0xe9eef6, accent_rgb, 0.06)),
+        bg_hover: hex_color(mix_rgb(0xe0e6f0, accent_rgb, 0.06)),
+        border: hex_color(mix_rgb(0xdde2ea, accent_rgb, 0.05)),
+        border_strong: hex_color(mix_rgb(0xc2c8d4, accent_rgb, 0.06)),
+        card_hover_border: hex_color(mix_rgb(0xb4bcc9, accent_rgb, 0.06)),
+        text_1: hex_color(0x1a1c20),
+        text_2: hex_color(0x44474f),
+        text_3: hex_color(0x74777f),
+        green: hex_color(0x146c2e),
+        green_soft: hex_color(0xe6f4ea),
+        green_border: hex_color(0xa8dab5),
+        green_ink: hex_color(0x0d5322),
+        amber: hex_color(0x9a5700),
+        amber_soft: hex_color(0xfef3e0),
+        amber_border: hex_color(0xf6ce8b),
+        amber_ink: hex_color(0x7a4300),
+        red: hex_color(0xb3261e),
+        red_soft: hex_color(0xfceeee),
+        red_border: hex_color(0xf2b8b5),
+        red_hover: hex_color(0xf9dedc),
+        red_ink: hex_color(0x8c1d18),
+        on_red: hex_color(0xffffff),
+        dot_offline: hex_color(0xa6aab4),
+        progress_track: hex_color(mix_rgb(0xdde2ea, accent_rgb, 0.05)),
+        ..UiPalette::light()
+    }
+}
+
+fn m3_dark_base(accent_rgb: u32) -> UiPalette {
+    // Strict M3 dark surface ladder (never pure #000000) with 4%~6% accent tonal blend.
+    UiPalette {
+        bg_outer: hex_color(mix_rgb(0x0e1015, accent_rgb, 0.04)),
+        bg_canvas: hex_color(mix_rgb(0x111318, accent_rgb, 0.04)),
+        bg_rail: hex_color(mix_rgb(0x1d2024, accent_rgb, 0.05)),
+        bg_card: hex_color(mix_rgb(0x1e2025, accent_rgb, 0.05)),
+        bg_subtle: hex_color(mix_rgb(0x282a2f, accent_rgb, 0.06)),
+        bg_hover: hex_color(mix_rgb(0x32353c, accent_rgb, 0.06)),
+        border: hex_color(mix_rgb(0x363940, accent_rgb, 0.05)),
+        border_strong: hex_color(mix_rgb(0x4c5059, accent_rgb, 0.06)),
+        card_hover_border: hex_color(mix_rgb(0x5e636e, accent_rgb, 0.06)),
+        text_1: hex_color(0xe2e2e9),
+        text_2: hex_color(0xc4c6d0),
+        text_3: hex_color(0x8e9099),
+        green: hex_color(0x7dd88a),
+        green_soft: hex_color(0x17311e),
+        green_border: hex_color(0x2d5d39),
+        green_ink: hex_color(0xb7f0be),
+        amber: hex_color(0xffb951),
+        amber_soft: hex_color(0x382912),
+        amber_border: hex_color(0x6e4e1f),
+        amber_ink: hex_color(0xffdcaa),
+        red: hex_color(0xf2b8b5),
+        red_soft: hex_color(0x3f1f21),
+        red_border: hex_color(0x7a393d),
+        red_hover: hex_color(0x55292c),
+        red_ink: hex_color(0xf9dedc),
+        on_red: hex_color(0x0e141b),
+        dot_offline: hex_color(0x6f727a),
+        progress_track: hex_color(0x3a3d45),
+        toast_bg: hex_color(0x2e3138),
+        toast_text: hex_color(0xf1f3f8),
+        ..UiPalette::dark()
+    }
+}
+
+fn apple_light_base() -> UiPalette {
+    UiPalette {
+        bg_outer: hex_color(0xebedf0),
+        bg_rail: hex_color(0xefeff4),
+        bg_canvas: hex_color(0xf5f5f7),
+        bg_card: hex_color(0xffffff),
+        bg_subtle: hex_color(0xebebf0),
+        bg_hover: hex_color(0xe3e3e8),
+        border: hex_color(0xe5e5ea),
+        border_strong: hex_color(0xd1d1d6),
+        card_hover_border: hex_color(0xc7c7cc),
+        text_1: hex_color(0x1d1d1f),
+        text_2: hex_color(0x6e6e73),
+        text_3: hex_color(0x8e8e93),
+        green: hex_color(0x1f8a36),
+        green_soft: hex_color(0xebfaee),
+        green_border: hex_color(0xb7efc2),
+        green_ink: hex_color(0x157a28),
+        amber: hex_color(0xb26300),
+        amber_soft: hex_color(0xfff7e6),
+        amber_border: hex_color(0xffe0a3),
+        amber_ink: hex_color(0x8a4c00),
+        red: hex_color(0xd72e24),
+        red_soft: hex_color(0xfff0ef),
+        red_border: hex_color(0xffcac7),
+        red_hover: hex_color(0xffe2e0),
+        red_ink: hex_color(0xa61c14),
+        on_red: hex_color(0xffffff),
+        dot_offline: hex_color(0xc7c7cc),
+        progress_track: hex_color(0xe5e5ea),
+        ..UiPalette::light()
+    }
+}
+
+fn apple_dark_base() -> UiPalette {
+    UiPalette {
+        bg_outer: hex_color(0x141416),
+        bg_rail: hex_color(0x18181a),
+        bg_canvas: hex_color(0x1e1e1e),
+        bg_card: hex_color(0x2c2c2e),
+        bg_subtle: hex_color(0x3a3a3c),
+        bg_hover: hex_color(0x444446),
+        border: Color::rgba(255, 255, 255, 26),
+        border_strong: Color::rgba(255, 255, 255, 44),
+        card_hover_border: Color::rgba(255, 255, 255, 64),
+        text_1: hex_color(0xf5f5f7),
+        text_2: hex_color(0xaeaeb2),
+        text_3: hex_color(0x8e8e93),
+        green: hex_color(0x30d158),
+        green_soft: hex_color(0x132e1c),
+        green_border: hex_color(0x245936),
+        green_ink: hex_color(0x86efac),
+        amber: hex_color(0xffb340),
+        amber_soft: hex_color(0x382a14),
+        amber_border: hex_color(0x6b4d1e),
+        amber_ink: hex_color(0xffd699),
+        red: hex_color(0xff6961),
+        red_soft: hex_color(0x3b1e20),
+        red_border: hex_color(0x73353a),
+        red_hover: hex_color(0x52272b),
+        red_ink: hex_color(0xffb3ae),
+        on_red: hex_color(0x1d1d1f),
+        dot_offline: hex_color(0x636366),
+        progress_track: hex_color(0x48484a),
+        toast_bg: hex_color(0x323236),
+        toast_text: hex_color(0xf5f5f7),
+        ..UiPalette::dark()
+    }
+}
+
+/// Extracts the base accent (`0xRRGGBB`) from Windows `Explorer\Accent\AccentPalette`
+/// (8 consecutive `RGBX` swatches; index 3 is the primary accent color).
+#[allow(dead_code)]
+fn parse_windows_accent_palette(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 16 {
+        return None;
+    }
+    Some(pack_rgb(bytes[12], bytes[13], bytes[14]))
+}
+
+/// Converts Windows `DWM\AccentColor` (`0xAABBGGRR`) into `0xRRGGBB`.
+#[allow(dead_code)]
+const fn parse_windows_dwm_accent_dword(raw: u32) -> u32 {
+    let r = (raw & 0xff) as u8;
+    let g = ((raw >> 8) & 0xff) as u8;
+    let b = ((raw >> 16) & 0xff) as u8;
+    pack_rgb(r, g, b)
+}
+
+#[cfg(all(windows, feature = "host-runtime"))]
+mod win_native {
+    use nsh_platform_windows::windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM},
+            Graphics::Dwm::{
+                DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+            },
+            System::{
+                Registry::{
+                    HKEY, HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD, RegGetValueW,
+                },
+                Threading::GetCurrentProcessId,
+            },
+            UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId},
+        },
+        core::{BOOL, HSTRING, PCWSTR},
+    };
+
+    fn reg_dword(root: HKEY, subkey: &str, value: &str) -> Option<u32> {
+        let subkey_w = HSTRING::from(subkey);
+        let value_w = HSTRING::from(value);
+        let mut data: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: `subkey_w` and `value_w` are valid NUL-terminated UTF-16 strings and
+        // `data` has exact size `size`.
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                PCWSTR(subkey_w.as_ptr()),
+                PCWSTR(value_w.as_ptr()),
+                RRF_RT_REG_DWORD,
+                None,
+                Some(&mut data as *mut u32 as *mut _),
+                Some(&mut size),
+            )
+        };
+        status.is_ok().then_some(data)
+    }
+
+    fn reg_binary(root: HKEY, subkey: &str, value: &str, buf: &mut [u8]) -> Option<usize> {
+        let subkey_w = HSTRING::from(subkey);
+        let value_w = HSTRING::from(value);
+        let mut size = buf.len() as u32;
+        // SAFETY: `subkey_w` and `value_w` are valid NUL-terminated UTF-16 strings and
+        // `buf` holds at least `size` writable bytes.
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                PCWSTR(subkey_w.as_ptr()),
+                PCWSTR(value_w.as_ptr()),
+                RRF_RT_REG_BINARY,
+                None,
+                Some(buf.as_mut_ptr() as *mut _),
+                Some(&mut size),
+            )
+        };
+        status.is_ok().then_some(size as usize)
+    }
+
+    pub(super) fn detect_dark() -> bool {
+        reg_dword(
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "AppsUseLightTheme",
+        ) == Some(0)
+    }
+
+    pub(super) fn detect_accent_rgb() -> Option<u32> {
+        let mut palette = [0u8; 32];
+        if let Some(len) = reg_binary(
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent",
+            "AccentPalette",
+            &mut palette,
+        ) && let Some(rgb) =
+            super::parse_windows_accent_palette(&palette[..len.min(palette.len())])
+        {
+            return Some(rgb);
+        }
+        if let Some(raw) = reg_dword(
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\DWM",
+            "AccentColor",
+        ) {
+            return Some(super::parse_windows_dwm_accent_dword(raw));
+        }
+        reg_dword(
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\DWM",
+            "ColorizationColor",
+        )
+        .map(|raw| raw & 0x00ff_ffff)
+    }
+
+    pub(super) fn sync_window_theme(dark: bool) {
+        struct Context {
+            pid: u32,
+            dark_val: i32,
+        }
+
+        unsafe extern "system" fn apply_to_own_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: `lparam` points to `Context` on the stack for the duration of `EnumWindows`.
+            let ctx = unsafe { &*(lparam.0 as *const Context) };
+            let mut window_pid: u32 = 0;
+            // SAFETY: plain Win32 query on an enumerated window handle.
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut window_pid as *mut u32));
+            }
+            if window_pid == ctx.pid {
+                let size = std::mem::size_of::<i32>() as u32;
+                // SAFETY: `ctx.dark_val` is a valid BOOL-sized `i32` attribute value.
+                let primary = unsafe {
+                    DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_USE_IMMERSIVE_DARK_MODE,
+                        &ctx.dark_val as *const i32 as *const _,
+                        size,
+                    )
+                };
+                if primary.is_err() {
+                    // Fallback for Windows 10 1903–2004 (pre-20H1 attribute ID 19).
+                    // SAFETY: same BOOL-sized attribute value.
+                    let _ = unsafe {
+                        DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWINDOWATTRIBUTE(19),
+                            &ctx.dark_val as *const i32 as *const _,
+                            size,
+                        )
+                    };
+                }
+            }
+            BOOL(1)
+        }
+
+        // SAFETY: `GetCurrentProcessId` is always safe; `ctx` outlives `EnumWindows`.
+        let ctx = Context {
+            pid: unsafe { GetCurrentProcessId() },
+            dark_val: i32::from(dark),
+        };
+        let _ = unsafe {
+            EnumWindows(
+                Some(apply_to_own_window),
+                LPARAM(&ctx as *const Context as isize),
+            )
+        };
+    }
+}
+
+pub fn detect_system_dark() -> bool {
+    #[cfg(all(windows, feature = "host-runtime"))]
+    {
+        return win_native::detect_dark();
+    }
+    #[cfg(all(target_os = "android", not(test)))]
+    {
+        return std::panic::catch_unwind(nsh_core::element::dark).unwrap_or(false);
+    }
+    #[cfg(not(any(
+        all(windows, feature = "host-runtime"),
+        all(target_os = "android", not(test))
+    )))]
+    {
+        false
+    }
+}
+
+pub fn detect_system_accent_rgb() -> Option<u32> {
+    #[cfg(all(windows, feature = "host-runtime"))]
+    {
+        return win_native::detect_accent_rgb();
+    }
+    #[cfg(not(all(windows, feature = "host-runtime")))]
+    {
+        None
+    }
+}
+
+pub fn sync_native_window_theme(dark: bool) {
+    #[cfg(all(windows, feature = "host-runtime"))]
+    {
+        win_native::sync_window_theme(dark);
+    }
+    #[cfg(not(all(windows, feature = "host-runtime")))]
+    {
+        let _ = dark;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fluent_win11_surfaces_and_default_blue_match_spec() {
+        let cfg = ThemeConfig {
+            appearance: AppearanceMode::Light,
+            accent: AccentPreset::Blue,
+            use_dynamic_system_accent: false,
+        };
+        let (dark, light_p) = cfg.resolve_palette(PlatformSkin::FluentWin11, true, None);
+        assert!(!dark);
+        assert!(!light_p.is_dark());
+        assert_eq!(light_p.bg_canvas, hex_color(0xf3f3f3));
+        assert_eq!(light_p.bg_rail, hex_color(0xefefef));
+        assert_eq!(light_p.bg_card, hex_color(0xffffff));
+        assert_eq!(light_p.bg_subtle, hex_color(0xeaeaea));
+        assert_eq!(light_p.border, hex_color(0xe5e5e5));
+        assert_eq!(light_p.accent, hex_color(0x0067c0));
+        assert_eq!(light_p.on_accent, hex_color(0xffffff));
+
+        let dark_cfg = ThemeConfig {
+            appearance: AppearanceMode::Dark,
+            ..cfg
+        };
+        let (dark, dark_p) = dark_cfg.resolve_palette(PlatformSkin::FluentWin11, false, None);
+        assert!(dark);
+        assert!(dark_p.is_dark());
+        assert_eq!(dark_p.bg_canvas, hex_color(0x202020));
+        assert_eq!(dark_p.bg_rail, hex_color(0x1c1c1c));
+        assert_eq!(dark_p.bg_card, hex_color(0x2b2b2b));
+        assert_eq!(dark_p.bg_subtle, hex_color(0x323232));
+        assert_eq!(dark_p.border, Color::rgba(255, 255, 255, 22));
+        assert_eq!(dark_p.border_strong, Color::rgba(255, 255, 255, 36));
+        assert_eq!(dark_p.accent, hex_color(0x60cdff));
+        assert_eq!(dark_p.on_accent, hex_color(0x0e141b));
+    }
+
+    #[test]
+    fn material3_android_rejects_pure_black_and_tints_surfaces_by_accent() {
+        let blue_dark = ThemeConfig {
+            appearance: AppearanceMode::Dark,
+            accent: AccentPreset::Blue,
+            use_dynamic_system_accent: false,
+        }
+        .resolve_palette(PlatformSkin::Material3Android, false, None)
+        .1;
+        assert!(blue_dark.is_dark());
+        assert_eq!(blue_dark.accent, hex_color(0xa8c7fa));
+        assert_eq!(blue_dark.on_accent, hex_color(0x0e141b));
+        for surface in [
+            blue_dark.bg_outer,
+            blue_dark.bg_canvas,
+            blue_dark.bg_rail,
+            blue_dark.bg_card,
+            blue_dark.bg_subtle,
+        ] {
+            assert_ne!(
+                surface,
+                Color::BLACK,
+                "Material 3 dark surfaces must never be pure #000000"
+            );
+        }
+
+        let amber_light = ThemeConfig {
+            appearance: AppearanceMode::Light,
+            accent: AccentPreset::Amber,
+            use_dynamic_system_accent: false,
+        }
+        .resolve_palette(PlatformSkin::Material3Android, false, None)
+        .1;
+        let blue_light = ThemeConfig {
+            appearance: AppearanceMode::Light,
+            accent: AccentPreset::Blue,
+            use_dynamic_system_accent: false,
+        }
+        .resolve_palette(PlatformSkin::Material3Android, false, None)
+        .1;
+        assert_eq!(blue_light.accent, hex_color(0x0b57d0));
+        assert_eq!(blue_light.on_accent, hex_color(0xffffff));
+        assert_eq!(blue_light.bg_card, hex_color(0xffffff));
+        assert_ne!(
+            amber_light.bg_canvas, blue_light.bg_canvas,
+            "M3 surface tone should subtly shift with accent color"
+        );
+        assert_ne!(amber_light.bg_subtle, blue_light.bg_subtle);
+    }
+
+    #[test]
+    fn apple_desktop_surfaces_match_sequoia_light_and_dark() {
+        let light = ThemeConfig {
+            appearance: AppearanceMode::Light,
+            accent: AccentPreset::Blue,
+            use_dynamic_system_accent: false,
+        }
+        .resolve_palette(PlatformSkin::AppleDesktop, false, None)
+        .1;
+        assert!(!light.is_dark());
+        assert_eq!(light.bg_canvas, hex_color(0xf5f5f7));
+        assert_eq!(light.bg_rail, hex_color(0xefeff4));
+        assert_eq!(light.bg_card, hex_color(0xffffff));
+        assert_eq!(light.bg_subtle, hex_color(0xebebf0));
+        assert_eq!(light.border, hex_color(0xe5e5ea));
+
+        let dark = ThemeConfig {
+            appearance: AppearanceMode::Dark,
+            accent: AccentPreset::Blue,
+            use_dynamic_system_accent: false,
+        }
+        .resolve_palette(PlatformSkin::AppleDesktop, false, None)
+        .1;
+        assert!(dark.is_dark());
+        assert_eq!(dark.bg_canvas, hex_color(0x1e1e1e));
+        assert_eq!(dark.bg_rail, hex_color(0x18181a));
+        assert_eq!(dark.bg_card, hex_color(0x2c2c2e));
+        assert_eq!(dark.bg_subtle, hex_color(0x3a3a3c));
+        assert_eq!(dark.border, Color::rgba(255, 255, 255, 26));
+    }
+
+    #[test]
+    fn all_presets_and_dynamic_accents_meet_wcag_aa_contrast() {
+        let skins = [
+            PlatformSkin::FluentWin11,
+            PlatformSkin::Material3Android,
+            PlatformSkin::AppleDesktop,
+        ];
+        for skin in skins {
+            for mode in [AppearanceMode::Light, AppearanceMode::Dark] {
+                for accent in AccentPreset::ALL {
+                    let cfg = ThemeConfig {
+                        appearance: mode,
+                        accent,
+                        use_dynamic_system_accent: false,
+                    };
+                    let (dark, p) = cfg.resolve_palette(skin, false, None);
+                    assert_eq!(p.is_dark(), dark);
+                    let on_accent_ratio = contrast_ratio(p.accent, p.on_accent);
+                    assert!(
+                        on_accent_ratio >= 4.5,
+                        "preset {accent:?} on {skin:?} dark={dark}: contrast {on_accent_ratio:.2} < 4.5"
+                    );
+                    let ink_ratio = contrast_ratio(p.accent_ink, p.accent_soft);
+                    assert!(
+                        ink_ratio >= 4.5,
+                        "accent_ink on accent_soft for {accent:?} on {skin:?} dark={dark}: {ink_ratio:.2} < 4.5"
+                    );
+                }
+
+                for dynamic_rgb in [
+                    0xffffff, 0x000000, 0xffff00, 0x00ff66, 0x001144, 0xff2d55, 0x7c3aed, 0x808080,
+                ] {
+                    let cfg = ThemeConfig {
+                        appearance: mode,
+                        accent: AccentPreset::Blue,
+                        use_dynamic_system_accent: true,
+                    };
+                    let (dark, p) = cfg.resolve_palette(skin, false, Some(dynamic_rgb));
+                    let on_accent_ratio = contrast_ratio(p.accent, p.on_accent);
+                    assert!(
+                        on_accent_ratio >= 4.5,
+                        "dynamic #{dynamic_rgb:06x} on {skin:?} dark={dark}: contrast {on_accent_ratio:.2} < 4.5"
+                    );
+                    let ink_ratio = contrast_ratio(p.accent_ink, p.accent_soft);
+                    assert!(
+                        ink_ratio >= 4.5,
+                        "dynamic ink #{dynamic_rgb:06x} on {skin:?} dark={dark}: {ink_ratio:.2} < 4.5"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn system_mode_tracks_system_dark_and_dynamic_toggle() {
+        let cfg = ThemeConfig {
+            appearance: AppearanceMode::System,
+            accent: AccentPreset::Teal,
+            use_dynamic_system_accent: false,
+        };
+        let (dark_false, p_light) =
+            cfg.resolve_palette(PlatformSkin::FluentWin11, false, Some(0xff00aa));
+        assert!(!dark_false);
+        assert_eq!(p_light.accent, hex_color(0x007982));
+
+        let (dark_true, p_dark) =
+            cfg.resolve_palette(PlatformSkin::FluentWin11, true, Some(0xff00aa));
+        assert!(dark_true);
+        assert_eq!(p_dark.accent, hex_color(0x5de6f4));
+        assert_eq!(p_dark.on_accent, hex_color(0x0e141b));
+
+        let dynamic_cfg = ThemeConfig {
+            use_dynamic_system_accent: true,
+            ..cfg
+        };
+        let (_, p_dynamic) =
+            dynamic_cfg.resolve_palette(PlatformSkin::FluentWin11, true, Some(0xff00aa));
+        assert_ne!(p_dynamic.accent, p_dark.accent);
+
+        let (_, p_fallback) = dynamic_cfg.resolve_palette(PlatformSkin::FluentWin11, true, None);
+        assert_eq!(p_fallback.accent, p_dark.accent);
+    }
+
+    #[test]
+    fn windows_registry_accent_parsers_decode_expected_channels() {
+        let mut palette = [0u8; 32];
+        // Index 3 (offset 12..15) is the primary RGBX accent swatch.
+        palette[12] = 0x12;
+        palette[13] = 0xab;
+        palette[14] = 0xef;
+        palette[15] = 0x00;
+        assert_eq!(parse_windows_accent_palette(&palette), Some(0x12abef));
+        assert_eq!(parse_windows_accent_palette(&palette[..8]), None);
+
+        // Windows DWM AccentColor is stored as 0xAABBGGRR.
+        assert_eq!(parse_windows_dwm_accent_dword(0xffef_ab12), 0x12abef);
+    }
+}

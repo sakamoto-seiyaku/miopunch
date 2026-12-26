@@ -173,6 +173,13 @@ impl UiPalette {
             ..Self::light()
         }
     }
+    pub const fn is_dark(&self) -> bool {
+        let c = self.bg_canvas.0;
+        let r = ((c >> 24) & 0xff) as u16;
+        let g = ((c >> 16) & 0xff) as u16;
+        let b = ((c >> 8) & 0xff) as u16;
+        (r + g + b) < 384
+    }
 }
 
 pub const fn palette(dark: bool) -> UiPalette {
@@ -186,7 +193,11 @@ pub const fn palette(dark: bool) -> UiPalette {
 /// Installs the palette's semantic equivalents for base controls. Call within
 /// the active NSH host; the caller resolves a System preference before here.
 pub fn apply_v3_theme(dark: bool) {
-    let p = palette(dark);
+    apply_v3_theme_with_palette(dark, palette(dark));
+}
+
+#[allow(dead_code)]
+pub fn apply_v3_theme_with_palette(dark: bool, p: UiPalette) {
     let mut theme = Theme::default();
     for (name, value) in [
         ("background", p.bg_canvas),
@@ -305,7 +316,7 @@ pub fn apple_tile(p: UiPalette) -> View {
         .bg(p.bg_card)
         .border_1()
         .border_color(p.border)
-        .shadow([raised_pill(2.0)])
+        .shadow([raised_pill_for(2.0, p.is_dark())])
 }
 
 pub fn obsidian_stage(p: UiPalette) -> View {
@@ -707,10 +718,18 @@ pub fn icon_action_button(
 }
 
 pub(super) fn raised_pill(blur: f32) -> BoxShadow {
+    raised_pill_for(blur, false)
+}
+
+pub(super) fn raised_pill_for(blur: f32, dark: bool) -> BoxShadow {
     BoxShadow {
         offset_y: px(1.0),
         blur: px(blur),
-        color: Color::rgba(15, 23, 42, 20),
+        color: if dark {
+            Color::rgba(0, 0, 0, 96)
+        } else {
+            Color::rgba(15, 23, 42, 20)
+        },
         ..BoxShadow::default()
     }
 }
@@ -740,7 +759,9 @@ pub fn tab_button(
         .font_weight(FontWeight::MEDIUM)
         .text_color(if active { p.accent } else { p.text_2 })
         .when(active, |button| {
-            button.bg(p.bg_card).shadow([raised_pill(2.0)])
+            button
+                .bg(p.bg_card)
+                .shadow([raised_pill_for(2.0, p.is_dark())])
         })
         .when(!active, |button| {
             button.hover(|style| style.text_color(p.text_1))
@@ -1065,6 +1086,17 @@ pub fn modal_backdrop_card(
     // Choose the geometry on open. Resizing must not recreate active form fields.
     let compact = element::untracked(|| ViewportTier::from_width(element::window().width.0))
         == ViewportTier::Compact;
+    let dark = p.is_dark();
+    let scrim_color = if dark {
+        Color::rgba(0, 0, 0, 148)
+    } else {
+        Color::rgba(15, 23, 42, 92)
+    };
+    let panel_shadow = if dark {
+        Color::rgba(0, 0, 0, 140)
+    } else {
+        Color::rgba(15, 23, 42, 56)
+    };
     ModalBackdropCard {
         compact,
         modal: dialog()
@@ -1074,7 +1106,7 @@ pub fn modal_backdrop_card(
         backdrop: view()
             .absolute()
             .inset_0()
-            .bg(Color::rgba(15, 23, 42, 92))
+            .bg(scrim_color)
             .focusable(false)
             .accessible(false)
             .on_press(move || backdrop_press()),
@@ -1094,7 +1126,7 @@ pub fn modal_backdrop_card(
             .shadow([BoxShadow {
                 offset_y: px(24.0),
                 blur: px(60.0),
-                color: Color::rgba(15, 23, 42, 56),
+                color: panel_shadow,
                 ..BoxShadow::default()
             }])
             .child(
@@ -1156,6 +1188,17 @@ pub fn apple_sheet(
     }
     head_left = head_left.child(ui_text(title.clone(), 15.0, FontWeight::SEMIBOLD, p.text_1));
 
+    let dark = p.is_dark();
+    let scrim_color = if dark {
+        Color::rgba(0, 0, 0, 148)
+    } else {
+        Color::rgba(15, 23, 42, 92)
+    };
+    let panel_shadow = if dark {
+        Color::rgba(0, 0, 0, 150)
+    } else {
+        Color::rgba(15, 23, 42, 64)
+    };
     ModalBackdropCard {
         compact,
         modal: dialog()
@@ -1165,7 +1208,7 @@ pub fn apple_sheet(
         backdrop: view()
             .absolute()
             .inset_0()
-            .bg(Color::rgba(15, 23, 42, 92))
+            .bg(scrim_color)
             .focusable(false)
             .accessible(false)
             .on_press(move || backdrop_press()),
@@ -1188,7 +1231,7 @@ pub fn apple_sheet(
             .shadow([BoxShadow {
                 offset_y: px(24.0),
                 blur: px(60.0),
-                color: Color::rgba(15, 23, 42, 64),
+                color: panel_shadow,
                 ..BoxShadow::default()
             }])
             .child(
@@ -1221,7 +1264,7 @@ pub fn apple_sheet(
     }
 }
 
-/// Standard 40x24 Apple iOS Switch (green `#34C759` or blue `#007AFF`).
+/// Standard 40x24 Apple iOS Switch (adaptive light/dark track and knob).
 pub fn ios_switch(
     label: Option<SharedString>,
     checked: impl Fn() -> bool + 'static,
@@ -1232,10 +1275,29 @@ pub fn ios_switch(
 ) -> AnyElement {
     let checked = Rc::new(checked);
     let checked_bg = checked.clone();
-    let checked_knob = checked.clone();
+    let checked_knob_pos = checked.clone();
+    let checked_knob_bg = checked.clone();
     let checked_press = checked.clone();
+    let dark = p.is_dark();
     let on_color = if blue { p.accent } else { p.green };
-    let off_color = Color::rgba(229, 229, 234, 255);
+    let off_color = p.progress_track;
+    let knob_on = if blue {
+        p.on_accent
+    } else if dark {
+        Color::rgba(14, 20, 27, 255)
+    } else {
+        Color::rgba(255, 255, 255, 255)
+    };
+    let knob_off = if dark {
+        Color::rgba(232, 234, 238, 255)
+    } else {
+        Color::rgba(255, 255, 255, 255)
+    };
+    let knob_shadow = if dark {
+        Color::rgba(0, 0, 0, 110)
+    } else {
+        Color::rgba(0, 0, 0, 42)
+    };
     let mut btn = button()
         .w(px(40.0))
         .h(px(24.0))
@@ -1257,16 +1319,121 @@ pub fn ios_switch(
         view()
             .size(px(20.0))
             .rounded_full()
-            .bg(Color::rgba(255, 255, 255, 255))
-            .ml(move || px(if checked_knob() { 16.0 } else { 0.0 }))
+            .bg(move || if checked_knob_bg() { knob_on } else { knob_off })
+            .ml(move || px(if checked_knob_pos() { 16.0 } else { 0.0 }))
             .shadow([BoxShadow {
                 offset_y: px(1.0),
                 blur: px(3.0),
-                color: Color::rgba(0, 0, 0, 42),
+                color: knob_shadow,
                 ..BoxShadow::default()
             }]),
     )
     .into_element()
+}
+
+/// Windows 11 Fluent 2 ToggleSwitch (40x20 capsule track, 12px thumb, optional "开"/"关" label).
+#[allow(dead_code)]
+pub fn fluent_toggle_switch(
+    enabled: bool,
+    show_label: bool,
+    p: UiPalette,
+    on_toggle: impl Fn(bool) + 'static,
+) -> AnyElement {
+    let track = button()
+        .accessibility_label(Some(SharedString::from(if enabled {
+            "已开启"
+        } else {
+            "已关闭"
+        })))
+        .w(px(40.0))
+        .h(px(20.0))
+        .px(px(3.0))
+        .rounded_full()
+        .flex_row()
+        .items_center()
+        .border_1()
+        .border_color(if enabled { p.accent } else { p.border_strong })
+        .bg(if enabled {
+            p.accent
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(move |s| {
+            s.bg(if enabled {
+                p.accent_hover
+            } else {
+                p.bg_hover
+            })
+        })
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(p.accent))
+        .on_press(move || on_toggle(!enabled))
+        .child(
+            view()
+                .size(px(12.0))
+                .rounded_full()
+                .bg(if enabled { p.on_accent } else { p.text_2 })
+                .ml(px(if enabled { 20.0 } else { 0.0 })),
+        );
+
+    if show_label {
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(track)
+            .child(ui_text(
+                if enabled { "开" } else { "关" },
+                13.0,
+                FontWeight::NORMAL,
+                p.text_1,
+            ))
+            .into_element()
+    } else {
+        track.into_element()
+    }
+}
+
+/// Android Material 3 Switch (52x32 track, 16px off / 24px on thumb).
+#[allow(dead_code)]
+pub fn m3_switch(
+    enabled: bool,
+    p: UiPalette,
+    on_toggle: impl Fn(bool) + 'static,
+) -> AnyElement {
+    let thumb_size = if enabled { 24.0 } else { 16.0 };
+    let pad_x = if enabled { 3.0 } else { 7.0 };
+    button()
+        .accessibility_label(Some(SharedString::from(if enabled {
+            "已开启"
+        } else {
+            "已关闭"
+        })))
+        .w(px(52.0))
+        .h(px(32.0))
+        .px(px(pad_x))
+        .rounded_full()
+        .flex_row()
+        .items_center()
+        .border_1()
+        .border_color(if enabled { p.accent } else { p.border_strong })
+        .bg(if enabled { p.accent } else { p.bg_subtle })
+        .hover(move |s| {
+            s.bg(if enabled {
+                p.accent_hover
+            } else {
+                p.bg_hover
+            })
+        })
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(p.accent))
+        .on_press(move || on_toggle(!enabled))
+        .child(
+            view()
+                .size(px(thumb_size))
+                .rounded_full()
+                .bg(if enabled { p.on_accent } else { p.text_2 })
+                .ml(px(if enabled { 20.0 } else { 0.0 })),
+        )
+        .into_element()
 }
 
 /// Pure-white Inset Grouped card container (`#FFFFFF`, 14px radius, hairline border).
@@ -1302,6 +1469,8 @@ pub fn apple_seg_bar(p: UiPalette) -> View {
         .p(px(3.0))
         .rounded(px(10.0))
         .bg(p.bg_subtle)
+        .border_1()
+        .border_color(p.border)
 }
 
 pub fn apple_seg_item(
@@ -1311,6 +1480,7 @@ pub fn apple_seg_item(
     p: UiPalette,
 ) -> AnyElement {
     let label = label.as_ref().to_owned();
+    let dark = p.is_dark();
     button()
         .flex_1()
         .h(px(28.0))
@@ -1319,6 +1489,8 @@ pub fn apple_seg_item(
         .items_center()
         .justify_center()
         .bg(if active { p.bg_card } else { Color::TRANSPARENT })
+        .when(active, |b| b.shadow([raised_pill_for(2.0, dark)]))
+        .when(!active, |b| b.hover(|s| s.bg(p.bg_hover)))
         .on_press(on_press)
         .child(ui_text(
             label,
@@ -1440,5 +1612,11 @@ mod tests {
         ] {
             assert_eq!(password_strength_score(pw), (score, tone), "{pw}");
         }
+    }
+
+    #[test]
+    fn palette_is_dark_distinguishes_light_and_dark_surfaces() {
+        assert!(!UiPalette::light().is_dark());
+        assert!(UiPalette::dark().is_dark());
     }
 }

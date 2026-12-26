@@ -1973,7 +1973,7 @@ fn paused_gallery_runs_netcheck_and_displays_the_result_without_resuming() {
             .action,
         Action::RunNetcheck
     ));
-    let details = press(&mut core, find_press_node(&diag, "查看详细测速与诊断数据"));
+    let details = press(&mut core, find_press_node(&diag, "技术参数"));
     assert!(details.iter().any(|item| matches!(
         item, MountItem::Text { text, .. } if text.text.contains("不进行出站探测")
     )));
@@ -2783,9 +2783,10 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
         "overlay open must keep cross-tab diagnostic strip mounted"
     );
 
-    // Opening self-diagnostics surfaces the redacted Ping error and copies a secret-free summary.
+    // Opening self-diagnostics keeps L1 plain-language and exposes redacted details in L2 drawer.
     let diag = press(&mut core, diag_btn);
-    let diag_error = diag
+    let details = press(&mut core, find_press_node(&diag, "技术参数"));
+    let diag_error = details
         .iter()
         .find_map(|item| match item {
             MountItem::Text { text, .. } if text.text.contains("Ping #3 等待响应") => {
@@ -2793,14 +2794,13 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
             }
             _ => None,
         })
-        .expect("self-diagnostics error issue updated");
+        .expect("self-diagnostics error issue updated in L2 technical drawer");
     assert!(diag_error.contains("token=[已隐藏]"));
     assert!(diag_error.contains("Authorization: [已隐藏]"));
     assert!(diag_error.contains("[已隐藏链接]"));
     for forbidden in ["SECRET_XYZ", "SPACED_SECRET", "LEAK"] {
         assert!(!diag_error.contains(forbidden), "{diag_error}");
     }
-    let details = press(&mut core, find_press_node(&diag, "查看详细测速与诊断数据"));
     let copy_btn = find_press_node(&details, "复制脱敏摘要");
     assert!(core.component_event(copy_btn, EventKind::Press, &EventPayload::None));
     let copied = core.commit().expect("copied diagnostic summary");
@@ -3400,7 +3400,7 @@ fn files_workbench_keeps_controls_across_ticks_and_surfaces_live_diagnostics() {
             .action,
         Action::RunNetcheck
     ));
-    let diag_details = press(&mut core, find_press_node(&diag, "查看详细测速与诊断数据"));
+    let diag_details = press(&mut core, find_press_node(&diag, "技术参数"));
     assert!(diag_details.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text.contains("文件 开(活动 1/总 5 · 1.50 MB/s)"))
     }));
@@ -3698,7 +3698,9 @@ fn newer_share_failures_are_not_shadowed_by_older_paused_task_errors_in_ui() {
         let title_parents: Vec<u32> = items
             .iter()
             .filter_map(|item| match item {
-                MountItem::Text { id, text, .. } if text.text == "节点或服务报告最近错误" => {
+                MountItem::Text { id, text, .. }
+                    if matches!(text.text.as_str(), "接收文件" | "节点或服务报告最近错误") =>
+                {
                     parents.get(id).copied()
                 }
                 _ => None,
@@ -4029,7 +4031,8 @@ fn clipboard_panel_refreshes_counters_formats_and_errors_without_destroying_cont
         let action = rx.try_recv().expect("RunNetcheck action emitted").action;
         assert!(matches!(action, Action::RunNetcheck));
     }
-    let diag_error = diag
+    let diag_details = press(&mut core, find_press_node(&diag, "技术参数"));
+    let diag_error = diag_details
         .iter()
         .find_map(|item| match item {
             MountItem::Text { text, .. } if text.text.contains("clipboard fetch failed") => {
@@ -4037,12 +4040,11 @@ fn clipboard_panel_refreshes_counters_formats_and_errors_without_destroying_cont
             }
             _ => None,
         })
-        .expect("self-diagnostics clipboard error text");
+        .expect("self-diagnostics clipboard error text in L2 technical drawer");
     assert!(!diag_error.contains("TOPSECRET"));
     assert!(!diag_error.contains("LEAK"));
     assert!(diag_error.contains("token=[已隐藏]"));
     assert!(diag_error.contains("[已隐藏链接]"));
-    let diag_details = press(&mut core, find_press_node(&diag, "查看详细测速与诊断数据"));
     assert!(diag_details.iter().any(|item| {
         matches!(item, MountItem::Text { text, .. } if text.text.contains("剪贴板 开(公2/收2/装2/供1/呈1/败1) · 格式：HTML 片段 · 纯文本 · 文件选区"))
     }));
@@ -4355,7 +4357,7 @@ fn desktop_input_refresh_keeps_selection_offset_and_force_reclaim_live_across_ta
     assert!(core.component_event(clipboard, EventKind::Press, &EventPayload::None));
     core.commit();
     let diag = press(&mut core, diag_btn);
-    let details = press(&mut core, find_press_node(&diag, "查看详细测速与诊断数据"));
+    let details = press(&mut core, find_press_node(&diag, "技术参数"));
     assert!(details.iter().any(|item| matches!(
         item, MountItem::Text { text, .. } if text.text.contains("1 台对端 · 已因桌面串流暂停")
     )));
@@ -5840,6 +5842,7 @@ fn tray_menu_labels_distinguish_service_mode_from_standalone() {
             crate::tray_menu_descriptors(true, paused),
             [
                 ("打开 MioCube", Open),
+                ("连接体检", OpenDiag),
                 network,
                 ("启动后台服务（需要管理员）", StartService),
                 ("停止后台服务（需要管理员）", StopService),
@@ -5848,7 +5851,7 @@ fn tray_menu_labels_distinguish_service_mode_from_standalone() {
         );
         assert_eq!(
             crate::tray_menu_labels(false, paused),
-            ["打开 MioCube", "退出 MioCube"]
+            ["打开 MioCube", "连接体检", "退出 MioCube"]
         );
     }
 }
@@ -8529,7 +8532,7 @@ fn ordinary_daily_mode_hides_dev_and_mesh_leaks_and_opens_remote_desktop_sheet()
         MountItem::Text { text, .. } if text.text == "停止服务" || text.text == "重启服务"
     )));
     let diag = press(&mut core, find_accessible_view(&status, "连接体检"));
-    let diag_expanded = press(&mut core, find_accessible_view(&diag, "查看详细测速与诊断数据"));
+    let diag_expanded = press(&mut core, find_accessible_view(&diag, "技术参数"));
     let relay_from_diag = press(&mut core, find_accessible_view(&diag_expanded, "P2P 中继服务器"));
     let back_to_diag = press(&mut core, find_accessible_view(&relay_from_diag, "返回 连接体检"));
     assert!(back_to_diag.iter().any(|item| matches!(
@@ -8590,11 +8593,12 @@ fn dev_only_and_mesh_only_lenses_reveal_only_their_own_sections() {
     press(&mut core, find_accessible_view(&services, "关闭"));
     let expanded = press(&mut core, find_press_node(&home, "当前离线 (1 台) · Remote"));
     let peer = press(&mut core, find_accessible_view(&expanded, "单机选项"));
-    assert!(peer.iter().any(|item| matches!(
+    let inbound = press(&mut core, find_press_node(&peer, "允许「Remote」访问本机"));
+    assert!(inbound.iter().any(|item| matches!(
         item,
         MountItem::Text { text, .. } if text.text == "远程开发访问"
     )));
-    assert!(!peer.iter().any(|item| matches!(
+    assert!(!inbound.iter().any(|item| matches!(
         item,
         MountItem::Text { text, .. } if text.text.contains("对端虚拟私网 IP")
     )));
@@ -8624,7 +8628,8 @@ fn dev_only_and_mesh_only_lenses_reveal_only_their_own_sections() {
     press(&mut core, find_accessible_view(&services, "关闭"));
     let expanded = press(&mut core, find_press_node(&home, "当前离线 (1 台) · Remote"));
     let peer = press(&mut core, find_accessible_view(&expanded, "单机选项"));
-    assert!(peer.iter().any(|item| matches!(
+    let inbound = press(&mut core, find_press_node(&peer, "允许「Remote」访问本机"));
+    assert!(inbound.iter().any(|item| matches!(
         item,
         MountItem::Text { text, .. } if text.text == "私网 IP 访问"
     )));
@@ -8680,17 +8685,22 @@ fn enabling_dev_or_mesh_lens_reveals_matching_settings_and_device_sheet_sections
 
     let expanded = press(&mut core, find_press_node(&home, "当前离线 (1 台) · Remote"));
     let peer = press(&mut core, find_accessible_view(&expanded, "单机选项"));
-    assert!(peer.iter().any(|item| matches!(
+    let inbound = press(&mut core, find_press_node(&peer, "允许「Remote」访问本机"));
+    assert!(inbound.iter().any(|item| matches!(
         item,
         MountItem::Text { text, .. } if text.text == "开发服务与私网 IP 访问"
     )));
-    assert!(peer.iter().any(|item| matches!(
+    let dev_mesh = press(
+        &mut core,
+        find_accessible_view(&inbound, "开发服务与私网 IP 访问"),
+    );
+    assert!(dev_mesh.iter().any(|item| matches!(
         item,
         MountItem::Text { text, .. } if text.text == "远程终端"
     )));
-    assert!(peer.iter().any(|item| matches!(
+    assert!(dev_mesh.iter().any(|item| matches!(
         item,
-        MountItem::Text { text, .. } if text.text == "端口转发"
+        MountItem::Text { text, .. } if text.text.contains("端口转发")
     )));
 }
 
@@ -9154,7 +9164,7 @@ fn files_opts_sheet_displays_persisted_receive_folder() {
 
 #[test]
 fn remote_desktop_sheet_custom_upper_bounds_dispatch_patches_and_keep_settings_root_clean() {
-    use miocube_types::desktop_stream::ViewerPrefsPatch;
+    use miocube_types::desktop_stream::PeerStreamCapsPatch;
 
     static ACTIONS: Mutex<Option<UnboundedReceiver<crate::node::Submission>>> = Mutex::new(None);
     static WORKER: OnceLock<Worker> = OnceLock::new();
@@ -9177,17 +9187,19 @@ fn remote_desktop_sheet_custom_upper_bounds_dispatch_patches_and_keep_settings_r
         ui.screen_region()
     }
 
-    let recv_patch = || -> ViewerPrefsPatch {
+    let recv_peer_patch = || -> (String, PeerStreamCapsPatch) {
         let action = ACTIONS
             .lock()
             .unwrap()
             .as_mut()
             .expect("actions receiver")
             .try_recv()
-            .expect("expected desktop stream prefs action")
+            .expect("expected per-peer desktop stream caps action")
             .action;
         match action {
-            Action::DesktopStream(desktop_stream::Action::UpdatePrefs(patch)) => patch,
+            Action::DesktopStream(desktop_stream::Action::UpdatePeerCaps { peer, patch }) => {
+                (peer, patch)
+            }
             other => panic!("unexpected action: {:?}", std::mem::discriminant(&other)),
         }
     };
@@ -9197,44 +9209,81 @@ fn remote_desktop_sheet_custom_upper_bounds_dispatch_patches_and_keep_settings_r
     core.mount_root(&element::Root::of::<RemoteDesktopCustomCapsWorkbench>());
     let home = core.commit().unwrap().items;
 
-    // 1. Open Remote Desktop options sheet and verify custom upper bound controls exist.
+    // 0. Device cards on home gallery NEVER render a standalone "看桌面" button.
+    assert!(
+        !home
+            .iter()
+            .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == "看桌面")),
+        "home device gallery cards must never render a standalone 看桌面 button"
+    );
+
+    // 1. Remote Desktop host options sheet stays pure inbound host settings (no viewer custom caps).
     let rd = press(&mut core, find_press_node(&home, "远程桌面"));
-    for label in [
+    for removed in [
         "观看端自定义上限（可选）",
         "自定义最高帧率",
         "自定义最高码率",
     ] {
         assert!(
-            rd.iter()
+            !rd.iter()
+                .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == removed)),
+            "viewer custom caps must not remain in host remote desktop sheet: {removed}"
+        );
+    }
+    press(&mut core, find_accessible_view(&rd, "关闭"));
+
+    // 2. Open per-device options sheet ("单机选项") and verify lean outbound custom caps controls
+    //    (no "以「仅观看」方式看桌面", no preview box, no "恢复默认" button).
+    let expanded = press(&mut core, find_press_node(&home, "当前离线 (1 台) · Remote"));
+    let peer_sheet = press(&mut core, find_accessible_view(&expanded, "单机选项"));
+    for label in ["最高帧率", "最高码率"] {
+        assert!(
+            peer_sheet
+                .iter()
                 .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == label)),
-            "missing label in remote desktop options sheet: {label}"
+            "missing per-device stream cap label in DeviceSheet: {label}"
+        );
+    }
+    for forbidden in ["以「仅观看」方式看桌面", "恢复默认"] {
+        assert!(
+            !peer_sheet
+                .iter()
+                .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == forbidden)),
+            "forbidden bloat found in lean DeviceSheet: {forbidden}"
         );
     }
 
-    // 2. Click 160 FPS and 150M bitrate presets -> verify exact ViewerPrefsPatch dispatch.
-    let fps_160 = find_press_node(&rd, "160");
+    // 3. Click 160 FPS and 150M bitrate presets -> verify exact per-peer UpdatePeerCaps dispatch.
+    let fps_160 = find_press_node(&peer_sheet, "160");
     assert!(core.component_event(fps_160, EventKind::Press, &EventPayload::None));
-    assert_eq!(recv_patch(), ViewerPrefsPatch::CustomMaxFps(Some(160)));
+    let (peer_fps, patch_fps) = recv_peer_patch();
+    assert!(!peer_fps.is_empty());
+    assert_eq!(patch_fps, PeerStreamCapsPatch::CustomMaxFps(Some(160)));
 
-    let bitrate_150 = find_press_node(&rd, "150M");
+    let bitrate_150 = find_press_node(&peer_sheet, "150M");
     assert!(core.component_event(bitrate_150, EventKind::Press, &EventPayload::None));
+    let (peer_br, patch_br) = recv_peer_patch();
+    assert_eq!(peer_br, peer_fps);
     assert_eq!(
-        recv_patch(),
-        ViewerPrefsPatch::CustomMaxBitrateMbps(Some(150))
+        patch_br,
+        PeerStreamCapsPatch::CustomMaxBitrateMbps(Some(150))
     );
 
-    // 3. Click both "默认" buttons -> verify CustomMaxFps(None) and CustomMaxBitrateMbps(None).
-    let defaults = find_all_press_nodes(&rd, "默认");
+    // 4. Click both "默认" buttons -> verify CustomMaxFps(None) and CustomMaxBitrateMbps(None).
+    let defaults = find_all_press_nodes(&peer_sheet, "默认");
     assert_eq!(defaults.len(), 2, "expected two default buttons (fps + bitrate)");
     assert!(core.component_event(defaults[0], EventKind::Press, &EventPayload::None));
-    assert_eq!(recv_patch(), ViewerPrefsPatch::CustomMaxFps(None));
+    assert_eq!(recv_peer_patch().1, PeerStreamCapsPatch::CustomMaxFps(None));
     assert!(core.component_event(defaults[1], EventKind::Press, &EventPayload::None));
-    assert_eq!(recv_patch(), ViewerPrefsPatch::CustomMaxBitrateMbps(None));
+    assert_eq!(
+        recv_peer_patch().1,
+        PeerStreamCapsPatch::CustomMaxBitrateMbps(None)
+    );
 
-    // 4. Close sheet and verify Settings root stays pure (3 rows, zero custom cap leak).
-    press(&mut core, find_accessible_view(&rd, "关闭"));
+    // 5. Close sheet and verify Settings root includes Appearance while keeping custom caps out.
+    press(&mut core, find_accessible_view(&peer_sheet, "关闭"));
     let settings = press(&mut core, find_accessible_view(&home, "设置"));
-    for expected in ["本机名称", "进阶能力与调试", "安全、备份与退出网络"] {
+    for expected in ["本机名称", "外观", "进阶能力与调试", "安全、备份与退出网络"] {
         assert!(
             settings.iter().any(
                 |item| matches!(item, MountItem::Text { text, .. } if text.text == expected)
@@ -9251,4 +9300,257 @@ fn remote_desktop_sheet_custom_upper_bounds_dispatch_patches_and_keep_settings_r
                 || text.text == "本机共享与权限"
                 || text.text == "文件保存位置"
     )));
+}
+
+#[test]
+fn fluent_win11_and_material3_android_skins_mount_native_shells_without_watch_desktop_card_bloat() {
+    use crate::theme_v4::{AccentPreset, AppearanceMode, PlatformSkin, ThemeConfig};
+
+    // 1. Windows 11 Fluent 2 shell + Dark theme + Inline SplitView inspector
+    #[component]
+    fn Win11DarkWorkbench() -> impl IntoElement {
+        let ui = product_ui();
+        ui.skin_override.set(Some(PlatformSkin::FluentWin11));
+        ui.set_theme_config(ThemeConfig {
+            appearance: AppearanceMode::Dark,
+            accent: AccentPreset::Teal,
+            use_dynamic_system_accent: false,
+        });
+        ui.screen_region()
+    }
+
+    let mut win_core = Core::new(ApproxTextEngine, Size::new(Points(1240.), Points(860.)));
+    win_core.set_content_culling(false);
+    win_core.mount_root(&element::Root::of::<Win11DarkWorkbench>());
+    let win_home = win_core.commit().unwrap().items;
+    assert!(
+        !win_home
+            .iter()
+            .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == "看桌面")),
+        "Win11 device gallery must never render a standalone 看桌面 button"
+    );
+    let win_expanded = press(
+        &mut win_core,
+        find_press_node(&win_home, "当前离线 (1 台) · Remote"),
+    );
+    let win_split = press(&mut win_core, find_accessible_view(&win_expanded, "单机选项"));
+    for expected in ["最高帧率", "最高码率", "高级权限与成员治理"] {
+        assert!(
+            win_split
+                .iter()
+                .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == expected)),
+            "Win11 Inline SplitView missing expected item: {expected}"
+        );
+    }
+
+    // 2. Android 16 Material 3 Expressive shell + LocalHost tab filtering out desktop-only KVM
+    #[component]
+    fn AndroidM3Workbench() -> impl IntoElement {
+        let ui = product_ui();
+        ui.skin_override.set(Some(PlatformSkin::Material3Android));
+        ui.set_theme_config(ThemeConfig {
+            appearance: AppearanceMode::Dark,
+            accent: AccentPreset::Indigo,
+            use_dynamic_system_accent: true,
+        });
+        ui.screen_region()
+    }
+
+    let mut and_core = Core::new(ApproxTextEngine, Size::new(Points(412.), Points(915.)));
+    and_core.set_content_culling(false);
+    and_core.mount_root(&element::Root::of::<AndroidM3Workbench>());
+    let and_home = and_core.commit().unwrap().items;
+    assert!(
+        !and_home
+            .iter()
+            .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == "看桌面")),
+        "Android device gallery must never render a standalone 看桌面 button"
+    );
+    let and_local = press(&mut and_core, find_press_node(&and_home, "本机"));
+    assert!(
+        !and_local
+            .iter()
+            .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == "共享键鼠")),
+        "Android LocalHost tab must exclude desktop-only 共享键鼠"
+    );
+    for mobile_cap in ["远程桌面", "通用剪贴板", "跨设备通知", "接收文件"] {
+        assert!(
+            and_local
+                .iter()
+                .any(|item| matches!(item, MountItem::Text { text, .. } if text.text == mobile_cap)),
+            "Android LocalHost tab missing mobile capability: {mobile_cap}"
+        );
+    }
+}
+
+#[cfg(feature = "host-runtime")]
+#[test]
+fn causal_diag_pure_lan_stays_green_and_slow_peer_dismissal_persists() {
+    use crate::diag_slots::{
+        DiagStepTone, PeerHealthTone, evaluate_global_checkup, evaluate_peer_checkup,
+        evaluate_topbar_health, peer_health_badge,
+    };
+    use miocube_types::host_ipc::LocalApiNetcheckSummary;
+
+    #[component]
+    fn PureLanAndDismissProbe() -> impl IntoElement {
+        let ui = product_ui();
+        let network = links::tests::test_network(0);
+        let peer_ep = links::tests::test_peer(1);
+        let peer_id = peer_ep.to_string();
+
+        ui.state.update(|s| {
+            s.devices = vec![
+                node::Device {
+                    id: links::tests::test_peer(0).to_string(),
+                    display_name: Some("MAIN".into()),
+                    own: true,
+                    administrator: true,
+                },
+                node::Device {
+                    id: peer_id.clone(),
+                    display_name: Some("OfficeMac".into()),
+                    own: false,
+                    administrator: false,
+                },
+            ];
+            // Simulate pure-LAN mDNS offline from WAN (`LocalApiNetcheckSummary::Offline`),
+            // while an active `"private-lan"` QUIC session is connected at 2ms!
+            s.netcheck = node::NetcheckState::Ready(node::NetcheckReport {
+                captured_at_unix_ms: 2_000,
+                udp_available: false,
+                local_ipv4: Some(true),
+                local_ipv6: Some(false),
+                ipv4: None,
+                ipv6: None,
+                mapping_varies_by_dest_ip: None,
+                hairpinning: None,
+                upnp: None,
+                nat_pmp: None,
+                pcp: None,
+                preferred_relay: None,
+                relays: Vec::new(),
+                captive_portal_suspected: Some(false),
+                summary_zh: "未观测到外网连接".into(),
+                summary_code: LocalApiNetcheckSummary::Offline,
+                diagnostics_redacted: true,
+            });
+            s.links = links::Snapshot::from_test_parts(
+                Some(MemberLinks {
+                    network,
+                    peers: vec![MemberLink {
+                        peer: peer_ep,
+                        display_name: Some("OfficeMac".into()),
+                        session: Some(MemberLinkSession {
+                            id: Some("sess-lan".into()),
+                            paths: vec![MemberLinkPath {
+                                id: "lan-0".into(),
+                                kind: MemberPathKind::Direct,
+                                selected: true,
+                                address_scope: Some(miocube_native::AddressScope::PrivateLan),
+                                relay_via: None,
+                                quality: MemberPathQuality {
+                                    rtt_us: Some(2_000),
+                                    lost_packets: Some(0),
+                                },
+                            }],
+                        }),
+                    }],
+                    member_data_relay_enabled: true,
+                    member_data_relay_available: true,
+                }),
+                None,
+            );
+        });
+
+        // 1. Pure-LAN online device MUST keep topbar & global checkup calm Green!
+        let top = evaluate_topbar_health(ui);
+        assert_eq!(top.tone, DiagStepTone::Green);
+        assert!(!top.has_blocking_fault);
+        let global = evaluate_global_checkup(ui);
+        assert_eq!(global.tone, DiagStepTone::Green);
+        assert!(global.lan_only_online);
+        let peer_lan = evaluate_peer_checkup(ui, &peer_id);
+        assert_eq!(peer_lan.tone, DiagStepTone::Green);
+
+        // 2. Fast relay (<80ms) stays calm Normal, whereas slow relay (>=80ms) is SlowRelay
+        //    and persists `×` dismissal until recovery.
+        ui.state.update(|s| {
+            s.links.refresh(
+                2,
+                Some(MemberLinks {
+                    network,
+                    peers: vec![MemberLink {
+                        peer: peer_ep,
+                        display_name: Some("OfficeMac".into()),
+                        session: Some(MemberLinkSession {
+                            id: Some("sess-fast-relay".into()),
+                            paths: vec![MemberLinkPath {
+                                id: "relay-fast".into(),
+                                kind: MemberPathKind::Relay,
+                                selected: true,
+                                address_scope: None,
+                                relay_via: None,
+                                quality: MemberPathQuality {
+                                    rtt_us: Some(35_000),
+                                    lost_packets: Some(0),
+                                },
+                            }],
+                        }),
+                    }],
+                    member_data_relay_enabled: true,
+                    member_data_relay_available: true,
+                }),
+            );
+        });
+        assert_eq!(
+            peer_health_badge(ui, &peer_id).tone,
+            PeerHealthTone::Normal,
+            "<80ms fast relay must not false-alarm amber"
+        );
+
+        ui.state.update(|s| {
+            s.links.refresh(
+                3,
+                Some(MemberLinks {
+                    network,
+                    peers: vec![MemberLink {
+                        peer: peer_ep,
+                        display_name: Some("OfficeMac".into()),
+                        session: Some(MemberLinkSession {
+                            id: Some("sess-slow-relay".into()),
+                            paths: vec![MemberLinkPath {
+                                id: "relay-slow".into(),
+                                kind: MemberPathKind::Relay,
+                                selected: true,
+                                address_scope: None,
+                                relay_via: None,
+                                quality: MemberPathQuality {
+                                    rtt_us: Some(168_000),
+                                    lost_packets: Some(0),
+                                },
+                            }],
+                        }),
+                    }],
+                    member_data_relay_enabled: true,
+                    member_data_relay_available: true,
+                }),
+            );
+        });
+        let slow_badge = peer_health_badge(ui, &peer_id);
+        assert_eq!(slow_badge.tone, PeerHealthTone::SlowRelay);
+        assert!(slow_badge.dismissible_slow);
+
+        ui.dismiss_slow_peer(peer_id.clone());
+        let silenced_badge = peer_health_badge(ui, &peer_id);
+        assert_eq!(silenced_badge.tone, PeerHealthTone::Normal);
+        assert!(!silenced_badge.dismissible_slow);
+
+        ui.screen_region()
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(1024.), Points(720.)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<PureLanAndDismissProbe>());
+    let _ = core.commit();
 }

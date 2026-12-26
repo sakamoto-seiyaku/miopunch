@@ -271,10 +271,181 @@ impl NetcheckProbe for ConfiguredNetworkProbe {
     }
 }
 
-// HostProbe delegates to a static NetworkProbe. Scope the shared pool to
-// this diagnostic's future, not the process or an individual worker thread.
+// HostProbe delegates to a static NetworkProbe. Scope the shared pool and
+// captive-portal signals to this diagnostic's future, not the process or an
+// individual worker thread.
+#[derive(Default)]
+struct ProbeRunState {
+    http_client: std::sync::OnceLock<Option<reqwest::Client>>,
+    captive_portal_definite: std::sync::atomic::AtomicBool,
+    portal_body_origins: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
 tokio::task_local! {
-    static HTTP_CLIENT: std::sync::OnceLock<Option<reqwest::Client>>;
+    static PROBE_RUN_STATE: ProbeRunState;
+}
+
+const PORTAL_BODY_SNIFF_LIMIT: usize = 8 * 1024;
+const PORTAL_BODY_SNIFF_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptivePortalVerdict {
+    None,
+    Definite,
+    SuspectedOnNoUdp,
+}
+
+fn record_captive_portal_definite() {
+    let _ = PROBE_RUN_STATE.try_with(|state| {
+        state
+            .captive_portal_definite
+            .store(true, std::sync::atomic::Ordering::Release);
+    });
+}
+
+fn record_captive_portal_body_origin(origin: &url::Url) {
+    let _ = PROBE_RUN_STATE.try_with(|state| {
+        state
+            .portal_body_origins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(origin.to_string());
+    });
+}
+
+fn hosts_match(a: &url::Host<&str>, b: &url::Host<&str>) -> bool {
+    match (a, b) {
+        (url::Host::Domain(da), url::Host::Domain(db)) => da
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(db.trim_end_matches('.')),
+        _ => a == b,
+    }
+}
+
+fn is_cross_host_redirect(origin: &url::Url, location: &str) -> bool {
+    let Ok(target) = origin.join(location) else {
+        return false;
+    };
+    match (origin.host(), target.host()) {
+        (Some(orig_host), Some(target_host)) => !hosts_match(&orig_host, &target_host),
+        _ => false,
+    }
+}
+
+fn classify_http_response_head(
+    origin: &url::Url,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> CaptivePortalVerdict {
+    if status == reqwest::StatusCode::NETWORK_AUTHENTICATION_REQUIRED {
+        return CaptivePortalVerdict::Definite;
+    }
+    if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+        if let Some(location) = headers
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            && is_cross_host_redirect(origin, location)
+        {
+            return CaptivePortalVerdict::Definite;
+        }
+        return CaptivePortalVerdict::None;
+    }
+    if status == reqwest::StatusCode::OK && headers.contains_key("refresh") {
+        return CaptivePortalVerdict::SuspectedOnNoUdp;
+    }
+    CaptivePortalVerdict::None
+}
+
+fn has_captive_portal_html_signature(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    if lower.contains("http-equiv=\"refresh\"")
+        || lower.contains("http-equiv='refresh'")
+        || lower.contains("http-equiv=refresh")
+    {
+        return true;
+    }
+    if lower.contains("window.location")
+        || lower.contains("top.location")
+        || lower.contains("self.location")
+        || lower.contains("location.href")
+        || lower.contains("location.replace(")
+    {
+        return true;
+    }
+    if lower.contains("captive portal")
+        || lower.contains("captiveportal")
+        || lower.contains("network authentication")
+        || lower.contains("wifi login")
+        || lower.contains("wi-fi login")
+        || lower.contains("hotspot login")
+        || lower.contains("portal login")
+        || lower.contains("web authentication")
+        || lower.contains("eportal")
+        || lower.contains("drcom")
+        || (lower.contains("<form")
+            && (lower.contains("type=\"password\"")
+                || lower.contains("type='password'")
+                || lower.contains("type=password")
+                || lower.contains("login")
+                || lower.contains("auth")
+                || lower.contains("portal")))
+        || body.contains("校园网")
+        || body.contains("上网认证")
+        || body.contains("无线认证")
+        || body.contains("门户认证")
+        || body.contains("登录认证")
+    {
+        return true;
+    }
+    false
+}
+
+fn response_may_be_html(headers: &reqwest::header::HeaderMap) -> bool {
+    match headers.get(reqwest::header::CONTENT_TYPE) {
+        None => true,
+        Some(value) => value.to_str().ok().is_some_and(|ct| {
+            let ct = ct.to_ascii_lowercase();
+            ct.contains("text/html") || ct.contains("application/xhtml+xml")
+        }),
+    }
+}
+
+async fn read_body_prefix(mut response: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::with_capacity(max_bytes.min(4096));
+    let _ = tokio::time::timeout(PORTAL_BODY_SNIFF_TIMEOUT, async {
+        while buf.len() < max_bytes {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    let remaining = max_bytes - buf.len();
+                    let take = chunk.len().min(remaining);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+    })
+    .await;
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+async fn inspect_http_response(
+    origin: &url::Url,
+    response: reqwest::Response,
+) -> CaptivePortalVerdict {
+    let status = response.status();
+    let head_verdict = classify_http_response_head(origin, status, response.headers());
+    if head_verdict != CaptivePortalVerdict::None {
+        return head_verdict;
+    }
+    if status == reqwest::StatusCode::OK && response_may_be_html(response.headers()) {
+        let body = read_body_prefix(response, PORTAL_BODY_SNIFF_LIMIT).await;
+        if has_captive_portal_html_signature(&body) {
+            return CaptivePortalVerdict::SuspectedOnNoUdp;
+        }
+    }
+    CaptivePortalVerdict::None
 }
 
 fn network_relay_probe(url: &str, protocols: RelayProtocols) -> ProbeFuture<'_, RelayProbeOutcome> {
@@ -289,8 +460,8 @@ fn network_relay_probe(url: &str, protocols: RelayProtocols) -> ProbeFuture<'_, 
                     webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
                 ))
             };
-            HTTP_CLIENT
-                .try_with(|cell| cell.get_or_init(build).clone())
+            PROBE_RUN_STATE
+                .try_with(|state| state.http_client.get_or_init(build).clone())
                 .unwrap_or_else(|_| build())
         },
     ))
@@ -311,7 +482,7 @@ where
         return NotProbed;
     };
     let probe = async {
-        let start = if origin.scheme() == "tcp" {
+        if origin.scheme() == "tcp" {
             if matches!(protocols, RelayProtocols::HttpOnly) {
                 return NotProbed;
             }
@@ -323,24 +494,36 @@ where
                     Unreachable
                 };
             }
-            start
+            Reachable {
+                rtt_ms: start.elapsed().as_millis() as u64,
+            }
         } else {
             let Some(client) = client() else {
                 return NotProbed;
             };
-            // Any HTTP status establishes reachability, regardless of its body.
             let start = Instant::now();
-            if let Err(error) = client.get(origin).send().await {
-                return if error.is_timeout() {
-                    TimedOut
-                } else {
-                    Unreachable
-                };
+            let response = match client.get(origin.clone()).send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    return if error.is_timeout() {
+                        TimedOut
+                    } else {
+                        Unreachable
+                    };
+                }
+            };
+            let rtt_ms = start.elapsed().as_millis() as u64;
+            match inspect_http_response(&origin, response).await {
+                CaptivePortalVerdict::Definite => {
+                    record_captive_portal_definite();
+                    return Unreachable;
+                }
+                CaptivePortalVerdict::SuspectedOnNoUdp => {
+                    record_captive_portal_body_origin(&origin);
+                }
+                CaptivePortalVerdict::None => {}
             }
-            start
-        };
-        Reachable {
-            rtt_ms: start.elapsed().as_millis() as u64,
+            Reachable { rtt_ms }
         }
     };
     tokio::time::timeout(timeout, probe)
@@ -414,15 +597,14 @@ fn public_origin(input: &str) -> Option<(url::Url, String)> {
 
 enum Event {
     Local(bool, bool),
-    LocalUnavailable,
     Nat(NatObservation),
     Mapping(PortMappingSummary),
     Relay,
 }
 
 pub async fn run_netcheck(config: NetcheckConfig) -> NetcheckReport {
-    HTTP_CLIENT
-        .scope(Default::default(), run_probes(config))
+    PROBE_RUN_STATE
+        .scope(ProbeRunState::default(), run_probes(config))
         .await
 }
 
@@ -461,15 +643,12 @@ async fn run_probes(config: NetcheckConfig) -> NetcheckReport {
     }
     let mut jobs: FuturesUnordered<ProbeFuture<'_, Event>> = FuturesUnordered::new();
     jobs.push(Box::pin(async {
-        let found =
-            tokio::task::spawn_blocking(|| netwatch::ip::LocalAddresses::new().regular).await;
-        match found {
-            Ok(addrs) => Event::Local(
-                addrs.iter().any(|ip| ip.is_ipv4()),
-                addrs.iter().any(|ip| ip.is_ipv6()),
-            ),
-            Err(_) => Event::LocalUnavailable,
-        }
+        let state = netwatch::interfaces::State::new().await;
+        let addrs = state.physical_regular_ips();
+        Event::Local(
+            addrs.iter().any(|ip| ip.is_ipv4()),
+            addrs.iter().any(|ip| ip.is_ipv6()),
+        )
     }));
     jobs.push(Box::pin(async {
         Event::Nat(config.probe.observe_nat().await)
@@ -499,7 +678,6 @@ async fn run_probes(config: NetcheckConfig) -> NetcheckReport {
             _ = tokio::time::sleep_until(deadline) => break,
             event = jobs.next() => match event {
                 Some(Event::Local(v4, v6)) => local = (Some(v4), Some(v6)),
-                Some(Event::LocalUnavailable) => {},
                 Some(Event::Nat(value)) => nat = value,
                 Some(Event::Mapping(value)) => mapping = value,
                 Some(Event::Relay) => {
@@ -512,7 +690,31 @@ async fn run_probes(config: NetcheckConfig) -> NetcheckReport {
         }
     }
     drop(jobs);
-    for (_, indices, outcome) in groups {
+    let udp_available = nat.ipv4.is_some() || nat.ipv6.is_some();
+    let (captive_portal_definite, portal_body_origins) = PROBE_RUN_STATE
+        .try_with(|state| {
+            let definite = state
+                .captive_portal_definite
+                .load(std::sync::atomic::Ordering::Acquire);
+            let origins = state
+                .portal_body_origins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            (definite, origins)
+        })
+        .unwrap_or_default();
+    let mut captive_portal_from_relays = captive_portal_definite;
+    for (origin, indices, outcome) in groups {
+        let outcome = if !udp_available
+            && matches!(outcome, RelayProbeOutcome::Reachable { .. })
+            && portal_body_origins.contains(&origin)
+        {
+            captive_portal_from_relays = true;
+            RelayProbeOutcome::Unreachable
+        } else {
+            outcome
+        };
         for index in indices {
             relays[index].probe = outcome;
         }
@@ -522,7 +724,6 @@ async fn run_probes(config: NetcheckConfig) -> NetcheckReport {
         first.preferred = true;
     }
     let preferred_relay = relays.iter().find(|r| r.preferred).map(|r| r.name.clone());
-    let udp_available = nat.ipv4.is_some() || nat.ipv6.is_some();
     let code = match (
         udp_available,
         nat.mapping_varies_by_dest_ip,
@@ -533,6 +734,11 @@ async fn run_probes(config: NetcheckConfig) -> NetcheckReport {
         (true, _, _) => NetcheckSummaryCode::DirectReady,
         (false, _, true) => NetcheckSummaryCode::RelayOnly,
         (false, _, false) => NetcheckSummaryCode::Offline,
+    };
+    let captive_portal_suspected = if captive_portal_from_relays {
+        Some(true)
+    } else {
+        nat.captive_portal_suspected
     };
     NetcheckReport {
         captured_at_unix_ms,
@@ -546,7 +752,7 @@ async fn run_probes(config: NetcheckConfig) -> NetcheckReport {
         port_mapping: mapping,
         preferred_relay,
         relays,
-        captive_portal_suspected: nat.captive_portal_suspected,
+        captive_portal_suspected,
         summary_zh: summary(code).into(),
         summary_code: code,
         diagnostics_redacted: true,
@@ -951,5 +1157,271 @@ mod tests {
         let report = run_netcheck(cfg).await;
         assert!(report.relays[0].probe.rtt_ms().is_some());
         assert!(report.relays[0].preferred);
+    }
+
+    async fn serve_http_once(listener: &tokio::net::TcpListener, response: &[u8]) {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(socket);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        stream.get_mut().write_all(response).await.unwrap();
+        stream.get_mut().shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn captive_portal_http_response_classification_rules() {
+        let origin = url::Url::parse("http://relay.example.com/").unwrap();
+        let empty = reqwest::header::HeaderMap::new();
+
+        // 511 Network Authentication Required is a definite captive portal signal.
+        assert_eq!(
+            classify_http_response_head(
+                &origin,
+                reqwest::StatusCode::NETWORK_AUTHENTICATION_REQUIRED,
+                &empty,
+            ),
+            CaptivePortalVerdict::Definite
+        );
+
+        // Cross-host redirects across 301/302/303/307/308 are definite captive portal signals.
+        for code in [
+            reqwest::StatusCode::MOVED_PERMANENTLY,
+            reqwest::StatusCode::FOUND,
+            reqwest::StatusCode::SEE_OTHER,
+            reqwest::StatusCode::TEMPORARY_REDIRECT,
+            reqwest::StatusCode::PERMANENT_REDIRECT,
+        ] {
+            for location in [
+                "http://portal.hotel.local/login?next=http://relay.example.com/",
+                "https://captive.airport.wifi/auth",
+                "//portal.campus.edu/eportal",
+                "http://192.168.1.1/login",
+            ] {
+                let mut headers = reqwest::header::HeaderMap::new();
+                headers.insert(
+                    reqwest::header::LOCATION,
+                    reqwest::header::HeaderValue::from_str(location).unwrap(),
+                );
+                assert_eq!(
+                    classify_http_response_head(&origin, code, &headers),
+                    CaptivePortalVerdict::Definite,
+                    "status={code} location={location}"
+                );
+            }
+
+            // Same-host HTTPS upgrade or relative path redirect must NOT trigger captive portal.
+            for same_host in [
+                "https://relay.example.com/",
+                "https://RELAY.EXAMPLE.COM:443/v1",
+                "/status",
+            ] {
+                let mut headers = reqwest::header::HeaderMap::new();
+                headers.insert(
+                    reqwest::header::LOCATION,
+                    reqwest::header::HeaderValue::from_str(same_host).unwrap(),
+                );
+                assert_eq!(
+                    classify_http_response_head(&origin, code, &headers),
+                    CaptivePortalVerdict::None,
+                    "status={code} location={same_host}"
+                );
+            }
+        }
+
+        // 200 OK with Refresh header suspects captive portal when UDP is unavailable.
+        let mut refresh_headers = reqwest::header::HeaderMap::new();
+        refresh_headers.insert(
+            reqwest::header::HeaderName::from_static("refresh"),
+            reqwest::header::HeaderValue::from_static("0; url=http://portal.local/login"),
+        );
+        assert_eq!(
+            classify_http_response_head(&origin, reqwest::StatusCode::OK, &refresh_headers),
+            CaptivePortalVerdict::SuspectedOnNoUdp
+        );
+
+        // 204 No Content and 404 Not Found are normal non-portal responses.
+        assert_eq!(
+            classify_http_response_head(&origin, reqwest::StatusCode::NO_CONTENT, &empty),
+            CaptivePortalVerdict::None
+        );
+        assert_eq!(
+            classify_http_response_head(&origin, reqwest::StatusCode::NOT_FOUND, &empty),
+            CaptivePortalVerdict::None
+        );
+
+        // HTML signatures match typical captive portal pages and avoid real iroh-relay HTML.
+        assert!(has_captive_portal_html_signature(
+            r#"<html><head><meta http-equiv="refresh" content="0;url=http://10.0.0.1/portal"></head></html>"#
+        ));
+        assert!(has_captive_portal_html_signature(
+            r#"<html><script>window.location.href="http://portal.campus.edu/login";</script></html>"#
+        ));
+        assert!(has_captive_portal_html_signature(
+            r#"<html><body><h1>Wi-Fi Login</h1><form action="/auth"><input type="password"></form></body></html>"#
+        ));
+        assert!(has_captive_portal_html_signature(
+            "<html><body><h1>校园网认证</h1></body></html>"
+        ));
+        assert!(!has_captive_portal_html_signature(
+            "<html><body>\n<h1>Iroh Relay</h1>\n<p>\n  This is an <a href=\"https://iroh.computer/\">Iroh</a> Relay server.\n</p>\n"
+        ));
+    }
+
+    #[tokio::test]
+    async fn captive_portal_redirects_and_511_mark_relay_unreachable_and_suspect_portal() {
+        // 1. Cross-host 302 redirect -> Unreachable + captive_portal_suspected = Some(true).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let response = b"HTTP/1.1 302 Found\r\nLocation: http://portal.hotel.local/login\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        let (served, report) = tokio::join!(
+            tokio::time::timeout(RELAY_PROBE_TIMEOUT, serve_http_once(&listener, response)),
+            run_netcheck(NetcheckConfig {
+                timeout: RELAY_PROBE_TIMEOUT,
+                relay_urls: vec![url],
+                probe: Arc::new(NetworkProbe),
+            }),
+        );
+        served.unwrap();
+        assert_eq!(report.relays[0].probe, RelayProbeOutcome::Unreachable);
+        assert_eq!(report.preferred_relay, None);
+        assert_eq!(report.captive_portal_suspected, Some(true));
+        assert_eq!(report.summary_code, NetcheckSummaryCode::Offline);
+        assert!(report.format_human().contains("强制门户疑似:    是"));
+
+        // 2. 511 Network Authentication Required -> Unreachable + captive_portal_suspected = Some(true).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let response = b"HTTP/1.1 511 Network Authentication Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        let (served, report) = tokio::join!(
+            tokio::time::timeout(RELAY_PROBE_TIMEOUT, serve_http_once(&listener, response)),
+            run_netcheck(NetcheckConfig {
+                timeout: RELAY_PROBE_TIMEOUT,
+                relay_urls: vec![url],
+                probe: Arc::new(NetworkProbe),
+            }),
+        );
+        served.unwrap();
+        assert_eq!(report.relays[0].probe, RelayProbeOutcome::Unreachable);
+        assert_eq!(report.captive_portal_suspected, Some(true));
+
+        // 3. Same-host HTTPS upgrade redirect (301) -> remains Reachable, not captive portal.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}");
+        let response = format!(
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: https://{addr}/\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        let (served, report) = tokio::join!(
+            tokio::time::timeout(
+                RELAY_PROBE_TIMEOUT,
+                serve_http_once(&listener, response.as_bytes()),
+            ),
+            run_netcheck(NetcheckConfig {
+                timeout: RELAY_PROBE_TIMEOUT,
+                relay_urls: vec![url],
+                probe: Arc::new(NetworkProbe),
+            }),
+        );
+        served.unwrap();
+        assert!(report.relays[0].probe.rtt_ms().is_some());
+        assert_eq!(report.captive_portal_suspected, None);
+    }
+
+    #[tokio::test]
+    async fn captive_portal_200_html_interception_requires_udp_unavailable() {
+        struct NetworkProbeWithNat(NatObservation);
+        impl NetcheckProbe for NetworkProbeWithNat {
+            fn observe_nat(&self) -> ProbeFuture<'_, NatObservation> {
+                let nat = self.0.clone();
+                Box::pin(async move { nat })
+            }
+            fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, RelayProbeOutcome> {
+                static PROBE: NetworkProbe = NetworkProbe;
+                PROBE.probe_relay(url)
+            }
+        }
+
+        let portal_body = r#"<html><head><meta http-equiv="refresh" content="0;url=http://portal.wifi/login"></head><body>Please sign in</body></html>"#;
+        let portal_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{portal_body}",
+            portal_body.len()
+        );
+
+        // With udp_available == false, 200 OK captive-portal HTML marks relay Unreachable + suspected.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (served, report) = tokio::join!(
+            tokio::time::timeout(
+                RELAY_PROBE_TIMEOUT,
+                serve_http_once(&listener, portal_resp.as_bytes()),
+            ),
+            run_netcheck(NetcheckConfig {
+                timeout: RELAY_PROBE_TIMEOUT,
+                relay_urls: vec![url],
+                probe: Arc::new(NetworkProbeWithNat(NatObservation::default())),
+            }),
+        );
+        served.unwrap();
+        assert!(!report.udp_available);
+        assert_eq!(report.relays[0].probe, RelayProbeOutcome::Unreachable);
+        assert_eq!(report.preferred_relay, None);
+        assert_eq!(report.captive_portal_suspected, Some(true));
+        assert_eq!(report.summary_code, NetcheckSummaryCode::Offline);
+
+        // With udp_available == true, 200 OK HTML heuristic does not downgrade the relay.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let nat_ok = NatObservation {
+            ipv4: Some(ObservedEndpoint {
+                address: "203.0.113.1:1234".parse().unwrap(),
+                mapping_varies_by_dest_ip: None,
+            }),
+            ..Default::default()
+        };
+        let (served, report) = tokio::join!(
+            tokio::time::timeout(
+                RELAY_PROBE_TIMEOUT,
+                serve_http_once(&listener, portal_resp.as_bytes()),
+            ),
+            run_netcheck(NetcheckConfig {
+                timeout: RELAY_PROBE_TIMEOUT,
+                relay_urls: vec![url],
+                probe: Arc::new(NetworkProbeWithNat(nat_ok)),
+            }),
+        );
+        served.unwrap();
+        assert!(report.udp_available);
+        assert!(report.relays[0].probe.rtt_ms().is_some());
+        assert_eq!(report.captive_portal_suspected, None);
+
+        // A real iroh-relay 200 OK HTML root page must remain Reachable even when udp_available == false.
+        let relay_body = "<html><body>\n<h1>Iroh Relay</h1>\n<p>\n  This is an <a href=\"https://iroh.computer/\">Iroh</a> Relay server.\n</p>\n";
+        let relay_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{relay_body}",
+            relay_body.len()
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (served, report) = tokio::join!(
+            tokio::time::timeout(
+                RELAY_PROBE_TIMEOUT,
+                serve_http_once(&listener, relay_resp.as_bytes()),
+            ),
+            run_netcheck(NetcheckConfig {
+                timeout: RELAY_PROBE_TIMEOUT,
+                relay_urls: vec![url],
+                probe: Arc::new(NetworkProbeWithNat(NatObservation::default())),
+            }),
+        );
+        served.unwrap();
+        assert!(!report.udp_available);
+        assert!(report.relays[0].probe.rtt_ms().is_some());
+        assert_eq!(report.captive_portal_suspected, None);
+        assert_eq!(report.summary_code, NetcheckSummaryCode::RelayOnly);
     }
 }

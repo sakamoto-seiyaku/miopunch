@@ -23,7 +23,6 @@ use labels::{
     host_mute_label, immersive_keys_label, viewer_sound_label,
 };
 use nsh_core::{
-    Color,
     element::{AnyElement, dynamic, each, when},
     prelude::*,
 };
@@ -36,16 +35,9 @@ use crate::{
     ui_kit::{self, ButtonVariant, UiPalette},
 };
 
-const LIGHT: UiPalette = UiPalette::light();
-const STREAM_BORDER: Color = LIGHT.border;
-const STREAM_TEXT: Color = LIGHT.text_1;
-const STREAM_MUTED: Color = LIGHT.text_2;
-const STREAM_BLUE: Color = LIGHT.accent;
-const CAPSULE_BG: Color = LIGHT.stream_bg;
-const CAPSULE_TEXT: Color = LIGHT.stream_text;
-
 // Keep the press target mounted when its selected state or label changes.
 fn preference_chip(
+    p: UiPalette,
     state: impl Fn() -> (String, bool) + 'static,
     action: impl Fn() + Copy + 'static,
 ) -> AnyElement {
@@ -54,19 +46,21 @@ fn preference_chip(
         move || state.get().0.into(),
         move || state.get().1,
         false,
-        LIGHT,
+        p,
         action,
     )
     .into_element()
 }
 
 fn option_chip(
+    p: UiPalette,
     label: impl Into<String>,
     selected: impl Fn() -> bool + 'static,
     action: impl Fn() + Copy + 'static,
 ) -> AnyElement {
     let label = label.into();
     preference_chip(
+        p,
         move || {
             let selected = selected();
             (selected_label(&label, selected), selected)
@@ -75,17 +69,21 @@ fn option_chip(
     )
 }
 
-fn option_row(label: &'static str) -> View {
-    ui_kit::row_item(LIGHT, true)
+fn option_row(p: UiPalette, label: &'static str) -> View {
+    ui_kit::row_item(p, true)
         .justify_start()
         .gap(px(6.0))
         .py(px(6.0))
-        .child(text(label).text_color(LIGHT.text_2).text_size(px(12.0)))
+        .child(text(label).text_color(p.text_2).text_size(px(12.0)))
 }
 
 // Keep the reactive text child as the button's name, as in the existing
 // controls: the automation contract includes its exact changing label.
-fn control(label: impl IntoReactive<SharedString>, action: impl Fn() + 'static) -> AnyElement {
+fn control(
+    p: UiPalette,
+    label: impl IntoReactive<SharedString>,
+    action: impl Fn() + 'static,
+) -> AnyElement {
     button()
         .h(px(29.0))
         .px(px(11.0))
@@ -93,23 +91,24 @@ fn control(label: impl IntoReactive<SharedString>, action: impl Fn() + 'static) 
         .justify_center()
         .rounded(px(7.0))
         .border_1()
-        .border_color(STREAM_BORDER)
-        .bg(LIGHT.bg_card)
-        .text_color(STREAM_TEXT)
+        .border_color(p.border)
+        .bg(p.bg_card)
+        .text_color(p.text_1)
         .text_size(px(12.5))
-        .hover(|style| {
+        .hover(move |style| {
             style
-                .bg(LIGHT.accent_soft)
-                .border_color(LIGHT.accent_border_strong)
+                .bg(p.accent_soft)
+                .border_color(p.accent_border_strong)
         })
         .active(|style| style.opacity(0.85))
-        .focus_visible(|style| style.outline(px(2.0)).outline_color(STREAM_BLUE))
+        .focus_visible(move |style| style.outline(px(2.0)).outline_color(p.accent))
         .on_press(action)
         .child(text(label))
         .into_element()
 }
 
 fn session_control(
+    p: UiPalette,
     label: impl IntoReactive<SharedString>,
     is_open: impl Fn() -> bool + Copy + 'static,
     action: impl Fn() + 'static,
@@ -120,23 +119,23 @@ fn session_control(
         .items_center()
         .justify_center()
         .rounded(px(7.0))
-        .bg(move || if is_open() { LIGHT.red } else { STREAM_BLUE })
-        .text_color(CAPSULE_TEXT)
+        .bg(move || if is_open() { p.red } else { p.accent })
+        .text_color(p.stream_text)
         .text_size(px(12.5))
         .font_weight(FontWeight::MEDIUM)
         .active(|style| style.opacity(0.85))
-        .focus_visible(|style| style.outline(px(2.0)).outline_color(STREAM_BLUE))
+        .focus_visible(move |style| style.outline(px(2.0)).outline_color(p.accent))
         .on_press(action)
         .child(text(label))
         .into_element()
 }
 
-fn stream_heading(icon: UiIcon, title: &'static str) -> View {
+fn stream_heading(p: UiPalette, icon: UiIcon, title: &'static str) -> View {
     view()
         .flex_row()
         .items_center()
         .gap(px(8.0))
-        .child(icon_view(icon, 20.0, STREAM_BLUE))
+        .child(icon_view(icon, 20.0, p.accent))
         .child(
             text(title)
                 .text_size(px(14.5))
@@ -159,6 +158,10 @@ pub enum Action {
     #[cfg(any(test, all(windows, feature = "host-runtime")))]
     OpenViewOnly(NodeId),
     UpdatePrefs(ViewerPrefsPatch),
+    UpdatePeerCaps {
+        peer: String,
+        patch: miocube_types::desktop_stream::PeerStreamCapsPatch,
+    },
     EditPrefs(PreferenceEdit),
     SendCtrlAltDel,
     Close,
@@ -197,6 +200,7 @@ pub struct ViewState {
     viewing: Option<String>,
     open_requests: u64,
     prefs: ViewerPrefs,
+    peer_caps: std::collections::BTreeMap<String, miocube_types::desktop_stream::PeerStreamCaps>,
     prefs_revision: u64,
     host_mute_revision: u64,
     playback: ViewerStatus,
@@ -235,6 +239,33 @@ impl ViewState {
 
     pub(crate) fn prefs(&self) -> &ViewerPrefs {
         &self.prefs
+    }
+
+    pub(crate) fn peer_caps(&self, peer_id: &str) -> miocube_types::desktop_stream::PeerStreamCaps {
+        let key = peer_id.trim().to_ascii_lowercase();
+        self.peer_caps.get(&key).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn set_peer_caps_entry(
+        &mut self,
+        peer_id: &str,
+        caps: miocube_types::desktop_stream::PeerStreamCaps,
+    ) {
+        let key = peer_id.trim().to_ascii_lowercase();
+        let caps = caps.normalized();
+        if caps.is_empty() {
+            self.peer_caps.remove(&key);
+        } else {
+            self.peer_caps.insert(key, caps);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn replace_all_peer_caps(
+        &mut self,
+        map: std::collections::BTreeMap<String, miocube_types::desktop_stream::PeerStreamCaps>,
+    ) {
+        self.peer_caps = map;
     }
 
     #[cfg(any(target_os = "android", test))]
@@ -590,6 +621,7 @@ impl Panel {
     }
 
     pub(crate) fn render(self, ui: Ui) -> AnyElement {
+        let p = ui.palette();
         let peers = computed(move || {
             ui.state.with(|state| {
                 state
@@ -697,9 +729,10 @@ impl Panel {
         };
 
         let codecs = [Codec::Av1, Codec::Hevc, Codec::H264].into_iter().fold(
-            option_row("编码"),
+            option_row(p, "编码"),
             |row, codec| {
                 row.child(option_chip(
+                    p,
                     codec.label(),
                     move || effective_prefs.get().codec == codec,
                     move || apply_patch(ViewerPrefsPatch::Codec(codec)),
@@ -714,8 +747,9 @@ impl Panel {
             EncodeResolutionCap::P720,
         ]
         .into_iter()
-        .fold(option_row("分辨率上限"), |row, cap| {
+        .fold(option_row(p, "分辨率上限"), |row, cap| {
             row.child(option_chip(
+                p,
                 resolution_label(cap),
                 move || effective_prefs.get().resolution_cap == cap,
                 move || apply_patch(ViewerPrefsPatch::ResolutionCap(cap)),
@@ -725,8 +759,9 @@ impl Panel {
         // Host display resolution policy, independent of the encode cap above.
         let host_modes = [HostDisplayMode::KeepHost, HostDisplayMode::UseClient]
             .into_iter()
-            .fold(option_row("主机分辨率"), |row, mode| {
+            .fold(option_row(p, "主机分辨率"), |row, mode| {
                 row.child(option_chip(
+                    p,
                     mode.label(),
                     move || effective_prefs.get().host_display_mode == mode,
                     move || apply_patch(ViewerPrefsPatch::HostDisplayMode(mode)),
@@ -754,8 +789,9 @@ impl Panel {
 
         let frame_rates = [TargetFps::Fps30, TargetFps::Fps60, TargetFps::Fps120]
             .into_iter()
-            .fold(option_row("目标帧率"), |row, fps| {
+            .fold(option_row(p, "目标帧率"), |row, fps| {
                 row.child(option_chip(
+                    p,
                     fps_label(fps),
                     move || effective_prefs.get().target_fps == fps,
                     move || apply_patch(ViewerPrefsPatch::TargetFps(fps)),
@@ -772,19 +808,21 @@ impl Panel {
             MaxBitrate::Mbps50,
         ]
         .into_iter()
-        .fold(option_row("码率上限"), |row, bitrate| {
+        .fold(option_row(p, "码率上限"), |row, bitrate| {
             row.child(option_chip(
+                p,
                 bitrate_label(bitrate),
                 move || effective_prefs.get().max_bitrate == bitrate,
                 move || apply_patch(ViewerPrefsPatch::MaxBitrate(bitrate)),
             ))
         });
 
-        let toggles = ui_kit::row_item(LIGHT, false)
+        let toggles = ui_kit::row_item(p, false)
             .justify_start()
             .gap(px(6.0))
             .py(px(6.0))
             .child(preference_chip(
+                p,
                 move || {
                     let selected = effective_prefs.get().vsync;
                     let label = if selected {
@@ -801,6 +839,7 @@ impl Panel {
                 },
             ))
             .child(preference_chip(
+                p,
                 move || {
                     let selected = effective_prefs.get().hide_floating_button;
                     let label = if selected {
@@ -817,6 +856,7 @@ impl Panel {
                 },
             ))
             .child(preference_chip(
+                p,
                 move || {
                     let selected = effective_prefs.get().immersive_keys;
                     (immersive_keys_label(selected).to_owned(), selected)
@@ -828,6 +868,7 @@ impl Panel {
                 },
             ))
             .child(preference_chip(
+                p,
                 move || {
                     let selected = effective_prefs.get().constant_fps;
                     (constant_fps_label(selected).to_owned(), selected)
@@ -840,7 +881,8 @@ impl Panel {
             ));
 
         let audio_controls = AUDIO_VOLUME_STEPS.into_iter().fold(
-            option_row("音频").child(preference_chip(
+            option_row(p, "音频").child(preference_chip(
+                p,
                 move || {
                     let selected = effective_prefs.get().audio_enabled;
                     (viewer_sound_label(selected).to_owned(), selected)
@@ -853,6 +895,7 @@ impl Panel {
             )),
             |row, percent| {
                 row.child(option_chip(
+                    p,
                     audio_volume_label(percent),
                     move || effective_prefs.get().audio_volume_percent == percent,
                     move || apply_patch(ViewerPrefsPatch::AudioVolumePercent(percent)),
@@ -881,11 +924,12 @@ impl Panel {
         let log_action = Some(when(
             move || ui.developer_debug.get() && crate::diagnostics::log_available(ui),
             move || {
-                ui_kit::row_item(LIGHT, false)
+                ui_kit::row_item(p, false)
                     .border_t_1()
-                    .border_color(LIGHT.border)
+                    .border_color(p.border)
                     .justify_start()
                     .child(control(
+                        p,
                         move || {
                             ui.state.with(|state| match state.links.log_access() {
                                 Some(crate::links::LogAccess::Redacted(_)) => "导出脱敏日志",
@@ -910,10 +954,10 @@ impl Panel {
                         ui_kit::badge(
                             ui.state.with(|s| s.runtime_mode.badge_label()),
                             ui_kit::Tone::Neutral,
-                            LIGHT,
+                            ui.palette(),
                         )
                     }))),
-                    LIGHT,
+                    p,
                 )
                 .sticky()
                 .top(px(0.0))
@@ -927,16 +971,17 @@ impl Panel {
                 }),
             )
             .child(
-                ui_kit::row_list(LIGHT)
+                ui_kit::row_list(p)
                     .child(
-                        ui_kit::row_item(LIGHT, true)
-                            .child(stream_heading(UiIcon::Shield, "被控端")),
+                        ui_kit::row_item(p, true)
+                            .child(stream_heading(p, UiIcon::Shield, "被控端")),
                     )
                     .child(
-                        ui_kit::row_item(LIGHT, true)
+                        ui_kit::row_item(p, true)
                             .justify_start()
                             .gap(px(8.0))
                             .child(control(
+                                p,
                                 move || {
                                     if host_enabled.get() {
                                         "允许远程串流本机 · 已开启"
@@ -951,6 +996,7 @@ impl Panel {
                                 },
                             ))
                             .child(control(
+                                p,
                                 move || host_mute_label(host_mute.get()),
                                 move || {
                                     let revision = ui.state.with_untracked(|state| {
@@ -965,11 +1011,11 @@ impl Panel {
                             )),
                     )
                     .child(
-                        ui_kit::row_item(LIGHT, false)
+                        ui_kit::row_item(p, false)
                             .justify_start()
                             .text_size(px(12.0))
-                            .text_color(STREAM_MUTED)
-                            .child(text(move || host_line.get()).text_color(STREAM_MUTED))
+                            .text_color(p.text_2)
+                            .child(text(move || host_line.get()).text_color(p.text_2))
                             .child(when(
                                 move || !host_audio_line.with(String::is_empty),
                                 move || text(move || host_audio_line.get()),
@@ -986,9 +1032,9 @@ impl Panel {
                                     })
                                 })
                             });
-                            ui_kit::row_item(LIGHT, false)
+                            ui_kit::row_item(p, false)
                                 .border_t_1()
-                                .border_color(LIGHT.border)
+                                .border_color(p.border)
                                 .child(text(move || {
                                     peer.with(|peer| {
                                         crate::name_and_short_id(
@@ -998,6 +1044,7 @@ impl Panel {
                                     })
                                 }))
                                 .child(control(
+                                    p,
                                     move || {
                                         if allowed.get() {
                                             "立即撤权"
@@ -1017,10 +1064,10 @@ impl Panel {
                     )),
             )
             .child(
-                ui_kit::row_list(LIGHT)
+                ui_kit::row_list(p)
                     .child(
-                        ui_kit::row_item(LIGHT, true)
-                            .child(stream_heading(UiIcon::Monitor, "观看端")),
+                        ui_kit::row_item(p, true)
+                            .child(stream_heading(p, UiIcon::Monitor, "观看端")),
                     )
                     .child(
                         view()
@@ -1036,8 +1083,8 @@ impl Panel {
                                         .px(px(14.0))
                                         .py(px(12.0))
                                         .rounded(px(10.0))
-                                        .bg(CAPSULE_BG)
-                                        .text_color(CAPSULE_TEXT)
+                                        .bg(p.stream_bg)
+                                        .text_color(p.stream_text)
                                         .child(
                                             text(move || {
                                                 ui.state.with(|state| {
@@ -1074,7 +1121,7 @@ impl Panel {
                             ))
                             .child(when(
                                 move || !open.get(),
-                                move || text(move || media.get()).text_color(STREAM_MUTED),
+                                move || text(move || media.get()).text_color(p.text_2),
                             ))
                             .child(when(
                                 move || !open.get(),
@@ -1088,6 +1135,7 @@ impl Panel {
                                             |peer| peer.id.clone(),
                                             move |peer, _| {
                                                 control(
+                                                    p,
                                                     move || {
                                                         peer.with(|peer| {
                                                             let name = crate::name_and_short_id(
@@ -1121,12 +1169,13 @@ impl Panel {
                             .child(when(
                                 move || open.get() || current.with(Option::is_some),
                                 move || {
-                                    ui_kit::row_item(LIGHT, false)
+                                    ui_kit::row_item(p, false)
                                         .justify_start()
                                         .px(px(0.0))
                                         .py(px(0.0))
                                         .gap(px(6.0))
                                         .child(session_control(
+                                            p,
                                             move || {
                                                 if open.get() {
                                                     "关闭观看窗口"
@@ -1159,7 +1208,7 @@ impl Panel {
                                                 ui_kit::action_button_sm(
                                                     "发送 Ctrl+Alt+Del",
                                                     ButtonVariant::Secondary,
-                                                    LIGHT,
+                                                    p,
                                                     move || {
                                                         ui.send(node::Action::DesktopStream(
                                                             Action::SendCtrlAltDel,
@@ -1179,9 +1228,9 @@ impl Panel {
                     .child(log_action),
             )
             .child(
-                ui_kit::row_list(LIGHT)
+                ui_kit::row_list(p)
                     .child(
-                        ui_kit::row_item(LIGHT, true)
+                        ui_kit::row_item(p, true)
                             .child(text("画质与显示").font_weight(FontWeight::SEMIBOLD)),
                     )
                     .child(codecs)
@@ -1194,12 +1243,13 @@ impl Panel {
                     .child(when(
                         move || host_displays.with(|displays| displays.len() > 1),
                         move || {
-                            option_row("主机显示器 (Ctrl+Shift+D)")
+                            option_row(p, "主机显示器 (Ctrl+Shift+D)")
                                 .child(each(
                                     host_displays,
                                     |display| display.id,
                                     move |display, _| {
                                         preference_chip(
+                                            p,
                                             move || {
                                                 display.with(|display| {
                                                     let active = active_display.get();
@@ -1381,6 +1431,7 @@ mod windows {
             let (prefs_revision, prefs) = self.prefs.current_with_rev();
             view.prefs = prefs;
             view.prefs_revision = prefs_revision;
+            view.replace_all_peer_caps(self.prefs.all_peer_caps());
         }
 
         pub(crate) fn record_action_result(&mut self, result: &Result<(), ClientError>) {
@@ -1461,7 +1512,7 @@ mod windows {
             let (commands, commands_rx) = mpsc::unbounded_channel();
             self.playback = PlaybackStatus::default();
             let playback = self.playback.clone();
-            let prefs_store = self.prefs.clone();
+            let prefs_store = self.prefs.for_peer(&peer);
             let task = tokio::spawn(async move {
                 // Keep the deep viewer futures out of the spawned task's layout.
                 let viewer: Pin<Box<dyn Future<Output = Result<(), ClientError>> + Send + '_>> =
@@ -1570,6 +1621,15 @@ mod windows {
             Ok(())
         }
 
+        pub(crate) async fn persist_peer_caps(
+            &mut self,
+            peer: &str,
+            patch: miocube_types::desktop_stream::PeerStreamCapsPatch,
+        ) -> Result<miocube_types::desktop_stream::PeerStreamCaps, ClientError> {
+            let (_, updated) = self.prefs.apply_peer_caps_patch_async(peer, patch).await?;
+            Ok(updated)
+        }
+
         #[allow(dead_code)]
         pub(crate) fn save_prefs(&mut self, patch: ViewerPrefsPatch) -> Result<(), ClientError> {
             let (_, saved) = self.prefs.apply_patch(patch)?;
@@ -1642,6 +1702,7 @@ mod windows {
             prefs.host_mute_enabled = view.prefs.host_mute_enabled;
             view.prefs_revision = revision;
             view.prefs = prefs;
+            view.replace_all_peer_caps(self.prefs.all_peer_caps());
             if let Some(issue) = view.playback.last_issue {
                 view.issue(Some(issue));
             }
@@ -1661,6 +1722,7 @@ mod windows {
                 viewing: self.running.as_ref().map(|running| running.peer.clone()),
                 open_requests: prev.open_requests,
                 prefs,
+                peer_caps: self.prefs.all_peer_caps(),
                 prefs_revision,
                 host_mute_revision: prev.host_mute_revision,
                 error: prev.error.clone(),
@@ -1991,7 +2053,7 @@ mod tests {
         core.commit();
         assert!(core.component_event(diag_btn, EventKind::Press, &EventPayload::None));
         let diag = core.commit().expect("self-diagnostics opened");
-        let expand = find_press_node(&diag.items, "查看详细测速与诊断数据");
+        let expand = find_press_node(&diag.items, "技术参数");
         assert!(core.component_event(expand, EventKind::Press, &EventPayload::None));
         let details = core.commit().expect("diagnostics details expanded");
         let copy = find_press_node(&details.items, "复制脱敏摘要");

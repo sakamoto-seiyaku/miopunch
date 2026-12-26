@@ -80,10 +80,16 @@ pub struct UiPreferences {
     pub mesh_bookmarks: Vec<MeshSiteBookmark>,
     pub mesh_l1_guide_dismissed: bool,
     pub hidden_daily_cards: BTreeSet<AclService>,
+    pub appearance_mode: crate::theme_v4::AppearanceMode,
+    pub accent_preset: crate::theme_v4::AccentPreset,
+    pub use_dynamic_system_accent: bool,
+    pub dismissed_slow_peers: BTreeSet<String>,
+    pub dismissed_capability_faults: BTreeSet<String>,
 }
 
 impl Default for UiPreferences {
     fn default() -> Self {
+        let default_theme = crate::theme_v4::ThemeConfig::default();
         Self {
             close_to_tray: crate::DEFAULT_CLOSE_TO_TRAY,
             developer_debug: false,
@@ -97,6 +103,11 @@ impl Default for UiPreferences {
             mesh_bookmarks: Vec::new(),
             mesh_l1_guide_dismissed: false,
             hidden_daily_cards: BTreeSet::new(),
+            appearance_mode: default_theme.appearance,
+            accent_preset: default_theme.accent,
+            use_dynamic_system_accent: default_theme.use_dynamic_system_accent,
+            dismissed_slow_peers: BTreeSet::new(),
+            dismissed_capability_faults: BTreeSet::new(),
         }
     }
 }
@@ -134,6 +145,11 @@ impl UiPreferences {
             "mesh_bookmarks": self.mesh_bookmarks.iter().map(MeshSiteBookmark::to_json).collect::<Vec<_>>(),
             "mesh_l1_guide_dismissed": self.mesh_l1_guide_dismissed,
             "hidden_daily_cards": hidden_daily_cards,
+            "appearance_mode": self.appearance_mode.as_str(),
+            "accent_preset": self.accent_preset.as_str(),
+            "use_dynamic_system_accent": self.use_dynamic_system_accent,
+            "dismissed_slow_peers": self.dismissed_slow_peers.iter().collect::<Vec<_>>(),
+            "dismissed_capability_faults": self.dismissed_capability_faults.iter().collect::<Vec<_>>(),
         })
     }
 
@@ -167,6 +183,30 @@ impl UiPreferences {
                     .collect::<BTreeSet<_>>()
             })
             .unwrap_or_default();
+        let dismissed_slow_peers = value["dismissed_slow_peers"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
+        let dismissed_capability_faults = value["dismissed_capability_faults"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect::<BTreeSet<_>>()
+            })
+            .unwrap_or_default();
         Self {
             notification_preview: serde_json::from_value(value["notification_preview"].clone())
                 .unwrap_or_default(),
@@ -195,6 +235,19 @@ impl UiPreferences {
                 .as_bool()
                 .unwrap_or(defaults.mesh_l1_guide_dismissed),
             hidden_daily_cards,
+            appearance_mode: value["appearance_mode"]
+                .as_str()
+                .and_then(crate::theme_v4::AppearanceMode::from_str)
+                .unwrap_or(defaults.appearance_mode),
+            accent_preset: value["accent_preset"]
+                .as_str()
+                .and_then(crate::theme_v4::AccentPreset::from_str)
+                .unwrap_or(defaults.accent_preset),
+            use_dynamic_system_accent: value["use_dynamic_system_accent"]
+                .as_bool()
+                .unwrap_or(defaults.use_dynamic_system_accent),
+            dismissed_slow_peers,
+            dismissed_capability_faults,
         }
     }
 }
@@ -633,5 +686,75 @@ pub(crate) mod tests {
             "hidden_daily_cards": "files"
         }));
         assert!(malformed.hidden_daily_cards.is_empty());
+    }
+
+    #[test]
+    fn theme_preferences_round_trip_all_modes_and_accents() {
+        use crate::theme_v4::{AccentPreset, AppearanceMode};
+
+        let profile = TestProfile::new();
+        let store = profile.store();
+        for appearance_mode in AppearanceMode::ALL {
+            for accent_preset in AccentPreset::ALL {
+                for use_dynamic_system_accent in [false, true] {
+                    let prefs = UiPreferences {
+                        appearance_mode,
+                        accent_preset,
+                        use_dynamic_system_accent,
+                        ..Default::default()
+                    };
+                    store.save(&prefs).unwrap();
+                    let raw = fs::read_to_string(&store.path).unwrap();
+                    let parsed = serde_json::from_str::<serde_json::Value>(&raw).unwrap();
+                    assert_eq!(
+                        parsed["appearance_mode"],
+                        serde_json::json!(appearance_mode.as_str())
+                    );
+                    assert_eq!(
+                        parsed["accent_preset"],
+                        serde_json::json!(accent_preset.as_str())
+                    );
+                    assert_eq!(
+                        parsed["use_dynamic_system_accent"],
+                        serde_json::json!(use_dynamic_system_accent)
+                    );
+                    let reloaded = store.load();
+                    assert_eq!(reloaded.appearance_mode, appearance_mode);
+                    assert_eq!(reloaded.accent_preset, accent_preset);
+                    assert_eq!(reloaded.use_dynamic_system_accent, use_dynamic_system_accent);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn theme_preferences_fall_back_on_dirty_values() {
+        let defaults = UiPreferences::default();
+        let dirty = UiPreferences::from_json(&serde_json::json!({
+            "appearance": "dark",
+            "appearance_mode": "midnight",
+            "accent_preset": "ultraviolet",
+            "use_dynamic_system_accent": "yes",
+            "close_to_tray": false
+        }));
+        assert_eq!(dirty.appearance_mode, defaults.appearance_mode);
+        assert_eq!(dirty.accent_preset, defaults.accent_preset);
+        assert_eq!(
+            dirty.use_dynamic_system_accent,
+            defaults.use_dynamic_system_accent
+        );
+        assert!(!dirty.close_to_tray);
+
+        let wrong_types = UiPreferences::from_json(&serde_json::json!({
+            "appearance_mode": 42,
+            "accent_preset": true,
+            "use_dynamic_system_accent": null
+        }));
+        assert_eq!(wrong_types.appearance_mode, defaults.appearance_mode);
+        assert_eq!(wrong_types.accent_preset, defaults.accent_preset);
+        assert_eq!(
+            wrong_types.use_dynamic_system_accent,
+            defaults.use_dynamic_system_accent
+        );
     }
 }

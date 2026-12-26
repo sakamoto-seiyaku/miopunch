@@ -31,9 +31,6 @@ use crate::{
     },
 };
 
-const DESK_STAGE: Color = rgb(0xf8fafc).to_packed();
-const LOCAL_TILE: Color = rgb(0xf7faff).to_packed();
-const PAUSED_TILE: Color = rgb(0xfffdf5).to_packed();
 const TILE_RADIUS: f32 = 11.0;
 
 #[cfg_attr(not(feature = "host-runtime"), allow(dead_code))]
@@ -328,7 +325,7 @@ impl Panel {
     }
 
     pub(crate) fn render(self, ui: Ui) -> AnyElement {
-        let p = UiPalette::light();
+        let p = ui.palette();
         let local = computed(move || {
             ui.state.with(|state| {
                 state
@@ -630,7 +627,7 @@ impl Panel {
     }
 
     fn layout_editor(self, ui: Ui, draft: LayoutDraft, local: Option<&str>) -> AnyElement {
-        let p = UiPalette::light();
+        let p = ui.palette();
         let mut panel = view()
             .gap_2()
             .child(text("拖动屏幕调整摆放，靠近相邻屏边时自动吸附。").text_color(p.text_2));
@@ -1251,16 +1248,16 @@ fn service_card(ui: Ui, p: UiPalette) -> View {
 fn desk_stage(p: UiPalette) -> View {
     view()
         .rounded(px(RADIUS_LG))
-        .bg(DESK_STAGE)
+        .bg(p.bg_subtle)
         .border_1()
         .border_color(p.border)
 }
 
 fn tile_colors(local: bool, paused: bool, p: UiPalette) -> (Color, Color) {
     if local {
-        (LOCAL_TILE, p.accent_border_strong)
+        (p.accent_soft, p.accent_border_strong)
     } else if paused {
-        (PAUSED_TILE, p.amber_border)
+        (p.amber_soft, p.amber_border)
     } else {
         (p.bg_card, p.border_strong)
     }
@@ -1388,7 +1385,11 @@ fn display(
             24.0,
             if local { p.accent } else { p.text_2 },
         ))
-        .child(text(name.into()).font_weight(FontWeight::SEMIBOLD))
+        .child(
+            text(name.into())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_1),
+        )
         .child(
             text(format!(
                 "{} × {} 像素 · {} 台显示器",

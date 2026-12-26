@@ -71,16 +71,8 @@ fn open_add_rule_sheet(ui: Ui) {
     ui.overlay.set(Some(Overlay::MeshAddRule));
 }
 
-fn is_dark_palette(p: UiPalette) -> bool {
-    p.bg_card == UiPalette::dark().bg_card
-}
-
 fn plate_stage_bg(p: UiPalette) -> Color {
-    if is_dark_palette(p) {
-        p.bg_subtle
-    } else {
-        Color::rgba(244, 246, 250, 255)
-    }
+    p.bg_subtle
 }
 
 fn soft_blue_colors(p: UiPalette) -> (Color, Color, Color) {
@@ -1202,7 +1194,7 @@ fn render_paused_view(
                 "打开自诊断 ›",
                 ButtonVariant::Secondary,
                 p,
-                move || ui.overlay.set(Some(Overlay::Diag)),
+                move || ui.open_diag(None),
             )),
             p,
         ));
@@ -1274,7 +1266,7 @@ fn render_global_alerts(
                 "打开自诊断 ›",
                 ButtonVariant::Secondary,
                 p,
-                move || ui.overlay.set(Some(Overlay::Diag)),
+                move || ui.open_diag(None),
             )),
             p,
         ));
@@ -1326,7 +1318,7 @@ fn render_global_alerts(
                     "打开自诊断 ›",
                     ButtonVariant::Ghost,
                     p,
-                    move || ui.overlay.set(Some(Overlay::Diag)),
+                    move || ui.open_diag(None),
                 )),
             p,
         ));
@@ -1452,9 +1444,10 @@ fn local_beacon_card(
                 .h(px(26.0))
                 .px(px(9.0))
                 .rounded(px(7.5))
-                .bg(Color::rgba(255, 159, 10, 42))
+                .bg(p.terminal_header)
                 .border_1()
-                .border_color(Color::rgba(255, 159, 10, 110))
+                .border_color(p.amber)
+                .hover(|s| s.bg(p.terminal_border))
                 .items_center()
                 .justify_center()
                 .on_press(move || {
@@ -1476,7 +1469,7 @@ fn local_beacon_card(
                     })
                         .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Color::rgba(252, 211, 77, 255)),
+                        .text_color(p.amber),
                 ),
         );
     } else {
@@ -1485,13 +1478,13 @@ fn local_beacon_card(
                 .h(px(26.0))
                 .px(px(9.0))
                 .rounded(px(7.5))
-                .bg(Color::rgba(255, 255, 255, 36))
+                .bg(p.terminal_header)
                 .border_1()
-                .border_color(Color::rgba(255, 255, 255, 62))
+                .border_color(p.terminal_border)
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
-                .hover(|s| s.bg(Color::rgba(255, 255, 255, 52)))
+                .hover(|s| s.bg(p.terminal_border))
                 .on_press(move || {
                     if has_real_v4 {
                         set_clipboard(v4_copy.clone());
@@ -1503,7 +1496,7 @@ fn local_beacon_card(
                         .font_family("Consolas, monospace")
                         .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Color::rgba(255, 255, 255, 255)),
+                        .text_color(p.terminal_text),
                 )
                 .child(has_real_v4.then(|| icon_view(UiIcon::Copy, 11.0, p.terminal_muted))),
         );
@@ -1517,20 +1510,20 @@ fn local_beacon_card(
                 .px(px(9.0))
                 .rounded(px(7.5))
                 .bg(if has_v4_conflict {
-                    Color::rgba(255, 255, 255, 36)
+                    p.terminal_border
                 } else {
-                    Color::rgba(255, 255, 255, 20)
+                    p.terminal_header
                 })
                 .border_1()
                 .border_color(if has_v4_conflict {
-                    Color::rgba(255, 255, 255, 62)
+                    p.terminal_muted
                 } else {
-                    Color::rgba(255, 255, 255, 34)
+                    p.terminal_border
                 })
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
-                .hover(|s| s.bg(Color::rgba(255, 255, 255, 44)))
+                .hover(|s| s.bg(p.terminal_border))
                 .on_press(move || {
                     set_clipboard(v6_copy.clone());
                     ui.show_toast(format!("已复制本机 IPv6 {v6_copy}"));
@@ -1540,11 +1533,7 @@ fn local_beacon_card(
                         .font_family("Consolas, monospace")
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if has_v4_conflict {
-                            Color::rgba(255, 255, 255, 255)
-                        } else {
-                            p.terminal_text
-                        }),
+                        .text_color(p.terminal_text),
                 )
                 .child(icon_view(UiIcon::Copy, 11.0, p.terminal_muted)),
         );
@@ -1592,7 +1581,7 @@ fn local_beacon_card(
                             text(local_name)
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(Color::rgba(255, 255, 255, 255)),
+                                .text_color(p.terminal_text),
                         )
                         .child(
                             text(meta_text)
@@ -1619,7 +1608,7 @@ fn local_beacon_card(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .hover(|s| s.bg(Color::rgba(255, 255, 255, 20)))
+                .hover(|s| s.bg(p.terminal_header))
                 .on_press(move || open_net_config_sheet(ui, false))
                 .child(trigger_left)
                 .child(

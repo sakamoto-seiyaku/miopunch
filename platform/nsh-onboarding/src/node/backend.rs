@@ -2750,7 +2750,21 @@ impl Controller {
         #[cfg(target_os = "android")]
         if let Some(store) = crate::android_stream_viewer::shared_android_prefs_store() {
             let prefs = store.current();
-            self.change(|state| state.desktop_stream.set_prefs(prefs));
+            let peer_caps = store.all_peer_caps();
+            self.change(|state| {
+                state.desktop_stream.set_prefs(prefs);
+                state.desktop_stream.replace_all_peer_caps(peer_caps);
+            });
+        }
+        #[cfg(all(test, not(any(windows, target_os = "android"))))]
+        if miocube_types::desktop_stream::ViewerPrefs::path_in(&self.base).is_file() {
+            let store = miocube_native::desktop_stream::ViewerPrefsStore::open(self.base.clone());
+            let prefs = store.current();
+            let peer_caps = store.all_peer_caps();
+            self.change(|state| {
+                state.desktop_stream.set_prefs(prefs);
+                state.desktop_stream.replace_all_peer_caps(peer_caps);
+            });
         }
         #[cfg(target_os = "android")]
         tokio::spawn(super::read_android_boot(self.state.clone(), async {
@@ -4400,6 +4414,26 @@ impl Controller {
             return Err("此设备当前不允许观看桌面。".into());
         }
 
+        if let Action::UpdatePeerCaps { peer, patch } = action {
+            let Some(stream) = self.desktop_stream.as_mut() else {
+                return Ok(());
+            };
+            match stream.persist_peer_caps(&peer, patch).await {
+                Ok(updated) => {
+                    stream.record_action_result(&Ok(()));
+                    self.change(|state| {
+                        state.desktop_stream.set_peer_caps_entry(&peer, updated);
+                    });
+                    return Ok(());
+                }
+                Err(error) => {
+                    let result = Err(error);
+                    stream.record_action_result(&result);
+                    return result;
+                }
+            }
+        }
+
         let host = self.backend.command_target(self.client.as_deref())?;
         let Some(stream) = self.desktop_stream.as_mut() else {
             return Ok(());
@@ -4469,6 +4503,7 @@ impl Controller {
                     }
                 }
                 Action::UpdatePrefs(patch) => stream.persist_prefs(patch).await?,
+                Action::UpdatePeerCaps { .. } => unreachable!("handled before command_target"),
                 Action::EditPrefs(edit) => stream.persist_edit(edit).await?,
                 Action::SendCtrlAltDel => stream.send_ctrl_alt_del(),
                 Action::Close => stream.close().await,
@@ -4499,6 +4534,21 @@ impl Controller {
                 }
                 Ok(())
             }
+            crate::desktop_stream::Action::UpdatePeerCaps { peer, patch } => {
+                if let Some(store) = crate::android_stream_viewer::shared_android_prefs_store() {
+                    let (_, updated) = store.apply_peer_caps_patch_async(&peer, patch).await?;
+                    self.change(|state| {
+                        state.desktop_stream.set_peer_caps_entry(&peer, updated);
+                    });
+                } else {
+                    self.change(|state| {
+                        let mut next = state.desktop_stream.peer_caps(&peer);
+                        patch.apply(&mut next);
+                        state.desktop_stream.set_peer_caps_entry(&peer, next);
+                    });
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -4514,6 +4564,14 @@ impl Controller {
             && let crate::desktop_stream::Action::HostEnabled(enabled) = &action
         {
             return set_linux_stream_enabled(self.client()?, *enabled).await;
+        }
+        if let crate::desktop_stream::Action::UpdatePeerCaps { peer, patch } = action {
+            let store = miocube_native::desktop_stream::ViewerPrefsStore::open(self.base.clone());
+            let (_, updated) = store.apply_peer_caps_patch_async(&peer, patch).await?;
+            self.change(|state| {
+                state.desktop_stream.set_peer_caps_entry(&peer, updated);
+            });
+            return Ok(());
         }
         if self.is_service_attached()
             && let Some(request) = stream_host_request(&action)

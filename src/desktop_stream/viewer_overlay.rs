@@ -2,6 +2,8 @@
 //! orb + dropdown menu state machine, click-through performance OSD layout,
 //! hit-testing, and telemetry formatting for the desktop stream viewer.
 
+use std::time::{Duration, Instant};
+
 use crate::path_selection::MemberPathKind;
 
 use super::{
@@ -240,6 +242,308 @@ pub enum OverlayDisplay {
     ExpandedBar,
 }
 
+const LAG_ACTIVATE_DURATION: Duration = Duration::from_secs(4);
+const RECONNECT_ACTIVATE_DURATION: Duration = Duration::from_secs(2);
+const LAG_RECOVER_DURATION: Duration = Duration::from_secs(2);
+const JITTER_WINDOW_SECS: usize = 4;
+
+/// Concise 4-5 character viewer-side lag attribution cause, ordered by priority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum LagReason {
+    Reconnecting = 0,
+    HostEncodeBusy = 1,
+    LocalDecodeSlow = 2,
+    RelaySlow = 3,
+    NetworkJitter = 4,
+}
+
+impl LagReason {
+    pub const fn bit(self) -> u8 {
+        1u8 << (self as u8)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Reconnecting => "正在重连",
+            Self::HostEncodeBusy => "对方编码满",
+            Self::LocalDecodeSlow => "本机解码慢",
+            Self::RelaySlow => "中转较慢",
+            Self::NetworkJitter => "网络波动",
+        }
+    }
+}
+
+/// Active viewer-side lag attribution badge payload.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LagHint {
+    pub reason: LagReason,
+    /// Optional RTT in ms attached only when compactly relevant (e.g. `中转较慢 · 168ms`).
+    pub rtt_ms: Option<u64>,
+}
+
+impl LagHint {
+    pub fn label(self) -> String {
+        match (self.reason, self.rtt_ms) {
+            (LagReason::RelaySlow | LagReason::NetworkJitter, Some(ms)) if ms > 0 => {
+                format!("{} · {ms}ms", self.reason.label())
+            }
+            _ => self.reason.label().to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct RollingDeltaWindow {
+    last_total: Option<u64>,
+    head_at: Option<Instant>,
+    buckets: [u32; JITTER_WINDOW_SECS],
+}
+
+impl RollingDeltaWindow {
+    fn reset(&mut self) {
+        self.last_total = None;
+        self.head_at = None;
+        self.buckets = [0; JITTER_WINDOW_SECS];
+    }
+
+    fn record(&mut self, total: u64, now: Instant) {
+        match self.head_at {
+            None => {
+                self.head_at = Some(now);
+            }
+            Some(head) => {
+                let secs = now.saturating_duration_since(head).as_secs() as usize;
+                if secs >= JITTER_WINDOW_SECS {
+                    self.buckets = [0; JITTER_WINDOW_SECS];
+                    self.head_at = Some(now);
+                } else if secs > 0 {
+                    for i in (secs..JITTER_WINDOW_SECS).rev() {
+                        self.buckets[i] = self.buckets[i - secs];
+                    }
+                    for slot in &mut self.buckets[..secs] {
+                        *slot = 0;
+                    }
+                    self.head_at = Some(head + Duration::from_secs(secs as u64));
+                }
+            }
+        }
+        if let Some(prev) = self.last_total {
+            if total > prev {
+                let delta = (total - prev).min(u64::from(u32::MAX)) as u32;
+                self.buckets[0] = self.buckets[0].saturating_add(delta);
+            } else if total < prev {
+                self.buckets = [0; JITTER_WINDOW_SECS];
+                self.head_at = Some(now);
+            }
+        }
+        self.last_total = Some(total);
+    }
+
+    fn sum(&self) -> u32 {
+        self.buckets
+            .iter()
+            .copied()
+            .fold(0u32, u32::saturating_add)
+    }
+
+    fn active_seconds(&self) -> usize {
+        self.buckets.iter().filter(|&&v| v > 0).count()
+    }
+}
+
+/// Debounced viewer-side lag attribution classifier with per-session `×` dismissal.
+///
+/// - Activates only after continuous degradation (`> 2s` for `Reconnecting`,
+///   `>= 4s` for all live stream degradations).
+/// - Clears automatically after `>= 2s` of healthy telemetry.
+/// - Zero hints during normal playback, static low-FPS screens, fast relay
+///   (`< 80ms`), or normal 60 Hz VSync waits (`decode_present_us ~ 8-16ms` with 0 drops).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LagClassifier {
+    active: Option<LagHint>,
+    pending_reason: Option<LagReason>,
+    pending_since: Option<Instant>,
+    healthy_since: Option<Instant>,
+    dismissed_mask: u8,
+    media_resets: RollingDeltaWindow,
+    audio_underruns: RollingDeltaWindow,
+}
+
+impl LagClassifier {
+    pub const fn new() -> Self {
+        Self {
+            active: None,
+            pending_reason: None,
+            pending_since: None,
+            healthy_since: None,
+            dismissed_mask: 0,
+            media_resets: RollingDeltaWindow {
+                last_total: None,
+                head_at: None,
+                buckets: [0; JITTER_WINDOW_SECS],
+            },
+            audio_underruns: RollingDeltaWindow {
+                last_total: None,
+                head_at: None,
+                buckets: [0; JITTER_WINDOW_SECS],
+            },
+        }
+    }
+
+    pub fn reset_session(&mut self) {
+        self.active = None;
+        self.pending_reason = None;
+        self.pending_since = None;
+        self.healthy_since = None;
+        self.dismissed_mask = 0;
+        self.media_resets.reset();
+        self.audio_underruns.reset();
+    }
+
+    pub fn dismiss(&mut self, reason: LagReason) {
+        self.dismissed_mask |= reason.bit();
+    }
+
+    pub fn is_dismissed(&self, reason: LagReason) -> bool {
+        (self.dismissed_mask & reason.bit()) != 0
+    }
+
+    pub fn visible_hint(&self) -> Option<LagHint> {
+        let hint = self.active?;
+        if self.is_dismissed(hint.reason) {
+            None
+        } else {
+            Some(hint)
+        }
+    }
+
+    pub fn observe(
+        &mut self,
+        status: &ViewerStatus,
+        prefs: ViewerPrefs,
+        recent_decode_drops: usize,
+        now: Instant,
+    ) -> Option<LagHint> {
+        if matches!(status.phase, ViewerPhase::Closed | ViewerPhase::Connecting) {
+            self.reset_session();
+            return None;
+        }
+        if matches!(
+            status.phase,
+            ViewerPhase::WaitingForKeyframe | ViewerPhase::Switching
+        ) {
+            self.media_resets.record(status.media_resets, now);
+            self.audio_underruns.record(status.audio_underruns, now);
+            self.pending_reason = None;
+            self.pending_since = None;
+            return self.visible_hint();
+        }
+
+        self.media_resets.record(status.media_resets, now);
+        self.audio_underruns.record(status.audio_underruns, now);
+
+        let candidate = self.classify_instant(status, prefs, recent_decode_drops);
+        match candidate {
+            Some((reason, rtt_ms)) => {
+                self.healthy_since = None;
+                if self.active.is_some_and(|hint| hint.reason == reason) {
+                    self.active = Some(LagHint { reason, rtt_ms });
+                    self.pending_reason = None;
+                    self.pending_since = None;
+                } else {
+                    if self.pending_reason != Some(reason) {
+                        self.pending_reason = Some(reason);
+                        self.pending_since = Some(now);
+                    }
+                    let since = self.pending_since.unwrap_or(now);
+                    let elapsed = now.saturating_duration_since(since);
+                    let ready = match reason {
+                        LagReason::Reconnecting => elapsed > RECONNECT_ACTIVATE_DURATION,
+                        _ => elapsed >= LAG_ACTIVATE_DURATION,
+                    };
+                    if ready {
+                        self.active = Some(LagHint { reason, rtt_ms });
+                        self.pending_reason = None;
+                        self.pending_since = None;
+                    }
+                }
+            }
+            None => {
+                self.pending_reason = None;
+                self.pending_since = None;
+                if self.active.is_some() {
+                    let healthy_since = *self.healthy_since.get_or_insert(now);
+                    if now.saturating_duration_since(healthy_since) >= LAG_RECOVER_DURATION {
+                        self.active = None;
+                        self.healthy_since = None;
+                    }
+                }
+            }
+        }
+        self.visible_hint()
+    }
+
+    fn classify_instant(
+        &self,
+        status: &ViewerStatus,
+        prefs: ViewerPrefs,
+        recent_decode_drops: usize,
+    ) -> Option<(LagReason, Option<u64>)> {
+        if status.phase == ViewerPhase::Reconnecting {
+            return Some((LagReason::Reconnecting, None));
+        }
+        if status.phase != ViewerPhase::Live {
+            return None;
+        }
+
+        let relay_slow =
+            status.route == Some(MemberPathKind::Relay) && status.rtt_ms.is_some_and(|ms| ms >= 80);
+        let direct_slow = status.route == Some(MemberPathKind::Direct)
+            && status.rtt_ms.is_some_and(|ms| ms >= 150);
+        let resets_growing = self.media_resets.sum() > 0;
+        let audio_surging =
+            self.audio_underruns.sum() >= 6 && self.audio_underruns.active_seconds() >= 2;
+        let rtt_normal = !relay_slow && !direct_slow && status.rtt_ms.is_none_or(|ms| ms < 150);
+
+        let target_fps = prefs.normalized().target_fps.as_u32().max(1);
+        let frame_budget_us = 1_000_000u64 / u64::from(target_fps);
+        let min_encode_us = if target_fps >= 120 { 7_500 } else { 12_000 };
+        let fps_noticeably_low =
+            status.fps > 0 && (status.fps as u64).saturating_mul(100) < u64::from(target_fps) * 85;
+        let host_encode_busy = rtt_normal
+            && !resets_growing
+            && fps_noticeably_low
+            && status.encode_us.is_some_and(|us| {
+                us >= min_encode_us
+                    && us.saturating_mul(100) >= frame_budget_us.saturating_mul(85)
+            });
+        if host_encode_busy {
+            return Some((LagReason::HostEncodeBusy, None));
+        }
+
+        // Never treat VSync Present wait time (`decode_present_us ~ 8-16ms`) as decode bottleneck.
+        let local_decode_slow = recent_decode_drops >= 6
+            || (!prefs.vsync && status.decode_present_us.is_some_and(|us| us >= 22_000));
+        if local_decode_slow {
+            return Some((LagReason::LocalDecodeSlow, None));
+        }
+
+        if relay_slow {
+            return Some((LagReason::RelaySlow, status.rtt_ms));
+        }
+
+        if direct_slow || resets_growing || audio_surging {
+            return Some((
+                LagReason::NetworkJitter,
+                if direct_slow { status.rtt_ms } else { None },
+            ));
+        }
+
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OverlayState {
     pub expanded: bool,
@@ -260,6 +564,8 @@ pub struct OverlayState {
     drag_client_y: i32,
     /// True while the user is actively dragging the floating orb.
     pub orb_dragging: bool,
+    /// Debounced lag attribution classifier & per-session `×` dismissal state.
+    lag: LagClassifier,
 }
 
 impl OverlayState {
@@ -277,6 +583,7 @@ impl OverlayState {
             drag_client_x: ORB_MARGIN_LOGICAL,
             drag_client_y: ORB_MARGIN_LOGICAL,
             orb_dragging: false,
+            lag: LagClassifier::new(),
         }
     }
 
@@ -523,6 +830,49 @@ impl OverlayState {
     pub fn is_independent_flip_ready(&self) -> bool {
         self.fullscreen && self.display() == OverlayDisplay::Hidden && !self.show_osd()
     }
+
+    /// Feeds the latest playback metrics into the viewer-side lag attribution classifier.
+    pub fn observe_stream_health(
+        &mut self,
+        status: &ViewerStatus,
+        prefs: ViewerPrefs,
+        recent_decode_drops: usize,
+        now: Instant,
+    ) -> Option<LagHint> {
+        self.lag.observe(status, prefs, recent_decode_drops, now)
+    }
+
+    /// Returns the currently active, non-dismissed lag attribution hint, if any.
+    pub fn active_lag_hint(&self) -> Option<LagHint> {
+        self.lag.visible_hint()
+    }
+
+    /// Silences `reason` for the remainder of the current viewing session (`×` button).
+    pub fn dismiss_lag_hint(&mut self, reason: LagReason) {
+        self.lag.dismiss(reason);
+    }
+
+    /// Returns `true` if `reason` has already been silenced in the current viewing session.
+    pub fn is_lag_hint_dismissed(&self, reason: LagReason) -> bool {
+        self.lag.is_dismissed(reason)
+    }
+
+    /// Resets session-scoped lag attribution & dismissal state when a session ends.
+    pub fn reset_lag_session(&mut self) {
+        self.lag.reset_session();
+    }
+
+    /// Handles session-local overlay hits (such as clicking `×` on a lag hint).
+    /// Returns `true` when the hit was consumed locally without emitting a host action.
+    pub fn handle_local_hit(&mut self, hit: OverlayHit) -> bool {
+        match hit {
+            OverlayHit::DismissLagHint(reason) => {
+                self.dismiss_lag_hint(reason);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Returns whether `codec` should be selectable given the host's advertised
@@ -550,6 +900,8 @@ pub enum OverlayHit {
     ToggleConstantFps,
     /// Send Windows Secure Attention Sequence (`Ctrl+Alt+Del`) to the host.
     SendCtrlAltDel,
+    /// Dismiss an active lag attribution hint (`×`) for the current viewing session.
+    DismissLagHint(LagReason),
     ToggleFullscreen,
     Disconnect,
 }
@@ -644,6 +996,7 @@ pub fn overlay_hit_patch(prefs: ViewerPrefs, hit: OverlayHit) -> Option<ViewerPr
         | OverlayHit::OpenPage(_)
         | OverlayHit::Display(_)
         | OverlayHit::SendCtrlAltDel
+        | OverlayHit::DismissLagHint(_)
         | OverlayHit::ToggleFullscreen
         | OverlayHit::Disconnect => None,
     }
@@ -688,6 +1041,7 @@ pub fn apply_overlay_hit(mut prefs: ViewerPrefs, hit: OverlayHit) -> OverlayActi
             OverlayAction::UpdatePrefs(prefs)
         }
         OverlayHit::SendCtrlAltDel => OverlayAction::SendCtrlAltDel,
+        OverlayHit::DismissLagHint(_) => OverlayAction::UpdatePrefs(prefs),
         OverlayHit::ToggleFullscreen => OverlayAction::ToggleFullscreen,
         OverlayHit::Disconnect => OverlayAction::Disconnect,
     }
@@ -839,6 +1193,8 @@ pub struct OverlayLayout {
     pub labels: Vec<OverlayLabel>,
     /// Independent click-through OSD layout in viewer client coordinates (never hit-tested).
     pub osd: Option<OsdLayout>,
+    /// Currently active, non-dismissed 4-5 char lag attribution hint, if any.
+    pub lag_hint: Option<LagHint>,
     pub telemetry_rect: Option<PixelRect>,
     pub telemetry_text: String,
 }
@@ -863,6 +1219,7 @@ impl OverlayLayout {
         let margin = scale(ORB_MARGIN_LOGICAL);
         let client_orb = state.resolved_orb_rect(client_w, client_h, dpi);
         let osd = OsdLayout::build(state, client_w, client_h, dpi, status, prefs.codec);
+        let lag_hint = state.active_lag_hint();
         let telemetry_text = format_overlay_telemetry(status, prefs.codec);
 
         match display {
@@ -893,6 +1250,7 @@ impl OverlayLayout {
                     }],
                     labels: Vec::new(),
                     osd,
+                    lag_hint,
                     telemetry_rect: None,
                     telemetry_text,
                 })
@@ -927,6 +1285,7 @@ impl OverlayLayout {
                         prefs,
                         state.fullscreen,
                         state.osd_enabled,
+                        lag_hint,
                         status,
                         host_name,
                         active_display_id,
@@ -1060,6 +1419,7 @@ impl OverlayLayout {
                     buttons,
                     labels,
                     osd,
+                    lag_hint,
                     telemetry_rect: None,
                     telemetry_text,
                 })
@@ -1105,6 +1465,7 @@ fn build_menu_contents(
     prefs: ViewerPrefs,
     fullscreen: bool,
     osd_enabled: bool,
+    lag_hint: Option<LagHint>,
     status: &ViewerStatus,
     host_name: &str,
     active_display_id: Option<u32>,
@@ -1157,6 +1518,41 @@ fn build_menu_contents(
                 text: meta_text,
                 style: LabelStyle::HeaderMeta,
             });
+
+            if let Some(hint) = lag_hint {
+                let hint_h = scale(if compact { 22 } else { 26 });
+                let hint_track = PixelRect::new(inner_left, y, inner_right, y + hint_h);
+                segment_tracks.push(hint_track);
+
+                let dismiss_w = scale(if compact { 20 } else { 22 });
+                let dismiss_pad = scale(2);
+                let dismiss_left =
+                    (hint_track.right - dismiss_pad - dismiss_w).max(hint_track.left + 1);
+                let dismiss_rect = PixelRect::new(
+                    dismiss_left,
+                    hint_track.top + dismiss_pad,
+                    (hint_track.right - dismiss_pad).max(dismiss_left + 1),
+                    (hint_track.bottom - dismiss_pad).max(hint_track.top + dismiss_pad + 1),
+                );
+                let text_left = hint_track.left + scale(8);
+                let text_right = (dismiss_left - scale(4)).max(text_left + 1);
+                labels.push(OverlayLabel {
+                    rect: PixelRect::new(text_left, hint_track.top, text_right, hint_track.bottom),
+                    text: hint.label(),
+                    style: LabelStyle::Notice,
+                });
+                buttons.push(OverlayButton {
+                    hit: OverlayHit::DismissLagHint(hint.reason),
+                    rect: dismiss_rect,
+                    label: "×".to_owned(),
+                    secondary: None,
+                    tone: ButtonTone::Normal,
+                    kind: ButtonKind::Chip,
+                    disabled: false,
+                    checked: false,
+                });
+                y += hint_h + scale(4);
+            }
 
             // 1) Displays entry — strictly only shown when multiple displays exist.
             let displays = &status.displays.displays;
@@ -3149,6 +3545,419 @@ mod tests {
             format_osd_strip(&status, Codec::H264),
             "● AV1 2560×1440 120fps · 18.4M · 编2.1/解1.4ms · RTT 1ms · 直连"
         );
+    }
+
+    #[test]
+    fn peer_caps_projection_isolates_custom_overlay_slots_between_peers() {
+        use miocube_types::desktop_stream::PeerStreamCaps;
+
+        let mut state = OverlayState::new(false);
+        state.toggle_expanded();
+        state.set_menu_page(OverlayMenuPage::Quality);
+        let status = ViewerStatus::default();
+
+        let base = ViewerPrefs {
+            target_fps: TargetFps::Custom(240),
+            max_bitrate: MaxBitrate::CustomMbps(200),
+            ..ViewerPrefs::default()
+        };
+
+        // Peer A configured with 240 FPS / 200M shows the extra custom slots selected.
+        let peer_a = base.with_peer_caps(PeerStreamCaps {
+            custom_max_fps: Some(240),
+            custom_max_bitrate_mbps: Some(200),
+        });
+        let layout_a =
+            OverlayLayout::build(&state, 1280, 720, 96, peer_a, &status, "PEER-A", None)
+                .expect("peer A quality layout");
+        let fps_a: Vec<_> = layout_a
+            .buttons
+            .iter()
+            .filter(|b| matches!(b.hit, OverlayHit::TargetFps(_)))
+            .collect();
+        assert_eq!(fps_a.len(), 4);
+        assert_eq!(fps_a[3].label, "240");
+        assert!(fps_a[3].checked);
+        let bitrate_a: Vec<_> = layout_a
+            .buttons
+            .iter()
+            .filter(|b| matches!(b.hit, OverlayHit::MaxBitrate(_)))
+            .collect();
+        assert_eq!(bitrate_a.len(), 8);
+        assert_eq!(bitrate_a[7].label, "200M");
+        assert!(bitrate_a[7].checked);
+
+        // Peer B with default empty caps hides custom slots and clamps back to 120 FPS / 50M.
+        let peer_b = base.with_peer_caps(PeerStreamCaps::default());
+        let layout_b =
+            OverlayLayout::build(&state, 1280, 720, 96, peer_b, &status, "PEER-B", None)
+                .expect("peer B quality layout");
+        let fps_b: Vec<_> = layout_b
+            .buttons
+            .iter()
+            .filter(|b| matches!(b.hit, OverlayHit::TargetFps(_)))
+            .collect();
+        assert_eq!(fps_b.len(), 3);
+        assert_eq!(fps_b[2].hit, OverlayHit::TargetFps(TargetFps::Fps120));
+        assert!(fps_b[2].checked);
+        let bitrate_b: Vec<_> = layout_b
+            .buttons
+            .iter()
+            .filter(|b| matches!(b.hit, OverlayHit::MaxBitrate(_)))
+            .collect();
+        assert_eq!(bitrate_b.len(), 7);
+        assert_eq!(bitrate_b[6].hit, OverlayHit::MaxBitrate(MaxBitrate::Mbps50));
+        assert!(bitrate_b[6].checked);
+    }
+
+    #[test]
+    fn lag_classifier_never_false_positives_on_vsync_static_screen_or_fast_relay() {
+        let mut classifier = LagClassifier::new();
+        let t0 = Instant::now();
+        let prefs = ViewerPrefs {
+            vsync: true,
+            target_fps: TargetFps::Fps60,
+            ..ViewerPrefs::default()
+        };
+
+        // 1) 60Hz VSync wait (`decode_present_us = 15_000`) with 0 drops must NEVER alert.
+        let vsync_status = ViewerStatus {
+            phase: ViewerPhase::Live,
+            fps: 60,
+            encode_us: Some(2_200),
+            decode_present_us: Some(15_000),
+            decode_present_ms: Some(15),
+            route: Some(MemberPathKind::Direct),
+            rtt_ms: Some(8),
+            ..ViewerStatus::default()
+        };
+        for sec in 0..=8 {
+            assert_eq!(
+                classifier.observe(&vsync_status, prefs, 0, t0 + Duration::from_secs(sec)),
+                None,
+                "60Hz VSync wait at sec={sec} must not trigger LocalDecodeSlow"
+            );
+        }
+
+        // 2) Static screen with low FPS (or 0 FPS with stale encode_us) must NEVER alert.
+        let static_low_fps = ViewerStatus {
+            phase: ViewerPhase::Live,
+            fps: 2,
+            kbps: 80,
+            encode_us: Some(2_000),
+            decode_present_us: Some(14_000),
+            route: Some(MemberPathKind::Direct),
+            rtt_ms: Some(10),
+            ..ViewerStatus::default()
+        };
+        for sec in 9..=16 {
+            assert_eq!(
+                classifier.observe(&static_low_fps, prefs, 0, t0 + Duration::from_secs(sec)),
+                None,
+                "static low-FPS screen must not alert"
+            );
+        }
+        let static_zero_fps = ViewerStatus {
+            phase: ViewerPhase::Live,
+            fps: 0,
+            encode_us: Some(15_500),
+            route: Some(MemberPathKind::Direct),
+            rtt_ms: Some(10),
+            ..ViewerStatus::default()
+        };
+        for sec in 17..=24 {
+            assert_eq!(
+                classifier.observe(&static_zero_fps, prefs, 0, t0 + Duration::from_secs(sec)),
+                None,
+                "0-FPS static desktop must not alert HostEncodeBusy"
+            );
+        }
+
+        // 3) Fast relay (< 80ms) must NEVER alert.
+        let fast_relay = ViewerStatus {
+            phase: ViewerPhase::Live,
+            fps: 60,
+            encode_us: Some(2_000),
+            decode_present_us: Some(15_000),
+            route: Some(MemberPathKind::Relay),
+            rtt_ms: Some(79),
+            ..ViewerStatus::default()
+        };
+        for sec in 25..=33 {
+            assert_eq!(
+                classifier.observe(&fast_relay, prefs, 0, t0 + Duration::from_secs(sec)),
+                None,
+                "relay < 80ms must not trigger RelaySlow"
+            );
+        }
+    }
+
+    #[test]
+    fn slow_relay_activates_after_four_seconds_renders_badge_and_stays_dismissed_for_session() {
+        let mut state = OverlayState::new(false);
+        state.toggle_expanded();
+        let prefs = ViewerPrefs::default();
+        let t0 = Instant::now();
+        let slow_relay = ViewerStatus {
+            phase: ViewerPhase::Live,
+            fps: 60,
+            encode_us: Some(2_000),
+            decode_present_us: Some(15_000),
+            route: Some(MemberPathKind::Relay),
+            rtt_ms: Some(168),
+            ..ViewerStatus::default()
+        };
+
+        // Before 4s continuous degradation: no hint.
+        assert_eq!(state.observe_stream_health(&slow_relay, prefs, 0, t0), None);
+        assert_eq!(
+            state.observe_stream_health(&slow_relay, prefs, 0, t0 + Duration::from_millis(3_500)),
+            None
+        );
+
+        // At 4s: activates `中转较慢 · 168ms`.
+        let hint = state
+            .observe_stream_health(&slow_relay, prefs, 0, t0 + Duration::from_secs(4))
+            .expect("slow relay hint after 4s");
+        assert_eq!(hint.reason, LagReason::RelaySlow);
+        assert_eq!(hint.rtt_ms, Some(168));
+        assert_eq!(hint.label(), "中转较慢 · 168ms");
+
+        // Expanded root menu shows amber Notice label + clickable `×` dismiss chip.
+        let layout = OverlayLayout::build(&state, 1280, 720, 96, prefs, &slow_relay, "LAPTOP", None)
+            .expect("expanded layout with lag hint");
+        assert_eq!(layout.lag_hint, Some(hint));
+        let notice = layout
+            .labels
+            .iter()
+            .find(|l| l.style == LabelStyle::Notice)
+            .expect("amber lag notice label");
+        assert_eq!(notice.text, "中转较慢 · 168ms");
+        let dismiss = layout
+            .buttons
+            .iter()
+            .find(|b| b.hit == OverlayHit::DismissLagHint(LagReason::RelaySlow))
+            .expect("dismiss × button");
+        assert_eq!(dismiss.label, "×");
+        let cx = (dismiss.rect.left + dismiss.rect.right) / 2;
+        let cy = (dismiss.rect.top + dismiss.rect.bottom) / 2;
+        assert_eq!(
+            layout.hit_test(cx, cy),
+            Some(OverlayHit::DismissLagHint(LagReason::RelaySlow))
+        );
+
+        // Clicking `×` silences `RelaySlow` for the entire viewing session.
+        assert!(state.handle_local_hit(OverlayHit::DismissLagHint(LagReason::RelaySlow)));
+        assert!(state.is_lag_hint_dismissed(LagReason::RelaySlow));
+        assert_eq!(state.active_lag_hint(), None);
+
+        // Rebuilt layout no longer shows the badge or `×` button.
+        let after_dismiss =
+            OverlayLayout::build(&state, 1280, 720, 96, prefs, &slow_relay, "LAPTOP", None)
+                .expect("expanded layout after dismiss");
+        assert_eq!(after_dismiss.lag_hint, None);
+        assert!(
+            !after_dismiss
+                .buttons
+                .iter()
+                .any(|b| matches!(b.hit, OverlayHit::DismissLagHint(_)))
+        );
+
+        // Even after recovering and becoming slow again in the same session, `中转较慢` never returns.
+        let fast_direct = ViewerStatus {
+            route: Some(MemberPathKind::Direct),
+            rtt_ms: Some(10),
+            ..slow_relay.clone()
+        };
+        assert_eq!(
+            state.observe_stream_health(&fast_direct, prefs, 0, t0 + Duration::from_secs(5)),
+            None
+        );
+        assert_eq!(
+            state.observe_stream_health(&fast_direct, prefs, 0, t0 + Duration::from_secs(8)),
+            None
+        );
+        assert_eq!(
+            state.observe_stream_health(&slow_relay, prefs, 0, t0 + Duration::from_secs(9)),
+            None
+        );
+        assert_eq!(
+            state.observe_stream_health(&slow_relay, prefs, 0, t0 + Duration::from_secs(15)),
+            None
+        );
+
+        // New session (`Closed` -> `Live`) resets dismissal so slow relay can report again.
+        let closed = ViewerStatus {
+            phase: ViewerPhase::Closed,
+            ..ViewerStatus::default()
+        };
+        assert_eq!(
+            state.observe_stream_health(&closed, prefs, 0, t0 + Duration::from_secs(16)),
+            None
+        );
+        assert!(!state.is_lag_hint_dismissed(LagReason::RelaySlow));
+        assert_eq!(
+            state.observe_stream_health(&slow_relay, prefs, 0, t0 + Duration::from_secs(17)),
+            None
+        );
+        assert_eq!(
+            state
+                .observe_stream_health(&slow_relay, prefs, 0, t0 + Duration::from_secs(21))
+                .map(|h| h.reason),
+            Some(LagReason::RelaySlow)
+        );
+    }
+
+    #[test]
+    fn lag_classifier_covers_all_causes_priority_and_two_second_recovery() {
+        let t0 = Instant::now();
+        let prefs_60 = ViewerPrefs {
+            vsync: true,
+            target_fps: TargetFps::Fps60,
+            ..ViewerPrefs::default()
+        };
+        let prefs_120 = ViewerPrefs {
+            vsync: true,
+            target_fps: TargetFps::Fps120,
+            ..ViewerPrefs::default()
+        };
+
+        // 1) Reconnecting > 2s -> `正在重连`, and auto-clears after >= 2s healthy.
+        let mut c = LagClassifier::new();
+        let reconnecting = ViewerStatus {
+            phase: ViewerPhase::Reconnecting,
+            ..ViewerStatus::default()
+        };
+        let healthy = ViewerStatus {
+            phase: ViewerPhase::Live,
+            fps: 60,
+            encode_us: Some(2_000),
+            decode_present_us: Some(15_000),
+            route: Some(MemberPathKind::Direct),
+            rtt_ms: Some(10),
+            ..ViewerStatus::default()
+        };
+        assert_eq!(c.observe(&reconnecting, prefs_60, 0, t0), None);
+        assert_eq!(
+            c.observe(&reconnecting, prefs_60, 0, t0 + Duration::from_secs(2)),
+            None
+        );
+        let hint = c
+            .observe(&reconnecting, prefs_60, 0, t0 + Duration::from_millis(2_100))
+            .expect("reconnecting after >2s");
+        assert_eq!(hint.reason, LagReason::Reconnecting);
+        assert_eq!(hint.label(), "正在重连");
+        // Healthy for 1.5s still retains hint (anti-flap); 2s clears it.
+        assert!(
+            c.observe(&healthy, prefs_60, 0, t0 + Duration::from_secs(3))
+                .is_some()
+        );
+        assert!(
+            c.observe(&healthy, prefs_60, 0, t0 + Duration::from_millis(4_500))
+                .is_some()
+        );
+        assert_eq!(
+            c.observe(&healthy, prefs_60, 0, t0 + Duration::from_secs(5)),
+            None
+        );
+
+        // 2) HostEncodeBusy: 60fps >= 12ms & >85% budget, and 120fps >= 7.5ms with low FPS.
+        let mut c = LagClassifier::new();
+        let enc_busy_60 = ViewerStatus {
+            phase: ViewerPhase::Live,
+            fps: 42,
+            encode_us: Some(15_000),
+            route: Some(MemberPathKind::Direct),
+            rtt_ms: Some(10),
+            ..ViewerStatus::default()
+        };
+        assert_eq!(c.observe(&enc_busy_60, prefs_60, 0, t0), None);
+        let hint = c
+            .observe(&enc_busy_60, prefs_60, 0, t0 + Duration::from_secs(4))
+            .expect("60fps host encode busy");
+        assert_eq!(hint.reason, LagReason::HostEncodeBusy);
+        assert_eq!(hint.label(), "对方编码满");
+
+        let mut c = LagClassifier::new();
+        let enc_busy_120 = ViewerStatus {
+            phase: ViewerPhase::Live,
+            fps: 80,
+            encode_us: Some(7_800),
+            route: Some(MemberPathKind::Direct),
+            rtt_ms: Some(6),
+            ..ViewerStatus::default()
+        };
+        assert_eq!(c.observe(&enc_busy_120, prefs_120, 0, t0), None);
+        let hint = c
+            .observe(&enc_busy_120, prefs_120, 0, t0 + Duration::from_secs(4))
+            .expect("120fps host encode busy");
+        assert_eq!(hint.reason, LagReason::HostEncodeBusy);
+
+        // 3) LocalDecodeSlow: via recent_decode_drops >= 6 (with VSync ON) or decode_present_us >= 22ms (with VSync OFF).
+        let mut c = LagClassifier::new();
+        assert_eq!(c.observe(&healthy, prefs_60, 6, t0), None);
+        let hint = c
+            .observe(&healthy, prefs_60, 6, t0 + Duration::from_secs(4))
+            .expect("local decode slow via drops");
+        assert_eq!(hint.reason, LagReason::LocalDecodeSlow);
+        assert_eq!(hint.label(), "本机解码慢");
+
+        let mut c = LagClassifier::new();
+        let prefs_no_vsync = ViewerPrefs {
+            vsync: false,
+            ..prefs_60
+        };
+        let slow_dec = ViewerStatus {
+            decode_present_us: Some(23_000),
+            ..healthy.clone()
+        };
+        assert_eq!(c.observe(&slow_dec, prefs_no_vsync, 0, t0), None);
+        let hint = c
+            .observe(&slow_dec, prefs_no_vsync, 0, t0 + Duration::from_secs(4))
+            .expect("local decode slow via !vsync decode_present_us");
+        assert_eq!(hint.reason, LagReason::LocalDecodeSlow);
+
+        // 4) NetworkJitter: Direct RTT >= 150ms, repeated media_resets, or surging audio_underruns.
+        let mut c = LagClassifier::new();
+        let high_direct_rtt = ViewerStatus {
+            route: Some(MemberPathKind::Direct),
+            rtt_ms: Some(175),
+            ..healthy.clone()
+        };
+        assert_eq!(c.observe(&high_direct_rtt, prefs_60, 0, t0), None);
+        let hint = c
+            .observe(&high_direct_rtt, prefs_60, 0, t0 + Duration::from_secs(4))
+            .expect("direct high rtt jitter");
+        assert_eq!(hint.reason, LagReason::NetworkJitter);
+        assert_eq!(hint.label(), "网络波动 · 175ms");
+
+        let mut c = LagClassifier::new();
+        for step in 0..=5u64 {
+            let s = ViewerStatus {
+                media_resets: step,
+                ..healthy.clone()
+            };
+            let res = c.observe(&s, prefs_60, 0, t0 + Duration::from_secs(step));
+            if step == 5 {
+                let hint = res.expect("repeated media_resets jitter");
+                assert_eq!(hint.reason, LagReason::NetworkJitter);
+                assert_eq!(hint.label(), "网络波动");
+            }
+        }
+
+        let mut c = LagClassifier::new();
+        for step in 0..=6u64 {
+            let s = ViewerStatus {
+                audio_underruns: step * 4,
+                ..healthy.clone()
+            };
+            let res = c.observe(&s, prefs_60, 0, t0 + Duration::from_secs(step));
+            if step == 6 {
+                let hint = res.expect("surging audio_underruns jitter");
+                assert_eq!(hint.reason, LagReason::NetworkJitter);
+                assert_eq!(hint.label(), "网络波动");
+            }
+        }
     }
 
     fn test_display(id: u32, x: i32, y: i32, primary: bool) -> DisplayDescriptor {
