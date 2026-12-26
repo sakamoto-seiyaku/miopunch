@@ -10,7 +10,7 @@
 - 原 173 用例在一方向停读、保留 98,304 B 时，反向仍连续读回 196,608 B。有界 TCP 目标先发短响应且真实写入受阻时，60 KiB 请求和正常 EOF 全部送达目标，才向调用方返回；不要求目标主动关闭反向写端。
 - 重复未配对半流收到 RESET 而不是 FIN。首次 TCP 或终端的 Ready 丢失且在恢复期内始终无法确认时，公开结果都是「打开结果未知」；已建立的通道仍报告恢复到期。Chromium 的真实终端首次打开不预先同步服务；浏览器 TCP 的数据流与控制流在同一真实成员连接上。
 
-对应原生用例在[Native 服务入口](../../tests/native_service_streams.rs)、[共享通道](../../src/business_channel.rs)及 [Noq 收包状态](../../vendor/noq-proto/src/connection/streams/state.rs)。原始日志在 `/tmp/miocube-deferred244-diagnosis` 下的 `review-native`、`final-sparse-sdk`、`sparse-retirement-noq`、`review-browser-tcp` 与 `review-browser-terminal` 目录。
+对应原生用例在Native 服务入口（历史路径 `../../tests/native_service_streams.rs`）、共享通道（历史路径 `../../src/business_channel.rs`）及 [Noq 收包状态](../../vendor/noq-proto/src/connection/streams/state.rs)。原始日志在 `/tmp/miocube-deferred244-diagnosis` 下的 `review-native`、`final-sparse-sdk`、`sparse-retirement-noq`、`review-browser-tcp` 与 `review-browser-terminal` 目录。
 
 ## 64 MiB 文件：1.25 MiB 尾部已用满，吞吐未达标
 

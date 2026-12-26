@@ -35,20 +35,20 @@ TCP 用 curl 强制 HTTP/1.1。UDP 用临时 Chromium 配置发起请求，从�
 ## 在原生取样和浏览器 ICE 中的用途
 
 - **原生 iroh** 控制实际打洞的 UDP socket。同一 socket 发出 HTTP/3 请求后，回显可以作为这个 socket 发往该观察点的一笔公网地址样本。现有增强 IPv4 打洞按实际目的 `IP:端口` 去重，收齐两个独立样本才推进。两个域名如果最终拨到同一目的 `IP:端口`，只算一笔。现有 HTTPS 观察地址会交给 QAD 客户端，接入 HTTP/3 探测需要独立入口。 [地址取样与验证](../specs/network/paths.md#原生探测与接口变化) · [观察资源配置](../../src/native_network.rs#L1046)
-- **浏览器 WebRTC** 自己管理 ICE socket。网页访问多个 HTTP/3 回显站，测到的是 HTTP 连接的映射，无法提供 ICE socket 的映射。给 `iceServers` 配置自建 `stun:` 服务时，ICE 会从自己的 socket 发起查询，也可以配置多个。MioCube 当前的显式 ICE 配置最多接受两个数字 IPv4 的 STUN 地址，也允许留空。已有可互通的本地候选时可以省掉外部观察服务器，ICE 的对端连通性检查仍使用 STUN 报文。 [MioCube ICE 配置](../../src/rtc_ice_profile.rs#L51) · [浏览器 ICE 入口](../../browser-probe/src/rtc.rs#L71) · [WebRTC ICE URL](https://www.w3.org/TR/webrtc/#rtciceserver-dictionary) · [ICE 连通性检查](https://www.rfc-editor.org/rfc/rfc8445.html#section-2.2)
+- **浏览器 WebRTC** 自己管理 ICE socket。网页访问多个 HTTP/3 回显站，测到的是 HTTP 连接的映射，无法提供 ICE socket 的映射。给 `iceServers` 配置自建 `stun:` 服务时，ICE 会从自己的 socket 发起查询，也可以配置多个。MioCube 当前的显式 ICE 配置最多接受两个数字 IPv4 的 STUN 地址，也允许留空。已有可互通的本地候选时可以省掉外部观察服务器，ICE 的对端连通性检查仍使用 STUN 报文。 MioCube ICE 配置（历史路径 `../../src/rtc_ice_profile.rs`） · [浏览器 ICE 入口](../../browser-probe/src/rtc.rs#L71) · [WebRTC ICE URL](https://www.w3.org/TR/webrtc/#rtciceserver-dictionary) · [ICE 连通性检查](https://www.rfc-editor.org/rfc/rfc8445.html#section-2.2)
 
 原生接替现有观察服务的验收需要从实际打洞的 socket 取样，让异网成员使用候选完成经验证的直连和真实业务往返。完全接替 QAD 时，还需要覆盖换网后刷新地址的流程。 [QAD 地址更新机制](https://www.iroh.computer/blog/qad)
 
 ## 原生部署模式
 
-这两种模式用于 MioCube 原生节点。节点用本地资源替换表显式选择允许的地址观察、查找、信令和数据中继设施。替换表只列本模式允许的地址，即使邀请码或缓存带有 number0 等公共设施地址，实际访问也受本地许可约束。 [资源替换及拨号门控](../notes/2026-10-01-resource-policy-validation.md)
+这两种模式用于 MioCube 原生节点。节点用本地资源替换表显式选择允许的地址观察、查找、信令和数据中继设施。替换表只列本模式允许的地址，即使邀请码或缓存带有 number0 等公共设施地址，实际访问也受本地许可约束。 [资源替换及拨号门控](../../archive/notes-2026/2026-10-01-resource-policy-validation.md)
 
-- **只使用 Cloudflare 的外部设施。** 方案用 Pages HTTP/3 做地址观察。首次联络可用已知且可达的成员地址，或另配实现现有联络协议的 Cloudflare 信令入口。直连验证通过后，成员业务在对端之间传输。若仍需要中继，须有获准的 Cloudflare 数据载体，否则本次业务连接按不可达处理。原生 HTTP/3 观察接入、两端冷启动联络及直连仍待验证。 [受限联络契约](../adr/0005-side-channel-control-bootstrap.md) · [Cloudflare WebSocket 能力](https://developers.cloudflare.com/durable-objects/best-practices/websockets/)
-- **只使用用户自己的机器。** 双方可达的 VPS 或具备公网 IPv4／IPv6 入站能力的自有节点，可用作首次联络地址，也可按需部署自有观察站和数据中继。已知可达的成员可直接建连。直连失败时，只走用户许可的自有中继或报告不可达。公网地址对应的地址族和端口需要对端可达。 [自托管资源验收](../notes/2026-10-01-resource-policy-validation.md) · [iroh 自托管中继](https://docs.iroh.computer/concepts/relays)
+- **只使用 Cloudflare 的外部设施。** 方案用 Pages HTTP/3 做地址观察。首次联络可用已知且可达的成员地址，或另配实现现有联络协议的 Cloudflare 信令入口。直连验证通过后，成员业务在对端之间传输。若仍需要中继，须有获准的 Cloudflare 数据载体，否则本次业务连接按不可达处理。原生 HTTP/3 观察接入、两端冷启动联络及直连仍待验证。 [受限联络契约](../../archive/adr-superseded/0005-side-channel-control-bootstrap.md) · [Cloudflare WebSocket 能力](https://developers.cloudflare.com/durable-objects/best-practices/websockets/)
+- **只使用用户自己的机器。** 双方可达的 VPS 或具备公网 IPv4／IPv6 入站能力的自有节点，可用作首次联络地址，也可按需部署自有观察站和数据中继。已知可达的成员可直接建连。直连失败时，只走用户许可的自有中继或报告不可达。公网地址对应的地址族和端口需要对端可达。 [自托管资源验收](../../archive/notes-2026/2026-10-01-resource-policy-validation.md) · [iroh 自托管中继](https://docs.iroh.computer/concepts/relays)
 
 ## u22sz 与 r_proxy 的 P2P 优化实验
 
-用办公网 Windows `u22sz` 和家宽 Linux `r_proxy` 的正常原生业务入口，先记录现有配置下首个匹配回复、首次选中直连及两端业务往返。随后在同一对网络上验证受限资源配置，将首次联络成功、双样本取齐、直连验证和原连接业务往返分别计时。仅当受限配置中实际观察、联络和数据路径都符合许可时，才计入对应部署模式的验收。 [既有双端现场证据](network-demo-140-2026-11-18.md)
+用办公网 Windows `u22sz` 和家宽 Linux `r_proxy` 的正常原生业务入口，先记录现有配置下首个匹配回复、首次选中直连及两端业务往返。随后在同一对网络上验证受限资源配置，将首次联络成功、双样本取齐、直连验证和原连接业务往返分别计时。仅当受限配置中实际观察、联络和数据路径都符合许可时，才计入对应部署模式的验收。 既有双端现场证据（历史路径 `network-demo-140-2026-11-18.md`）
 
 2026-11-25 14:33–14:36（台北时间），用已部署的 `046059ad` 原生 demo 开始基线。通过本机诊断入口重新开启 `u22sz` 的节点，`r_proxy` 在线接续。两端先经 number0 的 EU 中继恢复业务，再分别在各自的原 QUIC 连接上选中 IPv4 UDP 直连。Windows 节点就绪到首个有效回复为 5.509 秒。表中从各端首个回复到直连的时间使用各自主机的单调时钟。
 

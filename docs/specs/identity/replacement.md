@@ -6,6 +6,6 @@
 
 只有恢复卡而无完整节点备份时，不保证恢复原节点身份和设置。新端在与当前成员核对签名授权状态前不能提供普通业务或修改服务权限；旧快照不能恢复后来失去的成员资格或管理员权限。核对采用联系成员已验证的记录，不要求全网同步。保留已有 precode 账本及原结果，但停止继承的旧码，不能把已回滚的计数当作可用次数。
 
-`NodeBackup` 以用途绑定的 `Argon2id + XChaCha20-Poly1305` 口令信封导出，只接受加密备份，不提供明文模式或明文旧包导入。Windows 离线恢复到服务目录时先在受保护的暂存区校验，再以目标机器的 Machine DPAPI 重封敏感材料，并以服务非继承 DACL 发布；不把源机器的 DPAPI 密文当作可移植备份。CLI 为 `miocube backup export <OUT_FILE>` 和 `miocube backup import <IN_FILE>`，均支持 `--passphrase-file <PATH>`（`-` 读取重定向的标准输入）。
+`NodeBackup` 以用途绑定的 `Argon2id + XChaCha20-Poly1305` 口令信封导出，只接受加密备份，不提供明文模式或明文旧包导入。Windows 离线恢复到服务目录时先在受保护的暂存区校验，再以目标机器的 Machine DPAPI 重封敏感材料，并以服务非继承 DACL 发布；不把源机器的 DPAPI 密文当作可移植备份（安全边界见[安全基线](../architecture/security.md)与 [ADR 0037](../../adr/0037-genesis-backup-node-replacement-and-migration.md)）。CLI 为 `miocube backup export <OUT_FILE>` 和 `miocube backup import <IN_FILE>`，均支持 `--passphrase-file <PATH>`（`-` 读取重定向的标准输入）。
 
 完整备份经明确的安全渠道交付，不混入一般状态复制或诊断。原生及浏览器非 UI 入口的范围见[换机验收](../../evidence/device-authority-2026-10-29/effect-qualification.json)。

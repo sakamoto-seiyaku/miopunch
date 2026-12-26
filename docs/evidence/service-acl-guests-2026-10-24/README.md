@@ -1,9 +1,9 @@
 # Service ACL and guest qualification
 
-[MIOPUNCH-115](http://192.168.4.22:2080/work/projects/aa58cd82-2afc-404b-a097-58ef553c7ca4/issues/9dbf4901-1310-49d0-bb20-2d5dbb5994ff)
+`MIOPUNCH-115`
 is qualified for its authorized non-UI scope. The
-[operation guide](../../notes/2026-10-24-service-acl-and-guests.md) describes the
-public Native/WASM interfaces. [summary.json](summary.json) records exact receipt
+[operation guide](../../../archive/notes-2026/2026-10-24-service-acl-and-guests.md) describes the
+public Native/WASM interfaces. summary.json（历史路径 `summary.json`） records exact receipt
 hashes, source graphs, current results and revision-labelled prior breadth.
 Raw logs, frozen controllers, original failures and immutable SDK pins remain
 under `.artifacts/runs/`.

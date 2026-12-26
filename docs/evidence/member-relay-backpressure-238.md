@@ -1,8 +1,8 @@
 # MioCube 成员中继背压与慢目标隔离
 
-[MIOPUNCH-238](http://192.168.4.22:2080/work/projects/aa58cd82-2afc-404b-a097-58ef553c7ca4/issues/c1bc5326-fa37-470a-82db-e6c73274d5be)，比较基点 `ba6d5068`。
+`MIOPUNCH-238`，比较基点 `ba6d5068`。
 验收门槛继续使用 [237 的冻结规格](member-relay-performance-thresholds-237.json)
-及其[基线说明](member-relay-performance-237.md)，没有降低吞吐、交互、进展或资源门槛。
+及其基线说明（历史路径 `member-relay-performance-237.md`），没有降低吞吐、交互、进展或资源门槛。
 
 ## 实现
 

@@ -64,7 +64,7 @@ require current permission. Packet and socket restrictions remain independent.
 Permission callbacks run under the connection lock: they must not re-enter
 Connection; WeakConnectionHandle::is_open remains the lock-free terminal check.
 Ordinary unrestricted senders keep their original required methods and behavior.
-See `docs/notes/2026-10-19-path-guard-compatibility.md`.
+See `archive/notes-2026/2026-10-19-path-guard-compatibility.md`.
 
 MIOPUNCH-104 documents the existing explicit packet witness observer and tests
 ordinary UDP streams with capture off/on, finished, bounded and disabled after
@@ -89,7 +89,7 @@ that reserved file itself. The repository retains the original file and licenses
 The generated .crate is a source package, not a published registry release or
 proof that it can use the unmodified registry noq-proto. The accompanying local
 fork and frozen lock are required for its standalone verification. See
-docs/notes/2026-10-19-vendor-distribution.md for commands and qualified boundaries.
+archive/notes-2026/2026-10-19-vendor-distribution.md for commands and qualified boundaries.
 
 Native and browser iroh member sessions opt into bidirectional control credit.
 Their business streams use `open_bi_with_control_reserve`, which checks and

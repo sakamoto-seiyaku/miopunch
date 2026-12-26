@@ -1,3 +1,0 @@
-[submodule "frp"]
-	path = archive/legacy-go-openspec-2026-09-28/frp
-	url = https://github.com/fatedier/frp.git

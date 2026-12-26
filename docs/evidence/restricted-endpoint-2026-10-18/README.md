@@ -2,7 +2,7 @@
 
 The additive interface is implemented in commit `e878d95b`, against the approved
 M91 source baseline `c08e9b4b`. See the
-[API and lifecycle note](../../notes/2026-10-18-restricted-endpoint-api.md).
+[API and lifecycle note](../../../archive/notes-2026/2026-10-18-restricted-endpoint-api.md).
 The ordinary and restricted interfaces share the original connection, socket,
 TLS, QUIC, path actor and transport implementations.
 
@@ -15,7 +15,7 @@ early-data/hook source contracts. Completing M92 does not complete M91.
 
 ## Current verification
 
-[validation.json](validation.json) records the final runtime results, all 16
+validation.json（历史路径 `validation.json`） records the final runtime results, all 16
 compiler consumers, current Native/browser SDK results, artifact hashes and
 cleanup outcomes. All final runtime selections are nonempty, use frozen current
 artifacts, exit normally and pass their source/tool/artifact postconditions.
@@ -53,7 +53,7 @@ that all pre-existing fixture defaults produced zero external packets.
 
 ## Original consumer and transition boundary
 
-[original-consumer.rs](original-consumer.rs) is the unchanged pre-edit consumer,
+original-consumer.rs（历史路径 `original-consumer.rs`） is the unchanged pre-edit consumer,
 SHA-256 `e59e299a02e620408c28b0398b1e3ec8ab451ce9f9111e37af2f68e61bdcc769`.
 It compiles against the fixed official iroh 1.2.0 source and its original lock.
 Against the current fork it still reports exactly `E0308` for the incoming
@@ -74,17 +74,17 @@ actual selected inputs of the already-verified Native/WASM SDK and owned relay
 still match byte for byte. Their passing runs do not require repetition for a
 test-only correction. Baseline failures and both fixture iterations are retained.
 
-[transitional-callers.json](transitional-callers.json) lists the actual retained
+transitional-callers.json（历史路径 `transitional-callers.json`） lists the actual retained
 Native, Browser, probe and test callsites. No application consumer was migrated
-in this commit. [review.md](review.md) preserves the independent Standards and
+in this commit. review.md（历史路径 `review.md`） preserves the independent Standards and
 Spec reviews of the fixed source diff; neither reported a required correction.
 
 ## Reproducibility and preserved failures
 
-[raw-verification.tar.gz](raw-verification.tar.gz) contains per-run receipts,
+raw-verification.tar.gz（历史路径 `raw-verification.tar.gz`） contains per-run receipts,
 raw compiler logs, selected dependency manifests, frozen build contexts,
 selectors, drivers, compiler diagnostics, and the new interface's raw test logs
-and captured test sources. [archive-manifest.json](archive-manifest.json) records
+and captured test sources. archive-manifest.json（历史路径 `archive-manifest.json`） records
 each member's hash and size. Pinned binaries, full selected source copies, private
 SDK logs and original baseline sources remain under the recorded local evidence
 paths; no Cargo target tree was copied. Builds use the repository's shared

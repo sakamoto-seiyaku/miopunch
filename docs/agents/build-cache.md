@@ -162,19 +162,18 @@ ignores external sccache configuration except for `SCCACHE_CACHE_SIZE`
 size set at startup. Late server startup failures allow local compilation.
 Keep `CARGO_INCREMENTAL=1` across routine dev/test/check commands and lanes:
 `SCCACHE_ALLOW_INCREMENTAL=1` leaves incremental compilations uncached while
-allowing matching non-incremental dependencies to hit the shared cache. Explicit
-`--release` builds pass `CARGO_INCREMENTAL=0` so `[profile.release]` ThinLTO
+allowing matching non-incremental dependencies to hit the shared cache. Explicit `--release` builds pass `CARGO_INCREMENTAL=0` so `[profile.release]` ThinLTO
 (`lto = "thin"`, `codegen-units = 16`, `strip = "symbols"`) runs cleanly without
-disabling ThinLTO. `--fast-release` uses `[profile.release-fast]` (`opt-level = 2`,
-`lto = false`, `codegen-units = 16`, `incremental = true`) for fast optimized
-performance iteration.
+disabling ThinLTO or invalidating debug/check incremental caches. `--fast-release`
+uses `[profile.release-fast]` (`opt-level = 2`, `lto = false`, `codegen-units = 16`,
+`incremental = true`) for fast optimized performance iteration.
 
 > Known size debt (`--fast-release` without ThinLTO): `miocube-cli` currently depends
 > directly on the monolithic `miocube-native` crate, causing unpruned `.text` growth
 > (`miocube.exe` 4.9 MB → 70 MB, `MioCube-Onboarding.exe` 48 MB → 124 MB) when LTO is
 > disabled. Follow-up refactor: split `miocube-native` into thinner domain/IPC crates
 > so CLI and desktop host do not pull unused modules without LTO.
-invalidating debug/check incremental caches.
+
 Different targets, features or compiler inputs can still require compilation.
 Cargo's Fresh count and sccache hits measure different things.
 
@@ -295,7 +294,7 @@ flags, or deleting `deps/`.
 Keep one byte copy of an identical SDK output across receipt directories:
 
 ```sh
-rtk proxy python3 scripts/pin_artifact.py target/debug/my-sdk /tmp/my-run/pinned/my-sdk
+rtk proxy python3 scripts/pin_artifact.py target/debug/my-sdk .artifacts/runs/<run-id>/pinned/my-sdk
 ```
 
 Build drivers import `pin_artifact` and call it while they hold the Cargo lease.
@@ -380,8 +379,6 @@ actual freed blocks; reuse valid checks.
 The 2026-10-21 cleanup removed 220 reviewed obsolete shared-cache executables
 (28.24 GiB) and consolidated 59 duplicate immutable SDK copies (3.60 GiB). It
 retained dependency libraries, depfiles and all SDK paths. A repeated controlled
-library build reported 527 Fresh artifacts and zero rebuilt artifacts. See the
-audit receipts under
-`/tmp/wsl-disk-audit-20261021/` for the exact exclusions and hashes. The persistent
-policy is to budget and reuse graphs/pins; temporary audit paths are not a new
-build dependency.
+library build reported 527 Fresh artifacts and zero rebuilt artifacts. Routine
+run pins and receipts belong under `.artifacts/runs/` and `.artifacts/receipts/`;
+temporary audit paths are never a build or verification dependency.

@@ -3,8 +3,8 @@
 The full Native and Browser suites passed on 2026-10-23. Later resource-policy
 fixes have separate affected regression receipts and immutable pins. The public
 operations and engineering formats are described in the
-[operation guide](../../notes/2026-10-23-client-onboarding.md).
-[summary.json](summary.json) contains the artifact hashes and scoped results.
+[operation guide](../../../archive/notes-2026/2026-10-23-client-onboarding.md).
+summary.json（历史路径 `summary.json`） contains the artifact hashes and scoped results.
 
 | Runtime | Actual qualification |
 | --- | --- |

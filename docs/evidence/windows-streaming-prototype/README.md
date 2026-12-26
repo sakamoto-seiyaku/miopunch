@@ -1,6 +1,6 @@
 # MioCube Windows 串流原型：流水账与接续备忘
 
-原始计划：[RustDesk 媒体抽取与 Windows 三编码器串流](../../notes/2026-12-01-windows-streaming-goal.md)。原始产物归入 `.artifacts/runs/windows-streaming/`；本页记录实验入口与证据索引。
+原始计划：[RustDesk 媒体抽取与 Windows 三编码器串流](../../../archive/notes-2026/2026-12-01-windows-streaming-goal.md)。原始产物归入 `.artifacts/runs/windows-streaming/`；本页记录实验入口与证据索引。
 
 ## 当前状态
 
@@ -8,15 +8,15 @@
 
 | 编码 | 60 秒平均呈现 | 接收至绘制中位／P95 | 视频净码率 | 最长无新画面 |
 | --- | ---: | ---: | ---: | ---: |
-| [H.264](../../../.artifacts/runs/windows-streaming/miocube-h264-minute-retry-443b9d600fde/h264-summary.json) | 36.9 FPS | 58／88 ms | 0.319 Mb/s | 2.91 秒 |
-| [HEVC](../../../.artifacts/runs/windows-streaming/miocube-h26x-minute-7c980a14a3ae/hevc-summary.json) | 32.6 FPS | 65／139 ms | 0.355 Mb/s | 1.13 秒 |
-| [AV1](../../../.artifacts/runs/windows-streaming/miocube-av1-minute-f33347903439/summary.json) | 26.1 FPS | 102／131 ms | 0.171 Mb/s | 2.35 秒 |
+| H.264（`../../../.artifacts/runs/windows-streaming/miocube-h264-minute-retry-443b9d600fde/h264-summary.json`） | 36.9 FPS | 58／88 ms | 0.319 Mb/s | 2.91 秒 |
+| HEVC（`../../../.artifacts/runs/windows-streaming/miocube-h26x-minute-7c980a14a3ae/hevc-summary.json`） | 32.6 FPS | 65／139 ms | 0.355 Mb/s | 1.13 秒 |
+| AV1（`../../../.artifacts/runs/windows-streaming/miocube-av1-minute-f33347903439/summary.json`） | 26.1 FPS | 102／131 ms | 0.171 Mb/s | 2.35 秒 |
 
-这是一分钟窗口平均，换流停顿计入。H.264 最长一次流呈现 53.93 秒，HEVC 为 39.88 秒；三个结果都不计为连续十分钟的验收。接收至绘制是观看端同一时钟的测量，不含网络和采集。F9、Shift、左键和滚轮已在前一候选的双机测试中由发送端确认。[修复前截图](../../../.artifacts/runs/windows-streaming/miocube-av1-full-f42a511595d2/u22sz/viewer-end.png) · [修复后截图](../../../.artifacts/runs/windows-streaming/miocube-av1-full-6fee5b39e25a/u22sz/viewer-start.png)
+这是一分钟窗口平均，换流停顿计入。H.264 最长一次流呈现 53.93 秒，HEVC 为 39.88 秒；三个结果都不计为连续十分钟的验收。接收至绘制是观看端同一时钟的测量，不含网络和采集。F9、Shift、左键和滚轮已在前一候选的双机测试中由发送端确认。修复前截图（`../../../.artifacts/runs/windows-streaming/miocube-av1-full-f42a511595d2/u22sz/viewer-end.png`） · 修复后截图（`../../../.artifacts/runs/windows-streaming/miocube-av1-full-6fee5b39e25a/u22sz/viewer-start.png`）
 
-LAPTOP 单机真实桌面近端验证 3/3 通过：AV1、H.264、HEVC 各硬编 60 包、硬解 60 帧，无软件回退。[运行回执](../../../.artifacts/runs/windows-streaming/20261202-desktop-codec-near-03/remote/result.json) · [独立解码结果](../../../.artifacts/runs/windows-streaming/20261202-desktop-codec-near-03/independent/summary.json)
+LAPTOP 单机真实桌面近端验证 3/3 通过：AV1、H.264、HEVC 各硬编 60 包、硬解 60 帧，无软件回退。运行回执（`../../../.artifacts/runs/windows-streaming/20261202-desktop-codec-near-03/remote/result.json`） · 独立解码结果（`../../../.artifacts/runs/windows-streaming/20261202-desktop-codec-near-03/independent/summary.json`）
 
-[Windows x64 部署包](../../../.artifacts/runs/miocube-stream-first-retry-build/miopunch-windows-stream.zip)配套[固定硬件桥运行时](../../../.artifacts/runs/windows-streaming/20261202-ffmpeg-bridge-build-01/runtime/)。窗口缩放显式使用 `HALFTONE`；绘制只填黑边，重连时保留最后一张已显示的画面并禁用输入，仍从新流的关键帧恢复。首次握手收到过期信号时，会在首次拨号总预算内重开流；拒绝访问仍立即退出。
+Windows x64 部署包（`../../../.artifacts/runs/miocube-stream-first-retry-build/miopunch-windows-stream.zip`）配套固定硬件桥运行时（`../../../.artifacts/runs/windows-streaming/20261202-ffmpeg-bridge-build-01/runtime/`）。窗口缩放显式使用 `HALFTONE`；绘制只填黑边，重连时保留最后一张已显示的画面并禁用输入，仍从新流的关键帧恢复。首次握手收到过期信号时，会在首次拨号总预算内重开流；拒绝访问仍立即退出。
 
 **留待后续：** 一分钟测试仍有换流停顿，用户在 AV1 测试中报告闪屏。原计划的逐编码连续 10 分钟、限速、3 秒断网恢复，以及最终候选的键鼠、撤权和输入释放均未完成验收。本阶段不继续这些工作。
 
@@ -63,7 +63,7 @@ LAPTOP 单机真实桌面近端验证 3/3 通过：AV1、H.264、HEVC 各硬编 
 | 2026-12-02 | 抽取层本地参数、LUID 选择和包边界检查 6 项通过。两个隔离测试节点已通过实际准入和双向 Ping，尚未部署到 Windows。LAPTOP 近端场景在权限审查阶段被拒绝，未上传、启动窗口或采集；回执 `.artifacts/runs/windows-streaming/20261202-desktop-codec-near-01/permission.json`。 |
 | 2026-12-02 | 用户明确授权后，LAPTOP 在专用前台场景完成第一次真实 AV1 启动：`av1_amf` 和 `av1/d3d11va` 都在 Radeon 780M（LUID 66599）打开。DXGI 桌面坐标报告 DPI 虚拟尺寸 1365×853，实际纹理为 3072×1920；采集在第一帧因尺寸不匹配停止，未产出编码包。窗口和任务已退出。回执 `.artifacts/runs/windows-streaming/20261202-desktop-codec-near-02/`。 |
 | 2026-12-02 | 采集改用 DXGI 复制模式的物理尺寸，发送端指针也改用已有的 DPI 感知显示器边界。原专用屏幕复验通过：AV1、H.264、HEVC 各捕获 60 帧、输出 60 个硬编包、硬解 60 张 D3D11/NV12 帧，序号与 PTS 一致；AMD Radeon 780M（LUID 66599，驱动 32.0.11039.6002）。独立解析三份完整码流各解出 60 帧，首帧确认同一专用场景。AV1 码流 1920×1082，另两项为 1920×1080。传回的 BMP 不完整，首帧预览由完整码流独立解码所得。原始及独立证据：`.artifacts/runs/windows-streaming/20261202-desktop-codec-near-03/`；新 Windows 命令宿主通过编译，仍待双机运行和指针实测。 |
-| 2026-12-02 | 全开联网配置下，LAPTOP 向 u22sz 的 AV1 串流从中继切到 UDP 直连。首轮观看窗闪屏；取消逐帧擦黑并保留重连画面后，第二轮在发送端日志证实 F9、Shift、左键和滚轮，但[实际观看窗截图](../../../.artifacts/runs/windows-streaming/miocube-av1-full-f42a511595d2/u22sz/viewer-end.png)仍显示白字变暗。u22sz 回放同一码流，解码原图中的文字清楚。用同一张硬解图在 u22sz 同尺寸离屏对照：默认 GDI `BLACKONWHITE` 和显式 `HALFTONE` 分别保留 189 和 404 个亮标题像素。[GDI 对照记录](../../../.artifacts/runs/windows-streaming/miocube-av1-full-1931c8b3a132/gdi-replay/gdi.log) |
+| 2026-12-02 | 全开联网配置下，LAPTOP 向 u22sz 的 AV1 串流从中继切到 UDP 直连。首轮观看窗闪屏；取消逐帧擦黑并保留重连画面后，第二轮在发送端日志证实 F9、Shift、左键和滚轮，但实际观看窗截图（`../../../.artifacts/runs/windows-streaming/miocube-av1-full-f42a511595d2/u22sz/viewer-end.png`）仍显示白字变暗。u22sz 回放同一码流，解码原图中的文字清楚。用同一张硬解图在 u22sz 同尺寸离屏对照：默认 GDI `BLACKONWHITE` 和显式 `HALFTONE` 分别保留 189 和 404 个亮标题像素。GDI 对照记录（`../../../.artifacts/runs/windows-streaming/miocube-av1-full-1931c8b3a132/gdi-replay/gdi.log`） |
 
 ## 验收证据
 
@@ -71,7 +71,7 @@ LAPTOP 单机真实桌面近端验证 3/3 通过：AV1、H.264、HEVC 各硬编 
 | --- | --- |
 | RustDesk 媒体模块抽取 | LAPTOP 专用桌面实跑通过：DXGI 采集、RustDesk 参数和包映射、同进程 FFmpeg 硬件桥均在实际链路中使用。 |
 | H.264、HEVC、AV1 硬编＋硬解 | LAPTOP 单机每项 60 帧通过；三项均已在 LAPTOP → u22sz 双机硬编＋硬解并独立读回。 |
-| 双机呈现、键鼠、持续运行、限速、断线、撤权和退出 | 三项均有一分钟双机呈现和 UDP 直连证据；AV1 有修复后实际画面的白字、颜色和前一候选的四类键鼠证据。四类键鼠、持续运行、受控断线、撤权与输入释放仍需以最终候选验证。另有 [Linux Native 成员测试](../../../.artifacts/runs/windows-streaming/native-member-transport/runtime.log)验证未授权拒绝、撤权断流、Ping 仍通。 |
+| 双机呈现、键鼠、持续运行、限速、断线、撤权和退出 | 三项均有一分钟双机呈现和 UDP 直连证据；AV1 有修复后实际画面的白字、颜色和前一候选的四类键鼠证据。四类键鼠、持续运行、受控断线、撤权与输入释放仍需以最终候选验证。另有 Linux Native 成员测试（`../../../.artifacts/runs/windows-streaming/native-member-transport/runtime.log`）验证未授权拒绝、撤权断流、Ping 仍通。 |
 
 独立硬件诊断重跑：`rtk proxy python3 scripts/windows_media_hardware_probe.py .artifacts/runs/windows-streaming/<run-id>`。回收的三份样本又分别用本机独立解码器读出 4 帧；见原始目录的 `independent-sample-validation.json`。
 命令加 `--1080p` 可重跑 1920×1080 生成帧诊断。

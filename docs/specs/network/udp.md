@@ -1,6 +1,6 @@
 # 增强 UDP 的特征、打法与预算
 
-从[路径资格、维护与换路](paths.md)取得同一真实绑定上的观测。至少两个独立有效地址参与特征判断；只有端口改变且跨度为 1 至 5 才是规律端口，不要求样本等差。地址不变为 Easy，否则为 Hard；观察地址中有本机地址则标记 PublicNetwork。IPv4、IPv6 使用相同打法但分开持有观测、分数和预算。
+从[路径资格、维护与换路](paths.md)取得同一真实绑定上的观测。至少两个独立异构目标有效地址参与对称 NAT 特征与端口步长判断；只有端口改变且跨度为 1 至 5 才是规律端口，不要求样本等差。地址不变为 Easy，否则为 Hard；观察地址中有本机地址则标记 PublicNetwork。当自建控制面观察列表仅提供单一公网 IP、不足两个独立样本时（见[资源许可与首拨](dial.md#控制面与数据面解耦目标演进见-adr-0040)与 [ADR 0040](../../adr/0040-control-data-plane-split-and-relay-governance.md)），`stun.rs` / `NatPlan` 从对称 NAT 步长预测平滑降级为单样本基础打洞候选，不报作观察失败。IPv4、IPv6 使用相同打法但分开持有观测、分数和预算。
 
 ## 选择一轮打法
 
@@ -36,6 +36,4 @@ S 是 sender，R 是 receiver，delay 单位为毫秒。TTL 默认表示 socket 
 - 探测按计划采用 TTL 7、4 或默认值，不能改变共享 socket 上其他 QUIC 业务的 TTL；平台不支持时明确报告降级并按默认值发送。
 - 样本不足但仍有基础候选时使用默认 TTL、无延时的 mode 0 基础尝试，期限 5 秒；无目标则不启动随机扫描。
 
-外围预算可以拒绝或取消整轮，不能把缩减后的计划报作完整 mode。允许同一 Endpoint 有多个实际 socket；命中 socket 必须归原连接验证，独立 Endpoint 或转发到主 socket 不算成功。困难 NAT 可有正常未命中，报告全部试验、实际路径和失败阶段；不以 fixture 的通过率代替真实连通率。
-
-[原始参数、执行来源和验收对照](../../notes/2026-09-30-legacy-nat-behavior-and-acceptance-alignment.md)
+外围预算可以拒绝或取消整轮，不能把缩减后的计划报作完整 mode。允许同一 Endpoint 有多个实际 socket；命中 socket 必须归原连接验证，独立 Endpoint 或转发到主 socket 不算成功。困难 NAT 可有正常未命中，报告全部试验、实际路径和失败阶段；不以 fixture 的通过率代替真实连通率。历史调度基线见[NAT 调度基线摘要](../../evidence/mio63-legacy-scheduler/README.md)。

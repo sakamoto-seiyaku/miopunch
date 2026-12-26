@@ -11,4 +11,4 @@ NSH 控制器原先直接打开 `NativeClient`，绕过了 CLI 和 `ClientHost` 
 - 在 Windows 托盘选中「退出 MioCube」，原进程正常退出。独立进程随后取得锁，释放后 MioCube 再次正常打开同一个节点。
 - 给测试节点加上暂停换机标记后，MioCube 拒绝普通打开。错误窗口仍显示时，独立进程已能取得锁。
 
-最终用共享缓存和既有 MinGW 工具链执行 `cargo build --locked --offline --manifest-path platform/nsh-onboarding/Cargo.toml --target x86_64-pc-windows-gnu --bin MioCube-Onboarding --jobs 3`。构建退出码为 0，耗时 12.79 秒，702 个产物沿用缓存，2 个重建。303,232,981 字节的部署副本在 Windows 上逐字节核对。Standards 审查未发现问题，Spec 复核确认失败后释放租约的修正。文件分享沿用已通过的实机验收。 [Windows 文件分享证据](../mio208-windows-picker-refresh-2026-11-29/README.md)
+最终用共享缓存和既有 MinGW 工具链执行 `cargo build --locked --offline --manifest-path platform/nsh-onboarding/Cargo.toml --target x86_64-pc-windows-gnu --bin MioCube-Onboarding --jobs 3`。构建退出码为 0，耗时 12.79 秒，702 个产物沿用缓存，2 个重建。303,232,981 字节的部署副本在 Windows 上逐字节核对。Standards 审查未发现问题，Spec 复核确认失败后释放租约的修正。文件分享沿用已通过的实机验收。 [Windows 文件分享证据](../../research/README.md)

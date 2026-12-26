@@ -32,7 +32,7 @@ MIOPUNCH-19 originally changed only `src/endpoint.rs` and `src/socket.rs`:
 
 The fork is selected for every workspace dependency with the root
 `[patch.crates-io]` entry. See
-`docs/notes/2026-09-29-udp-observation-validation.md` for the real UDP and
+`archive/notes-2026/2026-09-29-udp-observation-validation.md` for the real UDP and
 kernel-NAT evidence and the scope of this validation.
 
 ## MIOPUNCH-21 data-path validation delta
@@ -52,7 +52,7 @@ were superseded by MIOPUNCH-95's independent restricted endpoint interface.
 
 This is a local API change, not a QUIC wire change. The acceptance experiment
 and remaining boundaries are in
-`docs/notes/2026-09-29-mqtt-data-path-validation.md`.
+`archive/notes-2026/2026-09-29-mqtt-data-path-validation.md`.
 The `miocube-test-hooks` feature adds a test-only forced custom-path reopen
 to exercise the receive gate against a fresh authenticated remote attempt;
 the normal dependency does not enable this feature.
@@ -74,7 +74,7 @@ deterministic branch check while subsequent QUIC/UDP behavior remains real.
 That injected error is distinct from a naturally exhausted CID pool. No QUIC
 wire format or generic hole-punch policy is changed. The real dual-NAT
 reproduction and remaining NAT classes are recorded in
-`docs/notes/2026-09-29-udp-nat-validation.md`.
+`archive/notes-2026/2026-09-29-udp-nat-validation.md`.
 
 ## MIOPUNCH-56 NAT3 promotion race delta
 
@@ -86,7 +86,7 @@ is already closed, so this is a successful final state. The fork now treats
 that one error as idempotent completion. `LastOpenPath` and
 `MultipathNotNegotiated` still fail the commit and close the connection.
 The repeated real APDF trials and the observed race are recorded in
-`docs/notes/2026-09-29-nat3-apdf-validation.md`. No wire format changes.
+`archive/notes-2026/2026-09-29-nat3-apdf-validation.md`. No wire format changes.
 
 ## MIOPUNCH-57 ordered QAD mapping delta
 
@@ -100,7 +100,7 @@ signed fixed-step mappings without treating the aggregate
 `mapping_varies_by_dest` bit as a predictor. The method does not classify
 filter behavior, select a punch strategy, or add a data socket. Its real
 APDM+APDF validation is in
-`docs/notes/2026-09-29-nat4-regular-validation.md`.
+`archive/notes-2026/2026-09-29-nat4-regular-validation.md`.
 
 ## MIOPUNCH-61 physical UDP traversal bindings
 
@@ -206,7 +206,7 @@ the existing data packet gate; MQTT cannot become a business fallback.
 Default hooks preserve existing direct/TCP callers. This adds no QUIC wire
 change, second identity, cryptographic handshake, or new congestion controller.
 The configured MQTT origin tag and adapter lifecycle belong to the root crate.
-See `docs/notes/2026-10-02-mqtt-bootstrap-validation.md` for the controlled
+See `archive/notes-2026/2026-10-02-mqtt-bootstrap-validation.md` for the controlled
 dual-NAT evidence and declared compatibility boundaries.
 MIOPUNCH-93/94 migrated these consumers to independent admission; MIOPUNCH-95
 removes the unused hook stage while retaining the same protected path work.
@@ -222,7 +222,7 @@ coordinator release losing physical circuits without QUIC retries recreating
 them during a permitted UDP fallback. No new QUIC wire format or congestion
 implementation is added. Native protected TCP coordination and the actual
 Linux/NAT boundaries are recorded in
-`docs/notes/2026-10-02-tcp-punch-validation.md`.
+`archive/notes-2026/2026-10-02-tcp-punch-validation.md`.
 
 ## MIOPUNCH-47: connection-qualified quality maintenance
 
@@ -247,7 +247,7 @@ and are never redialed. Existing custom-path test hooks use that same production
 boundary. These are local API/actor changes, not new QUIC wire encoding or
 congestion implementations. The root's separate protected same-session repair
 coordinator and qualified matrix are recorded in
-`docs/notes/2026-10-02-connection-path-maintenance.md`.
+`archive/notes-2026/2026-10-02-connection-path-maintenance.md`.
 
 MIOPUNCH-47 review correction adds `Path::start_probe`, delegating to the
 original noq Path's fresh authenticated data-packet acknowledgment probe.
@@ -312,7 +312,7 @@ that path after their Native / Browser migrations.
 `RestrictedRouter` reuses its accept loop and shutdown, delivering original
 business handlers only after typed admission; it does not expose the ordinary
 handler's `on_accepting` state. See
-`docs/notes/2026-10-18-restricted-endpoint-api.md` for exact transition consumers,
+`archive/notes-2026/2026-10-18-restricted-endpoint-api.md` for exact transition consumers,
 public-interface tests and the bounded MQTT-control-to-UDP demonstration.
 
 ## MIOPUNCH-93 application control and Native migration
@@ -340,7 +340,7 @@ same existing qualification, resource policy and packet permit checks; this
 does not authorize every address of that custom carrier. Native physical UDP
 bindings remain owned by the original socket pool and connection.
 
-See `docs/notes/2026-10-19-native-restricted-admission.md` and
+See `archive/notes-2026/2026-10-19-native-restricted-admission.md` and
 `docs/evidence/native-restricted-admission-2026-10-19/README.md` for the Native
 migration, fixed-counterpart interoperability and regression evidence.
 
@@ -392,7 +392,7 @@ pkarr services; Arc/filtered wrappers preserve it. Ordinary registry behavior an
 old AddressLookup implementations remain available. Third-party declarations
 are contracts, not a sandbox around independently started tasks.
 
-See `docs/notes/2026-10-19-pkarr-redirect-compatibility.md` for the unchanged
+See `archive/notes-2026/2026-10-19-pkarr-redirect-compatibility.md` for the unchanged
 original consumer, private-builder test adapter, real redirects, product permission
 negatives and Chromium boundary evidence. No dependency or wire format changes.
 
@@ -416,7 +416,7 @@ share the existing quality scorer. Ordinary peer defaults keep the historical
 biased-RTT scorer; restricted connections without an explicit scoped selector
 use that same scorer on their qualified paths. Reevaluation stays opt-in and
 bounded. No socket ownership, generation, packet gate or QUIC wire contract is
-changed. See `docs/notes/2026-10-19-selector-compatibility.md` for evidence.
+changed. See `archive/notes-2026/2026-10-19-selector-compatibility.md` for evidence.
 
 The ordinary path-guard audit (MIOPUNCH-103) retains the existing final packet,
 application and native socket guards. Known ordinary IP/relay paths are
@@ -425,7 +425,7 @@ qualification. The native socket check is retained on every connection to reject
 wrong-owner arrivals on pool sockets introduced later. Ordinary paths with no
 local socket ID do not perform a pool lookup. Measured callback/method entries,
 actual streams, buffered-send rejection and scope limits are recorded in
-`docs/notes/2026-10-19-path-guard-compatibility.md`; zero custom-policy entries are
+`archive/notes-2026/2026-10-19-path-guard-compatibility.md`; zero custom-policy entries are
 not a claim of zero internal predicate cost.
 ## MIOPUNCH-105: explicit distribution artifact boundary
 
@@ -438,7 +438,7 @@ shared cache lease through byte-for-byte pinning and refuses changed source,
 lock, toolchain or supplied protected-artifact preconditions before Cargo.
 It adds no C ABI, exports contract or cross-platform compatibility guarantee.
 The existing iroh-relay CLI declaration and main.rs are retained, not restored.
-See docs/notes/2026-10-19-vendor-distribution.md for actual artifact evidence and
+See archive/notes-2026/2026-10-19-vendor-distribution.md for actual artifact evidence and
 the remaining default/distribution differences from the fixed upstream packages.
 
 ## Upstream `1.6.0` rebase status (`055ab0b6..b5aac07a`)
@@ -455,7 +455,7 @@ above while aligning with `noq 1.6.0`, `iroh-relay 1.6.0` (`Relay v3`),
   (`+3,660 / -1,789` even excluding `src/socket/transports/relay.rs` and
   `src/socket/transports/relay/actor.rs`). This currently exceeds the `< 1,100`
   thin-hook line target in
-  `docs/notes/2026-12-08-refactor-and-upgrade/02-architecture-and-vendor-blueprint.md`
+  `archive/notes-2026/2026-12-08-refactor-and-upgrade/02-architecture-and-vendor-blueprint.md`
   and remains open for follow-up thin-hook extraction; see
   `vendor/PATCH_LEDGER.md` for the complete 29-file inventory and guardian
   tests.

@@ -1,9 +1,0 @@
-{
-  "case": "positive",
-  "topology": "up1-up1",
-  "dialer": "a",
-  "history": 1,
-  "mode": 3,
-  "index": 1,
-  "variant": "normal"
-}

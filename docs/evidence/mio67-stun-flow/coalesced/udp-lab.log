@@ -1,2 +1,0 @@
-PASS STUN_FLOW phase=coalesced
-PASS QAD DNS coalescence selects distinct STUN destinations

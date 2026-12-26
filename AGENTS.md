@@ -7,14 +7,38 @@ paths such as `/home/js/Git/miopunch`.
 
 ## Agent skills
 
-- **Domain docs:** Look up behavior in the owning [module specification](docs/specs/README.md)
-  and terms in the [glossary](GLOSSARY.md). For product UI, start with the
-  [client and host contract](docs/specs/client/hosts.md). Read the relevant
-  [ADR](docs/adr/README.md) for the reasoning. When changing a term or decision,
-  follow the [domain guide](docs/agents/domain.md).
+`CLAUDE.md` forwards directly to this file (`@AGENTS.md`) as the single source of agent instructions.
+
+### Domain docs
+
+Look up current behavior in the owning [module specification](docs/specs/README.md)
+and canonical vocabulary in the [glossary](GLOSSARY.md). For product UI and hosts,
+start with [client and host contracts](docs/specs/client/hosts.md). Read the relevant
+[ADR](docs/adr/README.md) for architectural trade-offs. When changing a term or decision,
+follow the [domain guide](docs/agents/domain.md).
+
+### Codebase map & coding standards
+
+- **Codebase map:** Use the [codebase map](docs/agents/codebase-map.md) to locate
+  workspace crates, `vendor/*` forks, NSH UI v4 vs. `*_v3` boundaries, and scripts.
+- **Coding standards:** Follow [CODING_STANDARDS.md](CODING_STANDARDS.md) for
+  naming, deep modules, Rust async/FFI discipline, UI v4 theming, and security/privacy
+  invariants (consumed by `/code-review` Standards axis).
+
+### Issue tracker, triage labels & wayfinding
+
 - **Issue tracker:** Use the [Plane guide](docs/agents/issue-tracker.md) to find
-  the story and acceptance criteria, split tickets or check dependencies.
-  For triage, use the [project labels](docs/agents/triage-labels.md).
+  stories, acceptance criteria, dependencies, and `scripts/plane.py` commands.
+- **Triage labels:** Use the [triage labels guide](docs/agents/triage-labels.md)
+  for backlog `bug` / `enhancement` and state roles plus `.out-of-scope/` conventions.
+- **Wayfinding:** Use the [wayfinding guide](docs/agents/wayfinding.md) to chart
+  and work `wayfinder:map` decision trees in Plane (never apply triage labels to
+  decision maps or their children).
+
+### Research, builds & operational runbooks
+
+- **Research notes:** Primary technical studies live in [docs/research/README.md](docs/research/README.md).
+  Research suggestions are not product decisions; record accepted decisions explicitly.
 - **Rust builds and artifacts:** Read the [build and cache rules](docs/agents/build-cache.md)
   before changing build scripts or artifact pinning. Routine checks, builds and
   cache pruning MUST go through the repository scripts below.
@@ -22,7 +46,6 @@ paths such as `/home/js/Git/miopunch`.
   (`miocube-dev-ops`, `windows-nsh-ops`) for Plane CLI, sandbox/swarm boundaries,
   and Windows dual-machine Session-1 deployment/verification.
 
-Research suggestions are not product decisions. Record new decisions explicitly.
 The Go/Android code, OpenSpec material and former local skills under
 `archive/legacy-go-openspec-2026-09-28/` are historical; their workflow,
 scripts and test gates do not apply by default.

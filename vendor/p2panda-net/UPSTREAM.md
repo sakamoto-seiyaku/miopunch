@@ -9,5 +9,5 @@ The preceding fork was based on p2panda commit
 `083b48215964e92a564f3c83a1c607b00e94aa64` (0.7.1). Its earlier restricted
 admission and resolution evidence is recorded in
 `docs/evidence/native-restricted-admission-2026-10-19/README.md` and
-`docs/notes/2026-10-19-p2panda-resolution-compatibility.md` at the repository
+`archive/notes-2026/2026-10-19-p2panda-resolution-compatibility.md` at the repository
 root. That evidence predates this 0.8.2 port.

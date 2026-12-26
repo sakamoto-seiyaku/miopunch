@@ -1,6 +1,6 @@
 # 共享成员会话、待命与按流分路
 
-同一私网内，同一对已准入的非来宾成员在一条共享 QUIC 上分别为普通业务开流。原连接换路时原流继续使用；承载异常终止后的原对象接回见[可靠业务通道：配对、背压与接回](channel.md)。来宾、准入、恢复、Replica 等保留各自的协议和授权范围。
+同一私网内，同一对已准入的非来宾成员在一条共享 QUIC 上分别为普通业务开流（决策见 [ADR 0020](../../adr/0020-shared-member-business-connection.md) 与 [ADR 0021](../../adr/0021-business-channel-continuity.md)）。原连接换路时原流继续使用；承载异常终止后的原对象接回见[可靠业务通道：配对、背压与接回](channel.md)。来宾、准入、恢复、Replica 等保留各自的协议和授权范围。在目标分级中继架构（见[分级数据中继](relay.md)与 [ADR 0040](../../adr/0040-control-data-plane-split-and-relay-governance.md)）中，专用中继节点（`Dedicated Relay Peer`）与成员维持常驻热外层会话，而被标记为 `relay-only` 的专用中继节点不开放普通业务流访问。
 
 同一端的多个业务同时联系同一成员时，共用一次进行中的建连。两端同时向对方首拨时，允许并行握手；双方在交付第一条业务流前确定同一条共享连接。已有可用的共享连接时，后续业务直接在其上开流。
 
@@ -10,11 +10,11 @@
 
 共享连接的所有者负责持有和关闭连接。服务只持有本服务的流、对端上下文和取消能力。最后一项业务释放后，健康会话可以进入待命。运维 demo 的周期检查在原会话上开维护流。节点退出、撤权或传输断开时清理相应连接。
 
-一端重开而失去原会话时，尚未收到 QUIC 关闭的另一端仍可接受新的合格候选。原选中路径已有待确认报文但 ACK 进展停滞，且同一认证成员已有候选准备时，新的业务等待原会话恢复或候选就绪；原有业务流继续使用原承载。双方只有一端还持有原会话时，由持有端探测原会话的回程，裁决前取得新鲜 ACK 就保留原会话。没有可确认的回程时，双方选定通过当前准入与放行检查的新候选，再退休原会话。原文件任务仍按[文件任务规则](../services/files.md#任务何时暂停何时完成)手动继续。
+一端重开而失去原会话时，尚未收到 QUIC 关闭的另一端仍可接受新的合格候选。原选中路径已有待确认报文但 ACK 进展停滞，且同一认证成员已有候选准备时，新的业务等待原会话恢复或候选就绪；原有业务流继续使用原承载。双方只有一端还持有原会话时，由持有端探测原会话的回程，裁决前取得新鲜 ACK 就保留原会话。没有可确认的回程时，双方选定通过当前准入与放行检查的新候选，再退休原会话。成员融合切换期间的保活与地址证据遵循单调时序不变量：仅沿用当前代次且在有效时效窗口内同一物理绑定实证的认证回程证据，禁止用切换前旧会话的过期地址或未验证公告覆盖新路径裁决（基线见[原生融合切换验收](../../evidence/native-iroh-cutover-155.md)）。原文件任务仍按[文件任务规则](../services/files.md#任务何时暂停何时完成)手动继续。
 
 ## 受保护传输的套件
 
-适用 [ADR 0030](../../adr/0030-local-trust-boundary-and-256bit-transport-security.md)。MioCube 自己构建的严格 TLS 1.3 配置仅允许 `TLS13_AES_256_GCM_SHA384`、`TLS13_CHACHA20_POLY1305_SHA256`。iroh/Noq 的 QUIC provider 仍须保留 `TLS13_AES_128_GCM_SHA256` 供 rustls 构建 QUIC Initial；MioCube 端点启用 `enforce_256bit_traffic`，握手中对协商出的非 256-bit 流量套件发 `AlertDescription::InsufficientSecurity`，不得开始交付业务流。外层公用 relay 连接不等于节点间的端到端会话。
+适用 [ADR 0030](../../adr/0030-local-trust-boundary-and-256bit-transport-security.md) 与[安全基线](../architecture/security.md)。MioCube 自己构建的严格 TLS 1.3 配置仅允许 `TLS13_AES_256_GCM_SHA384`、`TLS13_CHACHA20_POLY1305_SHA256`。iroh/Noq 的 QUIC provider 仍须保留 `TLS13_AES_128_GCM_SHA256` 供 rustls 构建 QUIC Initial；MioCube 端点启用 `enforce_256bit_traffic`，握手中对协商出的非 256-bit 流量套件发 `AlertDescription::InsufficientSecurity`，不得开始交付业务流。外层公用 relay 连接不等于节点间的端到端会话。
 
 ## 主动待命
 
@@ -46,4 +46,4 @@
 
 成员建路失败不回拨旧的专用 ALPN。涉及共同协议的变更按同版浏览器与原生实际互通验收。
 
-F58 的 WASM 宿主使用与原生端对等的成员待命；按本端预算联系已知非来宾成员。资源许可分别按观测、查找、信令、数据中继检查，可按用途或按 URL 来源与用途停用；信令许可不授数据中继。浏览器启动时校验并保留可靠通道 `business_channel` 配置。平台能力及页面存续条件见[宿主规范](../client/hosts.md)。
+F58 的 WASM 宿主使用与原生端对等的成员待命（决策见 [ADR 0039](../../adr/0039-browser-webrtc-relay-and-wss-fallback.md)）；按本端预算联系已知非来宾成员。资源许可分别按观测、查找、信令、数据中继检查，可按用途或按 URL 来源与用途停用；信令许可不授数据中继。浏览器启动时校验并保留可靠通道 `business_channel` 配置。平台能力及页面存续条件见[宿主规范](../client/hosts.md)。

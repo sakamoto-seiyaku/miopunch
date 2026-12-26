@@ -4,13 +4,13 @@ MIOPUNCH-93 migrates the Native SDK, resource assembly, ControlSession,
 CLI/probes and Native fixtures to the independent restricted admission API.
 The implementation builds on `b0cbabec640649873fcef3bf558bde89f6baf0db`.
 The implementation commit is `fcaf11b71c708780295d6d98f9955f28cc34dccb`.
-The [implementation note](../../notes/2026-10-19-native-restricted-admission.md)
+The [implementation note](../../../archive/notes-2026/2026-10-19-native-restricted-admission.md)
 describes ownership, existing application framing and the migration boundary.
 The 249 pre-existing workspace files retain their original hashes.
 
 ## Acceptance results
 
-[validation.json](validation.json) preserves build receipts, runtime results,
+validation.json（历史路径 `validation.json`） preserves build receipts, runtime results,
 compiler contracts, fixed counterpart hashes and cleanup outcomes. Each run
 belongs to its captured source snapshot; earlier passing snapshots are not
 relabeled as the final source. The final snapshots include formatting and
@@ -142,9 +142,9 @@ finishes naturally. These earlier failed or forced runs remain failed.
 
 ## Reproduction and review
 
-[raw-verification.tar.gz](raw-verification.tar.gz) contains raw Cargo diagnostics,
+raw-verification.tar.gz（历史路径 `raw-verification.tar.gz`） contains raw Cargo diagnostics,
 test logs, receipts, frozen contexts, selected-input manifests, drivers,
-selectors and compiler consumers' diagnostics. [archive-manifest.json](archive-manifest.json)
+selectors and compiler consumers' diagnostics. archive-manifest.json（历史路径 `archive-manifest.json`）
 records every member's hash and size. Selected binaries, libraries and full
 captured source copies remain under the local paths recorded by those receipts;
 no Cargo target tree was copied.
@@ -156,7 +156,7 @@ actual Cargo executable that a child-process test can invoke before and after
 runtime. Every claimed successful runtime selects nonzero cases, passes its
 guards and exits without forced termination.
 
-[review.md](review.md) keeps the separate Standards and Spec reports. There are
+review.md（历史路径 `review.md`） keeps the separate Standards and Spec reports. There are
 zero hard standards violations, one accepted low-priority helper duplication
 and zero actionable spec findings. Browser migration and restoration of the
 remaining old library hook/early-data contracts stay with M94 and M95.
