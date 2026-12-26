@@ -135,8 +135,25 @@ mod native_services;
 mod native_web;
 pub mod network_migration;
 pub use miocube_core::encrypted_envelope;
+pub use miocube_core::irc_datagram;
+pub use miocube_core::mqtt_datagram;
+pub use miocube_core::network_policy;
 pub use miocube_core::node_backup;
 pub use miocube_core::node_control_backup;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod contact_listener;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod https_observation;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod irc_transport;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mqtt_discovery;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mqtt_transport;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod node_probe;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod policy_rescue;
 pub mod offline_replica;
 pub use miocube_core::path_selection;
 pub mod precode;

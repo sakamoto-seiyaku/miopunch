@@ -47,6 +47,10 @@ pub use miocube_core::terminal;
 #[cfg(target_arch = "wasm32")]
 pub use miocube_core::web;
 #[cfg(target_arch = "wasm32")]
+mod irc;
+#[cfg(target_arch = "wasm32")]
+mod mqtt;
+#[cfg(target_arch = "wasm32")]
 mod rtc_capability;
 #[cfg(feature = "probe-demo")]
 #[cfg(target_arch = "wasm32")]

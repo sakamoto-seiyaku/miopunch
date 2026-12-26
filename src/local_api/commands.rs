@@ -1830,6 +1830,7 @@ pub async fn read_host_features(
         serve_rules: Some(client.serve_rule_summaries()),
         forward_rules: list_forwards(client).ok(),
         guests,
+        ..Default::default()
     }
 }
 

@@ -10,3 +10,5 @@ mod part_b;
 mod part_c;
 #[path = "management_it/part_d.rs"]
 mod part_d;
+#[path = "management_it/network_policy.rs"]
+mod network_policy;

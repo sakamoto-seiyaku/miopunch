@@ -13,5 +13,7 @@ mod part_b;
 mod part_c;
 #[path = "transport_it/part_d.rs"]
 mod part_d;
+#[path = "transport_it/https_observation.rs"]
+mod https_observation;
 #[path = "support/retained_pending.rs"]
 mod retained_pending;

@@ -17,3 +17,5 @@ mod part_c;
 mod revocation_teardown;
 #[path = "services_it/virtual_network.rs"]
 mod virtual_network;
+#[path = "services_it/daily_subprefs_reprobe.rs"]
+mod daily_subprefs_reprobe;

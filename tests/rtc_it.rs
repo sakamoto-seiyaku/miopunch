@@ -11,3 +11,5 @@ mod member_signaling_fixture;
 mod part_a;
 #[path = "rtc_it/part_b.rs"]
 mod part_b;
+#[path = "rtc_it/rtc_trickle_ipv6_mtu.rs"]
+mod rtc_trickle_ipv6_mtu;

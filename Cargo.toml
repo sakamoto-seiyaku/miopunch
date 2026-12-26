@@ -19,6 +19,7 @@ unused_async = "warn"
 needless_pass_by_ref_mut = "warn"
 
 [features]
+default = ["rtc-probe"]
 miocube-test-hooks = ["iroh/miocube-test-hooks", "miocube-core/miocube-test-hooks"]
 member-data-test-hooks = ["miocube-core/member-data-test-hooks"]
 nat-lab-test-hooks = ["iroh/miocube-test-hooks", "miocube-core/nat-lab-test-hooks"]
@@ -126,7 +127,7 @@ iroh-relay = { version = "=1.6.0", features = ["server", "test-utils"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 miocube-mdns = { path = "crates/miocube-mdns" }
-webrtc = { version = "=0.21.0", default-features = false, features = ["runtime-tokio", "crypto-ring"], optional = true }
+webrtc = { version = "=0.21.5", default-features = false, features = ["runtime-tokio", "crypto-ring"], optional = true }
 async-trait = { version = "0.1.89", optional = true }
 bytes = "1.12.0"
 data-encoding = "2.11.1"

@@ -424,6 +424,7 @@ impl From<&DesktopInputStatus> for DesktopInputStatusDto {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.clone()))
                 .collect(),
+            display_refresh_hz: std::collections::BTreeMap::new(),
             handoff_issue: status
                 .handoff_issue
                 .map(|(k, issue)| (k.to_string(), issue)),

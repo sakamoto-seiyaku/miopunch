@@ -1,0 +1,454 @@
+//! Shared DTOs and validation rules for network access policy, custom node probing,
+//! local network preferences, and daily collaboration sub-preferences.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{VerifyingKeyId, host_ipc::LocalApiSecret};
+
+pub const OFFICIAL_HTTPS_OBSERVER_URL: &str = "https://observe.jasper1024.com";
+pub const OFFICIAL_IROH_RELAY_URL: &str = "https://relay.n0.iroh.link";
+pub const OFFICIAL_CLOUDFLARE_STUN_URL: &str = "stun://stun.cloudflare.com:3478";
+pub const OFFICIAL_MQTT_SIGNALING_URL: &str = "mqtts://broker.emqx.io:8883";
+pub const OFFICIAL_IRC_SIGNALING_URL: &str = "ircs://irc.ergo.chat:6697";
+
+pub const MAX_CUSTOM_NODES: usize = 32;
+pub const MAX_POLICY_RULES_PER_TABLE: usize = 64;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomNodeCapability {
+    DataRelay,
+    Signaling,
+    Observation,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomNodeSpec {
+    pub id: String,
+    /// Canonical query-free URL (`?token=...` must be stripped into `auth_token`).
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<LocalApiSecret>,
+    pub capabilities: BTreeSet<CustomNodeCapability>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DataRelayRule {
+    /// Standard formal member promoted to top-priority relay peer.
+    PreferredPeer {
+        peer: VerifyingKeyId,
+        enabled: bool,
+    },
+    /// Official or custom `iroh-relay` URL/ID.
+    ExternalRelay {
+        url: String,
+        enabled: bool,
+    },
+    /// Opportunistic member-assisted relay fallback across any capable formal member.
+    MemberOpportunistic {
+        enabled: bool,
+    },
+}
+
+impl DataRelayRule {
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            Self::PreferredPeer { enabled, .. }
+            | Self::ExternalRelay { enabled, .. }
+            | Self::MemberOpportunistic { enabled } => *enabled,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignalingTransportKind {
+    IrohRelay,
+    MemberRelay,
+    Mqtt,
+    Irc,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalingRule {
+    pub kind: SignalingTransportKind,
+    /// Target URL for `IrohRelay` / `Mqtt` / `Irc`, or empty for `MemberRelay`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationTransportKind {
+    HttpsObserve,
+    IrohQad,
+    Stun,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservationRule {
+    pub kind: ObservationTransportKind,
+    pub url: String,
+    pub enabled: bool,
+}
+
+/// Network-wide access policy governed exclusively by Genesis custody.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkAccessPolicy {
+    pub revision: u64,
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub custom_nodes: Vec<CustomNodeSpec>,
+    pub data_relays: Vec<DataRelayRule>,
+    pub signaling: Vec<SignalingRule>,
+    pub observation: Vec<ObservationRule>,
+}
+
+impl Default for NetworkAccessPolicy {
+    fn default() -> Self {
+        Self::default_official()
+    }
+}
+
+impl NetworkAccessPolicy {
+    pub fn default_official() -> Self {
+        Self {
+            revision: 0,
+            updated_at_ms: 0,
+            custom_nodes: Vec::new(),
+            data_relays: vec![
+                DataRelayRule::ExternalRelay {
+                    url: OFFICIAL_IROH_RELAY_URL.to_owned(),
+                    enabled: true,
+                },
+                DataRelayRule::MemberOpportunistic { enabled: true },
+            ],
+            signaling: vec![
+                SignalingRule {
+                    kind: SignalingTransportKind::IrohRelay,
+                    url: Some(OFFICIAL_IROH_RELAY_URL.to_owned()),
+                    enabled: true,
+                },
+                SignalingRule {
+                    kind: SignalingTransportKind::MemberRelay,
+                    url: None,
+                    enabled: true,
+                },
+                SignalingRule {
+                    kind: SignalingTransportKind::Mqtt,
+                    url: Some(OFFICIAL_MQTT_SIGNALING_URL.to_owned()),
+                    enabled: true,
+                },
+                SignalingRule {
+                    kind: SignalingTransportKind::Irc,
+                    url: Some(OFFICIAL_IRC_SIGNALING_URL.to_owned()),
+                    enabled: true,
+                },
+            ],
+            observation: vec![
+                ObservationRule {
+                    kind: ObservationTransportKind::HttpsObserve,
+                    url: OFFICIAL_HTTPS_OBSERVER_URL.to_owned(),
+                    enabled: true,
+                },
+                ObservationRule {
+                    kind: ObservationTransportKind::IrohQad,
+                    url: OFFICIAL_IROH_RELAY_URL.to_owned(),
+                    enabled: true,
+                },
+                ObservationRule {
+                    kind: ObservationTransportKind::Stun,
+                    url: OFFICIAL_CLOUDFLARE_STUN_URL.to_owned(),
+                    enabled: true,
+                },
+            ],
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), NetworkPolicyValidationError> {
+        if self.custom_nodes.len() > MAX_CUSTOM_NODES {
+            return Err(NetworkPolicyValidationError::TooManyCustomNodes);
+        }
+        if self.data_relays.len() > MAX_POLICY_RULES_PER_TABLE
+            || self.signaling.len() > MAX_POLICY_RULES_PER_TABLE
+            || self.observation.len() > MAX_POLICY_RULES_PER_TABLE
+        {
+            return Err(NetworkPolicyValidationError::TooManyRules);
+        }
+        if !self.signaling.iter().any(|rule| rule.enabled) {
+            return Err(NetworkPolicyValidationError::AllSignalingDisabled);
+        }
+        let mut seen_ids = BTreeSet::new();
+        for node in &self.custom_nodes {
+            if node.id.trim().is_empty() || !seen_ids.insert(node.id.as_str()) {
+                return Err(NetworkPolicyValidationError::DuplicateOrEmptyNodeId);
+            }
+            if node.url.contains('?') || node.url.contains('#') || node.url.trim().is_empty() {
+                return Err(NetworkPolicyValidationError::InvalidNodeUrl);
+            }
+            if node
+                .auth_token
+                .as_ref()
+                .is_some_and(|tok| tok.as_str().trim().is_empty())
+            {
+                return Err(NetworkPolicyValidationError::EmptyAuthToken);
+            }
+        }
+        for rule in &self.signaling {
+            match rule.kind {
+                SignalingTransportKind::MemberRelay => {
+                    if rule.url.is_some() {
+                        return Err(NetworkPolicyValidationError::InvalidRuleUrl);
+                    }
+                }
+                SignalingTransportKind::IrohRelay
+                | SignalingTransportKind::Mqtt
+                | SignalingTransportKind::Irc => {
+                    let Some(url) = &rule.url else {
+                        return Err(NetworkPolicyValidationError::InvalidRuleUrl);
+                    };
+                    if url.trim().is_empty() || url.contains('?') || url.contains('#') {
+                        return Err(NetworkPolicyValidationError::InvalidRuleUrl);
+                    }
+                }
+            }
+        }
+        for rule in &self.observation {
+            if rule.url.trim().is_empty() || rule.url.contains('?') || rule.url.contains('#') {
+                return Err(NetworkPolicyValidationError::InvalidRuleUrl);
+            }
+        }
+        Ok(())
+    }
+
+    /// Lookup configured auth token for a relay URL if defined on a custom node.
+    pub fn relay_auth_token(&self, url: &str) -> Option<&LocalApiSecret> {
+        let canonical = strip_trailing_slash(url);
+        self.custom_nodes.iter().find_map(|node| {
+            (strip_trailing_slash(&node.url).eq_ignore_ascii_case(canonical))
+                .then_some(node.auth_token.as_ref())
+                .flatten()
+        })
+    }
+}
+
+fn strip_trailing_slash(url: &str) -> &str {
+    url.trim().trim_end_matches('/')
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NetworkPolicyValidationError {
+    #[error("custom nodes exceed maximum limit")]
+    TooManyCustomNodes,
+    #[error("policy table rules exceed maximum limit")]
+    TooManyRules,
+    #[error("at least one signaling channel must remain enabled")]
+    AllSignalingDisabled,
+    #[error("custom node id must be non-empty and unique")]
+    DuplicateOrEmptyNodeId,
+    #[error("custom node url must be query-free and fragment-free")]
+    InvalidNodeUrl,
+    #[error("rule url is missing or contains forbidden query/fragment")]
+    InvalidRuleUrl,
+    #[error("auth token must not be whitespace-only when present")]
+    EmptyAuthToken,
+}
+
+/// Extract optional `?token=...` query parameter from user input and return `(clean_url, token)`.
+pub fn split_url_and_token(raw_input: &str) -> Result<(String, Option<LocalApiSecret>), String> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        return Err("URL 不能为空".to_owned());
+    }
+    if trimmed.contains('#') {
+        return Err("URL 不允许携带 # 片段".to_owned());
+    }
+    let (base, query_opt) = match trimmed.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (trimmed, None),
+    };
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return Err("URL 必须包含协议头（如 https://、stun://、mqtts://、ircs://）".to_owned());
+    };
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if !matches!(
+        scheme_lower.as_str(),
+        "http" | "https" | "stun" | "mqtt" | "mqtts" | "irc" | "ircs"
+    ) {
+        return Err(format!("不支持的协议头: {scheme_lower}"));
+    }
+    if rest.trim().is_empty() || rest.contains('@') {
+        return Err("URL 主机无效或包含内联凭据".to_owned());
+    }
+    let mut extracted_token = None;
+    if let Some(query) = query_opt
+        && !query.is_empty()
+    {
+        for pair in query.split('&') {
+            let Some((k, v)) = pair.split_once('=') else {
+                return Err("URL 查询参数仅支持 ?token=...".to_owned());
+            };
+            if k.eq_ignore_ascii_case("token") {
+                if v.trim().is_empty() {
+                    return Err("URL 中的 token 不能为空".to_owned());
+                }
+                extracted_token = Some(LocalApiSecret::from(v.trim().to_owned()));
+            } else {
+                return Err(format!("不支持的 URL 查询参数: {k}"));
+            }
+        }
+    }
+    let normalized_base = format!(
+        "{scheme_lower}://{}",
+        rest.trim_end_matches('/')
+    );
+    Ok((normalized_base, extracted_token))
+}
+
+/// Redacted UI / CLI projection of `NetworkAccessPolicy` (never exposes raw `auth_token` strings
+/// to read-only UI snapshots; indicates `has_auth_token: bool` per custom node).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedactedCustomNodeDto {
+    pub id: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub has_auth_token: bool,
+    pub capabilities: BTreeSet<CustomNodeCapability>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkPolicySnapshotDto {
+    pub revision: u64,
+    pub updated_at_ms: u64,
+    pub editable_by_local: bool,
+    pub custom_nodes: Vec<RedactedCustomNodeDto>,
+    pub data_relays: Vec<DataRelayRule>,
+    pub signaling: Vec<SignalingRule>,
+    pub observation: Vec<ObservationRule>,
+}
+
+impl NetworkPolicySnapshotDto {
+    pub fn from_policy(policy: &NetworkAccessPolicy, editable_by_local: bool) -> Self {
+        Self {
+            revision: policy.revision,
+            updated_at_ms: policy.updated_at_ms,
+            editable_by_local,
+            custom_nodes: policy
+                .custom_nodes
+                .iter()
+                .map(|node| RedactedCustomNodeDto {
+                    id: node.id.clone(),
+                    url: node.url.clone(),
+                    label: node.label.clone(),
+                    has_auth_token: node.auth_token.is_some(),
+                    capabilities: node.capabilities.clone(),
+                })
+                .collect(),
+            data_relays: policy.data_relays.clone(),
+            signaling: policy.signaling.clone(),
+            observation: policy.observation.clone(),
+        }
+    }
+}
+
+/// Device-local network settings (never synced across the network).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LocalNetworkPrefs {
+    /// Optional fixed local listen port applied simultaneously to UDP and TCP.
+    /// `None` (or `Some(0)` normalized to `None`) uses ephemeral OS ports.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
+    /// Pause acting as a member data-relay hop when the local default route is metered.
+    pub pause_member_relay_on_metered: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayAuthProbeOutcome {
+    Authenticated,
+    OpenNoTokenRequired,
+    AuthDenied,
+    Unreachable,
+    NotIrohRelay,
+}
+
+/// Concurrent capability probe report returned by `ProbeCustomNode`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomNodeProbeResult {
+    pub canonical_url: String,
+    pub token_supplied: bool,
+    pub detected_capabilities: BTreeSet<CustomNodeCapability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_auth: Option<RelayAuthProbeOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Device-local sub-preferences for daily collaboration services.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DailyServiceSubprefsDto {
+    pub clipboard_allow_images: bool,
+    pub notification_sound_enabled: bool,
+    pub desktop_input_sync_lock_screen: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub autostart_enabled: Option<bool>,
+}
+
+impl Default for DailyServiceSubprefsDto {
+    fn default() -> Self {
+        Self {
+            clipboard_allow_images: true,
+            notification_sound_enabled: true,
+            desktop_input_sync_lock_screen: false,
+            autostart_enabled: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_official_policy_validates_and_blocks_all_off_signaling() {
+        let mut policy = NetworkAccessPolicy::default_official();
+        assert_eq!(policy.validate(), Ok(()));
+        for rule in &mut policy.signaling {
+            rule.enabled = false;
+        }
+        assert_eq!(
+            policy.validate(),
+            Err(NetworkPolicyValidationError::AllSignalingDisabled)
+        );
+    }
+
+    #[test]
+    fn split_url_and_token_strips_token_and_redacts_debug() {
+        let (clean, token) =
+            split_url_and_token("HTTPS://relay.example.com/?token=my-secret-123").unwrap();
+        assert_eq!(clean, "https://relay.example.com");
+        let secret = token.expect("token extracted");
+        assert_eq!(secret.as_str(), "my-secret-123");
+        assert_eq!(format!("{secret:?}"), "[REDACTED]");
+    }
+}

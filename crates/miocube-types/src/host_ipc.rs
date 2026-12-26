@@ -96,7 +96,7 @@ pub struct NodeRunId(pub [u8; 16]);
 
 /// Owned RPC secret. Debug output is redacted and every owned copy is wiped,
 /// including a request dropped while queued or during connection cancellation.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct RecoveryPassphrase(String);
 
@@ -974,6 +974,12 @@ pub struct HostFeaturesSnapshot {
     pub serve_rules: Option<Vec<ServeRuleSummary>>,
     pub forward_rules: Option<Vec<ForwardRuleSummary>>,
     pub guests: Option<Vec<GuestSummary>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_policy: Option<crate::network_policy::NetworkPolicySnapshotDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_network_prefs: Option<crate::network_policy::LocalNetworkPrefs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_subprefs: Option<crate::network_policy::DailyServiceSubprefsDto>,
 }
 
 /// Runtime metadata describing the Session 0 Host Service and attached Session N Agent.
@@ -1147,6 +1153,8 @@ pub struct DesktopInputStatusDto {
     pub controlled_by: Option<String>,
     pub permitted_members: Vec<String>,
     pub display_sizes: BTreeMap<String, Vec<Rect>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub display_refresh_hz: BTreeMap<String, Vec<Option<u16>>>,
     pub handoff_issue: Option<(String, DesktopInputIssue)>,
 }
 
