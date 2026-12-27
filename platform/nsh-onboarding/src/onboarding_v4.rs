@@ -348,6 +348,45 @@ pub(crate) fn welcome_screen(
     let pure_p2p_selected = computed(move || {
         policy_draft.with(|pol| !pol.data_relays.iter().any(DataRelayRule::is_enabled))
     });
+    let member_relay_on = computed(move || {
+        policy_draft.with(|pol| {
+            pol.data_relays.iter().any(|r| {
+                matches!(r, DataRelayRule::MemberOpportunistic { enabled: true })
+            })
+        })
+    });
+    let last_day0_probe = signal(None::<miocube_types::network_policy::CustomNodeProbeResult>);
+    effect(move || {
+        let probe = state.with(|s| s.custom_node_probe.clone());
+        if policy_open.get_untracked()
+            && let crate::node::CustomNodeProbeUiState::Ready(res) = probe
+            && last_day0_probe.get_untracked().as_ref() != Some(&res)
+        {
+            last_day0_probe.set(Some(res.clone()));
+            if !res.detected_capabilities.is_empty() {
+                cap_relay.set(
+                    res.detected_capabilities
+                        .contains(&CustomNodeCapability::DataRelay),
+                );
+                cap_signal.set(
+                    res.detected_capabilities
+                        .contains(&CustomNodeCapability::Signaling),
+                );
+                cap_obs.set(
+                    res.detected_capabilities
+                        .contains(&CustomNodeCapability::Observation),
+                );
+                policy_notice.set(Some((
+                    Tone::Green,
+                    format!(
+                        "探测通过{}，已自动回填节点能力。",
+                        res.rtt_ms
+                            .map_or_else(String::new, |ms| format!("（{ms} ms）"))
+                    ),
+                )));
+            }
+        }
+    });
 
     let official_relay_on = computed(move || {
         policy_draft.with(|pol| {
@@ -399,6 +438,7 @@ pub(crate) fn welcome_screen(
     });
 
     let send_join = send.clone();
+    let send_probe_outer = send.clone();
     let send_create = send;
 
     view()
@@ -700,11 +740,72 @@ pub(crate) fn welcome_screen(
                                                         p,
                                                     )),
                                             )
-                                            .child(action_button_xs(
-                                                "添加节点",
-                                                ButtonVariant::Secondary,
-                                                p,
-                                                move || {
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child({
+                                                        let send_probe = send_probe_outer.clone();
+                                                        action_button_xs(
+                                                            "探测能力",
+                                                            ButtonVariant::Secondary,
+                                                            p,
+                                                            move || {
+                                                                let raw =
+                                                                    node_url_input.get_untracked();
+                                                                match split_url_and_token(&raw) {
+                                                                    Ok((clean_url, url_tok)) => {
+                                                                        if let Some(tok) = url_tok {
+                                                                            node_url_input.set(
+                                                                                clean_url.clone(),
+                                                                            );
+                                                                            node_token_input
+                                                                                .set(tok);
+                                                                        }
+                                                                        let auth_token =
+                                                                            node_token_input
+                                                                                .with_untracked(
+                                                                                    |t| {
+                                                                                        let trimmed =
+                                                                                            t.as_str()
+                                                                                                .trim();
+                                                                                        (!trimmed
+                                                                                            .is_empty())
+                                                                                        .then(|| {
+                                                                                            trimmed
+                                                                                                .to_owned()
+                                                                                        })
+                                                                                    },
+                                                                                );
+                                                                        last_day0_probe.set(None);
+                                                                        policy_notice.set(Some((
+                                                                            Tone::Blue,
+                                                                            "正在探测节点能力…"
+                                                                                .to_owned(),
+                                                                        )));
+                                                                        send_probe(
+                                                                            Action::ProbeCustomNode {
+                                                                                url: clean_url,
+                                                                                auth_token,
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                    Err(err) => {
+                                                                        policy_notice.set(Some((
+                                                                            Tone::Red,
+                                                                            err,
+                                                                        )));
+                                                                    }
+                                                                }
+                                                            },
+                                                        )
+                                                    })
+                                                    .child(action_button_xs(
+                                                        "添加节点",
+                                                        ButtonVariant::Secondary,
+                                                        p,
+                                                        move || {
                                                     let raw = node_url_input.get_untracked();
                                                     let (clean_url, url_tok) =
                                                         match split_url_and_token(&raw) {
@@ -766,6 +867,7 @@ pub(crate) fn welcome_screen(
                                                     policy_notice.set(None);
                                                 },
                                             )),
+                                            ),
                                     ),
                             )
                             // Added custom nodes list
@@ -857,6 +959,24 @@ pub(crate) fn welcome_screen(
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.text_2),
                                     )
+                                    .child(day0_channel_row(
+                                        "成员设备接力中继",
+                                        "直连受限时优先由团队内其他在线设备加密转发",
+                                        move || member_relay_on.get(),
+                                        move |next| {
+                                            policy_draft.update(|pol| {
+                                                for rule in &mut pol.data_relays {
+                                                    if let DataRelayRule::MemberOpportunistic {
+                                                        enabled,
+                                                    } = rule
+                                                    {
+                                                        *enabled = next;
+                                                    }
+                                                }
+                                            });
+                                        },
+                                        p,
+                                    ))
                                     .child(day0_channel_row(
                                         "官方中继与信令",
                                         "relay.n0.iroh.link · HTTPS 中继与打洞信令",

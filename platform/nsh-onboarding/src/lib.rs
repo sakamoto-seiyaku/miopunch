@@ -953,7 +953,11 @@ impl Ui {
                 .flex_1()
                 .min_w(px(0.0))
                 .min_h(px(0.0))
-                .bg(p.bg_canvas)
+                .bg(if matches!(skin, theme_v4::PlatformSkin::FluentWin11) {
+                    Color::TRANSPARENT
+                } else {
+                    p.bg_canvas
+                })
                 .child(self.unified_titlebar(gallery, p))
                 .child(main_area)
                 .child(when(

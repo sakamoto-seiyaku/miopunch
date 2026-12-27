@@ -966,7 +966,7 @@ fn m3_boot_or_tray_card(ui: Ui, pos: ExpressivePos, p: UiPalette) -> View {
                 )
                 .child(m3_switch(
                     Some(SharedString::from("开机自动启动")),
-                    move || ui.close_to_tray.get(),
+                    || false,
                     true,
                     |_| (),
                     p,
@@ -2143,12 +2143,12 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                     false,
                                     false,
                                     move || {
+                                        // Decision 3A: reset draft only; commit on "保存策略".
                                         let official = NetworkAccessPolicy::default_official();
                                         draft.set(official);
                                         known_token_node_ids.set(BTreeSet::new());
-                                        dirty.set(false);
+                                        dirty.set(true);
                                         save_error.set(None);
-                                        ui.send(Action::ResetNetworkPolicyOfficial);
                                     },
                                     p,
                                 ))
@@ -2216,21 +2216,46 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
     });
 
     let save_error_banner = dynamic(move || {
-        save_error.get().map(|msg| {
-            view()
-                .px(px(14.0))
-                .py(px(10.0))
-                .rounded(px(16.0))
-                .bg(p.red_soft)
-                .border_1()
-                .border_color(p.red_border)
-                .child(
-                    text(msg)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.red_ink),
-                )
-        })
+        let save_err = save_error.get();
+        let auth_err = committed_dto.with(|d| d.relay_auth_error.clone());
+        if save_err.is_none() && auth_err.is_none() {
+            return view().into_element();
+        }
+        view()
+            .flex_col()
+            .w_full()
+            .gap(px(8.0))
+            .child(save_err.map(|msg| {
+                view()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(16.0))
+                    .bg(p.red_soft)
+                    .border_1()
+                    .border_color(p.red_border)
+                    .child(
+                        text(msg)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.red_ink),
+                    )
+            }))
+            .child(auth_err.map(|msg| {
+                view()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .rounded(px(16.0))
+                    .bg(p.amber_soft)
+                    .border_1()
+                    .border_color(p.amber_border)
+                    .child(
+                        text(msg)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.amber_ink),
+                    )
+            }))
+            .into_element()
     });
 
     // 2. Custom Nodes Section (`自定义服务器`)
@@ -3034,13 +3059,17 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                         {
                             (
                                 UiIcon::Activity,
-                                "QUIC 地址发现 (QAD)".to_owned(),
+                                "QUIC 加密地址观测".to_owned(),
                                 format!("Iroh 官方节点 · {}", short_host_from_url(&rule.url)),
                             )
                         } else {
                             let label = custom_node_label_for_url(&custom_nodes, &rule.url)
                                 .unwrap_or_else(|| short_host_from_url(&rule.url));
-                            (UiIcon::Server, label, format!("自定义 QAD · {}", rule.url))
+                            (
+                                UiIcon::Server,
+                                label,
+                                format!("自定义 QUIC 观测 · {}", rule.url),
+                            )
                         }
                     }
                     ObservationTransportKind::Stun => {
@@ -3494,6 +3523,19 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
 
             let is_edit = computed(move || editor_node_id.with(Option::is_some));
             let probe_state = computed(move || ui.state.with(|s| s.custom_node_probe.clone()));
+            let last_auto_probe = signal(None::<crate::node::CustomNodeProbeResult>);
+
+            effect(move || {
+                let probe = probe_state.get();
+                if let CustomNodeProbeUiState::Ready(res) = probe
+                    && last_auto_probe.get_untracked().as_ref() != Some(&res)
+                {
+                    last_auto_probe.set(Some(res.clone()));
+                    if !res.detected_capabilities.is_empty() {
+                        editor_caps.set(res.detected_capabilities.into_iter().collect());
+                    }
+                }
+            });
 
             let caps_chips = dynamic(move || {
                 let current_caps = editor_caps.get();
@@ -3513,8 +3555,8 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                         button()
                             .accessibility_label(Some(SharedString::from(capability_label(cap))))
                             .selected(selected)
-                            .h(px(34.0))
-                            .px(px(12.0))
+                            .min_h(px(48.0))
+                            .px(px(14.0))
                             .items_center()
                             .justify_center()
                             .when(selected, |b| {
@@ -3582,9 +3624,12 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                         .border_1()
                         .border_color(p.red_border)
                         .child(
-                            text(format!("探测失败：{err}"))
-                                .text_size(px(12.0))
-                                .text_color(p.red_ink),
+                            text(format!(
+                                "探测失败：{}",
+                                crate::diagnostics::sanitize_diagnostic_text(&err)
+                            ))
+                            .text_size(px(12.0))
+                            .text_color(p.red_ink),
                         )
                         .into_element(),
                 ),
@@ -3655,7 +3700,9 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                             .child(meta_row)
                             .child(detected_row)
                             .child(res.detail.map(|detail| {
-                                text(detail).text_size(px(11.5)).text_color(p.text_2)
+                                text(crate::diagnostics::sanitize_diagnostic_text(&detail))
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_2)
                             }))
                             .into_element(),
                     )
@@ -3996,29 +4043,70 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                                                     move || close_editor(),
                                                                     p,
                                                                 ))
-                                                                .child(m3_filled_pill_btn(
-                                                                    if is_edit.get_untracked() {
+                                                                .child(dynamic(move || {
+                                                                    let probe = probe_state.get();
+                                                                    let cur_url = editor_url.get();
+                                                                    let editing = is_edit.get();
+                                                                    let probed_ok = matches!(
+                                                                        &probe,
+                                                                        CustomNodeProbeUiState::Ready(res)
+                                                                            if !res.detected_capabilities.is_empty()
+                                                                                && normalize_url_key(&res.canonical_url)
+                                                                                    == normalize_url_key(&cur_url)
+                                                                    );
+                                                                    let probe_failed = matches!(
+                                                                        &probe,
+                                                                        CustomNodeProbeUiState::Failed(_)
+                                                                    ) || matches!(
+                                                                        &probe,
+                                                                        CustomNodeProbeUiState::Ready(res)
+                                                                            if res.detected_capabilities.is_empty()
+                                                                    );
+                                                                    let btn_label = if editing {
                                                                         "更新节点"
-                                                                    } else {
+                                                                    } else if probed_ok {
                                                                         "添加节点"
-                                                                    },
-                                                                    false,
-                                                                    move || {
-                                                                        let raw_url = editor_url
-                                                                            .get_untracked();
-                                                                        let (clean_url, extracted) =
-                                                                            match split_url_and_token(
-                                                                                &raw_url,
-                                                                            ) {
-                                                                                Ok(v) => v,
-                                                                                Err(err) => {
-                                                                                    editor_error
-                                                                                        .set(Some(
-                                                                                            err,
-                                                                                        ));
-                                                                                    return;
-                                                                                }
-                                                                            };
+                                                                    } else if probe_failed {
+                                                                        "仍要添加"
+                                                                    } else {
+                                                                        "探测并添加"
+                                                                    };
+                                                                    m3_filled_pill_btn(
+                                                                        btn_label,
+                                                                        false,
+                                                                        move || {
+                                                                            let raw_url = editor_url
+                                                                                .get_untracked();
+                                                                            let (clean_url, extracted) =
+                                                                                match split_url_and_token(
+                                                                                    &raw_url,
+                                                                                ) {
+                                                                                    Ok(v) => v,
+                                                                                    Err(err) => {
+                                                                                        editor_error
+                                                                                            .set(Some(
+                                                                                                err,
+                                                                                            ));
+                                                                                        return;
+                                                                                    }
+                                                                                };
+                                                                            if !editing && !probed_ok && !probe_failed {
+                                                                                let manual = editor_token.get_untracked();
+                                                                                let auth_token = if !manual.trim().is_empty() {
+                                                                                    Some(manual.trim().to_owned())
+                                                                                } else {
+                                                                                    extracted.map(|s| s.as_str().to_owned())
+                                                                                };
+                                                                                editor_error.set(Some(
+                                                                                    "正在探测节点能力，探测完成后即可添加（若暂未上线可在探测结束后点击「仍要添加」）。"
+                                                                                        .to_owned(),
+                                                                                ));
+                                                                                ui.send(Action::ProbeCustomNode {
+                                                                                    url: clean_url,
+                                                                                    auth_token,
+                                                                                });
+                                                                                return;
+                                                                            }
                                                                         let caps = editor_caps
                                                                             .get_untracked();
                                                                         if caps.is_empty() {
@@ -4166,7 +4254,8 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                                                         close_editor();
                                                                     },
                                                                     p,
-                                                                )),
+                                                                )
+                                                                })),
                                                         ),
                                                 ),
                                         ),

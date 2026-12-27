@@ -1072,32 +1072,37 @@ fn settings_expander_card(
     let expanded_body = when(is_expanded, move || {
         let on_opts = on_options.clone();
         let subpref_row = extra_subpref.map(|(sub_title, sub_desc)| {
-            let subpref_checked = move || {
-                let prefs = ui.state.with(Snapshot::effective_daily_subprefs);
-                match service {
-                    AclService::Clipboard => prefs.clipboard_allow_images,
-                    AclService::Notifications => prefs.notification_sound_enabled,
-                    AclService::DesktopInput => prefs.desktop_input_sync_lock_screen,
-                    _ => false,
-                }
-            };
-            expander_toggle_row(
-                sub_title,
-                Some(sub_desc),
-                subpref_checked,
-                disabled.get_untracked(),
-                move |next| {
-                    let mut prefs = ui.state.with_untracked(Snapshot::effective_daily_subprefs);
+            dynamic(move || {
+                let is_disabled = disabled.get();
+                let subpref_checked = move || {
+                    let prefs = ui.state.with(Snapshot::effective_daily_subprefs);
                     match service {
-                        AclService::Clipboard => prefs.clipboard_allow_images = next,
-                        AclService::Notifications => prefs.notification_sound_enabled = next,
-                        AclService::DesktopInput => prefs.desktop_input_sync_lock_screen = next,
-                        _ => return,
+                        AclService::Clipboard => prefs.clipboard_allow_images,
+                        AclService::Notifications => prefs.notification_sound_enabled,
+                        AclService::DesktopInput => prefs.desktop_input_sync_lock_screen,
+                        _ => false,
                     }
-                    ui.send(Action::SetDailySubprefs(prefs));
-                },
-                p,
-            )
+                };
+                expander_toggle_row(
+                    sub_title,
+                    Some(sub_desc),
+                    subpref_checked,
+                    is_disabled,
+                    move |next| {
+                        let mut prefs = ui.state.with_untracked(Snapshot::effective_daily_subprefs);
+                        match service {
+                            AclService::Clipboard => prefs.clipboard_allow_images = next,
+                            AclService::Notifications => prefs.notification_sound_enabled = next,
+                            AclService::DesktopInput => {
+                                prefs.desktop_input_sync_lock_screen = next
+                            }
+                            _ => return,
+                        }
+                        ui.send(Action::SetDailySubprefs(prefs));
+                    },
+                    p,
+                )
+            })
         });
 
         let options_row = view()

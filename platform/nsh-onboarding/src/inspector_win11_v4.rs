@@ -328,7 +328,18 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                 .iter()
                 .filter(|(svc, _, _)| inbound_service_state(s, &id_meta, peer_node_id, *svc).2)
                 .count();
-            (name, online, allowed_count)
+            let is_headless = peer_node_id.is_some_and(|nid| {
+                s.host_features
+                    .as_ref()
+                    .and_then(|f| f.remote_acl.as_ref())
+                    .and_then(|acl| {
+                        acl.services
+                            .iter()
+                            .find(|r| r.provider == nid && r.service == AclService::DesktopStream)
+                    })
+                    .is_some_and(|row| row.supported == Some(false))
+            });
+            (name, online, allowed_count, is_headless)
         })
     });
 
@@ -365,11 +376,7 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                 .items_center()
                 .justify_center()
                 .on_press(move || {
-                    if is_relay {
-                        ui.navigate(Route::SettingsPage(SettingsSheetPage::Relay));
-                    } else {
-                        ui.open_diag(Some(diag_peer.clone()));
-                    }
+                    ui.open_diag(Some(diag_peer.clone()));
                 })
                 .child(
                     text(display)
@@ -509,11 +516,7 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                                 .bg(Color::TRANSPARENT)
                                 .rounded(px(4.0))
                                 .on_press(move || {
-                                    if is_relay {
-                                        ui.navigate(Route::SettingsPage(SettingsSheetPage::Relay));
-                                    } else {
-                                        ui.open_diag(Some(status_peer.clone()));
-                                    }
+                                    ui.open_diag(Some(status_peer.clone()));
                                 })
                                 .child(
                                     view()
@@ -686,7 +689,7 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                 .child(bitrate_row),
         )
         .child(
-            text("仅对观看此设备生效，高于默认（120fps / 50M）时在悬浮球中增加对应档位。")
+            text("仅对观看此设备生效，高于默认（120fps / 50M）时在浮窗控制条中增加对应档位。")
                 .text_size(px(11.5))
                 .text_color(p.text_3),
         );
@@ -807,7 +810,10 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                     .p(px(14.0))
                     .pb(px(36.0))
                     .child(connection_card)
-                    .child(stream_section)
+                    .child(when(
+                        move || !peer_meta.with(|m| m.3),
+                        move || stream_section.clone(),
+                    ))
                     .child(entries_card),
             ),
         )

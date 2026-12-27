@@ -683,7 +683,7 @@ pub(crate) fn render_local_host_page(ui: Ui, p: UiPalette) -> AnyElement {
                             "同步已暂停 · 恢复同步后以下本机能力自动生效".to_owned()
                         } else {
                             format!(
-                                "已开启 {} / {} 项本机能力 · 点选项目可调整细项与设备白名单",
+                                "已开启 {} / {} 项本机能力 · 点选项目可调整细项与设备放行清单",
                                 enabled_count.get(),
                                 total
                             )

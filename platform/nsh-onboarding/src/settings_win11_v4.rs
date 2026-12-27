@@ -46,15 +46,71 @@ use crate::{
     },
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayLeaveTarget {
+    SettingsRoot,
+    SettingsAdvanced,
+    Diagnostics,
+}
+
 /// Render the Windows 11 Fluent 2 full-page Settings route.
 pub(crate) fn render_page(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyElement {
+    let relay_dirty = signal(false);
+    let pending_leave = signal(None::<RelayLeaveTarget>);
+
     let body = match page {
         SettingsSheetPage::Root => root_page(ui, p),
         SettingsSheetPage::Advanced => advanced_page(ui, p),
         SettingsSheetPage::Backup => backup_page(ui, p),
-        SettingsSheetPage::Relay | SettingsSheetPage::RelayFromDiag => relay_page(ui, p),
+        SettingsSheetPage::Relay | SettingsSheetPage::RelayFromDiag => {
+            relay_page(ui, p, relay_dirty)
+        }
         SettingsSheetPage::LocalServices => local_services_page(ui, p),
     };
+
+    let leave_dialog = when(
+        move || pending_leave.get().is_some(),
+        move || {
+            let body = view().child(
+                text("当前「接入策略」草稿尚未保存并生效，离开将放弃本次修改。")
+                    .text_size(px(13.0))
+                    .text_color(p.text_2),
+            );
+            let footer = view()
+                .flex_row()
+                .w_full()
+                .justify_end()
+                .gap(px(8.0))
+                .child(action_button_sm("留在本页", ButtonVariant::Secondary, p, move || {
+                    pending_leave.set(None);
+                }))
+                .child(action_button_sm("放弃修改并离开", ButtonVariant::Danger, p, move || {
+                    let target = pending_leave.get_untracked();
+                    pending_leave.set(None);
+                    relay_dirty.set(false);
+                    match target {
+                        Some(RelayLeaveTarget::SettingsRoot) => {
+                            ui.navigate(Route::SettingsPage(SettingsSheetPage::Root));
+                        }
+                        Some(RelayLeaveTarget::SettingsAdvanced) => {
+                            ui.navigate(Route::SettingsPage(SettingsSheetPage::Advanced));
+                        }
+                        Some(RelayLeaveTarget::Diagnostics) => {
+                            ui.navigate(Route::SettingsPage(SettingsSheetPage::Root));
+                            ui.open_diag(None);
+                        }
+                        None => {}
+                    }
+                }));
+            fluent_content_dialog(
+                "放弃未保存的修改？",
+                move || pending_leave.set(None),
+                body,
+                footer,
+                p,
+            )
+        },
+    );
 
     scroll()
         .flex_1()
@@ -74,10 +130,17 @@ pub(crate) fn render_page(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyE
                         .pb(px(32.0))
                         .flex_col()
                         .gap(px(16.0))
-                        .child(fluent_breadcrumb_bar(ui, page, p))
+                        .child(fluent_breadcrumb_bar(
+                            ui,
+                            page,
+                            relay_dirty,
+                            pending_leave,
+                            p,
+                        ))
                         .child(body),
                 ),
         )
+        .child(leave_dialog)
         .into_element()
 }
 
@@ -85,7 +148,13 @@ pub(crate) fn render_page(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyE
 // Fluent 2 native primitives
 // ---------------------------------------------------------------------------
 
-fn fluent_breadcrumb_bar(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> View {
+fn fluent_breadcrumb_bar(
+    ui: Ui,
+    page: SettingsSheetPage,
+    relay_dirty: Signal<bool>,
+    pending_leave: Signal<Option<RelayLeaveTarget>>,
+    p: UiPalette,
+) -> View {
     let crumb_link = |label: &'static str, on_press: Rc<dyn Fn()>| {
         button()
             .accessibility_label(Some(SharedString::from(format!("返回 {label}"))))
@@ -155,12 +224,24 @@ fn fluent_breadcrumb_bar(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> View 
             bar = bar
                 .child(crumb_link(
                     "设置",
-                    Rc::new(move || ui.navigate(Route::SettingsPage(SettingsSheetPage::Root))),
+                    Rc::new(move || {
+                        if relay_dirty.get_untracked() {
+                            pending_leave.set(Some(RelayLeaveTarget::SettingsRoot));
+                        } else {
+                            ui.navigate(Route::SettingsPage(SettingsSheetPage::Root));
+                        }
+                    }),
                 ))
                 .child(sep())
                 .child(crumb_link(
                     "进阶能力与调试",
-                    Rc::new(move || ui.navigate(Route::SettingsPage(SettingsSheetPage::Advanced))),
+                    Rc::new(move || {
+                        if relay_dirty.get_untracked() {
+                            pending_leave.set(Some(RelayLeaveTarget::SettingsAdvanced));
+                        } else {
+                            ui.navigate(Route::SettingsPage(SettingsSheetPage::Advanced));
+                        }
+                    }),
                 ))
                 .child(sep())
                 .child(current("接入策略"));
@@ -170,8 +251,12 @@ fn fluent_breadcrumb_bar(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> View 
                 .child(crumb_link(
                     "连接体检",
                     Rc::new(move || {
-                        ui.navigate(Route::SettingsPage(SettingsSheetPage::Root));
-                        ui.open_diag(None);
+                        if relay_dirty.get_untracked() {
+                            pending_leave.set(Some(RelayLeaveTarget::Diagnostics));
+                        } else {
+                            ui.navigate(Route::SettingsPage(SettingsSheetPage::Root));
+                            ui.open_diag(None);
+                        }
                     }),
                 ))
                 .child(sep())
@@ -1989,7 +2074,7 @@ fn fluent_cap_toggle_chip(
         .into_element()
 }
 
-fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
+fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement {
     let state = ui.state;
     let committed_dto = computed(move || state.with(|s| s.effective_network_policy()));
     let editable_by_local = computed(move || committed_dto.with(|d| d.editable_by_local));
@@ -2004,27 +2089,34 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
             .collect()
     }));
 
-    effect(move || {
-        let next = committed_dto.get();
-        if next != last_synced_dto.get_untracked() {
-            last_synced_dto.set(next.clone());
-            saved_token_ids.set(
-                next.custom_nodes
-                    .iter()
-                    .filter(|n| n.has_auth_token)
-                    .map(|n| n.id.clone())
-                    .collect(),
-            );
-            draft.set(state.with_untracked(|s| s.editable_network_policy()));
-        }
-    });
-
-    let validation = computed(move || draft.with(NetworkAccessPolicy::validate));
     let is_dirty = computed(move || {
         let current = draft.get();
         let baseline = state.with(|s| s.editable_network_policy());
         current != baseline
     });
+    effect(move || {
+        relay_dirty_out.set(is_dirty.get());
+    });
+
+    effect(move || {
+        let next = committed_dto.get();
+        if next != last_synced_dto.get_untracked() {
+            last_synced_dto.set(next.clone());
+            // Never clobber unsaved local edits when background status refreshes.
+            if !is_dirty.get_untracked() {
+                saved_token_ids.set(
+                    next.custom_nodes
+                        .iter()
+                        .filter(|n| n.has_auth_token)
+                        .map(|n| n.id.clone())
+                        .collect(),
+                );
+                draft.set(state.with_untracked(|s| s.editable_network_policy()));
+            }
+        }
+    });
+
+    let validation = computed(move || draft.with(NetworkAccessPolicy::validate));
     let all_relays_disabled = computed(move || {
         draft.with(|pol| !pol.data_relays.iter().any(DataRelayRule::is_enabled))
     });
@@ -2237,9 +2329,9 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                     ButtonVariant::Secondary,
                                     p,
                                     move || {
+                                        // Decision 3A: reset local draft only; commit on "保存策略".
                                         draft.set(NetworkAccessPolicy::default_official());
                                         saved_token_ids.set(BTreeSet::new());
-                                        ui.send(Action::ResetNetworkPolicyOfficial);
                                     },
                                 ))
                                 .child(action_button(
@@ -2907,14 +2999,14 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                             (
                                 UiIcon::Activity,
                                 "relay.n0.iroh.link".to_owned(),
-                                Some(("官方 QAD", Tone::Neutral)),
-                                "QUIC 加密地址观测（QAD）· Iroh 官方节点".to_owned(),
+                                Some(("官方 QUIC 观测", Tone::Neutral)),
+                                "QUIC 加密地址观测 · Iroh 官方节点".to_owned(),
                             )
                         } else {
                             (
                                 UiIcon::Server,
                                 custom_node_display_name(&pol.custom_nodes, &rule.url),
-                                Some(("自定义 QAD", Tone::Blue)),
+                                Some(("自定义 QUIC 观测", Tone::Blue)),
                                 rule.url.clone(),
                             )
                         }
@@ -3663,97 +3755,153 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                         .child(action_button_sm("取消", ButtonVariant::Secondary, p, move || {
                             close_node_modal();
                         }))
-                        .child(action_button_sm(
-                            if is_edit { "保存" } else { "添加" },
-                            ButtonVariant::Primary,
-                            p,
-                            move || {
-                                let raw_url = node_url_input.get_untracked();
-                                let (clean_url, url_tok) = match split_url_and_token(&raw_url) {
-                                    Ok(pair) => pair,
-                                    Err(err) => {
-                                        node_modal_notice.set(Some((Tone::Red, err)));
+                        .child(dynamic(move || {
+                            let probe = state.with(|s| s.custom_node_probe.clone());
+                            let current_url = node_url_input.get();
+                            let probed_ok = matches!(
+                                &probe,
+                                CustomNodeProbeUiState::Ready(res)
+                                    if !res.detected_capabilities.is_empty()
+                                        && url_eq_canonical(&res.canonical_url, &current_url)
+                            );
+                            let probe_failed = matches!(
+                                &probe,
+                                CustomNodeProbeUiState::Failed(_)
+                            ) || matches!(
+                                &probe,
+                                CustomNodeProbeUiState::Ready(res)
+                                    if res.detected_capabilities.is_empty()
+                            );
+                            let primary_label = if is_edit {
+                                "保存"
+                            } else if probed_ok {
+                                "添加"
+                            } else if probe_failed {
+                                "仍要添加"
+                            } else {
+                                "探测并添加"
+                            };
+                            let variant = if probe_failed && !is_edit {
+                                ButtonVariant::Secondary
+                            } else {
+                                ButtonVariant::Primary
+                            };
+                            action_button_sm(
+                                primary_label,
+                                variant,
+                                p,
+                                move || {
+                                    let raw_url = node_url_input.get_untracked();
+                                    let (clean_url, url_tok) = match split_url_and_token(&raw_url) {
+                                        Ok(pair) => pair,
+                                        Err(err) => {
+                                            node_modal_notice.set(Some((Tone::Red, err)));
+                                            return;
+                                        }
+                                    };
+                                    // Decision 2A: require probing newly added URL first; allow
+                                    // explicit "仍要添加" override when probe failed/unreachable.
+                                    if !is_edit && !probed_ok && !probe_failed {
+                                        if let Some(tok) = url_tok {
+                                            node_url_input.set(clean_url.clone());
+                                            node_token_input.set(tok);
+                                        }
+                                        let token_opt = node_token_input.with_untracked(|t| {
+                                            let trimmed = t.as_str().trim();
+                                            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                                        });
+                                        node_modal_notice.set(Some((
+                                            Tone::Blue,
+                                            "正在探测节点能力，探测完成后即可添加（若节点暂未上线可在探测结束后选择「仍要添加」）。"
+                                                .to_owned(),
+                                        )));
+                                        last_applied_probe.set(None);
+                                        ui.send(Action::ProbeCustomNode {
+                                            url: clean_url,
+                                            auth_token: token_opt,
+                                        });
                                         return;
                                     }
-                                };
-                                let mut caps = BTreeSet::new();
-                                if node_cap_relay.get_untracked() {
-                                    caps.insert(CustomNodeCapability::DataRelay);
-                                }
-                                if node_cap_signal.get_untracked() {
-                                    caps.insert(CustomNodeCapability::Signaling);
-                                }
-                                if node_cap_obs.get_untracked() {
-                                    caps.insert(CustomNodeCapability::Observation);
-                                }
-                                if caps.is_empty() {
-                                    node_modal_notice.set(Some((
-                                        Tone::Red,
-                                        "请至少选择一项节点能力（数据中继、信令或地址观测）。"
-                                            .to_owned(),
-                                    )));
-                                    return;
-                                }
-                                let auth_token = url_tok.or_else(|| {
-                                    node_token_input.with_untracked(|t| {
-                                        let trimmed = t.as_str().trim();
-                                        (!trimmed.is_empty())
-                                            .then(|| LocalApiSecret::from(trimmed.to_owned()))
-                                    })
-                                });
-                                let label = {
-                                    let trimmed = node_label_input.get_untracked().trim().to_owned();
-                                    (!trimmed.is_empty()).then_some(trimmed)
-                                };
-                                let editing_id = node_editing_id.get_untracked();
-                                let has_new_token = auth_token.is_some();
+                                    let mut caps = BTreeSet::new();
+                                    if node_cap_relay.get_untracked() {
+                                        caps.insert(CustomNodeCapability::DataRelay);
+                                    }
+                                    if node_cap_signal.get_untracked() {
+                                        caps.insert(CustomNodeCapability::Signaling);
+                                    }
+                                    if node_cap_obs.get_untracked() {
+                                        caps.insert(CustomNodeCapability::Observation);
+                                    }
+                                    if caps.is_empty() {
+                                        node_modal_notice.set(Some((
+                                            Tone::Red,
+                                            "请至少选择一项节点能力（数据中继、信令或地址观测）。"
+                                                .to_owned(),
+                                        )));
+                                        return;
+                                    }
+                                    let auth_token = url_tok.or_else(|| {
+                                        node_token_input.with_untracked(|t| {
+                                            let trimmed = t.as_str().trim();
+                                            (!trimmed.is_empty())
+                                                .then(|| LocalApiSecret::from(trimmed.to_owned()))
+                                        })
+                                    });
+                                    let label = {
+                                        let trimmed =
+                                            node_label_input.get_untracked().trim().to_owned();
+                                        (!trimmed.is_empty()).then_some(trimmed)
+                                    };
+                                    let editing_id = node_editing_id.get_untracked();
+                                    let has_new_token = auth_token.is_some();
 
-                                let mut saved_id = String::new();
-                                draft.update(|pol| {
-                                    if let Some(id) = editing_id.clone() {
-                                        saved_id = id.clone();
-                                        let old_url = pol
-                                            .custom_nodes
-                                            .iter()
-                                            .find(|n| n.id == id)
-                                            .map(|n| n.url.clone());
-                                        if let Some(existing) =
-                                            pol.custom_nodes.iter_mut().find(|n| n.id == id)
-                                        {
-                                            existing.url = clean_url.clone();
-                                            existing.label = label.clone();
-                                            if let Some(tok) = auth_token {
-                                                existing.auth_token = Some(tok);
+                                    let mut saved_id = String::new();
+                                    draft.update(|pol| {
+                                        if let Some(id) = editing_id.clone() {
+                                            saved_id = id.clone();
+                                            let old_url = pol
+                                                .custom_nodes
+                                                .iter()
+                                                .find(|n| n.id == id)
+                                                .map(|n| n.url.clone());
+                                            if let Some(existing) =
+                                                pol.custom_nodes.iter_mut().find(|n| n.id == id)
+                                            {
+                                                existing.url = clean_url.clone();
+                                                existing.label = label.clone();
+                                                if let Some(tok) = auth_token {
+                                                    existing.auth_token = Some(tok);
+                                                }
+                                                existing.capabilities = caps.clone();
                                             }
-                                            existing.capabilities = caps.clone();
-                                        }
-                                        sync_custom_node_rules(
-                                            pol,
-                                            old_url.as_deref(),
-                                            &clean_url,
-                                            &caps,
-                                        );
-                                    } else {
-                                        let id = next_custom_node_id(&pol.custom_nodes);
-                                        saved_id = id.clone();
-                                        pol.custom_nodes.push(CustomNodeSpec {
-                                            id,
-                                            url: clean_url.clone(),
-                                            label: label.clone(),
-                                            auth_token,
-                                            capabilities: caps.clone(),
-                                        });
+                                            sync_custom_node_rules(
+                                                pol,
+                                                old_url.as_deref(),
+                                                &clean_url,
+                                                &caps,
+                                            );
+                                        } else {
+                                            let id = next_custom_node_id(&pol.custom_nodes);
+                                            saved_id = id.clone();
+                                            pol.custom_nodes.push(CustomNodeSpec {
+                                                id,
+                                                url: clean_url.clone(),
+                                                label: label.clone(),
+                                                auth_token,
+                                                capabilities: caps.clone(),
+                                            });
                                         sync_custom_node_rules(pol, None, &clean_url, &caps);
                                     }
                                 });
-                                if has_new_token && !saved_id.is_empty() {
-                                    saved_token_ids.update(|ids| {
-                                        ids.insert(saved_id);
-                                    });
-                                }
-                                close_node_modal();
-                            },
-                        )),
+                                    if has_new_token && !saved_id.is_empty() {
+                                        saved_token_ids.update(|ids| {
+                                            ids.insert(saved_id);
+                                        });
+                                    }
+                                    close_node_modal();
+                                },
+                            )
+                        })),
                 );
 
             fluent_content_dialog(title, move || close_node_modal(), body, footer, p)
@@ -3892,11 +4040,18 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
         },
     );
 
+    let relay_auth_banner = dynamic(move || {
+        committed_dto
+            .with(|d| d.relay_auth_error.clone())
+            .map(|msg| inline_note(msg, Tone::Amber, p))
+    });
+
     view()
         .flex_col()
         .w_full()
         .gap(px(14.0))
         .child(authority_banner)
+        .child(relay_auth_banner)
         .child(custom_nodes_section)
         .child(data_relay_section)
         .child(signaling_section)

@@ -291,7 +291,7 @@ pub(crate) fn render_device_bottom_sheet(
                     view()
                         .absolute()
                         .inset_0()
-                        .bg(Color::rgba(0, 0, 0, 112))
+                        .bg(crate::theme_v4::m3_bottom_sheet_scrim_bg())
                         .focusable(false)
                         .accessible(false)
                         .on_press(move || ui.close_overlay()),

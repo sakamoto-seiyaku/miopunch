@@ -2079,11 +2079,7 @@ fn screen_thumb_view(
             offset_y: px(6.0),
             blur: px(16.0),
             color: if show_hover {
-                if dark {
-                    Color::rgba(96, 165, 250, 72)
-                } else {
-                    Color::rgba(0, 122, 255, 62)
-                }
+                p.accent_border
             } else if dark {
                 Color::rgba(0, 0, 0, 96)
             } else {
@@ -2172,11 +2168,7 @@ fn screen_thumb_view(
                 view()
                     .absolute()
                     .inset_0()
-                    .bg(if dark {
-                        Color::rgba(96, 165, 250, 52)
-                    } else {
-                        Color::rgba(0, 122, 255, 48)
-                    })
+                    .bg(p.accent_soft)
                     .items_center()
                     .justify_center()
                     .child(

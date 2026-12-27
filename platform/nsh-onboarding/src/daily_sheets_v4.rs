@@ -3072,7 +3072,7 @@ fn render_device_root_subpage(
                     ),
             )
             .child(
-                text("仅对观看此设备生效，高于默认（120fps / 50M）时在悬浮球中增加对应档位。")
+                text("仅对观看此设备生效，高于默认（120fps / 50M）时在浮窗控制条中增加对应档位。")
                     .text_size(px(11.5))
                     .text_color(p.text_3)
                     .px(px(2.0)),
