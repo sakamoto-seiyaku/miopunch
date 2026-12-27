@@ -1233,6 +1233,135 @@ pub struct WindowsCaptureHost<F> {
     sas_dispatcher: Option<Arc<dyn SasDispatcher>>,
 }
 
+impl WindowsCaptureHost<()> {
+    /// Enumerate active Windows display rectangles and their current refresh
+    /// rates (`Hz`) using `EnumDisplayMonitors`, `GetMonitorInfoW`, and
+    /// `EnumDisplaySettingsW(..., ENUM_CURRENT_SETTINGS)`.
+    ///
+    /// Returns an empty list on headless sessions without active monitors.
+    /// Individual monitors whose `dmDisplayFrequency` is 0 or 1 report `None`.
+    pub fn enumerate_display_refresh_hz() -> Vec<(crate::desktop_input::Rect, Option<u16>)> {
+        use std::mem::size_of;
+        use windows::{
+            Win32::{
+                Foundation::{LPARAM, RECT},
+                Graphics::Gdi::{
+                    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW,
+                    GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+                },
+            },
+            core::{BOOL, PCWSTR},
+        };
+
+        unsafe extern "system" fn collect_monitor_refresh(
+            monitor: HMONITOR,
+            _dc: HDC,
+            rect: *mut RECT,
+            data: LPARAM,
+        ) -> BOOL {
+            let result = std::panic::catch_unwind(|| {
+                let target =
+                    unsafe { &mut *(data.0 as *mut Vec<(crate::desktop_input::Rect, Option<u16>)>) };
+                let mut info = MONITORINFOEXW::default();
+                info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+                let (bounds, refresh_hz) =
+                    if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+                        let r = info.monitorInfo.rcMonitor;
+                        let mut mode = DEVMODEW {
+                            dmSize: size_of::<DEVMODEW>() as u16,
+                            ..Default::default()
+                        };
+                        let hz = if unsafe {
+                            EnumDisplaySettingsW(
+                                PCWSTR(info.szDevice.as_ptr()),
+                                ENUM_CURRENT_SETTINGS,
+                                &mut mode,
+                            )
+                        }
+                        .as_bool()
+                            && mode.dmDisplayFrequency > 1
+                        {
+                            u16::try_from(mode.dmDisplayFrequency).ok()
+                        } else {
+                            None
+                        };
+                        (crate::desktop_input::Rect::new(r.left, r.top, r.right, r.bottom), hz)
+                    } else if !rect.is_null() {
+                        let r = unsafe { *rect };
+                        (
+                            crate::desktop_input::Rect::new(r.left, r.top, r.right, r.bottom),
+                            None,
+                        )
+                    } else {
+                        return;
+                    };
+                target.push((bounds, refresh_hz));
+            });
+            BOOL(i32::from(result.is_ok()))
+        }
+
+        let mut displays: Vec<(crate::desktop_input::Rect, Option<u16>)> = Vec::new();
+        let ok = unsafe {
+            EnumDisplayMonitors(
+                None,
+                None,
+                Some(collect_monitor_refresh),
+                LPARAM((&mut displays as *mut Vec<(crate::desktop_input::Rect, Option<u16>)>) as isize),
+            )
+        };
+        if !ok.as_bool() {
+            return Vec::new();
+        }
+        displays.sort_unstable_by_key(|(r, _)| (r.left, r.top, r.right, r.bottom));
+        displays.dedup_by_key(|(r, _)| *r);
+        displays
+    }
+
+    /// Resolve per-monitor refresh rates (`Hz`) matching the order of `rects`,
+    /// returning `None` for any monitor that cannot be matched or reports no
+    /// valid frequency.
+    pub fn query_display_refresh_hz_for_rects(
+        rects: &[crate::desktop_input::Rect],
+    ) -> Vec<Option<u16>> {
+        if rects.is_empty() {
+            return Vec::new();
+        }
+        let enumerated = Self::enumerate_display_refresh_hz();
+        match_display_refresh_hz_for_rects(rects, &enumerated)
+    }
+}
+
+fn match_display_refresh_hz_for_rects(
+    rects: &[crate::desktop_input::Rect],
+    enumerated: &[(crate::desktop_input::Rect, Option<u16>)],
+) -> Vec<Option<u16>> {
+    let mut used = vec![false; enumerated.len()];
+    let mut result = vec![None; rects.len()];
+    for (idx, target) in rects.iter().enumerate() {
+        if let Some((pos, (_, hz))) = enumerated
+            .iter()
+            .enumerate()
+            .find(|(pos, (rect, _))| !used[*pos] && rect == target)
+        {
+            used[pos] = true;
+            result[idx] = *hz;
+        }
+    }
+    for (idx, target) in rects.iter().enumerate() {
+        if result[idx].is_some() {
+            continue;
+        }
+        let target_size = (target.right - target.left, target.bottom - target.top);
+        if let Some((pos, (_, hz))) = enumerated.iter().enumerate().find(|(pos, (rect, _))| {
+            !used[*pos] && (rect.right - rect.left, rect.bottom - rect.top) == target_size
+        }) {
+            used[pos] = true;
+            result[idx] = *hz;
+        }
+    }
+    result
+}
+
 impl<F> WindowsCaptureHost<F> {
     pub fn new(open_encoder: F) -> Self {
         Self {
@@ -4067,5 +4196,31 @@ mod tests {
         assert!(!gate144.admit(t0, period_60)); // 0ms delta skipped
         gate144.reset();
         assert!(gate144.admit(t0, period_60)); // post-reset admits immediately
+    }
+
+    #[test]
+    fn match_display_refresh_hz_handles_exact_fallback_and_headless() {
+        use crate::desktop_input::Rect;
+
+        let primary = Rect::new(0, 0, 2560, 1440);
+        let secondary = Rect::new(2560, 0, 4480, 1080);
+        let enumerated = vec![(primary, Some(120u16)), (secondary, Some(60u16))];
+
+        // Exact match preserves requested monitor order.
+        assert_eq!(
+            match_display_refresh_hz_for_rects(&[secondary, primary], &enumerated),
+            vec![Some(60), Some(120)]
+        );
+        // Size fallback handles shifted virtual desktop coordinates.
+        let shifted = Rect::new(-1920, 0, 0, 1080);
+        assert_eq!(
+            match_display_refresh_hz_for_rects(&[primary, shifted], &enumerated),
+            vec![Some(120), Some(60)]
+        );
+        // Headless / empty enumeration yields None per requested monitor.
+        assert_eq!(
+            match_display_refresh_hz_for_rects(&[primary, secondary], &[]),
+            vec![None, None]
+        );
     }
 }

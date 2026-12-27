@@ -5851,6 +5851,7 @@ async fn conn3_receive_stays_live_through_repeated_provider_off_and_popup_refres
                 user_session,
                 popup,
                 item,
+                ..
             }),
         )) = tokio::time::timeout(wait, inbox.recv()).await?
         else {

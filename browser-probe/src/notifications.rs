@@ -265,6 +265,7 @@ mod runtime {
                                 user_session: scope.user_session,
                                 item,
                                 popup: false,
+                                sound_enabled: false,
                             }) {
                                 failed.push(scope);
                                 continue 'effects;

@@ -310,6 +310,7 @@ pub(crate) struct NativeClientRuntime {
     admission_operation: Mutex<()>,
     pairing_deliveries: std::sync::Mutex<BTreeMap<EndpointId, Arc<PairingDelivery>>>,
     pub(crate) rotation_confirmation: Arc<RotationConfirmation>,
+    pub(crate) network_policy: Arc<crate::native_network_policy::NetworkPolicyRuntime>,
 }
 
 /// Adapters supplied by the host, independent of the currently active private network.
@@ -733,7 +734,15 @@ impl NativeClientRuntime {
             crate::invitation_pairing::PAIRING_ALPN,
             ProtocolScope::AdmissionRequest,
         );
-        let resources_config = node.resource_configuration()?;
+        let base_resources_config = node.resource_configuration()?;
+        let (network_policy, projected_network) =
+            crate::native_network_policy::NetworkPolicyRuntime::load_for_startup(
+                &node,
+                &base_resources_config,
+            )
+            .await?;
+        let resources_config = projected_network.resource_config;
+        let initial_preferred_peers = projected_network.preferred_peers;
         ResourceEndpoint::validate_contact_timeout(Duration::from_millis(
             resources_config.maintenance.contact_timeout_ms,
         ))?;
@@ -822,10 +831,27 @@ impl NativeClientRuntime {
         #[cfg(target_os = "linux")]
         let receive_preference = services.loaded_linux_receive_preference();
         let services = Arc::new(Mutex::new(services));
+        {
+            let saved_subprefs = network_policy.persisted_daily_subprefs();
+            clipboard.set_allow_images(saved_subprefs.clipboard_allow_images);
+            notifications.set_sound_enabled(saved_subprefs.notification_sound_enabled);
+            desktop_input.set_sync_lock_screen(saved_subprefs.desktop_input_sync_lock_screen);
+        }
+        node.network_policy_listener = Arc::downgrade(&network_policy);
         before_bind.await?;
         // Keep the transport bind future out of the caller's startup stack.
         let resources =
             Arc::new(Box::pin(node.bind_application_with_config(bind, resources_config)).await?);
+        if let Some(provider) = &resources.member_relay
+            && !initial_preferred_peers.is_empty()
+        {
+            provider
+                .transport
+                .set_preferred_peers(initial_preferred_peers);
+        }
+        network_policy
+            .reconcile_side_channel_listener(&node, &resources)
+            .await;
         let (fusion, gate) = resources
             .member_fusion
             .as_ref()
@@ -848,8 +874,11 @@ impl NativeClientRuntime {
                 ADMISSION_RECEIPT_ALPN.to_vec(),
                 ADMISSION_ROTATION_ALPN.to_vec(),
                 ROTATION_DELIVERY_ALPN.to_vec(),
+                crate::policy_rescue::POLICY_RESCUE_ALPN.to_vec(),
                 MEMBER_MESSAGE.to_vec(),
                 crate::connection_coordinator::MEMBER_ALPN.to_vec(),
+                #[cfg(feature = "rtc-probe")]
+                crate::connection_coordinator::ACTIVE_IMPROVEMENT_ALPN.to_vec(),
                 crate::native_network::FUSED_MEMBER_ALPN.to_vec(),
                 crate::connection_recovery::CONNECTION_RECOVERY_ALPN.to_vec(),
                 crate::web::WEB_ALPN.to_vec(),
@@ -890,6 +919,7 @@ impl NativeClientRuntime {
         ));
         let listener = {
             let policy = policy.clone();
+            let network_policy_for_listener = network_policy.clone();
             let endpoint = resources.endpoint().clone();
             let resources = resources.clone();
             let node = node.clone();
@@ -977,6 +1007,7 @@ impl NativeClientRuntime {
                     recovery_saved.clone(),
                     replacement_ready.clone(),
                     removal_commits.clone(),
+                    network_policy_for_listener.clone(),
                 ));
                 background.spawn(sync_virtual_network_edits(
                     members.clone(),
@@ -1071,6 +1102,7 @@ impl NativeClientRuntime {
                             let web = web.clone();
                             let terminal = terminal.clone();
                             let commits = removal_commits.clone();
+                            let policy_runtime = network_policy_for_listener.clone();
                             handlers.spawn(async move {
                                 // The handshake has a finite budget. A large file has no
                                 // total-duration cap: its stream enforces an idle timeout.
@@ -1199,6 +1231,18 @@ impl NativeClientRuntime {
                                     }
                                     return;
                                 }
+                                if alpn == crate::policy_rescue::POLICY_RESCUE_ALPN {
+                                    if let Ok(Ok(connection)) = tokio::time::timeout_at(deadline, accepting.into_control()).await {
+                                        let _ = crate::native_network_policy::handle_incoming_policy_rescue(
+                                            &connection,
+                                            &node,
+                                            &resources,
+                                            &policy_runtime,
+                                        )
+                                        .await;
+                                    }
+                                    return;
+                                }
                                 if matches!(alpn.as_slice(), ADMISSION_ROTATION_ALPN | ROTATION_DELIVERY_ALPN) {
                                     if let Ok(Ok(connection)) = tokio::time::timeout_at(deadline, accepting.into_control()).await {
                                         let connection = Arc::new(connection).retain_control();
@@ -1232,6 +1276,7 @@ impl NativeClientRuntime {
                     }
                 }
                 handlers.abort_all();
+                network_policy_for_listener.shutdown().await;
                 background.shutdown().await;
                 standby.stop().await;
                 while handlers.join_next().await.is_some() {}
@@ -1282,6 +1327,7 @@ impl NativeClientRuntime {
             admission_operation: Mutex::new(()),
             pairing_deliveries: Default::default(),
             rotation_confirmation,
+            network_policy,
         })
     }
 }
@@ -3096,6 +3142,7 @@ impl NativeClientRuntime {
     /// close the durable store. Identity and authorization remain on disk.
     pub(crate) async fn stop_transport(&self) -> Result<(), ClientError> {
         self.cancel.cancel();
+        self.network_policy.stop(&self.resources).await;
         self.notifications.close().await;
         self.virtual_network.close().await;
         self.desktop_input.close().await;
@@ -3641,6 +3688,7 @@ async fn sync_member_management(
     recovery_saved: Arc<AtomicBool>,
     replacement_ready: Arc<AtomicBool>,
     removal_commits: tokio_util::task::TaskTracker,
+    network_policy: Arc<crate::native_network_policy::NetworkPolicyRuntime>,
 ) {
     use crate::{
         resources::ContactClass,
@@ -3681,6 +3729,15 @@ async fn sync_member_management(
             continue;
         };
         last = Some(peer);
+        let _ = crate::native_network_policy::sync_policy_with_peer(
+            peer,
+            &members.node,
+            &resources,
+            &network_policy,
+            None,
+            ContactClass::Background,
+        )
+        .await;
         if check_removal.remove(&peer) {
             let _ = crate::native_device_management::receive_removal_notice(
                 members.node.clone(),
@@ -4916,5 +4973,159 @@ pub mod android_clipboard {
 impl NativeClient {
     pub fn android_stop_clipboard_session(&self) {
         android_clipboard::stop_active_session();
+    }
+}
+
+impl NativeClient {
+    pub async fn network_policy_snapshot(
+        &self,
+    ) -> Result<miocube_types::network_policy::NetworkPolicySnapshotDto, ClientError> {
+        let runtime = self.runtime();
+        let holds_genesis = runtime.node.lock().await.saved_genesis_credential().is_ok();
+        Ok(runtime.network_policy.snapshot_dto(holds_genesis).await)
+    }
+
+    pub async fn save_network_policy(
+        &self,
+        policy: miocube_types::network_policy::NetworkAccessPolicy,
+    ) -> Result<miocube_types::network_policy::NetworkPolicySnapshotDto, ClientError> {
+        let runtime = self.runtime();
+        let (dto, signed) = {
+            let node = runtime.node.lock().await;
+            runtime
+                .network_policy
+                .seal_and_apply_genesis_policy(&node, &runtime.resources, policy)
+                .await?
+        };
+        // Immediately fan out the newly sealed SignedNetworkPolicy in the
+        // background over bounded POLICY_RESCUE_ALPN so online peers converge
+        // without waiting for the next maintenance tick.
+        let gate = runtime.node.lock().await.admission_gate().clone();
+        if let Some((_, peers)) = gate.member_contact_snapshot(None) {
+            for peer in peers {
+                let node = runtime.node.clone();
+                let resources = runtime.resources.clone();
+                let net_policy = runtime.network_policy.clone();
+                let offered = signed.clone();
+                tokio::spawn(async move {
+                    let _ = crate::native_network_policy::sync_policy_with_peer(
+                        peer,
+                        &node,
+                        &resources,
+                        &net_policy,
+                        Some(offered),
+                        crate::resources::ContactClass::Foreground,
+                    )
+                    .await;
+                });
+            }
+        }
+        Ok(dto)
+    }
+
+    pub async fn reset_network_policy_official(
+        &self,
+    ) -> Result<miocube_types::network_policy::NetworkPolicySnapshotDto, ClientError> {
+        self.save_network_policy(
+            miocube_types::network_policy::NetworkAccessPolicy::default_official(),
+        )
+        .await
+    }
+
+    pub fn local_network_prefs(&self) -> miocube_types::network_policy::LocalNetworkPrefs {
+        self.runtime().network_policy.local_network_prefs()
+    }
+
+    pub async fn save_local_network_prefs(
+        &self,
+        prefs: miocube_types::network_policy::LocalNetworkPrefs,
+    ) -> Result<miocube_types::network_policy::LocalNetworkPrefs, ClientError> {
+        let runtime = self.runtime();
+        let node = runtime.node.lock().await;
+        runtime
+            .network_policy
+            .save_and_apply_local_prefs(&node, &runtime.resources, prefs)
+            .await
+    }
+
+    pub async fn probe_custom_node(
+        &self,
+        url: &str,
+        auth_token: Option<&str>,
+    ) -> Result<miocube_types::network_policy::CustomNodeProbeResult, ClientError> {
+        crate::node_probe::probe_custom_node(
+            url,
+            auth_token,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+            .map_err(|err| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string()).into()
+            })
+    }
+
+    pub fn notification_sound_enabled(&self) -> bool {
+        self.runtime().notifications.sound_enabled()
+    }
+
+    pub fn set_notification_sound_enabled(&self, enabled: bool) -> Result<(), ClientError> {
+        let runtime = self.runtime();
+        runtime.notifications.set_sound_enabled(enabled);
+        let dir = runtime
+            .node
+            .try_lock()
+            .map(|n| n.directory.clone())
+            .ok();
+        if let Some(dir) = dir {
+            runtime
+                .network_policy
+                .update_persisted_daily_subprefs(&dir, |p| {
+                    p.notification_sound_enabled = enabled;
+                })?;
+        }
+        Ok(())
+    }
+
+    pub async fn daily_service_subprefs(&self) -> miocube_types::network_policy::DailyServiceSubprefsDto {
+        let runtime = self.runtime();
+        let autostart_enabled =
+            crate::windows_service::config::install_plan::query_desktop_autostart_enabled().ok();
+        miocube_types::network_policy::DailyServiceSubprefsDto {
+            clipboard_allow_images: runtime.clipboard.allow_images(),
+            notification_sound_enabled: runtime.notifications.sound_enabled(),
+            desktop_input_sync_lock_screen: runtime.desktop_input.sync_lock_screen(),
+            autostart_enabled,
+        }
+    }
+
+    pub async fn set_daily_service_subprefs(
+        &self,
+        subprefs: miocube_types::network_policy::DailyServiceSubprefsDto,
+    ) -> Result<miocube_types::network_policy::DailyServiceSubprefsDto, ClientError> {
+        let runtime = self.runtime();
+        runtime
+            .clipboard
+            .set_allow_images(subprefs.clipboard_allow_images);
+        runtime
+            .notifications
+            .set_sound_enabled(subprefs.notification_sound_enabled);
+        runtime
+            .desktop_input
+            .set_sync_lock_screen(subprefs.desktop_input_sync_lock_screen);
+        let dir = runtime.node.lock().await.directory.clone();
+        runtime
+            .network_policy
+            .update_persisted_daily_subprefs(&dir, |p| {
+                p.clipboard_allow_images = subprefs.clipboard_allow_images;
+                p.notification_sound_enabled = subprefs.notification_sound_enabled;
+                p.desktop_input_sync_lock_screen = subprefs.desktop_input_sync_lock_screen;
+            })?;
+        if let Some(auto_enabled) = subprefs.autostart_enabled {
+            let _ = crate::windows_service::config::install_plan::set_desktop_autostart_enabled(
+                auto_enabled,
+                None,
+            );
+        }
+        Ok(self.daily_service_subprefs().await)
     }
 }

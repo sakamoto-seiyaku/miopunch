@@ -284,6 +284,7 @@ impl BridgeOutput {
                             user_session: scope.user_session,
                             item,
                             popup: false,
+                            sound_enabled: false,
                         })
                         .is_ok()
                     })
@@ -463,6 +464,19 @@ impl NotificationRuntime {
                 }
             }
         });
+    }
+
+    pub(crate) fn set_sound_enabled(&self, enabled: bool) {
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        gate.status.sound_enabled = enabled;
+    }
+
+    pub(crate) fn sound_enabled(&self) -> bool {
+        self.gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status
+            .sound_enabled
     }
 
     pub(crate) fn status(&self) -> NotificationHostStatus {
@@ -742,12 +756,19 @@ impl Gate {
                 }
                 NotificationEffect::Host { scope, mut command } => {
                     let popup_ready = self.status.popup == Capability::Ready;
+                    let sound_allowed = self.status.sound_enabled;
                     let Some(sub) = self.find(scope) else {
                         continue;
                     };
                     match &mut command {
-                        NotificationHostCommand::Show { item, popup, .. } => {
+                        NotificationHostCommand::Show {
+                            item,
+                            popup,
+                            sound_enabled,
+                            ..
+                        } => {
                             *popup &= popup_ready;
+                            *sound_enabled &= sound_allowed;
                             sub.visible.insert(item.card.item_id);
                         }
                         NotificationHostCommand::Hide { item_id, .. } => {

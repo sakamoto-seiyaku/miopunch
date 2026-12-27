@@ -1218,6 +1218,10 @@ impl NativeNetwork {
         };
         let generation = rotation.proposal.generation;
         if self.scope.secret_generation() < generation {
+            let previous_material = self
+                .secret
+                .as_ref()
+                .map(|old_sec| (self.scope.clone(), old_sec.clone()));
             let (scope, secret) = prepare_activation(&mut self.store, &self.directory, &rotation)
                 .await?
                 .ok_or(RotationError::Rejected)?;
@@ -1231,10 +1235,39 @@ impl NativeNetwork {
             {
                 return Err(RotationError::Rejected);
             }
+            let mut resealed_policy = None;
+            if let Some((old_scope, old_secret)) = previous_material
+                && let Ok(genesis) = self.saved_genesis_credential()
+            {
+                let genesis_key = genesis.into_signing_key();
+                if let Ok(Some(resealed)) =
+                    crate::native_network_policy::reseal_persisted_policy_on_rotation(
+                        &self.store.pool,
+                        &genesis_key,
+                        &old_scope,
+                        &old_secret,
+                        &scope,
+                        &secret,
+                    )
+                    .await
+                {
+                    resealed_policy = Some(resealed);
+                }
+            }
+            let rotated_secret = secret.clone();
             self.gate.rotate_secret(scope.clone(), secret.clone());
             self.scope = scope;
             self.secret = Some(secret);
             self.refresh_authorization();
+            if let Some(resealed) = resealed_policy
+                && let Some(policy_rt) = self.network_policy_listener.upgrade()
+            {
+                tokio::spawn(async move {
+                    policy_rt
+                        .apply_resealed_on_rotation(resealed, generation, &rotated_secret)
+                        .await;
+                });
+            }
         }
         // Reopening, or cancellation during the final DELETE, can leave the
         // live gate already current. Never reinstall a suspended credential.

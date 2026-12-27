@@ -986,7 +986,7 @@ mod tests {
         let scoped_a = store.for_peer(peer_a);
         let scoped_b = store.for_peer(peer_b);
         let mut rx_a = scoped_a.subscribe();
-        let mut rx_b = scoped_b.subscribe();
+        let rx_b = scoped_b.subscribe();
 
         let (rev1, caps1) = store
             .apply_peer_caps_patch_async(peer_a, PeerStreamCapsPatch::CustomMaxFps(Some(240)))

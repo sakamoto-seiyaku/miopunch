@@ -389,9 +389,7 @@ async fn loopback_member_contacts() {
         code.invitation().encode(),
         relay_address.clone(),
         Some(code.encode()),
-        BootstrapContact {
-            relays: vec![relay_url],
-        },
+        BootstrapContact::from_relay_urls([relay_url]),
     )
     .unwrap();
     let invitation = ClientInvitation::decode(&invitation.encode().unwrap()).unwrap();

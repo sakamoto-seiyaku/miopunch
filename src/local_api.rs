@@ -588,7 +588,10 @@ impl LocalControl {
             | Request::SubnetRoutes
             | Request::SubnetConflicts { .. }
             | Request::VirtualNetworkAclBy { .. }
-            | Request::VirtualNetworkAcl { .. } => ReadOnly,
+            | Request::VirtualNetworkAcl { .. }
+            | Request::NetworkPolicyGet
+            | Request::NetworkPrefsGet
+            | Request::DailySubprefsGet => ReadOnly,
 
             Request::Up
             | Request::Down
@@ -627,9 +630,15 @@ impl LocalControl {
             | Request::SetSubnetRuleBy { .. }
             // The dispatcher requires Admin if the provider is not this client.
             | Request::SetVirtualIpRule { .. }
-            | Request::SetSubnetRule { .. } => Operator,
+            | Request::SetSubnetRule { .. }
+            | Request::ProbeCustomNode { .. }
+            | Request::NetworkPrefsSet { .. }
+            | Request::ReprobeMemberDirect { .. }
+            | Request::DailySubprefsSet { .. } => Operator,
 
             Request::Init { .. }
+            | Request::NetworkPolicySet { .. }
+            | Request::NetworkPolicyResetOfficial
             | Request::RecordRecoveryCardDelivery { .. }
             | Request::AcknowledgeRecoverySaved
             | Request::PairStart { .. }

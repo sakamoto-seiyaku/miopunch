@@ -163,7 +163,16 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
         Command::Peers => Request::Peers,
         Command::Ping { peer, count } => Request::PeerPing { peer, count },
         Command::Netcheck => Request::Netcheck,
-        Command::Links { peer, throughput } => Request::Links { peer, throughput },
+        Command::Links(args) => match args.action {
+            Some(cli::LinksAction::Reprobe { peer }) => Request::ReprobeMemberDirect { peer },
+            None if args.reprobe => Request::ReprobeMemberDirect {
+                peer: args.peer.expect("reprobe requires a peer"),
+            },
+            None => Request::Links {
+                peer: args.peer,
+                throughput: args.throughput,
+            },
+        },
         Command::Logs { max_bytes } => Request::ExportRedactedLog { max_bytes },
         Command::Ssh {
             peer,
@@ -523,6 +532,76 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
             };
             Request::AdminAction { action }
         }
+        Command::NetworkPolicy(cmd) => match cmd {
+            cli::NetworkPolicyCmd::Show => Request::NetworkPolicyGet,
+            cli::NetworkPolicyCmd::Reset => Request::NetworkPolicyResetOfficial,
+            cli::NetworkPolicyCmd::ProbeNode { url, token } => Request::ProbeCustomNode {
+                url,
+                token: token.map(Into::into),
+            },
+            cli::NetworkPolicyCmd::Set { file } => {
+                let bytes = if file == Path::new("-") {
+                    let mut buf = Vec::new();
+                    std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)?;
+                    buf
+                } else {
+                    std::fs::read(&file)?
+                };
+                let policy: miocube_types::network_policy::NetworkAccessPolicy =
+                    serde_json::from_slice(&bytes).map_err(|err| {
+                        CliError::usage(format!("invalid network policy JSON: {err}"))
+                    })?;
+                Request::NetworkPolicySet { policy }
+            }
+        },
+        Command::NetworkPrefs(cmd) => match cmd {
+            cli::NetworkPrefsCmd::Show => Request::NetworkPrefsGet,
+            cli::NetworkPrefsCmd::Set {
+                listen_port,
+                pause_member_relay_on_metered,
+            } => {
+                if listen_port.is_none() && pause_member_relay_on_metered.is_none() {
+                    return Err(CliError::usage(
+                        "specify --listen-port and/or --pause-member-relay-on-metered",
+                    ));
+                }
+                let LocalApiResponse::NetworkPrefs { mut prefs } =
+                    rpc(&mut session, Request::NetworkPrefsGet, out).await?
+                else {
+                    return Err(CliError::failed("expected local network preferences"));
+                };
+                if let Some(port) = listen_port {
+                    prefs.listen_port = (port != 0).then_some(port);
+                }
+                if let Some(sw) = pause_member_relay_on_metered {
+                    prefs.pause_member_relay_on_metered = matches!(sw, Switch::On);
+                }
+                Request::NetworkPrefsSet { prefs }
+            }
+        },
+        Command::DailySubprefs(cmd) => match cmd {
+            cli::DailySubprefsCmd::Show => Request::DailySubprefsGet,
+            cli::DailySubprefsCmd::Set {
+                clipboard_images,
+                notification_sound,
+                sync_lock_screen,
+            } => {
+                if clipboard_images.is_none()
+                    && notification_sound.is_none()
+                    && sync_lock_screen.is_none()
+                {
+                    return Err(CliError::usage(
+                        "specify at least one daily sub-preference flag",
+                    ));
+                }
+                Request::DailySubprefsSet {
+                    clipboard_allow_images: clipboard_images.map(|s| matches!(s, Switch::On)),
+                    notification_sound_enabled: notification_sound.map(|s| matches!(s, Switch::On)),
+                    desktop_input_sync_lock_screen: sync_lock_screen
+                        .map(|s| matches!(s, Switch::On)),
+                }
+            }
+        },
     };
 
     let mut interrupt = Interrupt::new()?;

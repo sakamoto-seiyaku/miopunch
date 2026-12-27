@@ -976,8 +976,17 @@ impl NativeAdmission {
             let carrier = connection
                 .initial_carrier()
                 .ok_or_else(|| ControlFailure::DataPathUnavailable.into_io())?;
-            let restricted_bootstrap = matches!(carrier, TransportAddr::Custom(address)
-                if crate::resources::ResourceConfig::is_restricted_contact_carrier(address.id()));
+            let restricted_bootstrap = match &carrier {
+                TransportAddr::Custom(address) => {
+                    crate::resources::ResourceConfig::is_restricted_contact_carrier(address.id())
+                }
+                TransportAddr::Relay(url) => {
+                    self.coordinator.resources.as_ref().is_some_and(|cfg| {
+                        !cfg.allows(url.as_str(), crate::resources::ResourceUse::DataRelay)
+                    })
+                }
+                _ => false,
+            };
             if !restricted_bootstrap {
                 return self.admit_registered_member(connection).await;
             }

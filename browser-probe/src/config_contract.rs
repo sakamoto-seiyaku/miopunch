@@ -360,11 +360,9 @@ mod tests {
         };
         assert_eq!(contact.for_target(MAX_BROWSER_RELAYS).unwrap().len(), 17);
         assert!(
-            miocube_core::client_invitation::BootstrapContact {
-                relays: contact.relays
-            }
-            .validate()
-            .is_err()
+            miocube_core::client_invitation::BootstrapContact::from_relay_urls(contact.relays)
+                .validate()
+                .is_err()
         );
         policy
             .disabled

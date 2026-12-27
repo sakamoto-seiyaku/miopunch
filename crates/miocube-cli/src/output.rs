@@ -1547,6 +1547,45 @@ fn render_response(
         LocalApiResponse::StreamOpened { stream_id, .. } => {
             writeln!(out, "Opened stream {stream_id}")
         }
+        LocalApiResponse::NetworkPolicy { snapshot } => writeln!(
+            out,
+            "Network policy revision={} editable={} custom_nodes={} data_relays={} signaling={} observation={}",
+            snapshot.revision,
+            snapshot.editable_by_local,
+            snapshot.custom_nodes.len(),
+            snapshot.data_relays.len(),
+            snapshot.signaling.len(),
+            snapshot.observation.len(),
+        ),
+        LocalApiResponse::CustomNodeProbe { result } => writeln!(
+            out,
+            "Probe {}: rtt_ms={} caps={:?} auth={:?}{}",
+            terminal_text(&result.canonical_url),
+            result
+                .rtt_ms
+                .map_or_else(|| "-".to_owned(), |ms| ms.to_string()),
+            result.detected_capabilities,
+            result.relay_auth,
+            result
+                .detail
+                .as_deref()
+                .map_or_else(String::new, |e| format!(" detail={}", terminal_text(e))),
+        ),
+        LocalApiResponse::NetworkPrefs { prefs } => writeln!(
+            out,
+            "listen_port={} pause_member_relay_on_metered={}",
+            prefs
+                .listen_port
+                .map_or_else(|| "auto".to_owned(), |p| p.to_string()),
+            prefs.pause_member_relay_on_metered,
+        ),
+        LocalApiResponse::DailySubprefs { subprefs } => writeln!(
+            out,
+            "clipboard_allow_images={} notification_sound_enabled={} desktop_input_sync_lock_screen={}",
+            subprefs.clipboard_allow_images,
+            subprefs.notification_sound_enabled,
+            subprefs.desktop_input_sync_lock_screen,
+        ),
         LocalApiResponse::ArchiveReady { .. }
         | LocalApiResponse::HostLocalAcl { .. }
         | LocalApiResponse::ProviderRules { .. }

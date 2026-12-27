@@ -302,6 +302,11 @@ impl AdmissionGate {
             crate::network_recovery::RECOVERY_REPLICA_ALPN.to_vec(),
             ProtocolScope::Bootstrap,
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        protocols.insert(
+            crate::policy_rescue::POLICY_RESCUE_ALPN.to_vec(),
+            ProtocolScope::Bootstrap,
+        );
         protocols.insert(
             crate::admission_rotation::ADMISSION_ROTATION_ALPN.to_vec(),
             ProtocolScope::Rotation,

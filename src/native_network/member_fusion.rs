@@ -46,7 +46,7 @@ impl NativeNetwork {
                 .standby_member_limit
                 .unwrap_or(usize::MAX),
         );
-        let relays = resources.relay_map(ResourceUse::DataRelay)?;
+        let relays = resources.relay_map_for_transport()?;
         if !self.replacement_ready {
             self.gate
                 .restrict_lifecycle(Some(std::collections::BTreeSet::from([
@@ -417,7 +417,9 @@ impl MemberFusionAdmission for Authorization {
 
     fn permits_data_path(&self, remote: &iroh::TransportAddr) -> bool {
         match remote {
-            iroh::TransportAddr::Relay(_) => true,
+            iroh::TransportAddr::Relay(url) => {
+                self.resources.allows(url.as_str(), ResourceUse::DataRelay)
+            }
             iroh::TransportAddr::Ip(addr) => {
                 self.ip_data_enabled() && self.resources.allows_direct_socket_addr(addr)
             }

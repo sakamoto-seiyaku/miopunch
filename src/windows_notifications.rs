@@ -217,11 +217,15 @@ mod model {
 
     // Windows may retain history. Only static labels and an ephemeral,
     // revision-specific opaque callback key are safe to put into this XML.
-    pub(super) fn xml(key: &str, actions: &[NotificationActionDto]) -> String {
+    pub(super) fn xml(key: &str, actions: &[NotificationActionDto], sound_enabled: bool) -> String {
         let key = escape(key);
         let mut body = format!(
-            r#"<toast launch="click:{key}"><visual><binding template="ToastGeneric"><text>MioCube</text><text>收到一条跨设备通知</text></binding></visual><actions>"#
+            r#"<toast launch="click:{key}"><visual><binding template="ToastGeneric"><text>MioCube</text><text>收到一条跨设备通知</text></binding></visual>"#
         );
+        if !sound_enabled {
+            body.push_str(r#"<audio silent="true"/>"#);
+        }
+        body.push_str("<actions>");
         if actions
             .iter()
             .any(|a| a.kind == NotificationActionKind::Reply)
@@ -350,7 +354,12 @@ mod model {
 
         pub(super) fn apply(&mut self, command: &Command) -> bool {
             match command {
-                Command::Show { item, popup, .. } => {
+                Command::Show {
+                    item,
+                    popup,
+                    sound_enabled,
+                    ..
+                } => {
                     let key = tag_group(item);
                     let replace = self.cards.get(&key).is_some_and(|c| c.presented);
                     let nonce = format!("{:032x}", rand::random::<u128>());
@@ -367,7 +376,7 @@ mod model {
                         && (*popup || replace)
                     {
                         ok = toasts
-                            .show(&key, &xml(&nonce, &item.card.actions), *popup)
+                            .show(&key, &xml(&nonce, &item.card.actions, *sound_enabled), *popup)
                             .is_ok();
                         if ok {
                             card.nonce = Some(nonce);
@@ -2124,6 +2133,7 @@ mod tests {
         NotificationHostCommand::Show {
             user_session: user,
             popup: true,
+            sound_enabled: true,
             item: NotificationFeedItemDto {
                 origin_device_id: NodeId::from_bytes([2; 32]),
                 epoch: NotificationId([3; 16]),
@@ -2194,6 +2204,7 @@ mod tests {
             user_session: user,
             item,
             popup: false,
+            sound_enabled: true,
         };
         assert!(drawer.observe(0, &silent));
         assert!(presenter.apply(&silent));
@@ -2315,6 +2326,7 @@ mod tests {
             user_session: session,
             item,
             popup: false,
+            sound_enabled: true,
         };
         let mut drawer = DrawerProjection::new(session);
         assert!(drawer.observe(0, &show(item.clone())));
@@ -2463,8 +2475,10 @@ mod tests {
         assert_eq!(key, tag_group(&item));
         item.epoch = NotificationId([5; 16]);
         assert_ne!(key, tag_group(&item));
-        let body = xml("<&\"", &actions);
-        assert!(body.contains("&lt;&amp;&quot;") && !body.contains("private"));
+        let body = xml("<&\"", &actions, true);
+        assert!(body.contains("&lt;&amp;&quot;") && !body.contains("private") && !body.contains("silent=\"true\""));
+        let muted = xml("mute", &actions, false);
+        assert!(muted.contains("<audio silent=\"true\"/>"));
         assert_eq!(intent("click", None, &[]), Some(NotificationIntent::Click));
         assert_eq!(
             intent("hide", None, &[]),

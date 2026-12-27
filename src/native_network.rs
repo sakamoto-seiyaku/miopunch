@@ -171,7 +171,9 @@ impl NodeFileKind {
             "client.file-receive-folder"
             | "member.contacts.json"
             | "serve.json"
-            | "desktop-input.json" => Self::LocalPreference,
+            | "desktop-input.json"
+            | "local-network-prefs.json"
+            | "daily-subprefs.json" => Self::LocalPreference,
             _ if name.strip_suffix(".txt").is_some_and(|stem| {
                 stem.strip_prefix("guest-alias-")
                     .or_else(|| stem.strip_prefix("precode-note-"))
@@ -259,6 +261,7 @@ fn network_protocols(rtc_installed: bool) -> Vec<Vec<u8>> {
         crate::management_recovery::MANAGEMENT_RECOVERY_ALPN.to_vec(),
         crate::admission_rotation::ADMISSION_ROTATION_ALPN.to_vec(),
         crate::admission_rotation::ROTATION_DELIVERY_ALPN.to_vec(),
+        crate::policy_rescue::POLICY_RESCUE_ALPN.to_vec(),
     ];
     if rtc_installed {
         alpns.push(crate::connection_coordinator::ACTIVE_IMPROVEMENT_ALPN.to_vec());
@@ -399,6 +402,8 @@ pub struct NativeNetwork {
     pub(crate) directory: PathBuf,
     pub(crate) device_naming: DeviceNaming,
     pub(crate) naming_listener: std::sync::Weak<crate::virtual_network::NativeVirtualNetwork>,
+    pub(crate) network_policy_listener:
+        std::sync::Weak<crate::native_network_policy::NetworkPolicyRuntime>,
     pub(crate) operations: std::sync::Mutex<crate::native_device_management::OperationProjection>,
     pub(crate) replacement_ready: bool,
     pub(crate) resource_configuration_frozen: bool,
@@ -967,6 +972,7 @@ impl NativeNetwork {
                 directory: path.to_path_buf(),
                 device_naming,
                 naming_listener: Default::default(),
+                network_policy_listener: Default::default(),
                 operations: Default::default(),
                 replacement_ready: true,
                 resource_configuration_frozen: false,
@@ -1299,10 +1305,39 @@ impl NativeNetwork {
         Ok((endpoint, tcp, native, fusion))
     }
 
+    pub(crate) fn management_pool(&self) -> &sqlx::SqlitePool {
+        &self.store.pool
+    }
+
+    pub(crate) fn local_verifying_key(&self) -> p2panda_core::VerifyingKey {
+        self.node_key.verifying_key()
+    }
+
+    pub(crate) fn current_admission_secret(&self) -> Option<(u64, AdmissionSecret)> {
+        let secret = self.secret.as_ref()?.clone();
+        Some((self.scope.secret_generation(), secret))
+    }
+
+    pub(crate) fn current_admission_scope_and_secret(
+        &self,
+    ) -> Option<(AdmissionScope, AdmissionSecret)> {
+        let secret = self.secret.as_ref()?.clone();
+        Some((self.scope.clone(), secret))
+    }
+
     pub fn resource_configuration(&self) -> Result<crate::resources::ResourceConfig, NodeError> {
-        Ok(crate::resources::ResourceConfig::load(
-            &self.directory.join(RESOURCE_CONFIGURATION),
-        )?)
+        let mut config =
+            crate::resources::ResourceConfig::load(&self.directory.join(RESOURCE_CONFIGURATION))?;
+        if let Ok(Some(saved_inv)) = crate::client_contact::load_invitation(self) {
+            for relay in &saved_inv.bootstrap().relays {
+                if let Some(token) = &relay.auth_token
+                    && config.relay_auth_token(&relay.url).is_none()
+                {
+                    config.set_relay_auth_token(&relay.url, Some(token.clone()));
+                }
+            }
+        }
+        Ok(config)
     }
 
     const MAINTENANCE_CONTACT_BYTES: usize = 64 * 1024;
@@ -1370,9 +1405,13 @@ impl NativeNetwork {
         &self,
         bind_ip: Ipv4Addr,
     ) -> Result<crate::resources::ResourceEndpoint, NodeError> {
+        let bind_port = self
+            .resource_configuration()?
+            .udp_listen_port
+            .map_or(0, std::num::NonZeroU16::get);
         self.bind_configured_endpoint_with(
             Endpoint::builder(presets::Minimal)
-                .bind_addr(SocketAddr::from((bind_ip, 0)))
+                .bind_addr(SocketAddr::from((bind_ip, bind_port)))
                 .map_err(|_| NodeError::InvalidData)?,
         )
         .await
@@ -1411,6 +1450,10 @@ impl NativeNetwork {
         } else {
             builder
         };
+        let bind_port = config.udp_listen_port.map_or(0, std::num::NonZeroU16::get);
+        #[cfg(feature = "rtc-probe")]
+        let default_rtc =
+            crate::rtc_transport::RtcTransport::with_ice_profile(config.rtc_ice_profile()).ok();
         self.bind_endpoint_using_config(
             builder
                 .transport_config(
@@ -1419,11 +1462,11 @@ impl NativeNetwork {
                         .ack_frequency_config(Some(ack_frequency))
                         .build(),
                 )
-                .bind_addr(SocketAddr::from((bind_ip, 0)))
+                .bind_addr(SocketAddr::from((bind_ip, bind_port)))
                 .map_err(|_| NodeError::InvalidOpenData("application_bind_address"))?,
             config,
             #[cfg(feature = "rtc-probe")]
-            None,
+            default_rtc,
             MemberProtocols::Shared,
             false,
         )
@@ -1516,9 +1559,7 @@ impl NativeNetwork {
             .bind_endpoint_with_resources(
                 builder
                     .alpns(network_protocols(rtc_installed))
-                    .relay_mode(iroh::RelayMode::Custom(
-                        config.relay_map(crate::resources::ResourceUse::DataRelay)?,
-                    ))
+                    .relay_mode(iroh::RelayMode::Custom(config.relay_map_for_transport()?))
                     .observation_servers(
                         config.relay_map(crate::resources::ResourceUse::Observation)?,
                     ),

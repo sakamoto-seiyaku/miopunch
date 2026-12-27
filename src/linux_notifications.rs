@@ -821,6 +821,7 @@ impl Popup {
         key: Key,
         revision: Counter,
         popup: bool,
+        sound_enabled: bool,
         remaining: u32,
     ) -> io::Result<()> {
         let previous = self.copies.ids.get(&key);
@@ -886,7 +887,7 @@ impl Popup {
             b.array(8, |b| {
                 b.flag("transient");
                 b.entry("x-miocube-origin", &opaque);
-                if replace != 0 {
+                if replace != 0 || !sound_enabled {
                     b.flag("suppress-sound");
                 }
             });
@@ -1024,11 +1025,17 @@ impl Popup {
 
     async fn handle(&mut self, command: &Command) -> io::Result<()> {
         match command {
-            Command::Show { item, popup, .. } => {
+            Command::Show {
+                item,
+                popup,
+                sound_enabled,
+                ..
+            } => {
                 self.show(
                     (item.origin_device_id, item.epoch, item.card.item_id),
                     item.card.revision,
                     *popup,
+                    *sound_enabled,
                     item.remaining_ms,
                 )
                 .await?
@@ -2181,15 +2188,15 @@ mod tests {
         let inflight = Notify::new();
         let retired = Notify::new();
         let desktop = async {
-            popup.show(key(), Counter(1), true, 5000).await.unwrap();
-            popup.show(key(), Counter(2), false, 4000).await.unwrap();
+            popup.show(key(), Counter(1), true, true, 5000).await.unwrap();
+            popup.show(key(), Counter(2), false, true, 4000).await.unwrap();
             assert_eq!(popup.copies.ids[&key()].number, 42);
             popup.close(key()).await.unwrap();
             assert!(popup.copies.ids.is_empty());
 
             tokio::select! {
                 _ = inflight.notified() => {}
-                _ = popup.show(key(), Counter(3), true, 5000) => panic!("early reply"),
+                _ = popup.show(key(), Counter(3), true, false, 5000) => panic!("early reply"),
             }
             assert!(popup.pending_create.is_some());
             retired.notify_one();
@@ -2238,6 +2245,12 @@ mod tests {
                     assert_eq!(hints.signature().unwrap(), "s");
                     assert_eq!(hints.string().unwrap().len(), 32);
                     if serial == 4 {
+                        hints.align(8).unwrap();
+                        assert_eq!(hints.string().unwrap(), "suppress-sound");
+                        assert_eq!(hints.signature().unwrap(), "b");
+                        assert_eq!(hints.uint().unwrap(), 1);
+                    }
+                    if serial == 4 {
                         inflight.notify_one();
                         retired.notified().await;
                         reply.uint(73);
@@ -2279,7 +2292,10 @@ mod tests {
         popup.bus.serial = 6;
         let timed_out = Notify::new();
         let desktop = async {
-            let error = popup.show(key(), Counter(1), true, 5000).await.unwrap_err();
+            let error = popup
+                .show(key(), Counter(1), true, true, 5000)
+                .await
+                .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::TimedOut);
             assert!(popup.pending_create.is_some());
             timed_out.notify_one();
@@ -2540,6 +2556,7 @@ mod tests {
         Command::Show {
             user_session: Counter(1),
             popup: true,
+            sound_enabled: true,
             item: NotificationFeedItemDto {
                 origin_device_id: peer,
                 epoch: key().1,

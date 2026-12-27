@@ -94,14 +94,7 @@ impl NativePairing {
             .restricted_application(PairingGate)
             .bind()
             .await?;
-        let bootstrap = BootstrapContact {
-            relays: config
-                .relay_map(ResourceUse::DataRelay)?
-                .urls::<Vec<_>>()
-                .into_iter()
-                .map(|url| url.to_string())
-                .collect(),
-        };
+        let bootstrap = config.bootstrap_contact()?;
         let info = PairingInfo::new(EndpointAddr::new(endpoint.id()), bootstrap);
         let info = info.with_ranked_routes(current_routes(&endpoint, &config))?;
         let saved = Arc::new(Mutex::new(None::<Vec<u8>>));
@@ -508,18 +501,16 @@ mod tests {
     #[test]
     fn pairing_address_limit_prefers_relays_and_routable_addresses() {
         let id = iroh_base::SecretKey::from_bytes(&[1; 32]).public();
-        let bootstrap = BootstrapContact {
-            relays: vec![
-                "https://relay-a.example/".into(),
-                "https://relay-b.example/".into(),
-            ],
-        };
+        let bootstrap = BootstrapContact::from_relay_urls([
+            "https://relay-a.example/".to_owned(),
+            "https://relay-b.example/".to_owned(),
+        ]);
         let mut address = EndpointAddr::from_parts(
             id,
             bootstrap
                 .relays
                 .iter()
-                .map(|url| TransportAddr::Relay(url.parse().unwrap())),
+                .map(|r| TransportAddr::Relay(r.url.parse().unwrap())),
         );
         for n in 1..=12 {
             address.addrs.insert(TransportAddr::Ip(
@@ -560,11 +551,10 @@ mod tests {
     #[test]
     fn pairing_byte_limit_trims_non_relay_tail_below_address_limit() {
         let id = iroh_base::SecretKey::from_bytes(&[1; 32]).public();
-        let bootstrap = BootstrapContact {
-            relays: vec!["https://relay.example/".into()],
-        };
+        let bootstrap =
+            BootstrapContact::from_relay_urls(["https://relay.example/".to_owned()]);
         let mut address = EndpointAddr::new(id)
-            .with_relay_url(bootstrap.relays[0].parse().unwrap())
+            .with_relay_url(bootstrap.relays[0].url.parse().unwrap())
             .with_ip_addr("192.0.2.1:4433".parse().unwrap());
         let expected = address.clone();
         address

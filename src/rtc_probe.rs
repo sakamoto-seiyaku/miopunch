@@ -5,33 +5,55 @@ use crate::{
         CHANNEL_ID, CHANNEL_LABEL, CHANNEL_PROTOCOL, DATAGRAM_BYTES, DatagramQueue, EXPORTER_LABEL,
         QUEUE_BYTES, attempt_context, channel_parameters,
     },
+    rtc_wire::{RtcTrickleFrame, end_of_candidates_value, parse_trickle_frame, trickle_candidate_value},
 };
 use bytes::BytesMut;
-use iroh::endpoint::{Connection, SendStream};
+use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde_json::{Value, json};
 use std::{
     error::Error,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 use webrtc::{
     data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit},
     peer_connection::{
-        PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-        RTCIceConnectionState, RTCIceGatheringState, RTCPeerConnectionState, RTCSessionDescription,
+        CipherSuiteId, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+        RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceConnectionState, RTCIceGatheringState,
+        RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSessionDescription,
         SettingEngineBuilder,
     },
 };
-pub(crate) type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 #[cfg(test)]
 #[path = "rtc_stun_tests.rs"]
 mod stun_tests;
 
+/// Explicit ECDHE_ECDSA AEAD DTLS cipher suites matching our generated ECDSA
+/// P-256 certificate so `rtc-dtls` 0.21.5 can never mis-negotiate an ECDHE_RSA
+/// suite with browsers or remote peers.
+pub const PINNED_DTLS_CIPHER_SUITES: [CipherSuiteId; 2] = [
+    CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256,
+    CipherSuiteId::Tls_Ecdhe_Ecdsa_With_ChaCha20_Poly1305_Sha256,
+];
+
+/// Local incremental Trickle ICE event emitted by the WebRTC driver.
+#[derive(Clone, Debug)]
+pub enum LocalIceSignal {
+    Candidate(RTCIceCandidateInit),
+    EndOfCandidates,
+}
+
 struct Handler {
     started: Instant,
-    gathered: mpsc::Sender<()>,
+    gathered: Option<mpsc::Sender<()>>,
+    trickle: Option<mpsc::Sender<LocalIceSignal>>,
+    eoc_emitted: AtomicBool,
     events: Arc<Mutex<Vec<Value>>>,
 }
 impl Handler {
@@ -48,10 +70,25 @@ impl PeerConnectionEventHandler for Handler {
         // This profile has one explicitly agreed out-of-band channel only.
         let _ = channel.close().await;
     }
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        if let Some(trickle) = &self.trickle
+            && let Ok(init) = event.candidate.to_json()
+            && !init.candidate.is_empty()
+        {
+            let _ = trickle.try_send(LocalIceSignal::Candidate(init));
+        }
+    }
     async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
         self.event("gathering", state);
         if state == RTCIceGatheringState::Complete {
-            let _ = self.gathered.try_send(());
+            if let Some(gathered) = &self.gathered {
+                let _ = gathered.try_send(());
+            }
+            if !self.eoc_emitted.swap(true, Ordering::AcqRel)
+                && let Some(trickle) = &self.trickle
+            {
+                let _ = trickle.try_send(LocalIceSignal::EndOfCandidates);
+            }
         }
     }
     async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
@@ -94,11 +131,58 @@ pub(crate) async fn peer_with_profile(
     peer_with_runtime(gathered, events, profile, None).await
 }
 
+pub async fn peer_with_trickle(
+    trickle: mpsc::Sender<LocalIceSignal>,
+    events: Arc<Mutex<Vec<Value>>>,
+    profile: &crate::rtc_ice_profile::RtcIceProfile,
+) -> Result<Arc<dyn PeerConnection>> {
+    peer_with_options(None, Some(trickle), events, profile, None, false).await
+}
+
+pub async fn peer_with_trickle_and_loopback(
+    trickle: mpsc::Sender<LocalIceSignal>,
+    events: Arc<Mutex<Vec<Value>>>,
+    profile: &crate::rtc_ice_profile::RtcIceProfile,
+    allow_loopback: bool,
+) -> Result<Arc<dyn PeerConnection>> {
+    peer_with_options(None, Some(trickle), events, profile, None, allow_loopback).await
+}
+
 async fn peer_with_runtime(
     gathered: mpsc::Sender<()>,
     events: Arc<Mutex<Vec<Value>>>,
     profile: &crate::rtc_ice_profile::RtcIceProfile,
     runtime: Option<Arc<dyn webrtc::runtime::Runtime>>,
+) -> Result<Arc<dyn PeerConnection>> {
+    peer_with_options(Some(gathered), None, events, profile, runtime, false).await
+}
+
+#[cfg(test)]
+async fn peer_with_runtime_and_loopback(
+    gathered: mpsc::Sender<()>,
+    events: Arc<Mutex<Vec<Value>>>,
+    profile: &crate::rtc_ice_profile::RtcIceProfile,
+    runtime: Option<Arc<dyn webrtc::runtime::Runtime>>,
+    allow_loopback: bool,
+) -> Result<Arc<dyn PeerConnection>> {
+    peer_with_options(
+        Some(gathered),
+        None,
+        events,
+        profile,
+        runtime,
+        allow_loopback,
+    )
+    .await
+}
+
+async fn peer_with_options(
+    gathered: Option<mpsc::Sender<()>>,
+    trickle: Option<mpsc::Sender<LocalIceSignal>>,
+    events: Arc<Mutex<Vec<Value>>>,
+    profile: &crate::rtc_ice_profile::RtcIceProfile,
+    runtime: Option<Arc<dyn webrtc::runtime::Runtime>>,
+    allow_loopback: bool,
 ) -> Result<Arc<dyn PeerConnection>> {
     profile.validate()?;
     let observers = profile
@@ -118,16 +202,27 @@ async fn peer_with_runtime(
         )
         .with_setting_engine(
             SettingEngineBuilder::default()
+                .with_dtls_cipher_suites(PINNED_DTLS_CIPHER_SUITES.to_vec())
                 .with_sctp_max_receive_buffer_size(QUEUE_BYTES as u32)
+                .with_include_loopback_candidate(allow_loopback)
                 .build(),
         )
         .with_data_channel_send_buffer_limit(QUEUE_BYTES)
         .with_handler(Arc::new(Handler {
             started: Instant::now(),
             gathered,
+            trickle,
+            eoc_emitted: AtomicBool::new(false),
             events,
         }))
-        .with_udp_addrs(profile.native_bind_addresses());
+        .with_udp_addrs(if allow_loopback {
+            vec![std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            ))]
+        } else {
+            profile.native_bind_addresses()
+        });
     if let Some(runtime) = runtime {
         builder = builder.with_runtime(runtime);
     }
@@ -159,6 +254,28 @@ pub async fn serve(
     request: Value,
     send: &mut SendStream,
 ) -> Result<()> {
+    serve_inner(connection, gate, local, request, send, None).await
+}
+
+pub async fn serve_trickle(
+    connection: &Connection,
+    gate: &AdmissionGate,
+    local: String,
+    request: Value,
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+) -> Result<()> {
+    serve_inner(connection, gate, local, request, send, Some(recv)).await
+}
+
+async fn serve_inner(
+    connection: &Connection,
+    gate: &AdmissionGate,
+    local: String,
+    request: Value,
+    send: &mut SendStream,
+    mut recv: Option<&mut RecvStream>,
+) -> Result<()> {
     let proof = gate
         .proof_for(connection)
         .ok_or("RTC requires a current M proof")?;
@@ -174,9 +291,10 @@ pub async fn serve(
         &connection.remote_id().to_string(),
         &local,
     );
+    let expected_binding = binding(connection, context.as_bytes())?;
     if !gate.allows(connection, ProtocolScope::Member)
         || context != expected_context
-        || request["binding"].as_str() != Some(binding(connection, context.as_bytes())?.as_str())
+        || request["binding"].as_str() != Some(expected_binding.as_str())
         || request["attempt"]
             .as_str()
             .is_none_or(|id| !hex::decode(id).is_ok_and(|bytes| bytes.len() == 16))
@@ -187,18 +305,17 @@ pub async fn serve(
         return Err("RTC channel profile not confirmed".into());
     }
     let offer: RTCSessionDescription = serde_json::from_value(request["description"].clone())?;
-    // Reject relay candidates even if a remote endpoint ignores the fixture's empty ICE servers.
-    if offer.sdp.contains(" typ relay") {
-        return Err("RTC direct-only fixture rejects relay candidates".into());
-    }
+    let profile = crate::rtc_ice_profile::RtcIceProfile::default();
+    profile.check_remote_sdp(&offer.sdp)?;
     let socket_before = sockets();
-    let (gathered, mut gather_rx) = mpsc::channel(1);
+    let (trickle_tx, mut trickle_rx) = mpsc::channel(128);
     let events = Arc::new(Mutex::new(Vec::new()));
-    let pc = peer(gathered, events.clone()).await?;
+    let pc = peer_with_trickle(trickle_tx, events.clone(), &profile).await?;
     let tx = DatagramQueue::new(QUEUE_BYTES, DATAGRAM_BYTES);
     let rx = DatagramQueue::new(QUEUE_BYTES, DATAGRAM_BYTES);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let started = Instant::now();
+    let trickle_enabled = recv.is_some();
     let outcome = async {
         let dc = pc
             .create_data_channel(
@@ -215,24 +332,144 @@ pub async fn serve(
         pc.set_remote_description(offer).await?;
         pc.set_local_description(pc.create_answer(None).await?)
             .await?;
-        tokio::time::timeout_at(deadline, gather_rx.recv())
-            .await?
-            .ok_or("gathering stopped")?;
-        let answer = pc.local_description().await.ok_or("missing local SDP")?;
+        let mut answer = pc.local_description().await.ok_or("missing local SDP")?;
+        answer.sdp = profile.local_sdp(&answer.sdp)?;
         if !gate.allows(connection, ProtocolScope::Member) {
             return Err("RTC M retired before answer".into());
         }
-        frame(send,&json!({"description":answer,"binding":request["binding"],"attempt":request["attempt"],"channel":channel_parameters()})).await?;
+        frame(
+            send,
+            &json!({
+                "description": answer,
+                "binding": request["binding"],
+                "attempt": request["attempt"],
+                "channel": channel_parameters(),
+                "trickleIce": trickle_enabled,
+            }),
+        )
+        .await?;
+
+        let mut local_eoc_sent = !trickle_enabled;
+        let mut remote_eoc_received = !trickle_enabled;
+        let sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(sleep);
+        let mut dc_poll = Box::pin(dc.poll());
         let mut opened = false;
         while !opened {
-            match tokio::time::timeout_at(deadline, dc.poll()).await? {
-                Some(DataChannelEvent::OnOpen) => opened = true,
-                Some(DataChannelEvent::OnClose) | None => {
-                    return Err("channel closed before open".into());
+            if let Some(recv_stream) = recv.as_deref_mut()
+                && !remote_eoc_received
+            {
+                let mut read_fut = Box::pin(crate::rtc_wire::read_optional_frame(
+                    recv_stream,
+                    crate::rtc_wire::MAX_CONTROL_FRAME,
+                ));
+                loop {
+                    tokio::select! { biased;
+                        _ = &mut sleep => return Err("RTC channel open deadline exceeded".into()),
+                        event = &mut dc_poll => match event {
+                            Some(DataChannelEvent::OnOpen) => {
+                                opened = true;
+                                break;
+                            }
+                            Some(DataChannelEvent::OnClose) | None => {
+                                return Err("channel closed before open".into());
+                            }
+                            _ => {
+                                dc_poll = Box::pin(dc.poll());
+                            }
+                        },
+                        sig = trickle_rx.recv(), if !local_eoc_sent => match sig {
+                            Some(LocalIceSignal::Candidate(init)) => {
+                                if !init.candidate.is_empty() && profile.allow_local_candidate(&init.candidate)? {
+                                    frame(
+                                        send,
+                                        &trickle_candidate_value(
+                                            attempt,
+                                            &expected_binding,
+                                            init.candidate,
+                                            init.sdp_mid,
+                                            init.sdp_mline_index,
+                                        ),
+                                    )
+                                    .await?;
+                                }
+                            }
+                            Some(LocalIceSignal::EndOfCandidates) | None => {
+                                local_eoc_sent = true;
+                                frame(send, &end_of_candidates_value(attempt, &expected_binding)).await?;
+                            }
+                        },
+                        incoming = &mut read_fut => {
+                            match incoming {
+                                Ok(Some(value)) => {
+                                    if let Some(trickle) = parse_trickle_frame(&value, attempt, &expected_binding)? {
+                                        match trickle {
+                                            RtcTrickleFrame::TrickleCandidate {
+                                                candidate,
+                                                sdp_mid,
+                                                sdp_mline_index,
+                                            } => {
+                                                profile.check_remote_candidate(&candidate)?;
+                                                pc.add_ice_candidate(RTCIceCandidateInit {
+                                                    candidate,
+                                                    sdp_mid,
+                                                    sdp_mline_index,
+                                                    username_fragment: None,
+                                                    url: None,
+                                                })
+                                                .await?;
+                                            }
+                                            RtcTrickleFrame::EndOfCandidates => {
+                                                remote_eoc_received = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(None) | Err(_) => {
+                                    remote_eoc_received = true;
+                                }
+                            }
+                            break;
+                        }
+                    }
                 }
-                _ => {}
+            } else {
+                tokio::select! { biased;
+                    _ = &mut sleep => return Err("RTC channel open deadline exceeded".into()),
+                    event = &mut dc_poll => match event {
+                        Some(DataChannelEvent::OnOpen) => opened = true,
+                        Some(DataChannelEvent::OnClose) | None => {
+                            return Err("channel closed before open".into());
+                        }
+                        _ => {
+                            dc_poll = Box::pin(dc.poll());
+                        }
+                    },
+                    sig = trickle_rx.recv(), if !local_eoc_sent => match sig {
+                        Some(LocalIceSignal::Candidate(init)) => {
+                            if !init.candidate.is_empty() && profile.allow_local_candidate(&init.candidate)? {
+                                frame(
+                                    send,
+                                    &trickle_candidate_value(
+                                        attempt,
+                                        &expected_binding,
+                                        init.candidate,
+                                        init.sdp_mid,
+                                        init.sdp_mline_index,
+                                    ),
+                                )
+                                .await?;
+                            }
+                        }
+                        Some(LocalIceSignal::EndOfCandidates) | None => {
+                            local_eoc_sent = true;
+                            frame(send, &end_of_candidates_value(attempt, &expected_binding)).await?;
+                        }
+                    },
+                }
             }
         }
+        drop(dc_poll);
         tx.open()?;
         rx.open()?;
         let attributes = channel_attributes(&dc).await?;
@@ -293,7 +530,7 @@ pub async fn serve(
             .get_selected_candidate_pair()
             .await?
             .ok_or("selected pair absent")?;
-        let report = json!({"library":"webrtc 0.21.0","features":["runtime-tokio","crypto-ring"],"iceServers":[],"turnServers":[],"openedMs":opened_ms,"channel":attributes,"maxMessageSize":max_message,"ice":format!("{:?}",ice.state().await?),"dtls":format!("{:?}",dtls.state().await?),"sctp":format!("{:?}",sctp.state().await?),"selectedPair":{"local":pair.local(),"remote":pair.remote()},"matchedBytes":DATAGRAM_BYTES,"sentBytes":DATAGRAM_BYTES,"txPeakBytes":tx.peak_bytes(),"rxPeakBytes":rx.peak_bytes(),"queueMessageLimit":tx.message_limit(),"txPeakMessages":tx.peak_messages(),"rxPeakMessages":rx.peak_messages(),"sendBufferLimit":QUEUE_BYTES,"sctpReceiveBufferLimit":QUEUE_BYTES,"adapterSyntheticPayloadCopies":{"txVecToBytesMut":1,"rxBytesToVec":1,"libraryInternalCopies":"not instrumented"},"outstandingBytes":dc.outstanding_bytes().await?,"events":events.lock().unwrap().clone(),"bindingMatched":true,"memberStableId":connection.stable_id()});
+        let report = json!({"library":"webrtc 0.21.5","features":["runtime-tokio","crypto-ring"],"iceServers":[],"turnServers":[],"openedMs":opened_ms,"channel":attributes,"maxMessageSize":max_message,"ice":format!("{:?}",ice.state().await?),"dtls":format!("{:?}",dtls.state().await?),"sctp":format!("{:?}",sctp.state().await?),"selectedPair":{"local":pair.local(),"remote":pair.remote()},"matchedBytes":DATAGRAM_BYTES,"sentBytes":DATAGRAM_BYTES,"txPeakBytes":tx.peak_bytes(),"rxPeakBytes":rx.peak_bytes(),"queueMessageLimit":tx.message_limit(),"txPeakMessages":tx.peak_messages(),"rxPeakMessages":rx.peak_messages(),"sendBufferLimit":QUEUE_BYTES,"sctpReceiveBufferLimit":QUEUE_BYTES,"adapterSyntheticPayloadCopies":{"txVecToBytesMut":1,"rxBytesToVec":1,"libraryInternalCopies":"not instrumented"},"outstandingBytes":dc.outstanding_bytes().await?,"events":events.lock().unwrap().clone(),"bindingMatched":true,"memberStableId":connection.stable_id()});
         dc.close().await?;
         Ok::<_, Box<dyn Error + Send + Sync>>(report)
     };

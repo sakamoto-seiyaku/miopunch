@@ -482,6 +482,90 @@ impl LocalApiServer {
             | Request::RevokeSubnetRoute { .. } => {
                 local_virtual_network(client, tier, request).await
             }
+            Request::NetworkPolicyGet => {
+                let snapshot = client
+                    .network_policy_snapshot()
+                    .await
+                    .map_err(failed("could not read network access policy"))?;
+                Ok(Response::NetworkPolicy { snapshot })
+            }
+            Request::NetworkPolicySet { policy } => {
+                let snapshot = client
+                    .save_network_policy(policy.clone())
+                    .await
+                    .map_err(|err| {
+                        let msg = err.to_string();
+                        if msg.contains("genesis") || msg.contains("Genesis") {
+                            error(Code::PermissionDenied, msg)
+                        } else {
+                            error(Code::InvalidArgument, msg)
+                        }
+                    })?;
+                Ok(Response::NetworkPolicy { snapshot })
+            }
+            Request::NetworkPolicyResetOfficial => {
+                let snapshot = client
+                    .reset_network_policy_official()
+                    .await
+                    .map_err(|err| {
+                        let msg = err.to_string();
+                        if msg.contains("genesis") || msg.contains("Genesis") {
+                            error(Code::PermissionDenied, msg)
+                        } else {
+                            failed("could not reset network access policy")(err)
+                        }
+                    })?;
+                Ok(Response::NetworkPolicy { snapshot })
+            }
+            Request::ProbeCustomNode { url, token } => {
+                let result = client
+                    .probe_custom_node(url, token.as_ref().map(|s| s.as_str()))
+                    .await
+                    .map_err(|err| error(Code::InvalidArgument, err.to_string()))?;
+                Ok(Response::CustomNodeProbe { result })
+            }
+            Request::NetworkPrefsGet => Ok(Response::NetworkPrefs {
+                prefs: client.local_network_prefs(),
+            }),
+            Request::NetworkPrefsSet { prefs } => {
+                let updated = client
+                    .save_local_network_prefs(*prefs)
+                    .await
+                    .map_err(failed("could not save local network preferences"))?;
+                Ok(Response::NetworkPrefs { prefs: updated })
+            }
+            Request::ReprobeMemberDirect { peer } => {
+                let peer_id = resolve(client, peer).await?;
+                client
+                    .reprobe_member_direct(endpoint(peer_id)?)
+                    .await
+                    .map_err(failed("could not re-probe direct path to peer"))?;
+                Ok(Response::Ok)
+            }
+            Request::DailySubprefsGet => Ok(Response::DailySubprefs {
+                subprefs: client.daily_service_subprefs().await,
+            }),
+            Request::DailySubprefsSet {
+                clipboard_allow_images,
+                notification_sound_enabled,
+                desktop_input_sync_lock_screen,
+            } => {
+                let mut current = client.daily_service_subprefs().await;
+                if let Some(allow) = *clipboard_allow_images {
+                    current.clipboard_allow_images = allow;
+                }
+                if let Some(sound) = *notification_sound_enabled {
+                    current.notification_sound_enabled = sound;
+                }
+                if let Some(sync_lock) = *desktop_input_sync_lock_screen {
+                    current.desktop_input_sync_lock_screen = sync_lock;
+                }
+                let subprefs = client
+                    .set_daily_service_subprefs(current)
+                    .await
+                    .map_err(failed("could not update daily service preferences"))?;
+                Ok(Response::DailySubprefs { subprefs })
+            }
             Request::Ping { .. }
             | Request::Status
             | Request::Netcheck
@@ -601,8 +685,45 @@ async fn build_host_netcheck(
     let (config, observation) = match client {
         Some(client) => {
             let runtime = client.runtime();
-            let config = runtime.node.lock().await.resource_configuration().ok();
-            let observation = NatObservation::from_endpoint(runtime.resources.endpoint());
+            let config = Some(runtime.resources.config().clone());
+            let mut observation = NatObservation::from_endpoint(runtime.resources.endpoint());
+            if observation.ipv4.is_none() && observation.ipv6.is_none() {
+                let samples = runtime.network_policy.run_policy_https_observation().await;
+                if !samples.is_empty() {
+                    let mut mapping_samples = Vec::new();
+                    for sample in &samples {
+                        if observation.ipv4.is_none() && sample.observed_addr.is_ipv4() {
+                            observation.ipv4 = Some(ObservedEndpoint {
+                                address: sample.observed_addr,
+                                mapping_varies_by_dest_ip: None,
+                            });
+                        }
+                        if observation.ipv6.is_none() && sample.observed_addr.is_ipv6() {
+                            observation.ipv6 = Some(ObservedEndpoint {
+                                address: sample.observed_addr,
+                                mapping_varies_by_dest_ip: None,
+                            });
+                        }
+                        if matches!(
+                            sample.protocol,
+                            crate::https_observation::ObservedTransport::UdpHttp3
+                                | crate::https_observation::ObservedTransport::IrohQad
+                                | crate::https_observation::ObservedTransport::Stun
+                        ) {
+                            mapping_samples.push(crate::nat_mapping::MappingSample {
+                                observer: sample.remote_observer.to_string(),
+                                destination: sample.remote_observer,
+                                mapped: sample.observed_addr,
+                                observed_at: std::time::Instant::now(),
+                            });
+                        }
+                    }
+                    if observation.mapping_varies_by_dest_ip.is_none() {
+                        observation.mapping_varies_by_dest_ip =
+                            netcheck::mapping_varies_by_dest_ip(&mapping_samples);
+                    }
+                }
+            }
             (config, observation)
         }
         None => (None, NatObservation::default()),
@@ -1824,13 +1945,18 @@ pub async fn read_host_features(
     } else {
         (None, None, None)
     };
+    let network_policy = client.network_policy_snapshot().await.ok();
+    let local_network_prefs = Some(client.local_network_prefs());
+    let daily_subprefs = Some(client.daily_service_subprefs().await);
     HostFeaturesSnapshot {
         local_acl,
         remote_acl,
         serve_rules: Some(client.serve_rule_summaries()),
         forward_rules: list_forwards(client).ok(),
         guests,
-        ..Default::default()
+        network_policy,
+        local_network_prefs,
+        daily_subprefs,
     }
 }
 

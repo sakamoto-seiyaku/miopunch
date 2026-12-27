@@ -18,13 +18,26 @@ pub(crate) fn import_contact(
     // Invitations can add network facilities to defaults, never undo that list
     // or any disabled origin/use.
     if local.replacement.is_none() {
-        for url in &contact.relays {
-            if let Some(resource) = local.defaults.resources.iter_mut().find(|r| r.url == *url) {
-                resource.uses.insert(ResourceUse::DataRelay);
+        for relay in &contact.relays {
+            let role = if relay.data_relay {
+                ResourceUse::DataRelay
+            } else {
+                ResourceUse::Signaling
+            };
+            if let Some(token) = &relay.auth_token {
+                local.set_relay_auth_token(&relay.url, Some(token.clone()));
+            }
+            if let Some(resource) = local
+                .defaults
+                .resources
+                .iter_mut()
+                .find(|r| r.url == relay.url)
+            {
+                resource.uses.insert(role);
             } else {
                 local.defaults.resources.push(Resource {
-                    url: url.clone(),
-                    uses: BTreeSet::from([ResourceUse::DataRelay]),
+                    url: relay.url.clone(),
+                    uses: BTreeSet::from([role]),
                     limitation: "trusted complete-invitation contact; not membership authority"
                         .into(),
                 });

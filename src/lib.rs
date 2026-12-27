@@ -154,6 +154,8 @@ pub mod mqtt_transport;
 pub mod node_probe;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod policy_rescue;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod native_network_policy;
 pub mod offline_replica;
 pub use miocube_core::path_selection;
 pub mod precode;

@@ -55,7 +55,7 @@ impl Configuration {
                 .bootstrap()
                 .relays
                 .iter()
-                .cloned()
+                .map(|r| r.url.clone())
                 .chain(source.address().relay_urls().map(ToString::to_string))
                 .filter_map(|relay| origin(&relay).ok())
                 .collect();

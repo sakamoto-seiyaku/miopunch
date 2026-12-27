@@ -1,6 +1,6 @@
 //! Same-M Ordinary RTC experiment, using the existing member and endpoint.
 use crate::connection_coordinator::ControlFailure;
-use super::rtc::{Association, stats};
+use super::rtc::{Association, BrowserIceSignal, stats};
 use super::*;
 use crate::{
     rtc_association::{
@@ -8,9 +8,15 @@ use crate::{
         datagram_channel_parameters,
     },
     rtc_transport::{MAX_DATAGRAM, RtcRouteLease},
-    rtc_wire::{read_frame, write_frame},
+    rtc_wire::{
+        RtcTrickleFrame, TrickleCandidateBuffer, end_of_candidates_value, parse_trickle_frame,
+        read_frame, trickle_candidate_value, write_frame,
+    },
 };
-use futures_util::{FutureExt, future::poll_fn};
+use futures_util::{
+    FutureExt,
+    future::{Fuse, poll_fn},
+};
 use js_sys::Reflect;
 use serde_json::{Value, json};
 use std::{
@@ -259,17 +265,143 @@ impl Drop for OwnedRtc {
     }
 }
 
-async fn phase(exchange: &ControlExchange, expected: &str) -> Result<Value, JsValue> {
-    let message = crate::rtc_wire::read_control(exchange)
-        .await
-        .map_err(error)?;
-    if message["kind"] != expected {
-        return Err(error(format!(
-            "expected RTC {expected}, got {}",
-            message["kind"]
-        )));
+async fn send_browser_trickle(
+    exchange: &ControlExchange,
+    profile: &crate::rtc_ice_profile::RtcIceProfile,
+    attempt: &str,
+    binding: &str,
+    signal: BrowserIceSignal,
+    local_eoc_sent: &mut bool,
+) -> Result<(), JsValue> {
+    match signal {
+        BrowserIceSignal::Candidate {
+            candidate,
+            sdp_mid,
+            sdp_mline_index,
+        } => {
+            if !candidate.is_empty() && profile.allow_local_candidate(&candidate).map_err(error)? {
+                let frame =
+                    trickle_candidate_value(attempt, binding, candidate, sdp_mid, sdp_mline_index);
+                crate::rtc_wire::write_control(exchange, &frame)
+                    .await
+                    .map_err(error)?;
+            }
+        }
+        BrowserIceSignal::EndOfCandidates => {
+            if !*local_eoc_sent {
+                *local_eoc_sent = true;
+                let frame = end_of_candidates_value(attempt, binding);
+                crate::rtc_wire::write_control(exchange, &frame)
+                    .await
+                    .map_err(error)?;
+            }
+        }
     }
-    Ok(message)
+    Ok(())
+}
+
+async fn await_answer_with_trickle(
+    exchange: &ControlExchange,
+    association: &Association,
+    profile: &crate::rtc_ice_profile::RtcIceProfile,
+    attempt: &str,
+    binding: &str,
+    local_eoc_sent: &mut bool,
+    remote_buffer: &mut TrickleCandidateBuffer,
+) -> Result<Value, JsValue> {
+    let mut read_fut = Box::pin(crate::rtc_wire::read_control(exchange)).fuse();
+    let mut next_sig = if *local_eoc_sent {
+        Fuse::terminated()
+    } else {
+        Box::pin(association.next_trickle_signal()).fuse()
+    };
+    loop {
+        futures_util::select_biased! {
+            incoming = read_fut => {
+                let message = incoming.map_err(error)?;
+                if let Some(frame) = parse_trickle_frame(&message, attempt, binding).map_err(error)? {
+                    if let RtcTrickleFrame::TrickleCandidate { ref candidate, .. } = frame {
+                        profile.check_remote_candidate(candidate).map_err(error)?;
+                    }
+                    remote_buffer.push_frame(frame).map_err(error)?;
+                    read_fut = Box::pin(crate::rtc_wire::read_control(exchange)).fuse();
+                } else if message["kind"] == "answer" {
+                    return Ok(message);
+                } else {
+                    return Err(error(format!(
+                        "expected RTC answer, got {}",
+                        message["kind"]
+                    )));
+                }
+            }
+            sig = next_sig => {
+                let signal = sig.unwrap_or(BrowserIceSignal::EndOfCandidates);
+                send_browser_trickle(exchange, profile, attempt, binding, signal, local_eoc_sent).await?;
+                if !*local_eoc_sent {
+                    next_sig = Box::pin(association.next_trickle_signal()).fuse();
+                }
+            }
+        }
+    }
+}
+
+async fn wait_open_with_trickle(
+    exchange: &ControlExchange,
+    association: &Association,
+    profile: &crate::rtc_ice_profile::RtcIceProfile,
+    attempt: &str,
+    binding: &str,
+    local_eoc_sent: &mut bool,
+    remote_eoc_received: &mut bool,
+) -> Result<(), JsValue> {
+    let mut open_fut = Box::pin(association.wait_open()).fuse();
+    let mut read_fut = if *remote_eoc_received {
+        Fuse::terminated()
+    } else {
+        Box::pin(crate::rtc_wire::read_control(exchange)).fuse()
+    };
+    let mut next_sig = if *local_eoc_sent {
+        Fuse::terminated()
+    } else {
+        Box::pin(association.next_trickle_signal()).fuse()
+    };
+    loop {
+        futures_util::select_biased! {
+            open_res = open_fut => return open_res,
+            sig = next_sig => {
+                let signal = sig.unwrap_or(BrowserIceSignal::EndOfCandidates);
+                send_browser_trickle(exchange, profile, attempt, binding, signal, local_eoc_sent).await?;
+                if !*local_eoc_sent {
+                    next_sig = Box::pin(association.next_trickle_signal()).fuse();
+                }
+            }
+            incoming = read_fut => match incoming {
+                Ok(message) => {
+                    if let Some(frame) = parse_trickle_frame(&message, attempt, binding).map_err(error)? {
+                        match frame {
+                            RtcTrickleFrame::TrickleCandidate { candidate, sdp_mid, sdp_mline_index } => {
+                                profile.check_remote_candidate(&candidate).map_err(error)?;
+                                association
+                                    .add_remote_ice_candidate(&candidate, sdp_mid.as_deref(), sdp_mline_index)
+                                    .await?;
+                            }
+                            RtcTrickleFrame::EndOfCandidates => {
+                                *remote_eoc_received = true;
+                            }
+                        }
+                    } else if message["kind"] == "failed" {
+                        return Err(error(format!("RTC peer failed: {}", message["failure"])));
+                    }
+                    if !*remote_eoc_received {
+                        read_fut = Box::pin(crate::rtc_wire::read_control(exchange)).fuse();
+                    }
+                }
+                Err(_) => {
+                    *remote_eoc_received = true;
+                }
+            }
+        }
+    }
 }
 
 fn channel_metadata(association: &Association) -> Result<Value, JsValue> {
@@ -402,19 +534,31 @@ pub(super) async fn bootstrap_control_active(
             )).map_err(error)?;
             record_progress("answerer-set-remote-route", true);
         }
+        let mut local_eoc_sent = false;
+        let mut remote_eoc_received = false;
+        let mut remote_buffer = TrickleCandidateBuffer::default();
         if offerer {
             record_progress("offerer-signaling", false);
             let offer: RtcSessionDescriptionInit = JsFuture::from(owner.association.pc.create_offer())
                 .await?
                 .unchecked_into();
             JsFuture::from(owner.association.pc.set_local_description(&offer)).await?;
-            owner.association.gathered().await?;
             let local = owner.association.pc.local_description().ok_or_else(|| error("RTC offer absent"))?;
             local_sdp(&mut request, &local.sdp(), transport)?;
             request["route"] = json!(hex::encode(owner.lease.local_addr().data()));
             request["remainingMs"] = json!(budget.remaining().map_err(error)?.as_millis() as u64);
+            request["trickleIce"] = json!(true);
             crate::rtc_wire::write_control(&exchange, &request).await.map_err(error)?;
-            let answer = phase(&exchange, "answer").await?;
+            let answer = await_answer_with_trickle(
+                &exchange,
+                &owner.association,
+                transport.ice_profile(),
+                &attempt_id,
+                &protected_binding,
+                &mut local_eoc_sent,
+                &mut remote_buffer,
+            )
+            .await?;
             if answer["attempt"] != attempt_id
                 || answer["binding"] != protected_binding
                 || answer["channel"] != datagram_channel_parameters()
@@ -432,6 +576,13 @@ pub(super) async fn bootstrap_control_active(
             let init = RtcSessionDescriptionInit::new(RtcSdpType::Answer);
             init.set_sdp(remote_sdp);
             JsFuture::from(owner.association.pc.set_remote_description(&init)).await?;
+            remote_eoc_received |= remote_buffer.is_end_of_candidates();
+            for (candidate, sdp_mid, sdp_mline_index) in remote_buffer.drain() {
+                owner
+                    .association
+                    .add_remote_ice_candidate(&candidate, sdp_mid.as_deref(), sdp_mline_index)
+                    .await?;
+            }
             record_progress("offerer-validate-answer", true);
             record_progress("offerer-signaling", true);
         } else {
@@ -441,15 +592,23 @@ pub(super) async fn bootstrap_control_active(
             JsFuture::from(owner.association.pc.set_remote_description(&offer)).await?;
             let answer: RtcSessionDescriptionInit = JsFuture::from(owner.association.pc.create_answer()).await?.unchecked_into();
             JsFuture::from(owner.association.pc.set_local_description(&answer)).await?;
-            owner.association.gathered().await?;
             let local = owner.association.pc.local_description().ok_or_else(|| error("RTC answer absent"))?;
             crate::rtc_wire::write_control(&exchange, &json!({"kind":"answer","attempt":attempt_id,"binding":protected_binding,
                 "channel":datagram_channel_parameters(),"description":{"type":"answer","sdp":transport.ice_profile().local_sdp(&local.sdp()).map_err(error)?},
-                "route":hex::encode(owner.lease.local_addr().data())})).await.map_err(error)?;
+                "route":hex::encode(owner.lease.local_addr().data()),"trickleIce":true})).await.map_err(error)?;
             record_progress("answerer-signaling", true);
         }
         record_progress("data-channel-open", false);
-        owner.association.wait_open().await?;
+        wait_open_with_trickle(
+            &exchange,
+            &owner.association,
+            transport.ice_profile(),
+            &attempt_id,
+            &protected_binding,
+            &mut local_eoc_sent,
+            &mut remote_eoc_received,
+        )
+        .await?;
         record_progress("data-channel-open", true);
         record_progress("data-channel-metadata", false);
         let metadata = channel_metadata(&owner.association)?;
@@ -755,10 +914,12 @@ pub(super) async fn bootstrap_control_inner(
     let preparation_io = owner.lease.io();
     let work = async {
         let mut opening = preparation_io.while_current(async {
+            let mut local_eoc_sent = false;
+            let mut remote_eoc_received = false;
+            let mut remote_buffer = TrickleCandidateBuffer::default();
             if offerer {
                 let offer: RtcSessionDescriptionInit = JsFuture::from(owner.association.pc.create_offer()).await?.unchecked_into();
                 JsFuture::from(owner.association.pc.set_local_description(&offer)).await?;
-                owner.association.gathered().await?;
                 let offer = owner.association.pc.local_description().ok_or_else(|| error("RTC offer absent"))?;
                 let local_sdp=offer.sdp();
 
@@ -767,8 +928,17 @@ pub(super) async fn bootstrap_control_inner(
                 crate::rtc_wire::write_control(&exchange, &json!({"protocol":protocol,"attempt":attempt,"context":context,"binding":protected_binding,
                     "description":{"type":"offer","sdp":published_sdp},"channel":datagram_channel_parameters(),"route":hex::encode(owner.lease.local_addr().data()),
                     "quicDialer":quic_dialer.to_string(),"rtcOfferer":connection.local_id().to_string(),"rtcAnswerer":connection.remote_id().to_string(),
-                    "remainingMs":budget.remaining().map_err(error)?.as_millis() as u64,"authorizationRevision":observed,"resourceRevision":transport.resource_revision()})).await.map_err(error)?;
-                let answer = phase(&exchange, "answer").await?;
+                    "remainingMs":budget.remaining().map_err(error)?.as_millis() as u64,"authorizationRevision":observed,"resourceRevision":transport.resource_revision(),"trickleIce":true})).await.map_err(error)?;
+                let answer = await_answer_with_trickle(
+                    &exchange,
+                    &owner.association,
+                    transport.ice_profile(),
+                    &attempt,
+                    &protected_binding,
+                    &mut local_eoc_sent,
+                    &mut remote_buffer,
+                )
+                .await?;
                 if answer["attempt"] != attempt || answer["binding"] != protected_binding || answer["channel"] != datagram_channel_parameters()
                     || answer["description"]["type"] != "answer" {
                     return Err(ControlFailure::InvalidControl);
@@ -781,6 +951,13 @@ pub(super) async fn bootstrap_control_inner(
 
                 init.set_sdp(remote_sdp);
                 JsFuture::from(owner.association.pc.set_remote_description(&init)).await?;
+                remote_eoc_received |= remote_buffer.is_end_of_candidates();
+                for (candidate, sdp_mid, sdp_mline_index) in remote_buffer.drain() {
+                    owner
+                        .association
+                        .add_remote_ice_candidate(&candidate, sdp_mid.as_deref(), sdp_mline_index)
+                        .await?;
+                }
             } else {
                 let request = request.as_ref().ok_or_else(|| ControlFailure::InvalidControl)?;
                 owner.lease.set_remote(iroh_base::CustomAddr::from_parts(crate::rtc_transport::TRANSPORT_ID,
@@ -794,8 +971,6 @@ pub(super) async fn bootstrap_control_inner(
 
                 JsFuture::from(owner.association.pc.set_local_description(&answer)).await?;
 
-                owner.association.gathered().await?;
-
                 let answer = owner.association.pc.local_description().ok_or_else(|| error("RTC browser answer absent"))?;
                 let local_sdp=answer.sdp();
 
@@ -803,10 +978,19 @@ pub(super) async fn bootstrap_control_inner(
 
                 crate::rtc_wire::write_control(&exchange, &json!({"kind":"answer","attempt":attempt,"binding":protected_binding,
                     "channel":datagram_channel_parameters(),"description":{"type":"answer","sdp":published_sdp},
-                    "route":hex::encode(owner.lease.local_addr().data()),"authorizationRevision":observed,"resourceRevision":transport.resource_revision()})).await.map_err(error)?;
+                    "route":hex::encode(owner.lease.local_addr().data()),"authorizationRevision":observed,"resourceRevision":transport.resource_revision(),"trickleIce":true})).await.map_err(error)?;
             }
 
-            owner.association.wait_open().await?;
+            wait_open_with_trickle(
+                &exchange,
+                &owner.association,
+                transport.ice_profile(),
+                &attempt,
+                &protected_binding,
+                &mut local_eoc_sent,
+                &mut remote_eoc_received,
+            )
+            .await?;
 
             // Validate and activate in the same turn as the open wakeup. Awaiting
             // getStats here lets a peer's first QUIC datagram reach an inactive

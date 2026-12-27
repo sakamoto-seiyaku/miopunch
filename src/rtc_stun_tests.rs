@@ -282,7 +282,7 @@ async fn silent_observer_deadline_and_retry_release_driver_sockets() -> Result<(
         let deadline = tokio::time::Instant::now() + Duration::from_millis(150);
         let pc = tokio::time::timeout_at(
             deadline,
-            peer_with_runtime(tx, events, &profile, Some(runtime)),
+            peer_with_runtime_and_loopback(tx, events, &profile, Some(runtime), true),
         )
         .await??;
         let outcome = tokio::time::timeout_at(deadline, async {

@@ -35,7 +35,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     io,
-    sync::{Arc, Mutex as SyncMutex},
+    sync::{
+        Arc, Mutex as SyncMutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -435,6 +438,7 @@ pub type ClipboardCapabilityProbe = Arc<dyn Fn() -> ClipboardCapability + Send +
 
 pub(crate) struct NativeClipboard {
     state: SyncMutex<RelayState>,
+    allow_images: AtomicBool,
     capability_probe: SyncMutex<Option<ClipboardCapabilityProbe>>,
     running: SyncMutex<Option<Running>>,
     setup: Mutex<()>,
@@ -492,6 +496,7 @@ impl NativeClipboard {
                 pending: None,
                 installed: None,
             }),
+            allow_images: AtomicBool::new(true),
             capability_probe: SyncMutex::new(probe),
             running: SyncMutex::new(None),
             setup: Mutex::new(()),
@@ -1047,6 +1052,18 @@ impl NativeClipboard {
         tokio::join!(tasks.shutdown(), file_renders.shutdown());
     }
 
+    pub fn set_allow_images(&self, allow: bool) {
+        self.allow_images.store(allow, Ordering::Release);
+    }
+
+    pub fn allow_images(&self) -> bool {
+        self.allow_images.load(Ordering::Acquire)
+    }
+
+    fn format_allowed(&self, format: Format) -> bool {
+        format != Format::ImagePng || self.allow_images()
+    }
+
     fn local_changed(
         &self,
         session: &Session,
@@ -1061,6 +1078,9 @@ impl NativeClipboard {
         {
             return None;
         }
+        snapshot
+            .formats
+            .retain(|format| self.format_allowed(*format));
         let pinned = match file_selection {
             Ok(pinned) => pinned,
             Err(error) => {
@@ -1114,7 +1134,7 @@ impl NativeClipboard {
         if !session.host.still_current(revision) {
             return Err(ClipboardError::Gone);
         }
-        if format.is_some_and(|format| !state.local.advertises(format)) {
+        if format.is_some_and(|format| !self.format_allowed(format) || !state.local.advertises(format)) {
             return Err(ClipboardError::Unsupported);
         }
         Ok((revision, state.source_cancel.clone()))
@@ -1347,7 +1367,7 @@ impl NativeClipboard {
                     permit.apply(|| finish(&mut stream))?;
                 }
                 Request::Fetch { entry, format } => {
-                    if !formats.contains(&format) {
+                    if !formats.contains(&format) || !self.format_allowed(format) {
                         clipboard::send(&mut stream, &Reply::from(ClipboardError::Unsupported))
                             .await?;
                         finish(&mut stream)?;
@@ -1410,7 +1430,9 @@ impl NativeClipboard {
         permit.apply(|| {
             let local = &state.local;
             Ok(local.offer(Instant::now()).and_then(|mut offer| {
-                offer.formats.retain(|format| formats.contains(format));
+                offer
+                    .formats
+                    .retain(|format| formats.contains(format) && self.format_allowed(*format));
                 let key = EntryRef {
                     source: local.source(),
                     version: offer.entry,
@@ -2368,7 +2390,9 @@ impl NativeClipboard {
                     return Err(ClipboardError::Gone);
                 }
                 let mut formats = session.host.formats();
-                formats.retain(|format| offer.formats.contains(format));
+                formats.retain(|format| {
+                    offer.formats.contains(format) && self.format_allowed(*format)
+                });
                 if formats.is_empty() {
                     return Err(ClipboardError::Unsupported);
                 }
@@ -2518,6 +2542,9 @@ impl NativeClipboard {
                 };
                 let result = {
                     let fetch = async {
+                        if !self.format_allowed(format) {
+                            return Err(ClipboardError::Unsupported);
+                        }
                         let permit = self.authority(session, entry.key.source).await?;
                         let (connection, mut stream, version) = outgoing(session, &permit).await?;
                         if !version.supports(format) {
@@ -3372,6 +3399,97 @@ mod tests {
                 None => return Err(ClipboardError::Stopped),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn allow_images_toggle_filters_outbound_and_inbound_png_while_keeping_plain_text() {
+        let pair = start_pair().await;
+        assert!(pair.source.clipboard_allow_images());
+        assert!(pair.target.clipboard_allow_images());
+
+        // Minimal valid 1x1 transparent PNG (IHDR + IDAT + IEND with valid CRCs).
+        let png: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+
+        // 1. Disable outbound image sync on source: mixed text+PNG publishes only PlainUtf8.
+        pair.source.set_clipboard_allow_images(false);
+        assert!(!pair.source.clipboard_allow_images());
+        pair.source_host.set_local(vec![
+            (Format::PlainUtf8, b"text-stays".to_vec()),
+            (Format::ImagePng, png.clone()),
+        ]);
+
+        wait_until(Duration::from_secs(10), || async {
+            read_status(&pair.target).await.installed >= 1
+        })
+        .await;
+        let (installed, formats) = pair.target_host.installed_entry().unwrap();
+        assert_eq!(formats, vec![Format::PlainUtf8]);
+        let rendered_text = pair
+            .target_host
+            .render_format(installed, Format::PlainUtf8, false)
+            .await
+            .unwrap();
+        assert_eq!(rendered_text, b"text-stays");
+
+        // Pure PNG copy on source while allow_images=false does not install on target.
+        let installed_before = read_status(&pair.target).await.installed;
+        pair.source_host
+            .set_local(vec![(Format::ImagePng, png.clone())]);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(read_status(&pair.target).await.installed, installed_before);
+
+        // 2. Re-enable outbound on source, disable inbound on target: PNG is skipped inbound,
+        //    while mixed text+PNG still installs PlainUtf8 on target.
+        pair.source.set_clipboard_allow_images(true);
+        pair.target.set_clipboard_allow_images(false);
+        assert!(pair.source.clipboard_allow_images());
+        assert!(!pair.target.clipboard_allow_images());
+
+        pair.source_host.set_local(vec![
+            (Format::PlainUtf8, b"inbound-text-only".to_vec()),
+            (Format::ImagePng, png.clone()),
+        ]);
+        wait_until(Duration::from_secs(10), || async {
+            read_status(&pair.target).await.installed > installed_before
+        })
+        .await;
+        let (installed, formats) = pair.target_host.installed_entry().unwrap();
+        assert_eq!(formats, vec![Format::PlainUtf8]);
+        assert_eq!(
+            pair.target_host
+                .render_format(installed, Format::PlainUtf8, false)
+                .await
+                .unwrap(),
+            b"inbound-text-only"
+        );
+
+        // 3. Re-enable inbound on target: PNG syncs end-to-end again.
+        let installed_before_png = read_status(&pair.target).await.installed;
+        pair.target.set_clipboard_allow_images(true);
+        pair.source_host
+            .set_local(vec![(Format::ImagePng, png.clone())]);
+        wait_until(Duration::from_secs(10), || async {
+            read_status(&pair.target).await.installed > installed_before_png
+        })
+        .await;
+        let (installed, formats) = pair.target_host.installed_entry().unwrap();
+        assert_eq!(formats, vec![Format::ImagePng]);
+        assert_eq!(
+            pair.target_host
+                .render_format(installed, Format::ImagePng, false)
+                .await
+                .unwrap(),
+            png
+        );
+
+        pair.source.close().await.unwrap();
+        pair.target.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -5567,6 +5685,14 @@ impl NativeClient {
     pub async fn clipboard_status(&self) -> Result<serde_json::Value, ClientError> {
         let status = self.runtime().clipboard.status_with_capability().await;
         Ok(serde_json::to_value(status)?)
+    }
+
+    pub fn set_clipboard_allow_images(&self, allow: bool) {
+        self.runtime().clipboard.set_allow_images(allow);
+    }
+
+    pub fn clipboard_allow_images(&self) -> bool {
+        self.runtime().clipboard.allow_images()
     }
 }
 

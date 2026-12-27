@@ -4186,6 +4186,52 @@ async fn cli_invite_without_options_still_issues_a_one_time_code() {
 }
 
 #[tokio::test]
+async fn network_policy_prefs_and_daily_subprefs_round_trip_through_the_cli() {
+    let dir = Scratch::new();
+    let pair = file_pair(&dir).await;
+    let server = &pair.upload_server;
+    let peer = &pair.peer;
+
+    let (exit, json) = run_local_cli(server, "network-policy show --json").await;
+    assert_eq!(exit, 0, "network-policy show failed: {json}");
+    let policy_val: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(policy_val["status"], "network_policy");
+    assert!(policy_val["snapshot"]["data_relays"].is_array());
+    assert!(policy_val["snapshot"]["signaling"].is_array());
+    assert!(policy_val["snapshot"]["observation"].is_array());
+
+    let (exit, json) = run_local_cli(
+        server,
+        "network-prefs set --pause-member-relay-on-metered off --json",
+    )
+    .await;
+    assert_eq!(exit, 0, "network-prefs set failed: {json}");
+    let prefs_val: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(prefs_val["status"], "network_prefs");
+    assert_eq!(prefs_val["prefs"]["pause_member_relay_on_metered"], false);
+
+    let (exit, json) = run_local_cli(
+        server,
+        "daily-subprefs set --clipboard-images off --notification-sound off --sync-lock-screen on --json",
+    )
+    .await;
+    assert_eq!(exit, 0, "daily-subprefs set failed: {json}");
+    let sub_val: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(sub_val["status"], "daily_subprefs");
+    assert_eq!(sub_val["subprefs"]["clipboard_allow_images"], false);
+    assert_eq!(sub_val["subprefs"]["notification_sound_enabled"], false);
+    assert_eq!(sub_val["subprefs"]["desktop_input_sync_lock_screen"], true);
+
+    let (exit, json) = run_local_cli(server, &format!("links reprobe {peer} --json")).await;
+    assert_eq!(exit, 0, "links reprobe failed: {json}");
+    let reprobe_val: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(reprobe_val["status"], "ok");
+
+    pair.download_server.shutdown().await;
+    pair.upload_server.shutdown().await;
+}
+
+#[tokio::test]
 async fn notification_acl_and_status_round_trip_through_the_cli() {
     let dir = Scratch::new();
     let pair = file_pair(&dir).await;

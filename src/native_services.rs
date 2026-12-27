@@ -2270,7 +2270,8 @@ impl crate::native_client::NativeClient {
                         expires,
                     },
                 )?;
-                let (issuer, bootstrap) = client_runtime.resources.invitation_contact()?;
+                let (issuer, mut bootstrap) = client_runtime.resources.invitation_contact()?;
+                bootstrap.sanitize_for_guest();
                 let invitation = GuestInvitation {
                     anchor: tx.node.anchor,
                     issuer,

@@ -197,9 +197,22 @@ pub struct ResourceConfig {
     pub lan_discovery: LanDiscovery,
     #[serde(default)]
     pub port_mapping: PortMapping,
+    /// Native UDP listener port override (`None` = OS ephemeral port `0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_listen_port: Option<NonZeroU16>,
     /// Native TCP listener override. The default listens on each available IP family.
     #[serde(default)]
     pub tcp_listen: Option<std::net::SocketAddr>,
+    /// In-memory relay bearer tokens keyed by canonical `resource_origin` (never written to plaintext JSON).
+    #[serde(skip)]
+    pub relay_auth_tokens: BTreeMap<String, zeroize::Zeroizing<String>>,
+    /// In-memory backup side-channel signaling entries exported into invitations.
+    #[serde(skip)]
+    pub bootstrap_signaling: Vec<crate::client_invitation::BootstrapSignaling>,
+    /// Shared live hot-reload override updated atomically without reparsing on every packet send.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub live_override: LiveResourceOverride,
     /// Observation origin to optional per-family dial IPs. Omitted families use DNS.
     #[serde(default)]
     pub observation_addresses: BTreeMap<String, iroh::endpoint::ObservationDialAddresses>,
@@ -227,6 +240,9 @@ pub struct ResourceConfig {
     pub disabled_tcp_addresses: BTreeSet<std::net::SocketAddr>,
     #[serde(default)]
     pub path_selection: crate::path_selection::PathSelectionPolicy,
+    /// Ordered external + preferred-member `DataRelay` priority rankings.
+    #[serde(skip)]
+    pub relay_priority: crate::path_selection::RelayPriorityPolicy,
     /// Overrides the endpoint's QUIC congestion control at startup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub congestion_control: Option<iroh::endpoint::CongestionControl>,
@@ -240,6 +256,70 @@ pub struct ResourceConfig {
 }
 
 const UPDATE_DOMAIN: &[u8] = b"miocube/resource-table/1\0";
+
+pub(crate) type SideChannelDialFuture = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = std::io::Result<(Vec<std::net::SocketAddr>, Option<RelayUrl>)>,
+            > + Send,
+    >,
+>;
+
+pub(crate) type SideChannelDialer =
+    std::sync::Arc<dyn Fn(iroh::EndpointId, Duration) -> SideChannelDialFuture + Send + Sync>;
+
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct LiveResourceOverride {
+    snapshot: std::sync::Arc<std::sync::RwLock<Option<LiveResourceSnapshot>>>,
+    relay_priority: std::sync::Arc<std::sync::RwLock<crate::path_selection::RelayPriorityPolicy>>,
+    side_channel_dialer: std::sync::Arc<std::sync::RwLock<Option<SideChannelDialer>>>,
+}
+
+impl LiveResourceOverride {
+    fn read_snapshot(&self) -> std::sync::RwLockReadGuard<'_, Option<LiveResourceSnapshot>> {
+        self.snapshot.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn relay_priority_handle(
+        &self,
+    ) -> std::sync::Arc<std::sync::RwLock<crate::path_selection::RelayPriorityPolicy>> {
+        self.relay_priority.clone()
+    }
+
+    pub(crate) fn set_side_channel_dialer(&self, dialer: Option<SideChannelDialer>) {
+        *self
+            .side_channel_dialer
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = dialer;
+    }
+
+    pub(crate) fn side_channel_dialer(&self) -> Option<SideChannelDialer> {
+        self.side_channel_dialer
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+pub(crate) struct LiveResourceSnapshot {
+    allowed: Vec<(ResourceOrigin, BTreeSet<ResourceUse>)>,
+    config: Box<ResourceConfig>,
+}
+
+impl std::fmt::Debug for LiveResourceOverride {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LiveResourceOverride(..)")
+    }
+}
+
+impl PartialEq for LiveResourceOverride {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for LiveResourceOverride {}
 
 /// Exact domain-separated table bytes signed with the established Ed25519 API.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -269,7 +349,11 @@ impl Default for ResourceConfig {
                 .into_iter()
                 .map(|url| Resource {
                     url: url.to_string(),
-                    uses: BTreeSet::from([ResourceUse::Observation, ResourceUse::DataRelay]),
+                    uses: BTreeSet::from([
+                        ResourceUse::Observation,
+                        ResourceUse::DataRelay,
+                        ResourceUse::Signaling,
+                    ]),
                     limitation: "number0 public relay: best effort, no availability guarantee; QAD and end-to-end encrypted relay, not membership authority".into(),
                 })
                 .chain([
@@ -309,20 +393,42 @@ impl ResourceConfig {
     }
 
     fn stun_resources(&self, scheme: &str) -> Vec<iroh::RelayUrl> {
-        let mut origins = BTreeMap::new();
-        for resource in self
-            .replacement
-            .as_ref()
-            .unwrap_or(&self.defaults.resources)
-        {
+        if let Some(snapshot) = self.live_override.read_snapshot().as_ref() {
+            return snapshot.config.stun_resources_direct(scheme);
+        }
+        self.stun_resources_direct(scheme)
+    }
+
+    fn stun_resources_direct(&self, scheme: &str) -> Vec<iroh::RelayUrl> {
+        let mut seen = BTreeSet::new();
+        let mut urls = Vec::new();
+        for resource in self.configured_resources() {
             let Ok(url) = resource.url.parse::<iroh::RelayUrl>() else {
                 continue;
             };
-            if url.scheme() == scheme && self.allows(&resource.url, ResourceUse::Observation) {
-                origins.insert(resource_origin(&resource.url).unwrap(), url);
+            if url.scheme() == scheme
+                && self.allows_direct(&resource.url, ResourceUse::Observation)
+                && let Some(origin) = resource_origin(&resource.url)
+                && seen.insert(origin)
+            {
+                urls.push(url);
             }
         }
-        origins.into_values().collect()
+        urls
+    }
+
+    #[cfg(feature = "rtc-probe")]
+    pub fn rtc_ice_profile(&self) -> miocube_core::rtc_ice_profile::RtcIceProfile {
+        let rules: Vec<miocube_types::network_policy::ObservationRule> = self
+            .udp_stun_resources()
+            .into_iter()
+            .map(|url| miocube_types::network_policy::ObservationRule {
+                kind: miocube_types::network_policy::ObservationTransportKind::Stun,
+                url: url.to_string(),
+                enabled: true,
+            })
+            .collect();
+        miocube_core::rtc_ice_profile::RtcIceProfile::from_observation_rules(&rules, &[])
     }
     pub fn with_defaults(defaults: ResourceTable) -> Self {
         Self {
@@ -332,7 +438,11 @@ impl ResourceConfig {
             disabled_uses: BTreeSet::new(),
             lan_discovery: LanDiscovery::Disabled,
             port_mapping: PortMapping::disabled(),
+            udp_listen_port: None,
             tcp_listen: None,
+            relay_auth_tokens: BTreeMap::new(),
+            bootstrap_signaling: Vec::new(),
+            live_override: LiveResourceOverride::default(),
             observation_addresses: BTreeMap::new(),
             observation_quic_ports: BTreeMap::new(),
             udp_direct_disabled: false,
@@ -342,6 +452,7 @@ impl ResourceConfig {
             member_data_relay_disabled: false,
             disabled_tcp_addresses: BTreeSet::new(),
             path_selection: Default::default(),
+            relay_priority: Default::default(),
             congestion_control: None,
             maintenance: Default::default(),
             business_channel: Default::default(),
@@ -350,6 +461,30 @@ impl ResourceConfig {
     }
 
     pub fn allows(&self, url: &str, usage: ResourceUse) -> bool {
+        if let Some(snapshot) = self.live_override.read_snapshot().as_ref() {
+            return snapshot.config.allows_direct(url, usage);
+        }
+        self.allows_direct(url, usage)
+    }
+
+    pub fn allows_relay_transport(&self, url: &str) -> bool {
+        self.allows(url, ResourceUse::DataRelay) || self.allows(url, ResourceUse::Signaling)
+    }
+
+    pub fn relay_priority_rank(&self, url: &RelayUrl) -> u16 {
+        if let Some(snapshot) = self.live_override.read_snapshot().as_ref() {
+            return snapshot
+                .config
+                .relay_priority
+                .external_relay_rank(url)
+                .unwrap_or(u16::MAX);
+        }
+        self.relay_priority
+            .external_relay_rank(url)
+            .unwrap_or(u16::MAX)
+    }
+
+    fn allows_direct(&self, url: &str, usage: ResourceUse) -> bool {
         let Some(origin) = ResourceOrigin::native(url) else {
             return false;
         };
@@ -378,8 +513,23 @@ impl ResourceConfig {
     pub(crate) fn prepare_resource_permission(
         &self,
     ) -> impl Fn(&RelayUrl, ResourceUse) -> bool + Send + Sync + use<> {
-        let allowed: Vec<_> = self
-            .configured_resources()
+        let allowed = self.preparse_allowed_origins();
+        let live = self.live_override.clone();
+        move |url, usage| {
+            if let Some(snapshot) = live.read_snapshot().as_ref() {
+                return snapshot
+                    .allowed
+                    .iter()
+                    .any(|(grant, uses)| grant.grants_relay(uses, url, usage));
+            }
+            allowed
+                .iter()
+                .any(|(grant, uses)| grant.grants_relay(uses, url, usage))
+        }
+    }
+
+    fn preparse_allowed_origins(&self) -> Vec<(ResourceOrigin, BTreeSet<ResourceUse>)> {
+        self.configured_resources()
             .iter()
             .filter_map(|resource| {
                 let origin = ResourceOrigin::native(&resource.url)?;
@@ -391,12 +541,25 @@ impl ResourceConfig {
                     .collect();
                 (!uses.is_empty()).then_some((origin, uses))
             })
-            .collect();
-        move |url, usage| {
-            allowed
-                .iter()
-                .any(|(grant, uses)| grant.grants_relay(uses, url, usage))
-        }
+            .collect()
+    }
+
+    pub(crate) fn install_live_override(&self, mut next: ResourceConfig) {
+        next.live_override = LiveResourceOverride::default();
+        *self
+            .live_override
+            .relay_priority
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = next.relay_priority.clone();
+        let allowed = next.preparse_allowed_origins();
+        *self
+            .live_override
+            .snapshot
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(LiveResourceSnapshot {
+            allowed,
+            config: Box::new(next),
+        });
     }
 
     pub(crate) fn observation_dial_addresses(
@@ -409,12 +572,50 @@ impl ResourceConfig {
             .unwrap_or_default()
     }
 
-    pub fn relay_map(&self, usage: ResourceUse) -> Result<RelayMap, std::io::Error> {
-        self.replacement
-            .as_ref()
-            .unwrap_or(&self.defaults.resources)
+    pub fn set_relay_auth_token(&mut self, url: &str, token: Option<String>) {
+        let Some(origin) = resource_origin(url) else {
+            return;
+        };
+        match token.filter(|t| !t.is_empty()) {
+            Some(secret) => {
+                self.relay_auth_tokens
+                    .insert(origin, zeroize::Zeroizing::new(secret));
+            }
+            None => {
+                self.relay_auth_tokens.remove(&origin);
+            }
+        }
+    }
+
+    pub fn relay_auth_token(&self, url: &str) -> Option<String> {
+        if let Some(snapshot) = self.live_override.read_snapshot().as_ref() {
+            return snapshot.config.relay_auth_token_direct(url);
+        }
+        self.relay_auth_token_direct(url)
+    }
+
+    fn relay_auth_token_direct(&self, url: &str) -> Option<String> {
+        let origin = resource_origin(url)?;
+        self.relay_auth_tokens
+            .get(&origin)
+            .map(|secret| secret.as_str().to_owned())
+    }
+
+    /// Relays enabled for either `DataRelay` or `Signaling` residency/transport, with `auth_token` attached.
+    pub fn relay_map_for_transport(&self) -> Result<RelayMap, std::io::Error> {
+        if let Some(snapshot) = self.live_override.read_snapshot().as_ref() {
+            return snapshot.config.relay_map_for_transport_direct();
+        }
+        self.relay_map_for_transport_direct()
+    }
+
+    fn relay_map_for_transport_direct(&self) -> Result<RelayMap, std::io::Error> {
+        self.configured_resources()
             .iter()
-            .filter(|resource| self.allows(&resource.url, usage))
+            .filter(|resource| {
+                self.allows_direct(&resource.url, ResourceUse::DataRelay)
+                    || self.allows_direct(&resource.url, ResourceUse::Signaling)
+            })
             .filter(|resource| {
                 resource
                     .url
@@ -427,6 +628,83 @@ impl ResourceConfig {
                     .parse::<RelayUrl>()
                     .map(|url| {
                         let mut relay = RelayConfig::from(url);
+                        relay.auth_token = self.relay_auth_token_direct(relay.url.as_str());
+                        relay
+                    })
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(RelayMap::from_iter)
+    }
+
+    pub fn bootstrap_contact(
+        &self,
+    ) -> Result<crate::client_invitation::BootstrapContact, std::io::Error> {
+        if let Some(snapshot) = self.live_override.read_snapshot().as_ref() {
+            return snapshot.config.bootstrap_contact_direct();
+        }
+        self.bootstrap_contact_direct()
+    }
+
+    fn bootstrap_contact_direct(
+        &self,
+    ) -> Result<crate::client_invitation::BootstrapContact, std::io::Error> {
+        let mut relays = Vec::new();
+        let mut seen = BTreeSet::new();
+        for resource in self.configured_resources() {
+            let allows_data = self.allows_direct(&resource.url, ResourceUse::DataRelay);
+            let allows_sig = self.allows_direct(&resource.url, ResourceUse::Signaling);
+            if !(allows_data || allows_sig) {
+                continue;
+            }
+            let Ok(parsed) = resource.url.parse::<RelayUrl>() else {
+                continue;
+            };
+            if !matches!(parsed.scheme(), "http" | "https") {
+                continue;
+            }
+            let canonical = parsed.to_string();
+            if !seen.insert(canonical.clone()) {
+                continue;
+            }
+            let mut entry =
+                crate::client_invitation::BootstrapRelay::new(canonical.clone())
+                    .with_data_relay(allows_data);
+            if let Some(token) = self.relay_auth_token_direct(&canonical) {
+                entry = entry.with_auth_token(token);
+            }
+            relays.push(entry);
+        }
+        Ok(crate::client_invitation::BootstrapContact {
+            relays,
+            signaling: self.bootstrap_signaling.clone(),
+        })
+    }
+
+    pub fn relay_map(&self, usage: ResourceUse) -> Result<RelayMap, std::io::Error> {
+        if let Some(snapshot) = self.live_override.read_snapshot().as_ref() {
+            return snapshot.config.relay_map_direct(usage);
+        }
+        self.relay_map_direct(usage)
+    }
+
+    fn relay_map_direct(&self, usage: ResourceUse) -> Result<RelayMap, std::io::Error> {
+        self.configured_resources()
+            .iter()
+            .filter(|resource| self.allows_direct(&resource.url, usage))
+            .filter(|resource| {
+                resource
+                    .url
+                    .parse::<RelayUrl>()
+                    .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+            })
+            .map(|resource| {
+                resource
+                    .url
+                    .parse::<RelayUrl>()
+                    .map(|url| {
+                        let mut relay = RelayConfig::from(url);
+                        relay.auth_token = self.relay_auth_token_direct(relay.url.as_str());
                         if usage == ResourceUse::Observation {
                             if let Some(quic) = &mut relay.quic {
                                 quic.dial_addresses = self.observation_dial_addresses(&relay.url);
@@ -563,31 +841,54 @@ impl ResourceConfig {
         std::io::Error,
     > {
         let permits_resource = self.prepare_resource_permission();
-        let builder = builder.default_connection_path_selector(
-            self.path_selection
-                .selector_with_native_rtc(rtc_installed)?,
-        );
+        *self
+            .live_override
+            .relay_priority
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = self.relay_priority.clone();
+        let carriers = crate::path_selection::CarrierClasses::native(rtc_installed)
+            .with_relay_priority(self.relay_priority.clone())
+            .with_live_relay_priority(self.live_override.relay_priority_handle());
+        let builder = builder
+            .default_connection_path_selector(self.path_selection.selector_with_carriers(carriers)?);
         let builder = match self.congestion_control {
             Some(control) => builder.congestion_control(control),
             None => builder,
         };
+        let udp_port = self.udp_listen_port.map_or(0, NonZeroU16::get);
         let builder = if self.udp_direct_disabled {
             builder.clear_ip_transports()
         } else {
-            match self.direct_ip_family {
-                DirectIpFamily::Dual => builder,
-                DirectIpFamily::Ipv4Only => builder
+            match (self.direct_ip_family, udp_port) {
+                (DirectIpFamily::Dual, 0) => builder,
+                (DirectIpFamily::Dual, port) => {
+                    let b = builder
+                        .clear_ip_transports()
+                        .bind_addr(std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
+                            std::net::Ipv4Addr::UNSPECIFIED,
+                            port,
+                        )))
+                        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+                    b.bind_addr(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+                        std::net::Ipv6Addr::UNSPECIFIED,
+                        port,
+                        0,
+                        0,
+                    )))
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?
+                }
+                (DirectIpFamily::Ipv4Only, port) => builder
                     .clear_ip_transports()
                     .bind_addr(std::net::SocketAddr::V4(std::net::SocketAddrV4::new(
                         std::net::Ipv4Addr::UNSPECIFIED,
-                        0,
+                        port,
                     )))
                     .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?,
-                DirectIpFamily::Ipv6Only => builder
+                (DirectIpFamily::Ipv6Only, port) => builder
                     .clear_ip_transports()
                     .bind_addr(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
                         std::net::Ipv6Addr::UNSPECIFIED,
-                        0,
+                        port,
                         0,
                         0,
                     )))
@@ -648,10 +949,13 @@ impl ResourceConfig {
                     )
                 })
                 .with_custom_addresses(move |addr| {
-                    if addr.id() == crate::member_transport::DATA_TRANSPORT_ID
-                        && let Some(relay) = &member_relay
-                    {
-                        return relay.permits_address(addr);
+                    if addr.id() == crate::member_transport::DATA_TRANSPORT_ID {
+                        if !custom_config.allows_member_data_relay() {
+                            return false;
+                        }
+                        if let Some(relay) = &member_relay {
+                            return relay.permits_address(addr);
+                        }
                     }
                     custom_config.allows_custom(addr)
                 })
@@ -713,10 +1017,24 @@ impl ResourceConfig {
     }
 
     pub(crate) fn allows_member_data_relay(&self) -> bool {
+        if let Some(snapshot) = self.live_override.read_snapshot().as_ref() {
+            return snapshot.config.allows_member_data_relay_direct();
+        }
+        self.allows_member_data_relay_direct()
+    }
+
+    fn allows_member_data_relay_direct(&self) -> bool {
         !self.member_data_relay_disabled && !self.disabled_uses.contains(&ResourceUse::DataRelay)
     }
 
     pub(crate) fn allows_member_contact_carrier(&self, address: &iroh_base::CustomAddr) -> bool {
+        if let Some(snapshot) = self.live_override.read_snapshot().as_ref() {
+            return !snapshot
+                .config
+                .disabled_uses
+                .contains(&ResourceUse::Signaling)
+                && Self::is_restricted_contact_carrier(address.id());
+        }
         !self.disabled_uses.contains(&ResourceUse::Signaling)
             && Self::is_restricted_contact_carrier(address.id())
     }
@@ -1145,21 +1463,56 @@ pub(crate) fn bounded_contact_hint(
 }
 
 impl ResourceEndpoint {
+    pub fn config(&self) -> &ResourceConfig {
+        &self.config
+    }
+
+    /// Hot-apply an updated [`ResourceConfig`] onto the live endpoint: updates
+    /// pre-parsed [`RelayResourcePolicy`] permissions, reconciles the active
+    /// `RelayMap` (including `auth_token` hot-reload via `insert_relay` and
+    /// pruning disabled relays via `remove_relay`), and refreshes preferred
+    /// member relay ordering.
+    pub(crate) async fn apply_live_resource_config(
+        &self,
+        next: &ResourceConfig,
+        preferred_peers: Vec<iroh::EndpointId>,
+    ) -> std::io::Result<()> {
+        let next_map = next.relay_map_for_transport()?;
+        let previous_urls: BTreeSet<RelayUrl> = {
+            let guard = self.config.live_override.read_snapshot();
+            let active_cfg = guard
+                .as_ref()
+                .map(|snap| snap.config.as_ref())
+                .unwrap_or(self.config.as_ref());
+            active_cfg
+                .relay_map_for_transport_direct()
+                .map(|map| map.urls::<Vec<_>>().into_iter().collect())
+                .unwrap_or_default()
+        };
+        self.config.install_live_override(next.clone());
+
+        let next_urls: BTreeSet<RelayUrl> = next_map.urls::<Vec<_>>().into_iter().collect();
+        for url in &next_urls {
+            if let Some(cfg) = next_map.get(url) {
+                self.endpoint.insert_relay(url.clone(), cfg).await;
+            }
+        }
+        for stale_url in previous_urls.difference(&next_urls) {
+            let _ = self.endpoint.remove_relay(stale_url).await;
+        }
+        if let Some(provider) = &self.member_relay {
+            provider.transport.set_preferred_peers(preferred_peers);
+        }
+        Ok(())
+    }
+
     pub(crate) fn invitation_contact(
         &self,
     ) -> std::io::Result<(
         iroh::EndpointAddr,
         crate::client_invitation::BootstrapContact,
     )> {
-        let bootstrap = crate::client_invitation::BootstrapContact {
-            relays: self
-                .config
-                .relay_map(ResourceUse::DataRelay)?
-                .urls::<Vec<_>>()
-                .into_iter()
-                .map(|url| url.to_string())
-                .collect(),
-        };
+        let bootstrap = self.config.bootstrap_contact()?;
         let mut address = self.endpoint.addr();
         #[cfg(test)]
         if let Ok(extra) = crate::native_pairing::test_delivery::EXTRA_HINT.try_with(|addr| *addr) {
@@ -1171,6 +1524,7 @@ impl ResourceEndpoint {
             }
             iroh::TransportAddr::Relay(url) => {
                 self.config.allows(url.as_str(), ResourceUse::DataRelay)
+                    || self.config.allows(url.as_str(), ResourceUse::Signaling)
             }
             _ => false,
         });
@@ -1801,7 +2155,10 @@ impl ResourceEndpoint {
         let mut candidates = self.contact_candidates(target).await?;
         let restricted =
             self.restricted_member_contacts(candidates.iter().map(|(address, _)| address));
-        candidates.retain(|(address, _)| self.allows_data_path(address));
+        candidates.retain(|(address, _)| match address {
+            iroh::TransportAddr::Relay(url) => self.config.allows_relay_transport(url.as_str()),
+            _ => self.allows_data_path(address),
+        });
         if !self.config.udp_direct_disabled
             && let Some(info) = self.endpoint.remote_info(peer).await
         {
@@ -1819,11 +2176,14 @@ impl ResourceEndpoint {
         }
         use n0_watcher::Watcher;
         let local = self.endpoint.home_relay_status().get();
-        let mut fallbacks: Vec<_> = self.config.relay_map(ResourceUse::DataRelay)?.urls();
+        let mut fallbacks: Vec<_> = self.config.relay_map_for_transport()?.urls();
         fallbacks.sort_by_key(|url| {
-            !local
-                .iter()
-                .any(|status| status.is_connected() && status.url() == url)
+            (
+                !local
+                    .iter()
+                    .any(|status| status.is_connected() && status.url() == url),
+                self.config.relay_priority_rank(url),
+            )
         });
         use crate::connection_coordinator::{AttemptRole, connection_diagnostic::AttemptLog};
         let log = AttemptLog::new(AttemptRole::Initiator, "member_fusion")
@@ -1913,22 +2273,112 @@ impl ResourceEndpoint {
             routes
         };
         let cancellation = tokio_util::sync::CancellationToken::new();
-        let connection = match observe {
+        let side_channel = self.config.live_override.side_channel_dialer();
+        let now = tokio::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        let primary_deadline = if side_channel.is_some() && remaining >= Duration::from_millis(4500)
+        {
+            now + (remaining * 2 / 3)
+        } else {
+            deadline
+        };
+        let primary_result = match &mut observe {
             Some(observe) => {
                 owner
                     .connect_with_routes_observed_until(
                         target,
                         routes,
-                        deadline,
+                        primary_deadline,
                         &cancellation,
-                        observe,
+                        *observe,
                     )
-                    .await?
+                    .await
             }
             None => {
                 owner
-                    .connect_with_routes_until(target, routes, deadline, &cancellation)
-                    .await?
+                    .connect_with_routes_until(target, routes, primary_deadline, &cancellation)
+                    .await
+            }
+        };
+        let connection = match primary_result {
+            Ok(conn) => conn,
+            Err(primary_err) => {
+                let Some(dial_side_channel) = side_channel else {
+                    return Err(primary_err);
+                };
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left < Duration::from_millis(800) {
+                    return Err(primary_err);
+                }
+                let sc_budget = (left * 2 / 3).max(Duration::from_millis(600));
+                let Ok((direct_addrs, home_relay)) = dial_side_channel(peer, sc_budget).await
+                else {
+                    return Err(primary_err);
+                };
+                let mut sc_candidates = Vec::new();
+                for addr in direct_addrs {
+                    if !self.config.udp_direct_disabled
+                        && self.config.allows_direct_socket_addr(&addr)
+                    {
+                        sc_candidates
+                            .push((iroh::TransportAddr::Ip(addr), MemberDialSource::Hint));
+                    }
+                    if !self.config.tcp_direct_disabled
+                        && self.config.allows_direct_socket_addr(&addr)
+                    {
+                        sc_candidates.push((
+                            iroh::TransportAddr::Custom(
+                                crate::tcp_transport::TcpTransport::address(addr),
+                            ),
+                            MemberDialSource::Hint,
+                        ));
+                    }
+                }
+                if let Some(relay_url) = home_relay
+                    && self.config.allows_relay_transport(relay_url.as_str())
+                {
+                    sc_candidates
+                        .push((iroh::TransportAddr::Relay(relay_url), MemberDialSource::Hint));
+                }
+                if sc_candidates.is_empty() {
+                    return Err(primary_err);
+                }
+                self.contacts
+                    .add_endpoint_info(iroh::address_lookup::EndpointInfo::from(
+                        iroh::EndpointAddr::new(peer)
+                            .with_addrs(sc_candidates.iter().map(|(a, _)| a.clone())),
+                    ));
+                let (retry_target, retry_routes) =
+                    iroh::endpoint::MemberDialOptions::from_candidates(peer, sc_candidates, Vec::new());
+                let retry_routes = if self.config.udp_direct_disabled {
+                    retry_routes
+                } else {
+                    retry_routes.with_ip_discovery()
+                };
+                let retry_cancel = tokio_util::sync::CancellationToken::new();
+                match observe {
+                    Some(observe) => {
+                        owner
+                            .connect_with_routes_observed_until(
+                                retry_target,
+                                retry_routes,
+                                deadline,
+                                &retry_cancel,
+                                observe,
+                            )
+                            .await?
+                    }
+                    None => {
+                        owner
+                            .connect_with_routes_until(
+                                retry_target,
+                                retry_routes,
+                                deadline,
+                                &retry_cancel,
+                            )
+                            .await?
+                    }
+                }
             }
         };
         if !restricted.is_empty() {
@@ -1976,6 +2426,57 @@ impl ResourceEndpoint {
         if let Some(contacts) = &self.member_contacts {
             candidates.extend(contacts.candidates(target.id).await?);
         }
+        let has_allowed_relay = candidates.iter().any(|(address, _)| match address {
+            iroh::TransportAddr::Relay(url) => self.config.allows_relay_transport(url.as_str()),
+            _ => false,
+        }) || self
+            .config
+            .relay_map_for_transport()
+            .map(|map| !map.is_empty())
+            .unwrap_or(false);
+        let has_allowed_direct = candidates.iter().any(|(address, _)| match address {
+            iroh::TransportAddr::Ip(addr) => {
+                !self.config.udp_direct_disabled && self.config.allows_direct_socket_addr(addr)
+            }
+            iroh::TransportAddr::Custom(addr) => self.config.allows_custom(addr),
+            _ => false,
+        });
+        if !has_allowed_relay
+            && !has_allowed_direct
+            && let Some(dial_side_channel) = self.config.live_override.side_channel_dialer()
+            && let Ok((direct_addrs, home_relay)) =
+                dial_side_channel(target.id, Duration::from_secs(4)).await
+        {
+            let mut learned = Vec::new();
+            for addr in direct_addrs {
+                if !self.config.udp_direct_disabled && self.config.allows_direct_socket_addr(&addr)
+                {
+                    learned.push(iroh::TransportAddr::Ip(addr));
+                }
+                if !self.config.tcp_direct_disabled && self.config.allows_direct_socket_addr(&addr)
+                {
+                    learned.push(iroh::TransportAddr::Custom(
+                        crate::tcp_transport::TcpTransport::address(addr),
+                    ));
+                }
+            }
+            if let Some(relay_url) = home_relay
+                && self.config.allows_relay_transport(relay_url.as_str())
+            {
+                learned.push(iroh::TransportAddr::Relay(relay_url));
+            }
+            if !learned.is_empty() {
+                self.contacts
+                    .add_endpoint_info(iroh::address_lookup::EndpointInfo::from(
+                        iroh::EndpointAddr::new(target.id).with_addrs(learned.iter().cloned()),
+                    ));
+                candidates.extend(
+                    learned
+                        .into_iter()
+                        .map(|addr| (addr, iroh::endpoint::MemberDialSource::Hint)),
+                );
+            }
+        }
         Ok(candidates)
     }
 
@@ -1987,7 +2488,7 @@ impl ResourceEndpoint {
         {
             target.addrs.extend(
                 self.config
-                    .relay_map(ResourceUse::DataRelay)?
+                    .relay_map_for_transport()?
                     .urls::<Vec<_>>()
                     .into_iter()
                     .map(iroh::TransportAddr::Relay),
@@ -2165,9 +2666,7 @@ impl ResourceEndpoint {
         let mut target = iroh::EndpointAddr::new(peer)
             .with_addrs(candidates.into_iter().map(|(address, _)| address));
         target.addrs.retain(|addr| match addr {
-            iroh::TransportAddr::Relay(url) => {
-                self.config.allows(url.as_str(), ResourceUse::DataRelay)
-            }
+            iroh::TransportAddr::Relay(url) => self.config.allows_relay_transport(url.as_str()),
             iroh::TransportAddr::Custom(addr) => self.config.allows_custom(addr),
             _ => true,
         });
@@ -2198,11 +2697,14 @@ impl ResourceEndpoint {
             if race_relays {
                 use n0_watcher::Watcher;
                 let current = self.endpoint.home_relay_status().get();
-                let mut fallbacks: Vec<_> = self.config.relay_map(ResourceUse::DataRelay)?.urls();
+                let mut fallbacks: Vec<_> = self.config.relay_map_for_transport()?.urls();
                 fallbacks.sort_by_key(|url| {
-                    !current
-                        .iter()
-                        .any(|status| status.is_connected() && status.url() == url)
+                    (
+                        !current
+                            .iter()
+                            .any(|status| status.is_connected() && status.url() == url),
+                        self.config.relay_priority_rank(url),
+                    )
                 });
                 coordinator = coordinator.with_member_relay_fallbacks(
                     fallbacks

@@ -4,7 +4,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -155,6 +158,7 @@ pub struct DesktopInputStatus {
     pub controlled_by: Option<VerifyingKey>,
     pub permitted_members: BTreeSet<VerifyingKey>,
     pub display_sizes: BTreeMap<VerifyingKey, Vec<Rect>>,
+    pub display_refresh_hz: BTreeMap<VerifyingKey, Vec<Option<u16>>>,
     pub handoff_issue: Option<(VerifyingKey, DesktopInputIssue)>,
 }
 
@@ -454,6 +458,46 @@ pub(crate) fn force_return(input: Input, held: impl Fn(PhysicalKey) -> bool) -> 
         .all(|usage| held(PhysicalKey { page: 7, usage }))
 }
 
+/// Returns `true` when `input` triggers an OS lock-screen / session-lock hotkey
+/// (`Win+L` / `Super+L`, `Ctrl+Alt+L`, `Ctrl+Cmd+Q`, or HID Consumer Screen Lock
+/// `page=0x0c, usage=0x019e`).
+pub(crate) fn is_lock_screen_hotkey(input: Input, held: impl Fn(PhysicalKey) -> bool) -> bool {
+    let Input::Key { key, down: true } = input else {
+        return false;
+    };
+    // Dedicated HID Consumer Page AL Terminal Lock / Screensaver key.
+    if key.page == 0x0c && key.usage == 0x019e {
+        return true;
+    }
+    if key.page != 7 {
+        return false;
+    }
+    let ctrl_held =
+        held(PhysicalKey { page: 7, usage: 0xe0 }) || held(PhysicalKey { page: 7, usage: 0xe4 });
+    let alt_held =
+        held(PhysicalKey { page: 7, usage: 0xe2 }) || held(PhysicalKey { page: 7, usage: 0xe6 });
+    let meta_held =
+        held(PhysicalKey { page: 7, usage: 0xe3 }) || held(PhysicalKey { page: 7, usage: 0xe7 });
+    match key.usage {
+        // HID Keyboard `L`: Win/Super+L or Ctrl+Alt+L
+        0x0f => meta_held || (ctrl_held && alt_held),
+        // HID Keyboard `Q`: macOS Ctrl+Cmd+Q
+        0x14 => ctrl_held && meta_held,
+        _ => false,
+    }
+}
+
+fn default_monitor_refresh_hz(monitors: &[Rect]) -> Vec<Option<u16>> {
+    #[cfg(windows)]
+    {
+        crate::desktop_stream::WindowsCaptureHost::query_display_refresh_hz_for_rects(monitors)
+    }
+    #[cfg(not(windows))]
+    {
+        vec![None; monitors.len()]
+    }
+}
+
 impl HeldInput {
     // Only release presses previously injected by this receiver. A press
     // made during the pause never becomes a fresh click or keystroke.
@@ -713,6 +757,10 @@ pub(crate) trait DesktopHost: Send + Sync {
     fn monitor_snapshot(&self) -> Arc<[Rect]> {
         self.monitors().unwrap_or_default().into()
     }
+    fn monitor_refresh_hz_snapshot(&self) -> Vec<Option<u16>> {
+        let monitors = self.monitor_snapshot();
+        default_monitor_refresh_hz(&monitors)
+    }
     fn cursor(&self) -> io::Result<Point>;
     fn capture(&self, enabled: bool);
     #[cfg(any(windows, test))]
@@ -949,6 +997,7 @@ struct State {
     inbound_standby: BTreeMap<VerifyingKey, CancellationToken>,
     drops_in_progress: usize,
     displays: BTreeMap<VerifyingKey, Vec<Rect>>,
+    display_refresh_hz: BTreeMap<VerifyingKey, Vec<Option<u16>>>,
     observed_layout_revision: u64,
     layout_acks: BTreeSet<VerifyingKey>,
     layout_sync_pending: bool,
@@ -958,6 +1007,7 @@ struct State {
 pub(crate) struct NativeDesktopInput {
     path: PathBuf,
     state: Mutex<State>,
+    sync_lock_screen: AtomicBool,
     layout_writer: crate::native_files::PrivateFileOwner,
     #[cfg(test)]
     before_layout_sync: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -1033,6 +1083,7 @@ impl NativeDesktopInput {
         }
         Ok(Arc::new(Self {
             path,
+            sync_lock_screen: AtomicBool::new(false),
             layout_writer: Default::default(),
             #[cfg(test)]
             before_layout_sync: Default::default(),
@@ -1068,6 +1119,7 @@ impl NativeDesktopInput {
                 inbound_standby: BTreeMap::new(),
                 drops_in_progress: 0,
                 displays: BTreeMap::new(),
+                display_refresh_hz: BTreeMap::new(),
                 observed_layout_revision: 0,
                 layout_acks: BTreeSet::new(),
                 layout_sync_pending: false,
@@ -1102,6 +1154,41 @@ impl NativeDesktopInput {
         )
     }
 
+    pub fn set_sync_lock_screen(&self, enabled: bool) {
+        self.sync_lock_screen.store(enabled, Ordering::Release);
+    }
+
+    pub fn sync_lock_screen(&self) -> bool {
+        self.sync_lock_screen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn should_propagate_input(
+        &self,
+        input: Input,
+        held: impl Fn(PhysicalKey) -> bool,
+    ) -> bool {
+        self.sync_lock_screen() || !is_lock_screen_hotkey(input, held)
+    }
+
+    pub(crate) fn remember_display_refresh_hz(
+        &self,
+        peer: VerifyingKey,
+        refresh_hz: &[Option<u16>],
+    ) {
+        let mut state = self.state.lock().unwrap();
+        let allowed = state
+            .access
+            .as_ref()
+            .is_none_or(|access| peer == access.local || member_pair(access, peer));
+        if allowed {
+            if refresh_hz.is_empty() {
+                state.display_refresh_hz.remove(&peer);
+            } else {
+                state.display_refresh_hz.insert(peer, refresh_hz.to_vec());
+            }
+        }
+    }
+
     pub(crate) fn status(&self) -> DesktopInputStatus {
         let state = self.state.lock().unwrap();
         let host = state.host.as_ref();
@@ -1110,8 +1197,17 @@ impl NativeDesktopInput {
             .as_ref()
             .filter(|focus| focus.established && !focus.stop.token.is_cancelled());
         let mut display_sizes = state.displays.clone();
+        let mut display_refresh_hz = state.display_refresh_hz.clone();
         if let (Some(access), Some(host)) = (&state.access, host) {
-            display_sizes.insert(access.local, host.monitor_snapshot().to_vec());
+            let local_monitors = host.monitor_snapshot().to_vec();
+            let local_refresh_hz = host.monitor_refresh_hz_snapshot();
+            display_sizes.insert(access.local, local_monitors);
+            let has_measured_hz = local_refresh_hz.iter().any(Option::is_some);
+            if !local_refresh_hz.is_empty()
+                && (has_measured_hz || !display_refresh_hz.contains_key(&access.local))
+            {
+                display_refresh_hz.insert(access.local, local_refresh_hz);
+            }
         }
         DesktopInputStatus {
             capable: host.is_some() || state.parked_host.is_some(),
@@ -1173,6 +1269,7 @@ impl NativeDesktopInput {
                     .collect()
             }),
             display_sizes,
+            display_refresh_hz,
             handoff_issue: state.handoff_issue,
         }
     }
@@ -1242,6 +1339,13 @@ impl NativeDesktopInput {
             .is_some_and(|access| member_pair(access, peer))
         {
             state.displays.insert(peer, monitors.to_vec());
+            if state
+                .display_refresh_hz
+                .get(&peer)
+                .is_some_and(|hz| hz.len() != monitors.len())
+            {
+                state.display_refresh_hz.remove(&peer);
+            }
         }
     }
 
@@ -1343,6 +1447,9 @@ impl NativeDesktopInput {
             revoked || drag_revoked
         };
         state.displays.retain(|&peer, _| member_pair(access, peer));
+        state
+            .display_refresh_hz
+            .retain(|&peer, _| peer == access.local || member_pair(access, peer));
         state.layout_acks.retain(|&peer| member_pair(access, peer));
         state.standby.retain(|&peer, link| {
             let keep = permitted(access, peer, Direction::Outgoing);
@@ -4033,6 +4140,11 @@ impl Lease {
                         paused = true;
                         continue;
                     }
+                    if !owner.should_propagate_input(input, |key| {
+                        host.held_input().1.keys.contains(&key)
+                    }) {
+                        continue;
+                    }
                     #[cfg(all(target_os = "linux", not(test)))]
                     {
                         let input = match input {
@@ -4864,6 +4976,12 @@ impl Lease {
             return Err("desktop control ended".into());
         }
         let pressed = &mut state.focus.as_mut().expect("focus owned by lease").pressed;
+        if !self
+            .owner
+            .should_propagate_input(input, |key| pressed.keys.contains(&key))
+        {
+            return Ok(());
+        }
         match input {
             Input::Key { key, down: false } if !pressed.keys.contains(&key) => return Ok(()),
             Input::Button {
@@ -5090,6 +5208,45 @@ impl NativeClient {
         self.runtime().desktop_input.status()
     }
 
+    pub fn set_desktop_input_sync_lock_screen(&self, enabled: bool) {
+        self.runtime().desktop_input.set_sync_lock_screen(enabled);
+    }
+
+    pub fn desktop_input_sync_lock_screen(&self) -> bool {
+        self.runtime().desktop_input.sync_lock_screen()
+    }
+
+    /// Check whether a HID key event `(page, usage, down)` should propagate under
+    /// the current `sync_lock_screen` toggle given the currently held `(page, usage)` keys.
+    pub fn desktop_input_allows_hid_key(
+        &self,
+        page: u16,
+        usage: u16,
+        down: bool,
+        held_keys: &[(u16, u16)],
+    ) -> bool {
+        let input = Input::Key {
+            key: PhysicalKey { page, usage },
+            down,
+        };
+        self.runtime().desktop_input.should_propagate_input(
+            input,
+            |key| held_keys.contains(&(key.page, key.usage)),
+        )
+    }
+
+    /// Record per-display refresh rates (`Hz`) for `peer` so idle status
+    /// snapshots expose `"W×H · Hz"` without opening a desktop stream.
+    pub fn set_desktop_input_display_refresh_hz(
+        &self,
+        peer: VerifyingKey,
+        refresh_hz: Vec<Option<u16>>,
+    ) {
+        self.runtime()
+            .desktop_input
+            .remember_display_refresh_hz(peer, &refresh_hz);
+    }
+
     /// Release local capture or incoming control without waiting for the peer.
     /// Returns false if there was no active or pending focus to release.
     pub fn force_release_desktop_input(&self) -> bool {
@@ -5247,6 +5404,67 @@ fn handoff_never_splits_a_local_chord_or_a_left_drag() {
     };
     assert!(force_return(escape, |key| matches!(key.usage, 0xe0 | 0xe2)));
     assert!(!force_return(escape, |key| key.usage == 0xe2));
+}
+
+#[cfg(test)]
+#[test]
+fn lock_screen_hotkey_detection_respects_combos_and_plain_keys() {
+    let key_l_down = Input::Key {
+        key: PhysicalKey {
+            page: 7,
+            usage: 0x0f,
+        },
+        down: true,
+    };
+    let key_l_up = Input::Key {
+        key: PhysicalKey {
+            page: 7,
+            usage: 0x0f,
+        },
+        down: false,
+    };
+    let key_q_down = Input::Key {
+        key: PhysicalKey {
+            page: 7,
+            usage: 0x14,
+        },
+        down: true,
+    };
+    let consumer_lock_down = Input::Key {
+        key: PhysicalKey {
+            page: 0x0c,
+            usage: 0x019e,
+        },
+        down: true,
+    };
+    // Plain L and key-up are never lock-screen hotkeys.
+    assert!(!is_lock_screen_hotkey(key_l_down, |_| false));
+    assert!(!is_lock_screen_hotkey(key_l_up, |k| k.usage == 0xe3));
+    // Win+L / Super+L (Left or Right Meta + L)
+    assert!(is_lock_screen_hotkey(key_l_down, |k| {
+        k == PhysicalKey { page: 7, usage: 0xe3 }
+    }));
+    assert!(is_lock_screen_hotkey(key_l_down, |k| {
+        k == PhysicalKey { page: 7, usage: 0xe7 }
+    }));
+    // Ctrl+Alt+L
+    assert!(is_lock_screen_hotkey(key_l_down, |k| {
+        k.page == 7 && matches!(k.usage, 0xe0 | 0xe2)
+    }));
+    // Ctrl+L alone is NOT a lock-screen hotkey (browser focus address bar).
+    assert!(!is_lock_screen_hotkey(key_l_down, |k| {
+        k == PhysicalKey { page: 7, usage: 0xe0 }
+    }));
+    // macOS Ctrl+Cmd+Q
+    assert!(is_lock_screen_hotkey(key_q_down, |k| {
+        k.page == 7 && matches!(k.usage, 0xe0 | 0xe3)
+    }));
+    // Plain Cmd+Q is not lock-screen
+    assert!(!is_lock_screen_hotkey(key_q_down, |k| {
+        k == PhysicalKey { page: 7, usage: 0xe3 }
+    }));
+    // Dedicated HID Consumer Screen Lock key
+    assert!(is_lock_screen_hotkey(consumer_lock_down, |_| false));
 }
 
 #[cfg(test)]

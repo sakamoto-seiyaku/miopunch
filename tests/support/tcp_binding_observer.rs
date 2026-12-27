@@ -32,18 +32,22 @@ pub async fn tcp_binding_observer_on(
     tokio::task::JoinHandle<()>,
     tokio::sync::mpsc::UnboundedReceiver<SocketAddr>,
 ) {
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
     let (observer, task, mut gated) = tcp_binding_observer_gated(ip, start, reject_first, false).await;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let forward = tokio::spawn(async move {
+        let _abort_inner = AbortOnDrop(task);
         while let Some((peer, release)) = gated.recv().await {
             if let Some(release) = release {
                 let _ = release.send(());
             }
-            if tx.send(peer).is_err() {
-                break;
-            }
+            let _ = tx.send(peer);
         }
-        task.abort();
     });
     (observer, forward, rx)
 }

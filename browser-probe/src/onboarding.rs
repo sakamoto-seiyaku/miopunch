@@ -143,9 +143,9 @@ impl Configuration {
             // The complete invitation's typed descriptor can extend defaults;
             // relay addresses in the endpoint candidate list are only hints.
             for relay in &contact.relays {
-                origin(relay)?;
-                if !self.relays.contains(relay) {
-                    self.relays.push(relay.clone());
+                origin(&relay.url)?;
+                if !self.relays.contains(&relay.url) {
+                    self.relays.push(relay.url.clone());
                 }
             }
         }
@@ -644,9 +644,7 @@ impl BrowserNetwork {
         });
         (
             address,
-            BootstrapContact {
-                relays: relays.iter().map(ToString::to_string).collect(),
-            },
+            BootstrapContact::from_relay_urls(relays.iter().map(ToString::to_string)),
         )
     }
     fn invitation_text(

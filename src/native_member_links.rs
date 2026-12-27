@@ -315,6 +315,105 @@ impl NativeClient {
         .await;
         trace.finish(network, result)
     }
+
+    /// Force an immediate direct-path re-discovery & UDP/TCP hole-punch round
+    /// for `peer`, clearing per-peer contact backoff and returning the updated
+    /// ping receipt alongside the post-reprobe session route & RTT observation.
+    pub async fn reprobe_member_direct(
+        &self,
+        peer: EndpointId,
+    ) -> Result<(MemberPing, Option<MemberLinkSession>), ClientError> {
+        const DIRECT_UDP_BUDGET: Duration = Duration::from_secs(3);
+        const DIRECT_REPAIR_BUDGET: Duration = Duration::from_secs(3);
+
+        let runtime = self.runtime();
+        runtime.require_ready()?;
+        let network = runtime.node.lock().await.anchor;
+        let (owner, _gate) = runtime
+            .resources
+            .member_fusion
+            .as_ref()
+            .ok_or("member transport unavailable")?;
+
+        // 1. Clear every per-peer contact cooldown / punch backoff before reprobing.
+        for class in [
+            crate::resources::ContactClass::Foreground,
+            crate::resources::ContactClass::Recovery,
+            crate::resources::ContactClass::Background,
+            crate::resources::ContactClass::Standby,
+        ] {
+            runtime.resources.reset_contact(peer, class);
+        }
+
+        // 2. Re-feed known endpoint hints into the live connection (if any) and
+        //    acquire or reuse the member session with an active trace.
+        let mut trace = PingTrace::new(peer);
+        trace.begin(MemberPingStage::Connect);
+        owner.learn_path_candidates(EndpointAddr::new(peer)).await;
+        let connect_deadline = Instant::now() + crate::connection_budget::DEFAULT;
+        let connection = runtime
+            .resources
+            .connect_member_observed(
+                EndpointAddr::new(peer),
+                connect_deadline,
+                &mut |acquisition| trace.acquired(acquisition),
+            )
+            .await?;
+        trace.session_id = session_id(&connection);
+
+        // 3. Trigger an immediate bounded direct-path punch & repair round when
+        //    no qualified direct path is currently active.
+        let direct_before = connection.has_qualified_direct();
+        let mut udp_attempted = false;
+        let mut repair_attempted = false;
+        if !direct_before {
+            let cancel = tokio_util::sync::CancellationToken::new();
+            udp_attempted = true;
+            let udp_deadline = Instant::now() + DIRECT_UDP_BUDGET;
+            let _ = connection
+                .coordinate_udp_traversal(udp_deadline, &cancel)
+                .await;
+            if !connection.has_qualified_direct() {
+                repair_attempted = true;
+                let repair_deadline = Instant::now() + DIRECT_REPAIR_BUDGET;
+                let _ = connection
+                    .repair_path_until(repair_deadline, cancel.clone())
+                    .await;
+            }
+        }
+        let direct_after = connection.has_qualified_direct();
+
+        // 4. Observe post-reprobe reachability & RTT via business Ping and capture
+        //    the latest route snapshot from the live member session.
+        let ping_result = exchange_ping(&ServiceContact::Member(connection.clone()), |stage| {
+            trace.begin(stage)
+        })
+        .await;
+        let ping = trace.finish(network, ping_result);
+
+        let classify = runtime.resources.member_path_classifier();
+        let interfaces = runtime.resources.endpoint().interfaces_state();
+        let observed_conn = owner.selected_connection(peer).unwrap_or(connection);
+        let session = Some(MemberLinkSession {
+            id: session_id(&observed_conn),
+            paths: data_paths(&observed_conn, &classify, Some(&interfaces), None),
+        });
+
+        if link_log_enabled() {
+            emit_link(json!({
+                "event": "member-direct-reprobe",
+                "peer": peer.to_string(),
+                "direct_before": direct_before,
+                "direct_after": direct_after,
+                "udp_attempted": udp_attempted,
+                "repair_attempted": repair_attempted,
+                "response_ms": ping.response_time.map(|d| d.as_secs_f64() * 1000.0),
+                "paths": session.as_ref().map(|s| &s.paths),
+            }));
+        }
+
+        Ok((ping, session))
+    }
 }
 
 pub(crate) async fn exchange_ping(

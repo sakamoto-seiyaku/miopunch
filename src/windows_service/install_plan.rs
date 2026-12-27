@@ -1,9 +1,420 @@
 //! Reconcile one authority's inventory at a time. Always inventory again on
 //! retry: the failed operation (or another administrator) may have made progress.
 
-use std::{collections::BTreeMap, fmt, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use crate::windows_service::ServiceConfig;
+
+/// Windows `Run` registry value name used for non-elevated per-user autostart.
+pub const DESKTOP_AUTOSTART_VALUE_NAME: &str = "MioCube";
+/// Linux XDG autostart desktop entry filename under `$XDG_CONFIG_HOME/autostart/`.
+pub const LINUX_AUTOSTART_DESKTOP_FILENAME: &str = "miocube.desktop";
+
+/// Render an XDG autostart `.desktop` entry launching `exe_path` minimized.
+pub fn render_linux_autostart_desktop_entry(exe_path: &Path) -> String {
+    let escaped = escape_desktop_exec_arg(&exe_path.to_string_lossy());
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Version=1.0\n\
+         Name=MioCube\n\
+         Comment=MioCube Desktop Agent\n\
+         Exec={escaped} --minimized\n\
+         Terminal=false\n\
+         X-GNOME-Autostart-enabled=true\n"
+    )
+}
+
+fn escape_desktop_exec_arg(raw: &str) -> String {
+    let needs_quote = raw.is_empty()
+        || raw
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\' | '$' | '`' | ';'));
+    if !needs_quote {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        if matches!(ch, '"' | '\\' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+/// Format the Windows `HKCU\...\Run` command line for desktop autostart.
+pub fn desktop_autostart_windows_command_line(exe_path: &Path) -> String {
+    let raw = exe_path.to_string_lossy();
+    let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    format!("\"{}\" --minimized", trimmed.replace('"', ""))
+}
+
+/// Hermetic helper: query whether Linux XDG desktop autostart is enabled inside `config_dir`
+/// (the directory corresponding to `$XDG_CONFIG_HOME` / `~/.config`).
+pub fn query_linux_desktop_autostart_in(config_dir: &Path) -> Result<bool, String> {
+    let entry_path = config_dir
+        .join("autostart")
+        .join(LINUX_AUTOSTART_DESKTOP_FILENAME);
+    match std::fs::read_to_string(&entry_path) {
+        Ok(content) => {
+            let disabled = content.lines().any(|line| {
+                let trimmed = line.trim();
+                trimmed.eq_ignore_ascii_case("Hidden=true")
+                    || trimmed.eq_ignore_ascii_case("X-GNOME-Autostart-enabled=false")
+            });
+            Ok(!disabled && !content.trim().is_empty())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("read {}: {error}", entry_path.display())),
+    }
+}
+
+/// Hermetic helper: enable or disable Linux XDG desktop autostart inside `config_dir`.
+pub fn set_linux_desktop_autostart_in(
+    config_dir: &Path,
+    enabled: bool,
+    exe_path: Option<&Path>,
+) -> Result<bool, String> {
+    let autostart_dir = config_dir.join("autostart");
+    let entry_path = autostart_dir.join(LINUX_AUTOSTART_DESKTOP_FILENAME);
+    if !enabled {
+        match std::fs::remove_file(&entry_path) {
+            Ok(()) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(format!("remove {}: {error}", entry_path.display())),
+        }
+    }
+    let resolved = resolve_autostart_executable(exe_path)?;
+    std::fs::create_dir_all(&autostart_dir)
+        .map_err(|error| format!("create {}: {error}", autostart_dir.display()))?;
+    let contents = render_linux_autostart_desktop_entry(&resolved);
+    std::fs::write(&entry_path, contents)
+        .map_err(|error| format!("write {}: {error}", entry_path.display()))?;
+    Ok(true)
+}
+
+/// Hermetic helper: evaluate Windows desktop autostart state given injectable
+/// HKCU `Run` reader and optional Windows Service `AUTO_START` probe.
+pub fn query_windows_desktop_autostart_with<FRun, FService>(
+    read_run_value: FRun,
+    service_auto_start: FService,
+) -> Result<bool, String>
+where
+    FRun: FnOnce() -> Result<Option<String>, String>,
+    FService: FnOnce() -> Result<bool, String>,
+{
+    if let Some(value) = read_run_value()?
+        && !value.trim().is_empty()
+    {
+        return Ok(true);
+    }
+    service_auto_start()
+}
+
+/// Hermetic helper: update Windows per-user HKCU `Run` autostart value using
+/// injectable registry write/delete callbacks (never requires UAC elevation).
+pub fn set_windows_desktop_autostart_with<FWrite, FDelete>(
+    enabled: bool,
+    exe_path: Option<&Path>,
+    write_run_value: FWrite,
+    delete_run_value: FDelete,
+) -> Result<bool, String>
+where
+    FWrite: FnOnce(&str) -> Result<(), String>,
+    FDelete: FnOnce() -> Result<(), String>,
+{
+    if !enabled {
+        delete_run_value()?;
+        return Ok(false);
+    }
+    let resolved = resolve_autostart_executable(exe_path)?;
+    let command = desktop_autostart_windows_command_line(&resolved);
+    write_run_value(&command)?;
+    Ok(true)
+}
+
+fn resolve_autostart_executable(exe_path: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(path) = exe_path {
+        if path.as_os_str().is_empty() {
+            return Err("autostart executable path cannot be empty".into());
+        }
+        return Ok(path.to_path_buf());
+    }
+    std::env::current_exe().map_err(|error| format!("resolve current executable: {error}"))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_xdg_config_dir() -> Result<PathBuf, String> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Ok(PathBuf::from(xdg));
+    }
+    let home = std::env::var_os("HOME").ok_or("HOME environment variable is not set")?;
+    Ok(PathBuf::from(home).join(".config"))
+}
+
+#[cfg(windows)]
+mod windows_desktop_autostart {
+    use windows::{
+        Win32::{
+            Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SERVICE_DOES_NOT_EXIST, NO_ERROR},
+            System::{
+                Registry::{
+                    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
+                    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
+                    RegDeleteKeyValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+                },
+                Services::{
+                    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
+                    QueryServiceConfigW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_AUTO_START,
+                    SERVICE_QUERY_CONFIG,
+                },
+            },
+        },
+        core::PCWSTR,
+    };
+
+    use crate::windows_service::DEFAULT_SERVICE_NAME;
+
+    use super::DESKTOP_AUTOSTART_VALUE_NAME;
+
+    const HKCU_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+
+    struct ScHandleGuard(SC_HANDLE);
+    impl Drop for ScHandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseServiceHandle(self.0);
+            }
+        }
+    }
+
+    fn encode_wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub(super) fn read_hkcu_run_value() -> Result<Option<String>, String> {
+        let subkey = encode_wide(HKCU_RUN_SUBKEY);
+        let mut key = HKEY::default();
+        let open = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                None,
+                KEY_QUERY_VALUE,
+                &mut key,
+            )
+        };
+        if open == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if open != NO_ERROR {
+            return Err(format!("RegOpenKeyExW(HKCU Run): error {}", open.0));
+        }
+        let key = RegKeyGuard(key);
+        let name = encode_wide(DESKTOP_AUTOSTART_VALUE_NAME);
+        let mut kind = REG_VALUE_TYPE::default();
+        let mut len = 0u32;
+        let probe = unsafe {
+            RegQueryValueExW(
+                key.0,
+                PCWSTR(name.as_ptr()),
+                None,
+                Some(&mut kind),
+                None,
+                Some(&mut len),
+            )
+        };
+        if probe == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if probe != NO_ERROR || kind != REG_SZ || len > 131_072 {
+            return Err(format!("RegQueryValueExW(HKCU Run): error {}", probe.0));
+        }
+        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
+        let read = unsafe {
+            RegQueryValueExW(
+                key.0,
+                PCWSTR(name.as_ptr()),
+                None,
+                Some(&mut kind),
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut len),
+            )
+        };
+        if read != NO_ERROR || kind != REG_SZ || len % 2 != 0 {
+            return Err(format!("RegQueryValueExW(HKCU Run) read: error {}", read.0));
+        }
+        buf.truncate(len as usize / 2);
+        if buf.last() == Some(&0) {
+            buf.pop();
+        }
+        String::from_utf16(&buf)
+            .map(Some)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(super) fn write_hkcu_run_value(command: &str) -> Result<(), String> {
+        let subkey = encode_wide(HKCU_RUN_SUBKEY);
+        let name = encode_wide(DESKTOP_AUTOSTART_VALUE_NAME);
+        let bytes: Vec<u8> = encode_wide(command)
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut key = HKEY::default();
+        unsafe {
+            let created = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            );
+            if created != NO_ERROR {
+                return Err(format!("RegCreateKeyExW(HKCU Run): error {}", created.0));
+            }
+            let key = RegKeyGuard(key);
+            let written = RegSetValueExW(
+                key.0,
+                PCWSTR(name.as_ptr()),
+                None,
+                REG_SZ,
+                Some(&bytes),
+            );
+            if written != NO_ERROR {
+                return Err(format!("RegSetValueExW(HKCU Run): error {}", written.0));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn delete_hkcu_run_value() -> Result<(), String> {
+        let subkey = encode_wide(HKCU_RUN_SUBKEY);
+        let name = encode_wide(DESKTOP_AUTOSTART_VALUE_NAME);
+        let result = unsafe {
+            RegDeleteKeyValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                PCWSTR(name.as_ptr()),
+            )
+        };
+        if result != NO_ERROR && result != ERROR_FILE_NOT_FOUND {
+            return Err(format!("RegDeleteKeyValueW(HKCU Run): error {}", result.0));
+        }
+        Ok(())
+    }
+
+    pub(super) fn query_service_auto_start() -> Result<bool, String> {
+        let scm = match unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+        {
+            Ok(handle) => ScHandleGuard(handle),
+            Err(_) => return Ok(false),
+        };
+        let service_name = encode_wide(DEFAULT_SERVICE_NAME);
+        let service = match unsafe {
+            OpenServiceW(scm.0, PCWSTR(service_name.as_ptr()), SERVICE_QUERY_CONFIG)
+        } {
+            Ok(handle) => ScHandleGuard(handle),
+            Err(error) if error.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => {
+                return Ok(false);
+            }
+            Err(_) => return Ok(false),
+        };
+        #[repr(align(8))]
+        struct Buffer([u8; 8192]);
+        let mut storage = Buffer([0; 8192]);
+        let mut needed = 0u32;
+        unsafe {
+            let config = storage.0.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+            if QueryServiceConfigW(
+                service.0,
+                Some(config),
+                storage.0.len() as u32,
+                &mut needed,
+            )
+            .is_err()
+            {
+                return Ok(false);
+            }
+            let config = config.read();
+            Ok(config.dwStartType == SERVICE_AUTO_START)
+        }
+    }
+}
+
+/// Query whether MioCube desktop autostart is currently enabled for this user
+/// (on Windows: checks per-user `HKCU\...\Run\MioCube` or an installed
+/// `AUTO_START` MioCube Windows Service; on Linux: checks
+/// `$XDG_CONFIG_HOME/autostart/miocube.desktop`).
+pub fn query_desktop_autostart_enabled() -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        query_windows_desktop_autostart_with(
+            windows_desktop_autostart::read_hkcu_run_value,
+            windows_desktop_autostart::query_service_auto_start,
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let config_dir = linux_xdg_config_dir()?;
+        query_linux_desktop_autostart_in(&config_dir)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Ok(false)
+    }
+}
+
+/// Enable or disable non-elevated per-user desktop autostart for MioCube.
+///
+/// - On Windows: writes or removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MioCube`
+///   without requiring UAC elevation.
+/// - On Linux: writes or removes `$XDG_CONFIG_HOME/autostart/miocube.desktop`.
+pub fn set_desktop_autostart_enabled(
+    enabled: bool,
+    exe_path: Option<&Path>,
+) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        set_windows_desktop_autostart_with(
+            enabled,
+            exe_path,
+            windows_desktop_autostart::write_hkcu_run_value,
+            windows_desktop_autostart::delete_hkcu_run_value,
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let config_dir = linux_xdg_config_dir()?;
+        set_linux_desktop_autostart_in(&config_dir, enabled, exe_path)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (enabled, exe_path);
+        Err("desktop autostart toggle is not supported on this platform".into())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InstallScope {
@@ -2368,6 +2779,90 @@ pub mod release {
             }
             manifest.files[0].sha256 = "no".into();
             assert!(manifest.validate().is_err());
+        }
+
+        #[test]
+        fn desktop_autostart_linux_and_windows_hermetic_roundtrip() {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join("MioCube Onboarding");
+
+            assert!(!super::super::query_linux_desktop_autostart_in(dir.path()).unwrap());
+            assert!(
+                super::super::set_linux_desktop_autostart_in(dir.path(), true, Some(&exe)).unwrap()
+            );
+            assert!(super::super::query_linux_desktop_autostart_in(dir.path()).unwrap());
+            let desktop_path = dir
+                .path()
+                .join("autostart")
+                .join(super::super::LINUX_AUTOSTART_DESKTOP_FILENAME);
+            let contents = std::fs::read_to_string(&desktop_path).unwrap();
+            assert!(contents.contains("[Desktop Entry]"));
+            assert!(contents.contains("--minimized"));
+            assert!(contents.contains("X-GNOME-Autostart-enabled=true"));
+
+            assert!(!super::super::set_linux_desktop_autostart_in(dir.path(), false, None).unwrap());
+            assert!(!super::super::query_linux_desktop_autostart_in(dir.path()).unwrap());
+            assert!(!desktop_path.exists());
+            // Disabling again when already absent stays idempotent.
+            assert!(!super::super::set_linux_desktop_autostart_in(dir.path(), false, None).unwrap());
+
+            // Windows HKCU Run + SCM AUTO_START hermetic helpers.
+            let hkcu_run: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+            assert!(
+                !super::super::query_windows_desktop_autostart_with(
+                    || Ok(hkcu_run.borrow().clone()),
+                    || Ok(false),
+                )
+                .unwrap()
+            );
+            assert!(
+                super::super::query_windows_desktop_autostart_with(
+                    || Ok(hkcu_run.borrow().clone()),
+                    || Ok(true),
+                )
+                .unwrap()
+            );
+            let win_exe =
+                std::path::PathBuf::from(r"C:\Program Files\MioCube\MioCube-Onboarding.exe");
+            assert!(
+                super::super::set_windows_desktop_autostart_with(
+                    true,
+                    Some(&win_exe),
+                    |cmd| {
+                        *hkcu_run.borrow_mut() = Some(cmd.to_owned());
+                        Ok(())
+                    },
+                    || {
+                        *hkcu_run.borrow_mut() = None;
+                        Ok(())
+                    },
+                )
+                .unwrap()
+            );
+            assert_eq!(
+                hkcu_run.borrow().as_deref(),
+                Some(r#""C:\Program Files\MioCube\MioCube-Onboarding.exe" --minimized"#)
+            );
+            assert!(
+                super::super::query_windows_desktop_autostart_with(
+                    || Ok(hkcu_run.borrow().clone()),
+                    || Ok(false),
+                )
+                .unwrap()
+            );
+            assert!(
+                !super::super::set_windows_desktop_autostart_with(
+                    false,
+                    None,
+                    |_| unreachable!(),
+                    || {
+                        *hkcu_run.borrow_mut() = None;
+                        Ok(())
+                    },
+                )
+                .unwrap()
+            );
+            assert!(hkcu_run.borrow().is_none());
         }
     }
 }

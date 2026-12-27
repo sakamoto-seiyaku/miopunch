@@ -106,7 +106,8 @@ pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAcc
         | VirtualNetworkStatus
         | SubnetConflicts { .. }
         | VirtualNetworkAcl { .. }
-        | PortMappingStatus => ReadOnly,
+        | PortMappingStatus
+        | ProbeCustomNode { .. } => ReadOnly,
 
         // Notifications use the same operator gate for ACLs and toggles.
         // Card data and actions never enter this control plane.
@@ -167,10 +168,16 @@ pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAcc
         | WithdrawSubnetRoute { .. }
         // The dispatcher requires Admin if the provider is not this client.
         | SetVirtualIpRule { .. }
-        | SetSubnetRule { .. } => Operator,
+        | SetSubnetRule { .. }
+        | SaveLocalNetworkPrefs { .. }
+        | SetDailyServiceSubprefs { .. }
+        | ReprobeMemberDirect { .. } => Operator,
 
         PrepareEncryptedBackup { .. }
         | CreateTeam { .. }
+        | CreateTeamWithPolicy { .. }
+        | SaveNetworkPolicy { .. }
+        | ResetNetworkPolicyOfficial
         | JoinTeam { .. }
         | StartPairing { .. }
         | ManageDevice { .. }
@@ -424,7 +431,11 @@ impl From<&DesktopInputStatus> for DesktopInputStatusDto {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.clone()))
                 .collect(),
-            display_refresh_hz: std::collections::BTreeMap::new(),
+            display_refresh_hz: status
+                .display_refresh_hz
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
             handoff_issue: status
                 .handoff_issue
                 .map(|(k, issue)| (k.to_string(), issue)),
@@ -474,6 +485,11 @@ impl TryFrom<DesktopInputStatusDto> for DesktopInputStatus {
                 .collect(),
             display_sizes: dto
                 .display_sizes
+                .into_iter()
+                .filter_map(|(k, v)| parse_vk(&k).map(|vk| (vk, v)))
+                .collect(),
+            display_refresh_hz: dto
+                .display_refresh_hz
                 .into_iter()
                 .filter_map(|(k, v)| parse_vk(&k).map(|vk| (vk, v)))
                 .collect(),

@@ -142,6 +142,7 @@ pub(super) async fn show(sink: &mut Bridge) -> (Item, bool) {
         user_session,
         item,
         popup,
+        ..
     } = next(sink).await
     else {
         panic!("expected display")

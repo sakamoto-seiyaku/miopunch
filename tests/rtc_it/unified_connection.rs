@@ -1790,13 +1790,11 @@ async fn relay_hints_cannot_borrow_permission_from_another_origin_or_use() {
         limitation: "approved for observation only".into(),
     });
     let unknown = format!("{}/unknown", b_url.trim_end_matches('/'));
-    let hints = BootstrapContact {
-        relays: vec![a_url.clone(), b_url.clone(), unknown.clone()],
-    };
+    let hints = BootstrapContact::from_relay_urls([a_url.clone(), b_url.clone(), unknown.clone()]);
     hints.validate().unwrap();
     assert!(
         serde_json::from_value::<BootstrapContact>(serde_json::json!({
-            "relays": [b_url],
+            "relays": [{"url": b_url}],
             "unexpected": []
         }))
         .is_err()

@@ -105,13 +105,9 @@ pub(crate) enum Command {
     },
     /// Inspect local UDP, NAT and relay reachability.
     Netcheck,
-    /// Inspect peer paths, optionally measuring throughput.
-    Links {
-        peer: Option<String>,
-        /// Measure throughput to the selected peer.
-        #[arg(long, requires = "peer")]
-        throughput: bool,
-    },
+    /// Inspect peer paths, optionally measuring throughput or re-probing direct routes.
+    #[command(subcommand_negates_reqs = true)]
+    Links(LinksArgs),
     /// Export redacted daemon logs.
     Logs {
         #[arg(long)]
@@ -151,6 +147,15 @@ pub(crate) enum Command {
     /// Manage network roles, custody, rotation, migration and replacement.
     #[command(subcommand)]
     Admin(Admin),
+    /// Inspect or update the Genesis-signed network access policy and custom nodes.
+    #[command(subcommand)]
+    NetworkPolicy(NetworkPolicyCmd),
+    /// Inspect or update local-only network preferences.
+    #[command(subcommand)]
+    NetworkPrefs(NetworkPrefsCmd),
+    /// Inspect or update daily collaboration sub-preferences.
+    #[command(subcommand)]
+    DailySubprefs(DailySubprefsCmd),
 }
 
 #[derive(Args)]
@@ -636,4 +641,70 @@ impl From<Role> for MemberRoleDto {
             Role::Member => Self::Member,
         }
     }
+}
+
+#[derive(Args)]
+pub(crate) struct LinksArgs {
+    #[command(subcommand)]
+    pub action: Option<LinksAction>,
+    pub peer: Option<String>,
+    /// Measure throughput to the selected peer.
+    #[arg(long, requires = "peer", conflicts_with = "reprobe")]
+    pub throughput: bool,
+    /// Clear NAT punch backoff and re-probe direct paths to the selected peer.
+    #[arg(long, requires = "peer", conflicts_with = "throughput")]
+    pub reprobe: bool,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum LinksAction {
+    /// Clear NAT punch backoff and re-probe direct paths to a member peer.
+    Reprobe { peer: String },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum NetworkPolicyCmd {
+    /// Show the current network access policy snapshot.
+    Show,
+    /// Apply a Genesis-signed network access policy from a JSON file (or `-` for stdin).
+    Set {
+        #[arg(value_name = "JSON_FILE")]
+        file: PathBuf,
+    },
+    /// Reset the network access policy to official defaults (Genesis only).
+    Reset,
+    /// Probe a custom node URL and optional relay auth token without saving.
+    ProbeNode {
+        url: String,
+        #[arg(long)]
+        token: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum NetworkPrefsCmd {
+    /// Show local-only network preferences.
+    Show,
+    /// Update local-only network preferences (`--listen-port 0` restores OS random port).
+    Set {
+        #[arg(long)]
+        listen_port: Option<u16>,
+        #[arg(long, value_enum)]
+        pause_member_relay_on_metered: Option<Switch>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum DailySubprefsCmd {
+    /// Show daily collaboration sub-preferences.
+    Show,
+    /// Update daily collaboration sub-preferences.
+    Set {
+        #[arg(long, value_enum)]
+        clipboard_images: Option<Switch>,
+        #[arg(long, value_enum)]
+        notification_sound: Option<Switch>,
+        #[arg(long, value_enum)]
+        sync_lock_screen: Option<Switch>,
+    },
 }

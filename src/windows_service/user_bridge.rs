@@ -3543,6 +3543,133 @@ impl UserControlBackend for ServiceNodeHost {
                         },
                     }
                 }
+                UserControlRequest::CreateTeamWithPolicy { alias, policy } => {
+                    if let Err(err) = policy.validate() {
+                        return UserControlResponse::Error {
+                            message: err.to_string(),
+                        };
+                    }
+                    let alias = match parse_optional_alias(alias) {
+                        Ok(a) => a,
+                        Err(message) => return UserControlResponse::Error { message },
+                    };
+                    match self
+                        .initialize_client(
+                            &conn_cancel,
+                            ServiceInitialization::Create(alias),
+                            false,
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            if let Some(client) = self.active_client()
+                                && let Err(err) = client.save_network_policy(policy).await
+                            {
+                                return UserControlResponse::Error {
+                                    message: err.to_string(),
+                                };
+                            }
+                            UserControlResponse::Ok
+                        }
+                        Err(failure) => UserControlResponse::Error {
+                            message: failure.into_message(),
+                        },
+                    }
+                }
+                UserControlRequest::SaveNetworkPolicy { policy } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.save_network_policy(policy).await {
+                        Ok(snapshot) => UserControlResponse::NetworkPolicySaved { snapshot },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::ResetNetworkPolicyOfficial => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.reset_network_policy_official().await {
+                        Ok(snapshot) => UserControlResponse::NetworkPolicySaved { snapshot },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::ProbeCustomNode { url, auth_token } => {
+                    let token_ref = auth_token.as_ref().map(|s| s.as_str());
+                    match crate::node_probe::probe_custom_node(
+                        &url,
+                        token_ref,
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await
+                    {
+                        Ok(result) => UserControlResponse::CustomNodeProbed { result },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::SaveLocalNetworkPrefs { prefs } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.save_local_network_prefs(prefs).await {
+                        Ok(prefs) => UserControlResponse::LocalNetworkPrefsSaved { prefs },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::SetDailyServiceSubprefs { subprefs } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    match client.set_daily_service_subprefs(subprefs).await {
+                        Ok(subprefs) => UserControlResponse::DailyServiceSubprefsSaved { subprefs },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::ReprobeMemberDirect { peer } => {
+                    let Some(client) = self.active_client() else {
+                        return UserControlResponse::Error {
+                            message: "节点尚未打开".to_owned(),
+                        };
+                    };
+                    let peer_id = match peer.parse() {
+                        Ok(id) => id,
+                        Err(err) => {
+                            return UserControlResponse::Error {
+                                message: format!("invalid peer id: {err}"),
+                            };
+                        }
+                    };
+                    match client.reprobe_member_direct(peer_id).await {
+                        Ok((ping, _)) => {
+                            let links = client.member_links().await;
+                            UserControlResponse::PingResult {
+                                ping: MemberPingDto::from(&ping),
+                                links: MemberLinksDto::from(&links),
+                            }
+                        }
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
                 UserControlRequest::JoinTeam {
                     invitation_text,
                     alias,

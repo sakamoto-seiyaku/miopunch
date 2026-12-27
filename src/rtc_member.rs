@@ -6,12 +6,15 @@ use crate::{
     admission_gate::{AdmissionGate, ProtocolScope},
     rtc_association::{
         CHANNEL_ID, CONTINUITY_BINDING_LABEL, CONTINUITY_MARKER, DATAGRAM_CHANNEL_LABEL,
-        DATAGRAM_CHANNEL_PROTOCOL, QUEUE_BYTES, RtcDeadline, attempt_context,
-        datagram_channel_parameters,
+        DATAGRAM_CHANNEL_PROTOCOL, QUEUE_BYTES, RTC_PROBE_TRICKLE_MARKER, RtcDeadline,
+        attempt_context, datagram_channel_parameters,
     },
-    rtc_probe::{self, Result},
+    rtc_probe::{self, LocalIceSignal, Result},
     rtc_transport::{MAX_DATAGRAM, RtcDatagramIo, RtcRouteLease, RtcTransport, TRANSPORT_ID},
-    rtc_wire::{read_optional_frame, write_frame},
+    rtc_wire::{
+        RtcTrickleFrame, TrickleCandidateBuffer, end_of_candidates_value, parse_trickle_frame,
+        read_frame, read_optional_frame, trickle_candidate_value, write_frame,
+    },
 };
 use bytes::BytesMut;
 use futures_util::future::poll_fn;
@@ -28,7 +31,10 @@ use std::{
 };
 use webrtc::{
     data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit},
-    peer_connection::{PeerConnection, RTCSessionDescription, RTCStatsReportEntry, StatsSelector},
+    peer_connection::{
+        PeerConnection, RTCIceCandidateInit, RTCSessionDescription, RTCStatsReportEntry,
+        StatsSelector,
+    },
 };
 
 fn session_binding(connection: &(impl AuthenticatedControl + ?Sized)) -> Result<[u8; 32]> {
@@ -71,6 +77,22 @@ pub async fn serve_stream(
             write_frame(&mut send, &json!({"sequence":message["sequence"],"payload":message["payload"],"streamId":stream_id,"stableId":connection.stable_id(),"bindingUnchanged":session_binding(&connection)? == binding})).await?;
         }
         send.finish()?;
+        return Ok(());
+    }
+    if length == 4 && &prefix == RTC_PROBE_TRICKLE_MARKER {
+        let value = read_frame(&mut recv).await?;
+        if value["protocol"] != "miocube/rtc-probe/1" {
+            return Err("invalid RTC trickle probe protocol".into());
+        }
+        rtc_probe::serve_trickle(
+            &connection,
+            &gate,
+            local_id.to_string(),
+            value,
+            &mut send,
+            &mut recv,
+        )
+        .await?;
         return Ok(());
     }
     let mut request = prefix[..length].to_vec();
@@ -290,14 +312,65 @@ async fn pump(
     outcome?
 }
 
-async fn phase(exchange: &ControlExchange, expected: &str, budget: RtcDeadline) -> Result<Value> {
-    let message =
-        tokio::time::timeout(budget.remaining()?, crate::rtc_wire::read_control(exchange))
-            .await??;
-    if message["kind"] != expected {
-        return Err(format!("expected RTC {expected}, got {}", message["kind"]).into());
+async fn send_local_trickle(
+    exchange: &ControlExchange,
+    profile: &crate::rtc_ice_profile::RtcIceProfile,
+    attempt: &str,
+    binding: &str,
+    signal: LocalIceSignal,
+    local_eoc_sent: &mut bool,
+) -> Result<()> {
+    match signal {
+        LocalIceSignal::Candidate(init) => {
+            if !init.candidate.is_empty() && profile.allow_local_candidate(&init.candidate)? {
+                let frame = trickle_candidate_value(
+                    attempt,
+                    binding,
+                    init.candidate,
+                    init.sdp_mid,
+                    init.sdp_mline_index,
+                );
+                crate::rtc_wire::write_control(exchange, &frame).await?;
+            }
+        }
+        LocalIceSignal::EndOfCandidates => {
+            if !*local_eoc_sent {
+                *local_eoc_sent = true;
+                let frame = end_of_candidates_value(attempt, binding);
+                crate::rtc_wire::write_control(exchange, &frame).await?;
+            }
+        }
     }
-    Ok(message)
+    Ok(())
+}
+
+async fn apply_remote_trickle(
+    pc: &Arc<dyn PeerConnection>,
+    profile: &crate::rtc_ice_profile::RtcIceProfile,
+    frame: RtcTrickleFrame,
+    remote_eoc_received: &mut bool,
+) -> Result<()> {
+    match frame {
+        RtcTrickleFrame::TrickleCandidate {
+            candidate,
+            sdp_mid,
+            sdp_mline_index,
+        } => {
+            profile.check_remote_candidate(&candidate)?;
+            pc.add_ice_candidate(RTCIceCandidateInit {
+                candidate,
+                sdp_mid,
+                sdp_mline_index,
+                username_fragment: None,
+                url: None,
+            })
+            .await?;
+        }
+        RtcTrickleFrame::EndOfCandidates => {
+            *remote_eoc_received = true;
+        }
+    }
+    Ok(())
 }
 
 async fn path_probe(
@@ -451,13 +524,13 @@ async fn upgrade(
         ))?;
     }
     let socket_before = rtc_probe::sockets();
-    let (gathered, mut gather_rx) = tokio::sync::mpsc::channel(1);
+    let (trickle_tx, mut trickle_rx) = tokio::sync::mpsc::channel(128);
     let events = Arc::new(Mutex::new(Vec::new()));
     let preparation_io = lease.io();
     let pc = preparation_io
         .while_current(tokio::time::timeout(
             budget.remaining()?,
-            rtc_probe::peer_with_profile(gathered, events.clone(), transport.ice_profile()),
+            rtc_probe::peer_with_trickle(trickle_tx, events.clone(), transport.ice_profile()),
         ))
         .await???;
     // Dropping a hook future must retire its exact route and close the PC,
@@ -502,29 +575,72 @@ async fn upgrade(
             if control && transport.holds_cleanup_fixture() {
                 fixture_channel = Some(dc.clone());
             }
+            let binding_str = request["binding"]
+                .as_str()
+                .ok_or("RTC binding missing")?
+                .to_owned();
+            let mut remote_trickle_buffer = TrickleCandidateBuffer::default();
+            let mut local_eoc_sent = false;
+            let mut remote_eoc_received = false;
+
             if offerer {
                 let offer = pc.create_offer(None).await?;
-
                 pc.set_local_description(offer).await?;
-
-                tokio::time::timeout(budget.remaining()?, gather_rx.recv())
-                    .await?
-                    .ok_or("RTC gathering ended")?;
 
                 let mut offer = pc
                     .local_description()
                     .await
                     .ok_or("RTC native offer absent")?;
-
                 offer.sdp = transport.ice_profile().local_sdp(&offer.sdp)?;
 
                 request["description"] = serde_json::to_value(offer)?;
                 request["route"] = json!(hex::encode(lease.local_addr().data()));
                 request["remainingMs"] = json!(budget.remaining()?.as_millis() as u64);
+                request["trickleIce"] = json!(true);
 
                 crate::rtc_wire::write_control(exchange, &request).await?;
 
-                let answer = phase(exchange, "answer", budget).await?;
+                let answer_deadline = tokio::time::Instant::now() + budget.remaining()?;
+                let answer_sleep = tokio::time::sleep_until(answer_deadline);
+                tokio::pin!(answer_sleep);
+                let mut read_fut = Box::pin(crate::rtc_wire::read_control(exchange));
+                let answer = loop {
+                    tokio::select! { biased;
+                        _ = &mut answer_sleep => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "RTC caller deadline exceeded",
+                            ).into());
+                        }
+                        incoming = &mut read_fut => {
+                            let message = incoming?;
+                            if let Some(frame) = parse_trickle_frame(&message, &attempt, &binding_str)? {
+                                if let RtcTrickleFrame::TrickleCandidate { ref candidate, .. } = frame {
+                                    transport.ice_profile().check_remote_candidate(candidate)?;
+                                }
+                                remote_trickle_buffer.push_frame(frame)?;
+                                read_fut = Box::pin(crate::rtc_wire::read_control(exchange));
+                            } else if message["kind"] == "answer" {
+                                break message;
+                            } else {
+                                return Err(format!("expected RTC answer, got {}", message["kind"]).into());
+                            }
+                        }
+                        sig = trickle_rx.recv(), if !local_eoc_sent => {
+                            let sig = sig.unwrap_or(LocalIceSignal::EndOfCandidates);
+                            send_local_trickle(
+                                exchange,
+                                transport.ice_profile(),
+                                &attempt,
+                                &binding_str,
+                                sig,
+                                &mut local_eoc_sent,
+                            )
+                            .await?;
+                        }
+                    }
+                };
+                drop(read_fut);
 
                 if answer["attempt"] != request["attempt"]
                     || answer["binding"] != request["binding"]
@@ -543,35 +659,104 @@ async fn upgrade(
                 ))?;
 
                 pc.set_remote_description(remote).await?;
+                remote_eoc_received |= remote_trickle_buffer.is_end_of_candidates();
+                for (candidate, sdp_mid, sdp_mline_index) in remote_trickle_buffer.drain() {
+                    pc.add_ice_candidate(RTCIceCandidateInit {
+                        candidate,
+                        sdp_mid,
+                        sdp_mline_index,
+                        username_fragment: None,
+                        url: None,
+                    })
+                    .await?;
+                }
             } else {
                 pc.set_remote_description(offer.ok_or("RTC peer offer absent")?)
                     .await?;
                 pc.set_local_description(pc.create_answer(None).await?)
                     .await?;
-                tokio::time::timeout(budget.remaining()?, gather_rx.recv())
-                    .await?
-                    .ok_or("RTC gathering ended")?;
                 let mut answer = pc
                     .local_description()
                     .await
                     .ok_or("RTC native answer absent")?;
-
                 answer.sdp = transport.ice_profile().local_sdp(&answer.sdp)?;
 
-                crate::rtc_wire::write_control(exchange, &json!({"kind":"answer","attempt":request["attempt"],"binding":request["binding"],"channel":datagram_channel_parameters(),"description":answer,"route":hex::encode(lease.local_addr().data()),"authorizationRevision":qualification.revision(),"resourceRevision":transport.resource_revision()})).await?;
+                crate::rtc_wire::write_control(
+                    exchange,
+                    &json!({
+                        "kind": "answer",
+                        "attempt": request["attempt"],
+                        "binding": request["binding"],
+                        "channel": datagram_channel_parameters(),
+                        "description": answer,
+                        "route": hex::encode(lease.local_addr().data()),
+                        "authorizationRevision": qualification.revision(),
+                        "resourceRevision": transport.resource_revision(),
+                        "trickleIce": true,
+                    }),
+                )
+                .await?;
             }
 
+            let open_deadline = tokio::time::Instant::now() + budget.remaining()?;
+            let open_sleep = tokio::time::sleep_until(open_deadline);
+            tokio::pin!(open_sleep);
+            let mut dc_poll = Box::pin(dc.poll());
+            let mut read_fut = Box::pin(crate::rtc_wire::read_control(exchange));
             loop {
-                let event = tokio::time::timeout(budget.remaining()?, dc.poll()).await?;
-
-                match event {
-                    Some(DataChannelEvent::OnOpen) => break,
-                    Some(DataChannelEvent::OnClose | DataChannelEvent::OnError) | None => {
-                        return Err("RTC native channel did not open".into());
+                tokio::select! { biased;
+                    _ = &mut open_sleep => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "RTC caller deadline exceeded",
+                        ).into());
                     }
-                    _ => {}
+                    event = &mut dc_poll => match event {
+                        Some(DataChannelEvent::OnOpen) => break,
+                        Some(DataChannelEvent::OnClose | DataChannelEvent::OnError) | None => {
+                            return Err("RTC native channel did not open".into());
+                        }
+                        _ => {
+                            dc_poll = Box::pin(dc.poll());
+                        }
+                    },
+                    sig = trickle_rx.recv(), if !local_eoc_sent => {
+                        let sig = sig.unwrap_or(LocalIceSignal::EndOfCandidates);
+                        send_local_trickle(
+                            exchange,
+                            transport.ice_profile(),
+                            &attempt,
+                            &binding_str,
+                            sig,
+                            &mut local_eoc_sent,
+                        )
+                        .await?;
+                    },
+                    incoming = &mut read_fut, if !remote_eoc_received => match incoming {
+                        Ok(value) => {
+                            if let Some(frame) = parse_trickle_frame(&value, &attempt, &binding_str)? {
+                                apply_remote_trickle(
+                                    &pc,
+                                    transport.ice_profile(),
+                                    frame,
+                                    &mut remote_eoc_received,
+                                )
+                                .await?;
+                            } else if value["kind"] == "failed" {
+                                return Err(format!("RTC peer failed: {}", value["failure"]).into());
+                            }
+                            if !remote_eoc_received {
+                                read_fut = Box::pin(crate::rtc_wire::read_control(exchange));
+                            }
+                        }
+                        Err(_) => {
+                            remote_eoc_received = true;
+                        }
+                    },
                 }
             }
+            drop(dc_poll);
+            drop(read_fut);
 
             let attributes = rtc_probe::channel_attributes(&dc).await?;
             let mut parameters = datagram_channel_parameters();

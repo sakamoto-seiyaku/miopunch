@@ -115,8 +115,8 @@ impl PreparedNode {
             // this inherited list. Rebuild grants from typed descriptors.
             configuration.relays = Configuration::default().relays;
             for relay in &invitation.bootstrap().relays {
-                if !configuration.relays.contains(relay) {
-                    configuration.relays.push(relay.clone());
+                if !configuration.relays.contains(&relay.url) {
+                    configuration.relays.push(relay.url.clone());
                 }
             }
         }
