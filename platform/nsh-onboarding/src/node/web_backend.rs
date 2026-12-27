@@ -145,6 +145,9 @@ impl local::LocalHost for Browser {
         Box::pin(async move {
             let command = match action {
                 Action::Create(alias) => json!(["create", alias]),
+                Action::CreateTeamWithPolicy { display_name, .. } => {
+                    json!(["create", display_name.unwrap_or_default()])
+                }
                 Action::Join {
                     invitation, alias, ..
                 } => json!([

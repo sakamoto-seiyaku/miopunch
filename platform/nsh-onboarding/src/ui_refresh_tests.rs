@@ -7580,6 +7580,7 @@ mod notification_ui {
         Command::Show {
             user_session: USER,
             popup: false,
+            sound_enabled: true,
             item: NotificationFeedItemDto {
                 origin_device_id: KEY.0,
                 epoch: KEY.1,
@@ -7626,6 +7627,7 @@ mod notification_ui {
             Command::Show {
                 user_session: USER,
                 popup: false,
+                sound_enabled: true,
                 item,
             },
             2,

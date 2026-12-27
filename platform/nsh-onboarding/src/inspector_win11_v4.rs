@@ -13,7 +13,7 @@ use nsh_core::{
 };
 
 use crate::{
-    Overlay, Ui,
+    Overlay, Route, SettingsSheetPage, Ui,
     diag_slots::{PeerHealthTone, peer_health_badge},
     node::{Action, Snapshot},
     shell_win11_v4::fluent_toggle_switch,
@@ -65,7 +65,7 @@ const INBOUND_SERVICES: [(AclService, &str, &str); 5] = [
     ),
 ];
 
-fn inbound_service_state(
+pub(crate) fn inbound_service_state(
     s: &Snapshot,
     peer_id: &str,
     peer_node_id: Option<NodeId>,
@@ -190,7 +190,7 @@ fn inbound_service_state(
     }
 }
 
-fn dispatch_peer_acl(
+pub(crate) fn dispatch_peer_acl(
     ui: Ui,
     peer_id: &str,
     peer_node_id: Option<NodeId>,
@@ -274,6 +274,24 @@ pub(crate) fn render_inspector(ui: Ui, peer_id: String, p: UiPalette) -> AnyElem
     .into_element()
 }
 
+fn inspector_pane_bg(p: UiPalette) -> Color {
+    crate::theme_v4::fluent_inspector_pane_bg(p)
+}
+
+fn format_win11_path_label(raw: &str) -> (String, bool) {
+    if let Some(rest) = raw.strip_prefix("中转偏慢 · ") {
+        (format!("中继 · {rest}"), true)
+    } else if let Some(rest) = raw.strip_prefix("中转 ") {
+        (format!("中继 · {rest}"), true)
+    } else if raw == "中转连接" {
+        ("中继".to_owned(), true)
+    } else if raw.contains("中继") || raw.contains("中转") {
+        (raw.to_owned(), true)
+    } else {
+        (raw.to_owned(), false)
+    }
+}
+
 fn close_inspector(ui: Ui) {
     ui.inspector_inbound_subpage.set(false);
     ui.selected_inspector_peer.set(None);
@@ -318,53 +336,53 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
     let id_diag = peer_id.clone();
     let health_badge = dynamic(move || {
         let badge = peer_health_badge(ui, &id_badge);
-        let (bg, border, ink) = match badge.tone {
-            PeerHealthTone::Normal => (p.green_soft, p.green_border, p.green_ink),
-            PeerHealthTone::SlowRelay | PeerHealthTone::DegradedDirect => {
-                (p.amber_soft, p.amber_border, p.amber_ink)
-            }
-            PeerHealthTone::Offline => (p.bg_subtle, p.border, p.text_2),
+        let (calm_label, is_relay) = format_win11_path_label(&badge.label);
+        let is_warn = matches!(
+            badge.tone,
+            PeerHealthTone::SlowRelay | PeerHealthTone::DegradedDirect
+        ) || is_relay;
+        let ink = match badge.tone {
+            PeerHealthTone::SlowRelay | PeerHealthTone::DegradedDirect => p.amber_ink,
+            PeerHealthTone::Normal if is_relay => p.amber_ink,
+            PeerHealthTone::Normal => p.text_2,
+            PeerHealthTone::Offline => p.text_3,
         };
-        let label = badge.label;
-        if badge.clickable_diag {
+        if badge.clickable_diag || is_relay {
             let diag_peer = id_diag.clone();
+            let display = if is_warn {
+                format!("{calm_label} ›")
+            } else {
+                calm_label
+            };
             button()
-                .accessibility_label(Some(SharedString::from(format!("排查链路：{label}"))))
+                .accessibility_label(Some(SharedString::from(format!("查看连接路径：{display}"))))
                 .flex_shrink_0()
                 .h(px(22.0))
-                .px(px(6.0))
+                .px(px(5.0))
                 .rounded(px(4.0))
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .hover(move |s| s.opacity(0.88))
+                .bg(Color::TRANSPARENT)
+                .hover(move |s| s.bg(p.bg_hover))
                 .items_center()
                 .justify_center()
-                .on_press(move || ui.open_diag(Some(diag_peer.clone())))
+                .on_press(move || {
+                    if is_relay {
+                        ui.navigate(Route::SettingsPage(SettingsSheetPage::Relay));
+                    } else {
+                        ui.open_diag(Some(diag_peer.clone()));
+                    }
+                })
                 .child(
-                    text(label)
-                        .text_size(px(11.0))
+                    text(display)
+                        .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(ink),
                 )
                 .into_element()
         } else {
-            view()
+            text(calm_label)
                 .flex_shrink_0()
-                .h(px(22.0))
-                .px(px(6.0))
-                .rounded(px(4.0))
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .items_center()
-                .justify_center()
-                .child(
-                    text(label)
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ink),
-                )
+                .text_size(px(11.5))
+                .text_color(ink)
                 .into_element()
         }
     });
@@ -425,9 +443,9 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                         .h(px(26.0))
                         .px(px(8.0))
                         .rounded(px(4.0))
-                        .bg(p.bg_subtle)
+                        .bg(p.bg_card)
                         .border_1()
-                        .border_color(p.border)
+                        .border_color(p.border_strong)
                         .hover(move |s| s.bg(p.bg_hover))
                         .items_center()
                         .justify_center()
@@ -445,6 +463,117 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                 )
                 .child(close_icon_button(ui, p)),
         );
+
+    // 1b. Calm link status + direct reprobe card (when online)
+    let id_conn = peer_id.clone();
+    let id_reprobe = peer_id.clone();
+    let connection_card = dynamic(move || {
+        if !peer_meta.with(|m| m.1) {
+            return None;
+        }
+        let badge = peer_health_badge(ui, &id_conn);
+        let (calm_label, is_relay) = format_win11_path_label(&badge.label);
+        let is_warn = matches!(
+            badge.tone,
+            PeerHealthTone::SlowRelay | PeerHealthTone::DegradedDirect
+        ) || is_relay;
+        let reprobe_peer = id_reprobe.clone();
+        let status_peer = id_conn.clone();
+
+        Some(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(8.0))
+                .bg(p.bg_card)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            button()
+                                .accessibility_label(Some(SharedString::from(format!(
+                                    "连接路径：{calm_label}"
+                                ))))
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .bg(Color::TRANSPARENT)
+                                .rounded(px(4.0))
+                                .on_press(move || {
+                                    if is_relay {
+                                        ui.navigate(Route::SettingsPage(SettingsSheetPage::Relay));
+                                    } else {
+                                        ui.open_diag(Some(status_peer.clone()));
+                                    }
+                                })
+                                .child(
+                                    view()
+                                        .size(px(6.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(if is_warn { p.amber } else { p.green }),
+                                )
+                                .child(
+                                    text(if is_relay {
+                                        format!("{calm_label} ›")
+                                    } else {
+                                        calm_label
+                                    })
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_warn { p.amber_ink } else { p.text_1 })
+                                    .truncate(),
+                                ),
+                        )
+                        .child(
+                            text(if is_relay {
+                                "当前经中继转发 · 点击管理中继策略"
+                            } else {
+                                "直连路径状态正常"
+                            })
+                            .text_size(px(11.0))
+                            .text_color(p.text_3)
+                            .truncate(),
+                        ),
+                )
+                .child(
+                    button()
+                        .accessibility_label(Some(SharedString::from("重新探测直连")))
+                        .flex_shrink_0()
+                        .h(px(26.0))
+                        .px(px(9.0))
+                        .rounded(px(4.0))
+                        .bg(p.bg_card)
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .hover(move |s| s.bg(p.bg_hover))
+                        .active(|s| s.opacity(0.85))
+                        .items_center()
+                        .justify_center()
+                        .on_press(move || {
+                            ui.send(Action::ReprobeMemberDirect {
+                                peer_id: reprobe_peer.clone(),
+                            });
+                            ui.show_toast("正在重新探测直连路径…".into());
+                        })
+                        .child(
+                            text("重新探测直连")
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_1),
+                        ),
+                ),
+        )
+    });
 
     // 2. Outbound Remote Desktop Caps card (strictly no dark orb preview, no reset-default button)
     let id_caps = peer_id.clone();
@@ -474,7 +603,7 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                 .grid_template_columns(SharedString::from("1fr 1fr 1fr 1fr 1fr"))
                 .gap(px(2.0))
                 .p(px(2.0))
-                .rounded(px(6.0))
+                .rounded(px(4.0))
                 .bg(p.bg_subtle)
                 .border_1()
                 .border_color(p.border);
@@ -518,7 +647,7 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                 .grid_template_columns(SharedString::from("1fr 1fr 1fr 1fr 1fr"))
                 .gap(px(2.0))
                 .p(px(2.0))
-                .rounded(px(6.0))
+                .rounded(px(4.0))
                 .bg(p.bg_subtle)
                 .border_1()
                 .border_color(p.border);
@@ -549,7 +678,7 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
             view()
                 .flex_col()
                 .rounded(px(8.0))
-                .bg(p.bg_canvas)
+                .bg(p.bg_card)
                 .border_1()
                 .border_color(p.border)
                 .overflow_hidden()
@@ -567,7 +696,7 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
     let entries_card = view()
         .flex_col()
         .rounded(px(8.0))
-        .bg(p.bg_canvas)
+        .bg(p.bg_card)
         .border_1()
         .border_color(p.border)
         .overflow_hidden()
@@ -668,7 +797,7 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
         .flex_col()
         .flex_1()
         .min_h(px(0.0))
-        .bg(p.bg_card)
+        .bg(inspector_pane_bg(p))
         .child(top_header)
         .child(
             scroll().flex_1().min_h(px(0.0)).child(
@@ -677,6 +806,7 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                     .gap(px(14.0))
                     .p(px(14.0))
                     .pb(px(36.0))
+                    .child(connection_card)
                     .child(stream_section)
                     .child(entries_card),
             ),
@@ -690,20 +820,24 @@ fn fluent_seg_item(
     p: UiPalette,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
+    let active_bg = crate::theme_v4::fluent_segmented_active_bg(p);
     button()
         .accessibility_label(Some(SharedString::from(label)))
         .selected(active)
-        .relative()
         .flex_col()
         .items_center()
         .justify_center()
-        .h(px(28.0))
+        .h(px(26.0))
         .min_w(px(0.0))
-        .rounded(px(4.0))
-        .bg(if active { p.bg_card } else { Color::TRANSPARENT })
+        .rounded(px(3.0))
+        .bg(if active { active_bg } else { Color::TRANSPARENT })
         .border_1()
-        .border_color(if active { p.border } else { Color::TRANSPARENT })
-        .hover(move |s| s.bg(if active { p.bg_card } else { p.bg_hover }))
+        .border_color(if active {
+            p.border_strong
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(move |s| s.bg(if active { active_bg } else { p.bg_hover }))
         .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
         .on_press(on_press)
         .child(
@@ -712,19 +846,10 @@ fn fluent_seg_item(
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
-                    FontWeight::MEDIUM
+                    FontWeight::NORMAL
                 })
                 .text_color(if active { p.text_1 } else { p.text_2 }),
         )
-        .child(active.then(|| {
-            view()
-                .absolute()
-                .bottom(px(2.0))
-                .w(px(14.0))
-                .h(px(2.0))
-                .rounded_full()
-                .bg(p.accent)
-        }))
         .into_element()
 }
 
@@ -783,7 +908,7 @@ fn render_inbound_subpage(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                     text("← 返回设备选项")
                         .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.accent),
+                        .text_color(p.text_2),
                 ),
         )
         .child(close_icon_button(ui, p));
@@ -825,10 +950,10 @@ fn render_inbound_subpage(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                         .flex_1()
                         .h(px(28.0))
                         .rounded(px(4.0))
-                        .bg(p.red_soft)
+                        .bg(p.bg_card)
                         .border_1()
-                        .border_color(p.red_border)
-                        .hover(move |s| s.bg(p.red_hover))
+                        .border_color(p.border_strong)
+                        .hover(move |s| s.bg(p.red_soft))
                         .disabled_style(|s| s.opacity(0.45))
                         .items_center()
                         .justify_center()
@@ -861,9 +986,9 @@ fn render_inbound_subpage(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                         .flex_1()
                         .h(px(28.0))
                         .rounded(px(4.0))
-                        .bg(p.accent_soft)
+                        .bg(p.bg_card)
                         .border_1()
-                        .border_color(p.accent_border)
+                        .border_color(p.border_strong)
                         .hover(move |s| s.bg(p.bg_hover))
                         .disabled_style(|s| s.opacity(0.45))
                         .items_center()
@@ -887,7 +1012,7 @@ fn render_inbound_subpage(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                             text("恢复全部允许")
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.accent_ink),
+                                .text_color(p.text_1),
                         ),
                 )
         }));
@@ -911,7 +1036,7 @@ fn render_inbound_subpage(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                 .px(px(12.0))
                 .py(px(9.0))
                 .rounded(px(8.0))
-                .bg(p.bg_canvas)
+                .bg(p.bg_card)
                 .border_1()
                 .border_color(p.border)
                 .child(
@@ -974,7 +1099,7 @@ fn render_inbound_subpage(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
         .flex_col()
         .flex_1()
         .min_h(px(0.0))
-        .bg(p.bg_card)
+        .bg(inspector_pane_bg(p))
         .child(top_bar)
         .child(
             scroll().flex_1().min_h(px(0.0)).child(

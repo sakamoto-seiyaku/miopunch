@@ -32,6 +32,7 @@ mod network_v3;
 mod node;
 mod notifications_v3;
 mod onboarding_v3;
+mod onboarding_v4;
 mod recovery_v3;
 pub(crate) mod settings_android_v4;
 mod settings_sheet_v4;
@@ -586,8 +587,7 @@ impl Ui {
             self.system_dark.get_untracked(),
             self.system_accent_rgb.get_untracked(),
         );
-        ui_kit::apply_v3_theme(dark);
-        let _ = palette;
+        ui_kit::apply_v3_theme_with_palette(dark, palette);
         theme_v4::sync_native_window_theme(dark);
         if self.preferences.with_untracked(Option::is_some) {
             self.save_preference(|prefs| {
@@ -966,7 +966,7 @@ impl Ui {
                 .flex_col()
                 .flex_1()
                 .min_h(px(0.0))
-                .bg(p.bg_canvas)
+                .bg(window_root_bg(skin, p))
                 .child(body)
                 .child(when(
                     move || {
@@ -2224,12 +2224,12 @@ impl Ui {
                 use_dynamic_system_accent: prefs.use_dynamic_system_accent,
             };
             self.theme_config.set(loaded_theme);
-            let (dark, _) = loaded_theme.resolve_palette(
+            let (dark, palette) = loaded_theme.resolve_palette(
                 self.skin(),
                 self.system_dark.get_untracked(),
                 self.system_accent_rgb.get_untracked(),
             );
-            ui_kit::apply_v3_theme(dark);
+            ui_kit::apply_v3_theme_with_palette(dark, palette);
             theme_v4::sync_native_window_theme(dark);
             self.preferences.set(Some(store));
             self.set_muted_until_ms(prefs.notif_muted_until_ms);
@@ -2999,8 +2999,8 @@ pub fn App(_props: AppProps) -> impl IntoElement {
     #[cfg(target_os = "android")]
     ui.mount_back_navigation(_props.view_id, android_bridge::back_availability_changed);
     effect(move || {
-        let (dark, _) = ui.palette_and_dark();
-        ui_kit::apply_v3_theme(dark);
+        let (dark, palette) = ui.palette_and_dark();
+        ui_kit::apply_v3_theme_with_palette(dark, palette);
         theme_v4::sync_native_window_theme(dark);
     });
     effect(move || {
@@ -3091,10 +3091,26 @@ pub fn App(_props: AppProps) -> impl IntoElement {
         .flex_col()
         .min_h(px(0.0))
         .p_safe_area()
-        .bg(move || ui.palette().bg_canvas)
+        .bg(move || window_root_bg(ui.skin(), ui.palette()))
         .text_color(move || ui.palette().text_1)
         .text_size(px(13.5))
         .child(ui.scoped_screen())
+}
+
+fn window_root_bg(skin: theme_v4::PlatformSkin, p: UiPalette) -> Color {
+    if skin == theme_v4::PlatformSkin::FluentWin11 {
+        #[cfg(windows)]
+        {
+            let _ = p;
+            Color::TRANSPARENT
+        }
+        #[cfg(not(windows))]
+        {
+            p.bg_outer
+        }
+    } else {
+        p.bg_canvas
+    }
 }
 
 #[cfg(any(windows, test, not(feature = "host-runtime")))]

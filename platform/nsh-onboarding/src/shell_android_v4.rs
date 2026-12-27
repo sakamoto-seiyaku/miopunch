@@ -21,7 +21,8 @@ use nsh_core::{
 use crate::{
     AddDeviceSheetPage, NotifSheetPage, Overlay, Route, SettingsSheetPage, Ui,
     diag_slots::{
-        DiagStepTone, capability_fault_hint, evaluate_topbar_health, render_global_fault_banner,
+        DiagStepTone, PeerHealthTone, capability_fault_hint, evaluate_topbar_health,
+        peer_health_badge, render_global_fault_banner,
     },
     node::{Action, Snapshot},
     ui_icons::{UiIcon, icon_view},
@@ -37,10 +38,10 @@ pub(crate) const ANDROID_LOCAL_SERVICES: [AclService; 4] = [
 ];
 
 /// Android 16 Material 3 Expressive 2dp-gap segmented card shell:
-/// first card: 24px top / 6px bottom; middle cards: 6px; last card: 6px top / 24px bottom.
+/// first card: 22dp top / 4dp bottom; middle cards: 4dp; last card: 4dp top / 22dp bottom.
 pub(crate) fn m3_expressive_card(index: usize, total: usize, p: UiPalette) -> View {
-    let top_r = if index == 0 { 24.0 } else { 6.0 };
-    let bot_r = if index + 1 >= total { 24.0 } else { 6.0 };
+    let top_r = if index == 0 { 22.0 } else { 4.0 };
+    let bot_r = if index + 1 >= total { 22.0 } else { 4.0 };
     view()
         .w_full()
         .rounded_t(px(top_r))
@@ -51,7 +52,7 @@ pub(crate) fn m3_expressive_card(index: usize, total: usize, p: UiPalette) -> Vi
 
 /// Material 3 `52x32` wide-track switch:
 /// - ON: `p.accent` track, `24x24` `p.on_accent` thumb with centered `✓` check icon.
-/// - OFF: `2px` `p.border_strong` outline track on `p.bg_subtle`, `16x16` `p.text_3` thumb.
+/// - OFF: `2px` `p.border_strong` outline track on `p.bg_hover` (`--sc-highest`), `16x16` `p.text_3` thumb.
 pub(crate) fn m3_switch(
     label: Option<SharedString>,
     checked: impl Fn() -> bool + 'static,
@@ -77,7 +78,7 @@ pub(crate) fn m3_switch(
             if checked_bg() {
                 p.accent
             } else {
-                p.bg_subtle
+                p.bg_hover
             }
         })
         .border_color(move || {
@@ -141,6 +142,13 @@ pub(crate) fn render_screen(ui: Ui, p: UiPalette) -> AnyElement {
         .child(dynamic(move || {
             render_global_fault_banner(ui, ui.skin(), p)
         }))
+        .child(dynamic(move || {
+            if ui.route.get() == Route::Devices {
+                home_relay_status_strip(ui, p)
+            } else {
+                None
+            }
+        }))
         .child(
             view()
                 .flex_col()
@@ -179,6 +187,134 @@ pub(crate) fn render_screen(ui: Ui, p: UiPalette) -> AnyElement {
         .into_element()
 }
 
+fn home_relay_status_strip(ui: Ui, p: UiPalette) -> Option<View> {
+    let (paused, links_hit, non_own_peers) = ui.state.with(|s| {
+        if s.network_paused {
+            return (true, None, Vec::new());
+        }
+        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+        let links_hit = s.devices.iter().filter(|d| !d.own).find_map(|dev| {
+            let facts = s.links.peer_path_facts(&dev.id);
+            if facts.connected && facts.kind == Some(miocube_types::links::MemberPathKind::Relay) {
+                let name = dev
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| crate::short_id(&dev.id).to_owned());
+                Some((dev.id.clone(), name, facts.rtt_ms))
+            } else {
+                None
+            }
+        });
+        #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
+        let links_hit: Option<(String, String, Option<u64>)> = None;
+
+        let peers: Vec<(String, String)> = s
+            .devices
+            .iter()
+            .filter(|d| !d.own)
+            .map(|dev| {
+                let name = dev
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| crate::short_id(&dev.id).to_owned());
+                (dev.id.clone(), name)
+            })
+            .collect();
+        (false, links_hit, peers)
+    });
+
+    if paused {
+        return None;
+    }
+
+    let relay_peer = links_hit.or_else(|| {
+        non_own_peers.into_iter().find_map(|(id, name)| {
+            let badge = peer_health_badge(ui, &id);
+            if badge.tone == PeerHealthTone::SlowRelay
+                || badge.label.contains("中继")
+                || badge.label.contains("中转")
+            {
+                Some((id, name, None))
+            } else {
+                None
+            }
+        })
+    });
+
+    let (peer_id, peer_name, rtt_ms) = relay_peer?;
+    let status_text = match rtt_ms {
+        Some(ms) => format!("{peer_name} · 中继 · {ms} ms ›"),
+        None => format!("{peer_name} · 中继连接 ›"),
+    };
+    let reprobe_peer = peer_id.clone();
+
+    Some(
+        view()
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .mx(px(16.0))
+            .mt(px(4.0))
+            .mb(px(2.0))
+            .px(px(12.0))
+            .py(px(7.0))
+            .rounded(px(16.0))
+            .bg(p.bg_subtle)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                button()
+                    .accessibility_label(Some(SharedString::from("查看接入策略与中继状态")))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .bg(Color::TRANSPARENT)
+                    .active(|s| s.opacity(0.8))
+                    .on_press(move || {
+                        ui.navigate(Route::SettingsPage(SettingsSheetPage::Relay));
+                    })
+                    .child(view().size(px(7.0)).flex_shrink_0().rounded_full().bg(p.amber))
+                    .child(
+                        text(status_text)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_1)
+                            .truncate()
+                            .flex_1()
+                            .min_w(px(0.0)),
+                    ),
+            )
+            .child(
+                button()
+                    .accessibility_label(Some(SharedString::from("重新探测直连")))
+                    .flex_shrink_0()
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .bg(p.bg_hover)
+                    .hover(move |s| s.bg(p.accent_soft))
+                    .active(|s| s.opacity(0.84))
+                    .items_center()
+                    .justify_center()
+                    .on_press(move || {
+                        ui.send(Action::ReprobeMemberDirect {
+                            peer_id: reprobe_peer.clone(),
+                        });
+                    })
+                    .child(
+                        text("重测直连")
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.accent_ink),
+                    ),
+            ),
+    )
+}
+
 fn top_app_bar(ui: Ui, p: UiPalette) -> View {
     let title = computed(move || match ui.route.get() {
         Route::LocalHost => "本机能力",
@@ -191,9 +327,9 @@ fn top_app_bar(ui: Ui, p: UiPalette) -> View {
         let summary = evaluate_topbar_health(ui);
         let (dot, bg, border, ink) = match summary.tone {
             DiagStepTone::Red => (p.red, p.red_soft, p.red_border, p.red_ink),
-            DiagStepTone::Amber => (p.amber, p.amber_soft, p.amber_border, p.amber_ink),
+            DiagStepTone::Amber => (p.amber, p.bg_subtle, p.border, p.text_1),
             DiagStepTone::BlueInfo => (p.accent, p.accent_soft, p.accent_border, p.accent_ink),
-            DiagStepTone::Green => (p.green, p.bg_subtle, p.border, p.text_2),
+            DiagStepTone::Green => (p.green, p.bg_subtle, p.border, p.text_1),
             DiagStepTone::Muted => (p.dot_offline, p.bg_subtle, p.border, p.text_2),
         };
         (
@@ -568,9 +704,9 @@ pub(crate) fn render_local_host_page(ui: Ui, p: UiPalette) -> AnyElement {
                             .px(px(16.0))
                             .py(px(12.0))
                             .rounded(px(20.0))
-                            .bg(p.amber_soft)
+                            .bg(p.bg_subtle)
                             .border_1()
-                            .border_color(p.amber_border)
+                            .border_color(p.border)
                             .child(
                                 view()
                                     .flex_row()
@@ -578,12 +714,12 @@ pub(crate) fn render_local_host_page(ui: Ui, p: UiPalette) -> AnyElement {
                                     .gap(px(8.0))
                                     .flex_1()
                                     .min_w(px(0.0))
-                                    .child(icon_view(UiIcon::Pause, 16.0, p.amber_ink))
+                                    .child(icon_view(UiIcon::Pause, 16.0, p.amber))
                                     .child(
                                         text("全部跨设备同步已暂停")
                                             .text_size(px(13.0))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.amber_ink),
+                                            .text_color(p.text_1),
                                     ),
                             )
                             .child(
@@ -827,7 +963,7 @@ fn local_service_expressive_row(
                             let has_fault = row_state.with(|s| s.3.is_some());
                             let is_on = active_on.get();
                             let (bg, fg) = if has_fault {
-                                (p.amber_soft, p.amber_ink)
+                                (p.bg_hover, p.amber)
                             } else if is_on {
                                 (p.accent_soft, p.accent_ink)
                             } else {
@@ -887,12 +1023,12 @@ fn local_service_expressive_row(
                     .gap(px(8.0))
                     .mx(px(12.0))
                     .mb(px(10.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(12.0))
-                    .bg(p.amber_soft)
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded(px(14.0))
+                    .bg(p.bg_subtle)
                     .border_1()
-                    .border_color(p.amber_border)
+                    .border_color(p.border)
                     .child(
                         button()
                             .accessibility_label(Some(SharedString::from(format!(
@@ -901,7 +1037,7 @@ fn local_service_expressive_row(
                             ))))
                             .flex_row()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(7.0))
                             .flex_1()
                             .min_w(px(0.0))
                             .bg(Color::TRANSPARENT)
@@ -912,12 +1048,12 @@ fn local_service_expressive_row(
                                     .set(Some(Overlay::NotifOpts(NotifSheetPage::Root))),
                                 _ => ui.open_diag(None),
                             })
-                            .child(icon_view(UiIcon::Warning, 13.0, p.amber_ink))
+                            .child(view().size(px(7.0)).flex_shrink_0().rounded_full().bg(p.amber))
                             .child(
                                 text(fault.summary)
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.amber_ink)
+                                    .text_color(p.text_2)
                                     .truncate()
                                     .flex_1()
                                     .min_w(px(0.0)),
@@ -926,7 +1062,7 @@ fn local_service_expressive_row(
                                 text(fault.action_label)
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.amber_ink)
+                                    .text_color(p.accent_ink)
                                     .flex_shrink_0(),
                             ),
                     )
@@ -937,11 +1073,11 @@ fn local_service_expressive_row(
                             .flex_shrink_0()
                             .rounded_full()
                             .bg(Color::TRANSPARENT)
-                            .hover(move |s| s.bg(p.amber_border))
+                            .hover(move |s| s.bg(p.bg_hover))
                             .items_center()
                             .justify_center()
                             .on_press(move || ui.dismiss_capability_fault(fault_key.clone()))
-                            .child(icon_view(UiIcon::Close, 12.0, p.amber_ink)),
+                            .child(icon_view(UiIcon::Close, 12.0, p.text_2)),
                     )
             })
         }))

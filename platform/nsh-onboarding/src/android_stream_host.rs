@@ -325,11 +325,13 @@ mod rate {
             assert_eq!(prepare(&mut rate, 6), (2000, Fps30));
             assert!(rate.applied(6, size, 2000, Fps30, at(12000)));
             assert_eq!(rate.update(at(13000), settings, 14, Some(relay)), None);
-            assert_eq!(rate.update(at(16000), settings, 14, Some(relay)), Some(7));
-            assert_eq!(prepare(&mut rate, 7), (2000, Fps60));
-            assert!(rate.applied(7, size, 2000, Fps60, at(16000)));
-            assert_eq!(rate.update(at(19000), settings, 14, Some(relay)), Some(8));
-            assert_eq!(prepare(&mut rate, 8), (2500, Fps60));
+            assert_eq!(rate.update(at(15000), settings, 14, Some(relay)), None);
+            assert_eq!(rate.update(at(17000), settings, 14, Some(relay)), Some(7));
+            assert_eq!(prepare(&mut rate, 7), (5000, Fps30));
+            assert!(rate.applied(7, size, 5000, Fps30, at(17000)));
+            assert_eq!(rate.update(at(19000), settings, 14, Some(relay)), None);
+            assert_eq!(rate.update(at(21000), settings, 14, Some(relay)), Some(8));
+            assert_eq!(prepare(&mut rate, 8), (5000, Fps60));
         }
     }
 }

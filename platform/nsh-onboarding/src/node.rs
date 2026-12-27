@@ -12,6 +12,14 @@ pub use miocube_types::host_ipc::{
     RemoteAclServiceSummary, RemoteAclSnapshot, RemotePolicyTarget, ServeRuleProtocol,
     ServeRuleSummary, VerifyRecoveryOutcome,
 };
+pub use miocube_types::network_policy::{
+    CustomNodeCapability, CustomNodeProbeResult, CustomNodeSpec, DailyServiceSubprefsDto,
+    DataRelayRule, LocalNetworkPrefs, NetworkAccessPolicy, NetworkPolicySnapshotDto,
+    NetworkPolicyValidationError, OFFICIAL_CLOUDFLARE_STUN_URL, OFFICIAL_HTTPS_OBSERVER_URL,
+    OFFICIAL_IRC_SIGNALING_URL, OFFICIAL_IROH_RELAY_URL, OFFICIAL_MQTT_SIGNALING_URL,
+    ObservationRule, ObservationTransportKind, RedactedCustomNodeDto, RelayAuthProbeOutcome,
+    SignalingRule, SignalingTransportKind, split_url_and_token,
+};
 #[cfg(any(windows, test, not(feature = "host-runtime")))]
 use miocube_types::links::LinkThroughputMode;
 use miocube_types::virtual_network::{
@@ -216,6 +224,17 @@ pub enum NetcheckState {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum CustomNodeProbeUiState {
+    #[default]
+    Idle,
+    Probing {
+        url: String,
+    },
+    Ready(CustomNodeProbeResult),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum BackupExportState {
     #[default]
     Idle,
@@ -371,6 +390,8 @@ pub struct Snapshot {
     #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     pub(crate) links: crate::links::Snapshot,
     pub clipboard: Option<crate::clipboard::Panel>,
+    pub custom_node_probe: CustomNodeProbeUiState,
+    pub desktop_autostart_enabled: Option<bool>,
 }
 
 impl Snapshot {
@@ -455,6 +476,70 @@ impl ProviderAcl {
 }
 
 impl Snapshot {
+    #[allow(dead_code)]
+    pub(crate) fn effective_network_policy(&self) -> NetworkPolicySnapshotDto {
+        self.host_features
+            .as_ref()
+            .and_then(|features| features.network_policy.clone())
+            .unwrap_or_else(|| {
+                NetworkPolicySnapshotDto::from_policy(
+                    &NetworkAccessPolicy::default_official(),
+                    self.holds_genesis,
+                )
+            })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn editable_network_policy(&self) -> NetworkAccessPolicy {
+        let dto = self.effective_network_policy();
+        NetworkAccessPolicy {
+            revision: dto.revision,
+            updated_at_ms: dto.updated_at_ms,
+            custom_nodes: dto
+                .custom_nodes
+                .into_iter()
+                .map(|node| CustomNodeSpec {
+                    id: node.id,
+                    url: node.url,
+                    label: node.label,
+                    auth_token: None,
+                    capabilities: node.capabilities,
+                })
+                .collect(),
+            data_relays: dto.data_relays,
+            signaling: dto.signaling,
+            observation: dto.observation,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn effective_local_network_prefs(&self) -> LocalNetworkPrefs {
+        self.host_features
+            .as_ref()
+            .and_then(|features| features.local_network_prefs)
+            .unwrap_or_default()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn effective_daily_subprefs(&self) -> DailyServiceSubprefsDto {
+        self.host_features
+            .as_ref()
+            .and_then(|features| features.daily_subprefs)
+            .unwrap_or_default()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn effective_desktop_autostart(&self) -> bool {
+        self.desktop_autostart_enabled
+            .or_else(|| {
+                self.host_features
+                    .as_ref()
+                    .and_then(|features| features.daily_subprefs)
+                    .and_then(|subprefs| subprefs.autostart_enabled)
+            })
+            .unwrap_or(false)
+    }
+
     pub(crate) fn virtual_network_member(&self) -> Result<(), &'static str> {
         if self.guest_mode {
             return Err("访客模式不提供虚拟组网。");
@@ -752,6 +837,26 @@ pub enum Action {
     },
     ClearOneShotSecret,
     Create(String),
+    CreateTeamWithPolicy {
+        display_name: Option<String>,
+        policy: Option<NetworkAccessPolicy>,
+    },
+    SaveNetworkPolicy {
+        policy: NetworkAccessPolicy,
+        confirmation: Option<String>,
+    },
+    ResetNetworkPolicyOfficial,
+    ProbeCustomNode {
+        url: String,
+        auth_token: Option<String>,
+    },
+    ClearCustomNodeProbe,
+    SaveLocalNetworkPrefs(LocalNetworkPrefs),
+    SetDailySubprefs(DailyServiceSubprefsDto),
+    SetDesktopAutostart(bool),
+    ReprobeMemberDirect {
+        peer_id: String,
+    },
     PrepareRecoveryFile {
         passphrase: LocalApiSecret,
         receipt: oneshot::Sender<Result<PreparedRecoveryFile, String>>,
@@ -957,7 +1062,11 @@ impl Command for Action {
             Self::QueryRemoteProviderPolicies | Self::RefreshVirtualNetwork => {
                 return Class::Refresh;
             }
-            Self::RunNetcheck | Self::ClearOneShotSecret => return Class::Immediate,
+            Self::RunNetcheck
+            | Self::ClearOneShotSecret
+            | Self::ProbeCustomNode { .. }
+            | Self::ClearCustomNodeProbe
+            | Self::ReprobeMemberDirect { .. } => return Class::Immediate,
             #[cfg(any(windows, test, not(feature = "host-runtime")))]
             Self::MemberDataRelayEnabled(_) => MemberRelay,
             #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
@@ -1626,6 +1735,7 @@ pub(super) mod linux {
                 &action,
                 Some(Submission {
                     action: Action::Create(_)
+                        | Action::CreateTeamWithPolicy { .. }
                         | Action::Join { .. }
                         | Action::Pair(_)
                         | Action::Retry
@@ -1738,6 +1848,17 @@ pub(super) mod linux {
             if matches!(next.stage, Stage::Ready | Stage::Recovery | Stage::Down) {
                 next.netcheck = snapshot.netcheck;
             }
+            next.custom_node_probe = snapshot.custom_node_probe;
+            next.desktop_autostart_enabled = snapshot.desktop_autostart_enabled.or_else(|| {
+                #[cfg(feature = "host-runtime")]
+                {
+                    miocube_native::windows_service::config::install_plan::query_desktop_autostart_enabled().ok()
+                }
+                #[cfg(not(feature = "host-runtime"))]
+                {
+                    None
+                }
+            });
             next.provider_acl = snapshot.provider_acl;
             next.conflict_page = snapshot.conflict_page;
             if next.acl_view().selected().is_none() {
@@ -1936,6 +2057,10 @@ pub(super) mod linux {
             SaveAlias(alias) => Request::SetConfig(ConfigEdit::SetAlias { alias }),
             UseSystemName => Request::SetConfig(ConfigEdit::UseSystemName {}),
             Create(name) => Request::Init { alias: alias(name) },
+            CreateTeamWithPolicy { display_name, .. } => Request::Init {
+                alias: display_name.and_then(alias),
+            },
+            ReprobeMemberDirect { .. } => Request::Netcheck,
             Join {
                 invitation,
                 alias: name,

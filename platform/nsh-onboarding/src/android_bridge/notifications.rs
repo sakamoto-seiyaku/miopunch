@@ -174,7 +174,12 @@ impl Feed {
     // session, independent of both cards and best-effort navigation.
     fn apply(&mut self, command: Command) -> Option<String> {
         match &command {
-            Command::Show { item, popup, .. } => {
+            Command::Show {
+                item,
+                popup,
+                sound_enabled,
+                ..
+            } => {
                 let key = (item.origin_device_id, item.epoch, item.card.item_id);
                 self.cards.insert(
                     key,
@@ -185,7 +190,8 @@ impl Feed {
                 );
                 Some(serde_json::json!({"show": {
                     "origin_device_id": key.0, "epoch": key.1, "item_id": key.2,
-                    "revision": item.card.revision, "remaining_ms": item.remaining_ms, "popup": popup
+                    "revision": item.card.revision, "remaining_ms": item.remaining_ms,
+                    "popup": popup, "sound_enabled": sound_enabled
                 }}).to_string())
             }
             Command::Hide {
@@ -922,6 +928,7 @@ mod tests {
             user_session,
             item: item.clone(),
             popup,
+            sound_enabled: true,
         };
 
         let mut feed = Feed::default();
@@ -971,6 +978,7 @@ mod tests {
                 action_remaining_ms: 0,
             },
             popup: false,
+            sound_enabled: true,
         };
         assert_eq!(command_session(&show(4, 1)), user_session);
         feed.apply(show(4, 1));

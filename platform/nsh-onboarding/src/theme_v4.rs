@@ -474,6 +474,12 @@ fn build_skin_palette(skin: PlatformSkin, dark: bool, accent_rgb: u32) -> UiPale
         (PlatformSkin::AppleDesktop, true) => apple_dark_base(),
     };
 
+    let accent_ref_card = match (skin, dark) {
+        (PlatformSkin::FluentWin11, false) => hex_color(0xffffff),
+        (PlatformSkin::FluentWin11, true) => hex_color(0x2b2b2b),
+        _ => p.bg_card,
+    };
+
     let (
         accent,
         accent_hover,
@@ -482,7 +488,7 @@ fn build_skin_palette(skin: PlatformSkin, dark: bool, accent_rgb: u32) -> UiPale
         accent_border_strong,
         accent_ink,
         on_accent,
-    ) = derive_accent_tokens(accent_rgb, p.bg_card, skin, dark);
+    ) = derive_accent_tokens(accent_rgb, accent_ref_card, skin, dark);
 
     p.accent = accent;
     p.accent_hover = accent_hover;
@@ -501,17 +507,58 @@ fn build_skin_palette(skin: PlatformSkin, dark: bool, accent_rgb: u32) -> UiPale
     p
 }
 
+/// Translucent Win11 right-hand inspector pane background (Mica layer tint).
+pub(crate) fn fluent_inspector_pane_bg(p: UiPalette) -> Color {
+    if p.is_dark() {
+        Color::rgba(32, 32, 32, 118)
+    } else {
+        Color::rgba(255, 255, 255, 112)
+    }
+}
+
+/// Active pill fill inside a Win11 Fluent segmented control.
+pub(crate) fn fluent_segmented_active_bg(p: UiPalette) -> Color {
+    if p.is_dark() {
+        Color::rgba(255, 255, 255, 24)
+    } else {
+        Color::rgba(255, 255, 255, 245)
+    }
+}
+
+/// Win11 ContentDialog modal backdrop scrim.
+pub(crate) fn fluent_dialog_scrim_bg(p: UiPalette) -> Color {
+    if p.is_dark() {
+        Color::rgba(0, 0, 0, 148)
+    } else {
+        Color::rgba(15, 23, 42, 92)
+    }
+}
+
+/// Win11 ContentDialog elevation shadow color.
+pub(crate) fn fluent_dialog_shadow(p: UiPalette) -> Color {
+    if p.is_dark() {
+        Color::rgba(0, 0, 0, 160)
+    } else {
+        Color::rgba(15, 23, 42, 64)
+    }
+}
+
+/// Material 3 modal bottom-sheet backdrop scrim (`rgba(0,0,0,0.44)`).
+pub(crate) fn m3_bottom_sheet_scrim_bg() -> Color {
+    Color::rgba(0, 0, 0, 112)
+}
+
 fn fluent_light_base() -> UiPalette {
     UiPalette {
         bg_outer: hex_color(0xeaeaea),
         bg_rail: hex_color(0xefefef),
-        bg_canvas: hex_color(0xf3f3f3),
-        bg_card: hex_color(0xffffff),
-        bg_subtle: hex_color(0xeaeaea),
-        bg_hover: hex_color(0xe5e5e5),
-        border: hex_color(0xe5e5e5),
-        border_strong: hex_color(0xcccccc),
-        card_hover_border: hex_color(0xbdbdbd),
+        bg_canvas: Color::rgba(255, 255, 255, 133),
+        bg_card: Color::rgba(255, 255, 255, 204),
+        bg_subtle: Color::rgba(246, 246, 246, 158),
+        bg_hover: Color::rgba(249, 249, 249, 178),
+        border: Color::rgba(0, 0, 0, 15),
+        border_strong: Color::rgba(0, 0, 0, 28),
+        card_hover_border: Color::rgba(0, 0, 0, 36),
         text_1: hex_color(0x1a1a1a),
         text_2: hex_color(0x5c5c5c),
         text_3: hex_color(0x767676),
@@ -539,11 +586,11 @@ fn fluent_dark_base() -> UiPalette {
     UiPalette {
         bg_outer: hex_color(0x181818),
         bg_rail: hex_color(0x1c1c1c),
-        bg_canvas: hex_color(0x202020),
-        bg_card: hex_color(0x2b2b2b),
-        bg_subtle: hex_color(0x323232),
-        bg_hover: hex_color(0x3a3a3a),
-        border: Color::rgba(255, 255, 255, 22),
+        bg_canvas: Color::rgba(44, 44, 44, 148),
+        bg_card: Color::rgba(255, 255, 255, 14),
+        bg_subtle: Color::rgba(0, 0, 0, 46),
+        bg_hover: Color::rgba(255, 255, 255, 22),
+        border: Color::rgba(255, 255, 255, 20),
         border_strong: Color::rgba(255, 255, 255, 36),
         card_hover_border: Color::rgba(255, 255, 255, 52),
         text_1: hex_color(0xffffff),
@@ -936,11 +983,13 @@ mod tests {
         let (dark, light_p) = cfg.resolve_palette(PlatformSkin::FluentWin11, true, None);
         assert!(!dark);
         assert!(!light_p.is_dark());
-        assert_eq!(light_p.bg_canvas, hex_color(0xf3f3f3));
+        assert_eq!(light_p.bg_canvas, Color::rgba(255, 255, 255, 133));
         assert_eq!(light_p.bg_rail, hex_color(0xefefef));
-        assert_eq!(light_p.bg_card, hex_color(0xffffff));
-        assert_eq!(light_p.bg_subtle, hex_color(0xeaeaea));
-        assert_eq!(light_p.border, hex_color(0xe5e5e5));
+        assert_eq!(light_p.bg_card, Color::rgba(255, 255, 255, 204));
+        assert_eq!(light_p.bg_subtle, Color::rgba(246, 246, 246, 158));
+        assert_eq!(light_p.bg_hover, Color::rgba(249, 249, 249, 178));
+        assert_eq!(light_p.border, Color::rgba(0, 0, 0, 15));
+        assert_eq!(light_p.border_strong, Color::rgba(0, 0, 0, 28));
         assert_eq!(light_p.accent, hex_color(0x0067c0));
         assert_eq!(light_p.on_accent, hex_color(0xffffff));
 
@@ -951,14 +1000,19 @@ mod tests {
         let (dark, dark_p) = dark_cfg.resolve_palette(PlatformSkin::FluentWin11, false, None);
         assert!(dark);
         assert!(dark_p.is_dark());
-        assert_eq!(dark_p.bg_canvas, hex_color(0x202020));
+        assert_eq!(dark_p.bg_canvas, Color::rgba(44, 44, 44, 148));
         assert_eq!(dark_p.bg_rail, hex_color(0x1c1c1c));
-        assert_eq!(dark_p.bg_card, hex_color(0x2b2b2b));
-        assert_eq!(dark_p.bg_subtle, hex_color(0x323232));
-        assert_eq!(dark_p.border, Color::rgba(255, 255, 255, 22));
+        assert_eq!(dark_p.bg_card, Color::rgba(255, 255, 255, 14));
+        assert_eq!(dark_p.bg_subtle, Color::rgba(0, 0, 0, 46));
+        assert_eq!(dark_p.bg_hover, Color::rgba(255, 255, 255, 22));
+        assert_eq!(dark_p.border, Color::rgba(255, 255, 255, 20));
         assert_eq!(dark_p.border_strong, Color::rgba(255, 255, 255, 36));
         assert_eq!(dark_p.accent, hex_color(0x60cdff));
         assert_eq!(dark_p.on_accent, hex_color(0x0e141b));
+        assert!(
+            relative_luminance(dark_p.accent_soft) < 0.2,
+            "Fluent dark accent_soft must derive from opaque #2B2B2B reference, not translucent white"
+        );
     }
 
     #[test]
@@ -1009,6 +1063,10 @@ mod tests {
             "M3 surface tone should subtly shift with accent color"
         );
         assert_ne!(amber_light.bg_subtle, blue_light.bg_subtle);
+        assert_ne!(blue_dark.bg_card, blue_dark.bg_subtle);
+        assert_ne!(blue_dark.bg_subtle, blue_dark.bg_hover);
+        assert_ne!(blue_light.bg_card, blue_light.bg_subtle);
+        assert_ne!(blue_light.bg_subtle, blue_light.bg_hover);
     }
 
     #[test]

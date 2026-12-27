@@ -13,6 +13,7 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkRequest
 import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -34,6 +35,7 @@ internal interface HostPlatform {
     fun trackWork(token: Long): () -> Unit
     fun registerDefaultNetwork(): () -> Unit
     fun registerNetwork(): () -> Unit
+    fun acquireMulticastLock(): () -> Unit = {}
     fun scheduleNetworkRefresh()
     fun commit(token: Long): Boolean
     fun abort(token: Long, detail: String)
@@ -135,6 +137,7 @@ internal class HostLifecycle(
                         releases.addLast(platform.trackWork(token))
                         releases.addLast(platform.registerDefaultNetwork())
                         releases.addLast(platform.registerNetwork())
+                        releases.addLast(platform.acquireMulticastLock())
                         platform.scheduleNetworkRefresh()
                     }
                     if (state == "prepared") {
@@ -249,6 +252,25 @@ class HostService : Service() {
             }
             connectivity.registerNetworkCallback(NetworkRequest.Builder().clearCapabilities().build(), callback, main)
             return { connectivity.unregisterNetworkCallback(callback) }
+        }
+
+        override fun acquireMulticastLock(): () -> Unit {
+            val lock = runCatching {
+                val wifiManager = applicationContext.getSystemService(WifiManager::class.java)
+                wifiManager?.createMulticastLock("miocube-mdns")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }.onFailure {
+                Log.w(TAG, "Wi-Fi multicast lock unavailable", it)
+            }.getOrNull() ?: return {}
+            return {
+                runCatching {
+                    if (lock.isHeld) lock.release()
+                }.onFailure {
+                    Log.w(TAG, "Failed to release Wi-Fi multicast lock", it)
+                }
+            }
         }
 
         override fun releaseService(id: Int) {

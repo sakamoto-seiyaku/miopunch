@@ -3,9 +3,10 @@
 #[cfg(windows)]
 use super::runtime::supervise_companion_siblings;
 use super::{
-    AclFreshness, Action, BackupExportState, Device, NetcheckState, OneShotSecret,
-    OneShotSecretKind, PendingRequest, RecoveryCardSource, RemovedReason, RuntimeMode, Snapshot,
-    Stage, VerifyRecoveryOutcome, WorkerOptions, virtual_network_key,
+    AclFreshness, Action, BackupExportState, CustomNodeProbeUiState, Device, NetcheckState,
+    NetworkAccessPolicy, NetworkPolicySnapshotDto, OneShotSecret, OneShotSecretKind,
+    PendingRequest, RecoveryCardSource, RemovedReason, RuntimeMode, Snapshot, Stage,
+    VerifyRecoveryOutcome, WorkerOptions, split_url_and_token, virtual_network_key,
 };
 #[cfg(windows)]
 use super::{ActiveClient, Worker};
@@ -3057,6 +3058,7 @@ impl Controller {
             && matches!(
                 action,
                 Action::Create(_)
+                    | Action::CreateTeamWithPolicy { .. }
                     | Action::Join { .. }
                     | Action::PauseNetwork
                     | Action::ResumeNetwork
@@ -3793,6 +3795,312 @@ impl Controller {
                 }
                 self.clear_self_left();
                 self.change(|state| state.removed_reason = RemovedReason::Unknown);
+            }
+            Action::CreateTeamWithPolicy {
+                display_name,
+                policy,
+            } => {
+                if let Some(policy) = &policy {
+                    policy.validate().map_err(|error| error.to_string())?;
+                }
+                let name = display_name.unwrap_or_default();
+                let alias = optional_alias(&name)?;
+                self.service_join_cancelled = false;
+                match &self.backend {
+                    ClientBackend::Standalone => {
+                        self.create_standalone(alias.as_ref()).await?;
+                        if let Some(initial_policy) = policy.clone()
+                            && let Some(client) = &self.client
+                        {
+                            let snap = client.save_network_policy(initial_policy).await?;
+                            self.change(|state| {
+                                state
+                                    .host_features
+                                    .get_or_insert_with(Default::default)
+                                    .network_policy = Some(snap);
+                            });
+                        }
+                    }
+                    ClientBackend::ServiceAttached { .. } => {
+                        let control = self.backend.require_control()?;
+                        self.change(|state| state.stage = Stage::Starting);
+                        let req = match policy.clone() {
+                            Some(initial_policy) => UserControlRequest::CreateTeamWithPolicy {
+                                alias: alias_text(alias, name),
+                                policy: initial_policy,
+                            },
+                            None => UserControlRequest::CreateTeam {
+                                alias: alias_text(alias, name),
+                            },
+                        };
+                        rpc_ok(control.as_ref(), req).await?;
+                    }
+                }
+                self.clear_self_left();
+                self.change(|state| {
+                    state.removed_reason = RemovedReason::Unknown;
+                    if let Some(policy) = policy
+                        && state
+                            .host_features
+                            .as_ref()
+                            .and_then(|f| f.network_policy.as_ref())
+                            .is_none()
+                    {
+                        state
+                            .host_features
+                            .get_or_insert_with(Default::default)
+                            .network_policy =
+                            Some(NetworkPolicySnapshotDto::from_policy(&policy, true));
+                    }
+                });
+            }
+            Action::SaveNetworkPolicy {
+                policy,
+                confirmation: _,
+            } => {
+                policy.validate().map_err(|error| error.to_string())?;
+                let snapshot = match &self.backend {
+                    ClientBackend::Standalone => {
+                        let client = self.client.as_ref().ok_or("节点尚未打开")?;
+                        client.save_network_policy(policy).await?
+                    }
+                    ClientBackend::ServiceAttached { .. } => {
+                        let control = self.backend.require_control()?;
+                        match rpc(
+                            control.as_ref(),
+                            UserControlRequest::SaveNetworkPolicy { policy },
+                        )
+                        .await?
+                        {
+                            UserControlResponse::NetworkPolicySaved { snapshot } => snapshot,
+                            _ => return Err("后台服务返回了意外的控制响应".into()),
+                        }
+                    }
+                };
+                self.change(|state| {
+                    state
+                        .host_features
+                        .get_or_insert_with(Default::default)
+                        .network_policy = Some(snapshot);
+                    state.message = "已保存接入策略。".into();
+                });
+            }
+            Action::ResetNetworkPolicyOfficial => {
+                let snapshot = match &self.backend {
+                    ClientBackend::Standalone => {
+                        let client = self.client.as_ref().ok_or("节点尚未打开")?;
+                        client.reset_network_policy_official().await?
+                    }
+                    ClientBackend::ServiceAttached { .. } => {
+                        let control = self.backend.require_control()?;
+                        match rpc(
+                            control.as_ref(),
+                            UserControlRequest::ResetNetworkPolicyOfficial,
+                        )
+                        .await?
+                        {
+                            UserControlResponse::NetworkPolicySaved { snapshot } => snapshot,
+                            _ => return Err("后台服务返回了意外的控制响应".into()),
+                        }
+                    }
+                };
+                self.change(|state| {
+                    state
+                        .host_features
+                        .get_or_insert_with(Default::default)
+                        .network_policy = Some(snapshot);
+                    state.message = "已恢复官方默认接入策略。".into();
+                });
+            }
+            Action::ProbeCustomNode { url, auth_token } => {
+                let (clean_url, inline_tok) = match split_url_and_token(&url) {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        self.change(|state| {
+                            state.custom_node_probe = CustomNodeProbeUiState::Failed(error);
+                        });
+                        return Ok(());
+                    }
+                };
+                let effective_tok = auth_token
+                    .filter(|t| !t.trim().is_empty())
+                    .or_else(|| inline_tok.map(|s| s.as_str().to_owned()));
+                self.change(|state| {
+                    state.custom_node_probe = CustomNodeProbeUiState::Probing {
+                        url: clean_url.clone(),
+                    };
+                });
+                let probe_res: Result<
+                    miocube_types::network_policy::CustomNodeProbeResult,
+                    ClientError,
+                > = match &self.backend {
+                    ClientBackend::Standalone => miocube_native::node_probe::probe_custom_node(
+                        &clean_url,
+                        effective_tok.as_deref(),
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await
+                    .map_err(|e| e.to_string().into()),
+                    ClientBackend::ServiceAttached { .. } => {
+                        let control = self.backend.require_control()?;
+                        match rpc(
+                            control.as_ref(),
+                            UserControlRequest::ProbeCustomNode {
+                                url: clean_url,
+                                auth_token: effective_tok
+                                    .map(miocube_types::host_ipc::LocalApiSecret::from),
+                            },
+                        )
+                        .await
+                        {
+                            Ok(UserControlResponse::CustomNodeProbed { result }) => Ok(result),
+                            Ok(_) => Err("后台服务返回了意外的控制响应".into()),
+                            Err(err) => Err(err),
+                        }
+                    }
+                };
+                match probe_res {
+                    Ok(result) => {
+                        self.change(|state| {
+                            state.custom_node_probe = CustomNodeProbeUiState::Ready(result);
+                        });
+                    }
+                    Err(err) => {
+                        self.change(|state| {
+                            state.custom_node_probe =
+                                CustomNodeProbeUiState::Failed(err.to_string());
+                        });
+                    }
+                }
+            }
+            Action::ClearCustomNodeProbe => {
+                self.change(|state| {
+                    state.custom_node_probe = CustomNodeProbeUiState::Idle;
+                });
+            }
+            Action::SaveLocalNetworkPrefs(mut prefs) => {
+                if prefs.listen_port == Some(0) {
+                    prefs.listen_port = None;
+                }
+                let saved = match &self.backend {
+                    ClientBackend::Standalone => {
+                        let client = self.client.as_ref().ok_or("节点尚未打开")?;
+                        client.save_local_network_prefs(prefs).await?
+                    }
+                    ClientBackend::ServiceAttached { .. } => {
+                        let control = self.backend.require_control()?;
+                        match rpc(
+                            control.as_ref(),
+                            UserControlRequest::SaveLocalNetworkPrefs { prefs },
+                        )
+                        .await?
+                        {
+                            UserControlResponse::LocalNetworkPrefsSaved { prefs } => prefs,
+                            _ => return Err("后台服务返回了意外的控制响应".into()),
+                        }
+                    }
+                };
+                self.change(|state| {
+                    state
+                        .host_features
+                        .get_or_insert_with(Default::default)
+                        .local_network_prefs = Some(saved);
+                    state.message = "已保存本机网络选项。".into();
+                });
+            }
+            Action::SetDailySubprefs(mut subprefs) => {
+                if let Some(enabled) = subprefs.autostart_enabled {
+                    let applied = miocube_native::windows_service::config::install_plan::set_desktop_autostart_enabled(
+                        enabled,
+                        None,
+                    )
+                    .map_err(|e| -> ClientError { e.into() })?;
+                    subprefs.autostart_enabled = Some(applied);
+                }
+                let mut saved = match &self.backend {
+                    ClientBackend::Standalone => {
+                        let client = self.client.as_ref().ok_or("节点尚未打开")?;
+                        client
+                            .set_daily_service_subprefs(
+                                miocube_types::network_policy::DailyServiceSubprefsDto {
+                                    autostart_enabled: None,
+                                    ..subprefs
+                                },
+                            )
+                            .await?
+                    }
+                    ClientBackend::ServiceAttached { .. } => {
+                        let control = self.backend.require_control()?;
+                        match rpc(
+                            control.as_ref(),
+                            UserControlRequest::SetDailyServiceSubprefs {
+                                subprefs: miocube_types::network_policy::DailyServiceSubprefsDto {
+                                    autostart_enabled: None,
+                                    ..subprefs
+                                },
+                            },
+                        )
+                        .await?
+                        {
+                            UserControlResponse::DailyServiceSubprefsSaved { subprefs: res } => res,
+                            _ => return Err("后台服务返回了意外的控制响应".into()),
+                        }
+                    }
+                };
+                let user_autostart =
+                    miocube_native::windows_service::config::install_plan::query_desktop_autostart_enabled()
+                        .ok()
+                        .or(subprefs.autostart_enabled);
+                saved.autostart_enabled = user_autostart;
+                self.change(|state| {
+                    state.desktop_autostart_enabled = user_autostart;
+                    state
+                        .host_features
+                        .get_or_insert_with(Default::default)
+                        .daily_subprefs = Some(saved);
+                });
+            }
+            Action::SetDesktopAutostart(enabled) => {
+                let applied = miocube_native::windows_service::config::install_plan::set_desktop_autostart_enabled(
+                    enabled,
+                    None,
+                )
+                .map_err(|e| -> ClientError { e.into() })?;
+                self.change(|state| {
+                    state.desktop_autostart_enabled = Some(applied);
+                    state
+                        .host_features
+                        .get_or_insert_with(Default::default)
+                        .daily_subprefs
+                        .get_or_insert_with(Default::default)
+                        .autostart_enabled = Some(applied);
+                });
+            }
+            Action::ReprobeMemberDirect { peer_id } => {
+                match &self.backend {
+                    ClientBackend::Standalone => {
+                        let client = self.client.as_ref().ok_or("节点尚未打开")?;
+                        let parsed = peer_id
+                            .parse()
+                            .map_err(|e| -> ClientError { format!("invalid peer id: {e}").into() })?;
+                        let _ = client.reprobe_member_direct(parsed).await;
+                    }
+                    ClientBackend::ServiceAttached { .. } => {
+                        let control = self.backend.require_control()?;
+                        match rpc(
+                            control.as_ref(),
+                            UserControlRequest::ReprobeMemberDirect { peer: peer_id },
+                        )
+                        .await?
+                        {
+                            UserControlResponse::PingResult { .. } => {}
+                            _ => return Err("后台服务返回了意外的控制响应".into()),
+                        }
+                    }
+                }
+                self.change(|state| {
+                    state.message = "已发起直连重探。".into();
+                });
             }
             Action::Join {
                 invitation,

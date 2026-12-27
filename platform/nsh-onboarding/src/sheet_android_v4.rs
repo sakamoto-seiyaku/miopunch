@@ -380,18 +380,18 @@ fn render_root_page(
         })
     });
 
-    // 1. Single-line Device Summary Header: status dot + device name + clickable connection pill
-    //    + M3 Tonal `[↑ 发文件]` button
-    let pid_diag = peer_id.clone();
+    // 1. Single-line Device Summary Header: status dot + device name + high-contrast M3 FilledButton `[↑ 发文件]`
+    //    (no standalone remote-desktop primary button in Device Sheet)
     let pid_send = peer_id.clone();
+    let is_offline = computed(move || health.with(|h| h.tone == PeerHealthTone::Offline));
     let summary_header = view()
         .flex_row()
         .items_center()
         .justify_between()
         .gap(px(10.0))
-        .px(px(14.0))
+        .px(px(16.0))
         .py(px(12.0))
-        .rounded(px(20.0))
+        .rounded(px(22.0))
         .bg(p.bg_card)
         .child(
             view()
@@ -412,75 +412,150 @@ fn render_root_page(
                         }),
                 )
                 .child(
-                    text(move || {
-                        device_meta.with(|m| {
-                            m.as_ref()
-                                .map(|(name, _)| name.clone())
-                                .unwrap_or_else(|| "设备".to_owned())
-                        })
-                    })
-                    .text_size(px(16.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_1)
-                    .truncate()
-                    .flex_shrink(1.0)
-                    .min_w(px(0.0)),
-                )
-                .child(dynamic(move || {
-                    let badge = health.get();
-                    let (bg, ink) = match badge.tone {
-                        PeerHealthTone::Normal => (p.green_soft, p.green_ink),
-                        PeerHealthTone::SlowRelay | PeerHealthTone::DegradedDirect => {
-                            (p.amber_soft, p.amber_ink)
-                        }
-                        PeerHealthTone::Offline => (p.bg_subtle, p.text_3),
-                    };
-                    let diag_peer = pid_diag.clone();
-                    button()
-                        .accessibility_label(Some(SharedString::from("查看连接诊断")))
-                        .flex_shrink_0()
-                        .h(px(26.0))
-                        .px(px(9.0))
-                        .rounded_full()
-                        .bg(bg)
-                        .items_center()
-                        .justify_center()
-                        .active(|s| s.opacity(0.8))
-                        .on_press(move || ui.open_diag(Some(diag_peer.clone())))
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(1.0))
                         .child(
-                            text(badge.label)
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ink),
+                            text(move || {
+                                device_meta.with(|m| {
+                                    m.as_ref()
+                                        .map(|(name, _)| name.clone())
+                                        .unwrap_or_else(|| "设备".to_owned())
+                                })
+                            })
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_1)
+                            .truncate(),
                         )
-                })),
+                        .child(
+                            text(move || {
+                                let is_admin =
+                                    device_meta.with(|m| m.as_ref().is_some_and(|(_, a)| *a));
+                                if is_admin { "管理员" } else { "普通成员" }
+                            })
+                            .text_size(px(11.5))
+                            .text_color(p.text_3),
+                        ),
+                ),
         )
-        .child(
+        .child(dynamic(move || {
+            let offline = is_offline.get();
+            let send_target = pid_send.clone();
             button()
                 .accessibility_label(Some(SharedString::from("发文件")))
+                .disabled(offline)
+                .disabled_style(|s| s.opacity(0.42))
                 .flex_shrink_0()
                 .h(px(36.0))
-                .px(px(14.0))
+                .px(px(15.0))
                 .rounded_full()
-                .bg(p.accent_soft)
-                .hover(move |s| s.bg(p.bg_hover))
-                .active(|s| s.opacity(0.82))
+                .bg(p.accent)
+                .hover(move |s| s.bg(p.accent_hover))
+                .active(|s| s.opacity(0.86))
                 .items_center()
                 .justify_center()
                 .on_press(move || {
                     ui.overlay.set(Some(Overlay::SendFile {
-                        peer: Some(pid_send.clone()),
+                        peer: Some(send_target.clone()),
                     }));
                 })
                 .child(
                     text("↑ 发文件")
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.accent_ink),
-                ),
-        );
+                        .text_color(p.on_accent),
+                )
+        }));
 
-    // 2. `远程桌面` Outbound Caps Group: 2 compact M3 Outlined SegmentedButton rows
+    // 1b. Calm inline connection status row + `重新探测直连` wired to `Action::ReprobeMemberDirect`
+    let pid_diag = peer_id.clone();
+    let pid_reprobe = peer_id.clone();
+    let connection_row = view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .px(px(16.0))
+        .py(px(11.0))
+        .rounded(px(20.0))
+        .bg(p.bg_subtle)
+        .border_1()
+        .border_color(p.border)
+        .child(
+            button()
+                .accessibility_label(Some(SharedString::from("查看连接诊断")))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .bg(Color::TRANSPARENT)
+                .active(|s| s.opacity(0.8))
+                .on_press(move || ui.open_diag(Some(pid_diag.clone())))
+                .child(
+                    view()
+                        .size(px(7.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(move || match health.with(|h| h.tone) {
+                            PeerHealthTone::Normal => p.green,
+                            PeerHealthTone::SlowRelay | PeerHealthTone::DegradedDirect => p.amber,
+                            PeerHealthTone::Offline => p.dot_offline,
+                        }),
+                )
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(1.0))
+                        .child(
+                            text(move || health.with(|h| h.label.clone()))
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_1)
+                                .truncate(),
+                        )
+                        .child(
+                            text("点击查看连接体检")
+                                .text_size(px(11.0))
+                                .text_color(p.text_3),
+                        ),
+                ),
+        )
+        .child(dynamic(move || {
+            let offline = is_offline.get();
+            let target = pid_reprobe.clone();
+            button()
+                .accessibility_label(Some(SharedString::from("重新探测直连")))
+                .disabled(offline)
+                .disabled_style(|s| s.opacity(0.42))
+                .flex_shrink_0()
+                .h(px(34.0))
+                .px(px(12.0))
+                .rounded_full()
+                .bg(p.bg_hover)
+                .hover(move |s| s.bg(p.accent_soft))
+                .active(|s| s.opacity(0.84))
+                .items_center()
+                .justify_center()
+                .on_press(move || {
+                    ui.send(Action::ReprobeMemberDirect {
+                        peer_id: target.clone(),
+                    });
+                })
+                .child(
+                    text("重新探测直连")
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.accent_ink),
+                )
+        }));
+
+    // 2. `远程桌面` Outbound Caps Group: 2 compact M3 morph-pill rows (`10dp` inactive -> `999dp` pill active)
     let pid_fps = peer_id.clone();
     let fps_card = m3_expressive_card(0, 2, p).child(
         view()
@@ -514,16 +589,9 @@ fn render_root_page(
             )
             .child(dynamic(move || {
                 let current = stream_caps.get().custom_max_fps;
-                let mut seg = view()
-                    .w_full()
-                    .flex_row()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .bg(p.bg_card)
-                    .overflow_hidden();
+                let mut seg = view().w_full().flex_row().gap(px(6.0));
 
-                for (idx, (val, label)) in FPS_PRESETS.into_iter().enumerate() {
+                for (val, label) in FPS_PRESETS {
                     let selected = current == val;
                     let target_peer = pid_fps.clone();
                     seg = seg.child(
@@ -534,16 +602,15 @@ fn render_root_page(
                             .selected(selected)
                             .flex_1()
                             .min_w(px(0.0))
-                            .h(px(38.0))
+                            .h(px(36.0))
                             .items_center()
                             .justify_center()
-                            .when(idx > 0, |b| b.border_l_1().border_l_color(p.border_strong))
-                            .bg(if selected {
-                                p.accent_soft
-                            } else {
-                                Color::TRANSPARENT
+                            .when(selected, |b| b.rounded_full().bg(p.accent_soft))
+                            .when(!selected, |b| {
+                                b.rounded(px(10.0))
+                                    .bg(p.bg_hover)
+                                    .hover(move |s| s.bg(p.accent_soft))
                             })
-                            .when(!selected, |b| b.hover(move |s| s.bg(p.bg_hover)))
                             .active(|s| s.opacity(0.84))
                             .on_press(move || {
                                 ui.set_peer_stream_caps(
@@ -600,16 +667,9 @@ fn render_root_page(
             )
             .child(dynamic(move || {
                 let current = stream_caps.get().custom_max_bitrate_mbps;
-                let mut seg = view()
-                    .w_full()
-                    .flex_row()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(p.border_strong)
-                    .bg(p.bg_card)
-                    .overflow_hidden();
+                let mut seg = view().w_full().flex_row().gap(px(6.0));
 
-                for (idx, (val, label)) in BITRATE_PRESETS.into_iter().enumerate() {
+                for (val, label) in BITRATE_PRESETS {
                     let selected = current == val;
                     let target_peer = pid_bit.clone();
                     seg = seg.child(
@@ -620,16 +680,15 @@ fn render_root_page(
                             .selected(selected)
                             .flex_1()
                             .min_w(px(0.0))
-                            .h(px(38.0))
+                            .h(px(36.0))
                             .items_center()
                             .justify_center()
-                            .when(idx > 0, |b| b.border_l_1().border_l_color(p.border_strong))
-                            .bg(if selected {
-                                p.accent_soft
-                            } else {
-                                Color::TRANSPARENT
+                            .when(selected, |b| b.rounded_full().bg(p.accent_soft))
+                            .when(!selected, |b| {
+                                b.rounded(px(10.0))
+                                    .bg(p.bg_hover)
+                                    .hover(move |s| s.bg(p.accent_soft))
                             })
-                            .when(!selected, |b| b.hover(move |s| s.bg(p.bg_hover)))
                             .active(|s| s.opacity(0.84))
                             .on_press(move || {
                                 ui.set_peer_stream_caps(
@@ -665,7 +724,7 @@ fn render_root_page(
         )
         .child(view().flex_col().gap(px(2.0)).child(fps_card).child(bitrate_card))
         .child(
-            text("仅对观看此设备生效，高于默认（120fps / 50M）时在悬浮球中增加对应档位。")
+            text("仅对观看此设备生效，高于默认（120fps / 50M）时在远程桌面控制条中增加对应档位。")
                 .text_size(px(11.5))
                 .text_color(p.text_3)
                 .px(px(4.0)),
@@ -783,6 +842,7 @@ fn render_root_page(
         .pt(px(2.0))
         .pb(px(24.0))
         .child(summary_header)
+        .child(connection_row)
         .child(caps_section)
         .child(bottom_group)
         .into_element()

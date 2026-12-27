@@ -1,6 +1,6 @@
 //! Setup gallery and lifecycle screens (v4). Stage comes from the running host.
 
-use std::rc::Rc;
+use std::{collections::BTreeSet, rc::Rc};
 
 use miocube_types::host_ipc::{LocalApiAccessTier, LocalApiSecret};
 use nsh_base::{button, input};
@@ -16,12 +16,14 @@ use nsh_core::{element::pick_save_path, file_dialog::SaveDialog};
 use crate::{
     Ui, is_guest_link,
     node::{Action, RemovedReason, RuntimeMode, Snapshot, Stage},
+    onboarding_v4::welcome_screen,
     recovery_v3::{Dispatch, button_row, gallery_icon},
     ui_icons::{UiIcon, icon_view},
     ui_kit::{
         ButtonVariant, ProgressTone, Tone, UiPalette, action_button, action_button_sm,
-        action_button_xs, apple_group_card, copy_local_only_secret, grouped_node_id, inline_note,
-        password_strength_score, progress_bar, short_node_id, status_dot, surface_box,
+        action_button_xs, apple_group_card, copy_local_only_secret, grouped_node_id,
+        inline_note, password_strength_score, progress_bar, short_node_id, status_dot,
+        surface_box,
     },
 };
 
@@ -110,11 +112,11 @@ pub(super) fn onboarding_view(
                     .child(
                         view()
                             .w_full()
-                            .max_w(px(460.0))
+                            .max_w(px(480.0))
                             .flex_col()
                             .gap(px(14.0))
                             .p(px(24.0))
-                            .rounded(px(18.0))
+                            .rounded(px(16.0))
                             .bg(p.bg_card)
                             .text_color(p.text_1)
                             .border_1()
@@ -198,203 +200,8 @@ fn service_reconnecting(mode: &RuntimeMode) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 3.1 Welcome: minimal title + clickable local-name pill + 2 action cards
+// 3.1 Welcome: delegated to `crate::onboarding_v4::welcome_screen`
 // ---------------------------------------------------------------------------
-
-fn welcome_screen(
-    state: Signal<Snapshot>,
-    alias: Signal<String>,
-    join_open: Signal<bool>,
-    send: Dispatch,
-    p: UiPalette,
-) -> AnyElement {
-    let editing_name = signal(false);
-    let shown_name = computed(move || {
-        let draft = alias.get();
-        let trimmed = draft.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
-        }
-        state.with(|s| {
-            s.display_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| "系统默认名称".to_owned())
-        })
-    });
-
-    let send_join = send.clone();
-    let send_create = send;
-
-    view()
-        .flex_col()
-        .gap(px(16.0))
-        // Hero header
-        .child(
-            view()
-                .flex_col()
-                .items_center()
-                .gap(px(8.0))
-                .child(gallery_icon(UiIcon::Network, p))
-                .child(
-                    text("你的设备，从此浑然一体")
-                        .text_size(px(20.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_1),
-                )
-                .child(
-                    text("将你的电脑与手机连成私密空间，点对点传输文件、跨屏控制与共享桌面。")
-                        .text_size(px(12.5))
-                        .text_color(p.text_2),
-                ),
-        )
-        // Clickable local-name capsule (collapsed by default, expands inline on press)
-        .child(
-            view()
-                .flex_col()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    button()
-                        .accessibility_label(Some(SharedString::from("编辑本机名称")))
-                        .px(px(12.0))
-                        .py(px(5.0))
-                        .rounded_full()
-                        .bg(p.bg_subtle)
-                        .border_1()
-                        .border_color(p.border)
-                        .hover(|s| s.bg(p.bg_hover))
-                        .on_press(move || editing_name.set(!editing_name.get_untracked()))
-                        .child(
-                            text(move || format!("本机名称：{} ✎", shown_name.get()))
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_2),
-                        ),
-                )
-                .child(when(
-                    move || editing_name.get(),
-                    move || {
-                        view()
-                            .w_full()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                style_input(input(), p)
-                                    .flex_1()
-                                    .label("本机名称")
-                                    .placeholder("留空则使用系统设备名")
-                                    .value(move || alias.get())
-                                    .on_change(move |v: &str| alias.set(v.to_owned())),
-                            )
-                            .child(action_button_sm("完成", ButtonVariant::Secondary, p, move || {
-                                editing_name.set(false);
-                            }))
-                    },
-                )),
-        )
-        // Two independent entry cards
-        .child(
-            view()
-                .flex_col()
-                .gap(px(10.0))
-                .child(welcome_choice_card(
-                    UiIcon::Qr,
-                    "加入已有网络",
-                    "出示配对二维码，或粘贴已有设备的邀请链接 / 入网码",
-                    true,
-                    move || {
-                        let name = alias.get_untracked().trim().to_owned();
-                        join_open.set(true);
-                        send_join(Action::Pair(name));
-                    },
-                    p,
-                ))
-                .child(welcome_choice_card(
-                    UiIcon::Shield,
-                    "创建我的网络",
-                    "从这台设备起步，建立由你掌控的私有网络",
-                    false,
-                    move || {
-                        let name = alias.get_untracked().trim().to_owned();
-                        send_create(Action::Create(name));
-                    },
-                    p,
-                )),
-        )
-        .into_element()
-}
-
-fn welcome_choice_card(
-    icon: UiIcon,
-    title: &'static str,
-    subtitle: &'static str,
-    primary: bool,
-    on_press: impl Fn() + 'static,
-    p: UiPalette,
-) -> AnyElement {
-    button()
-        .accessibility_label(Some(SharedString::from(title)))
-        .w_full()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .p(px(14.0))
-        .rounded(px(14.0))
-        .border_1()
-        .border_color(if primary { p.accent_border } else { p.border })
-        .bg(if primary { p.accent_soft } else { p.bg_canvas })
-        .hover(|s| s.bg(p.bg_hover))
-        .on_press(on_press)
-        .child(
-            view()
-                .flex_row()
-                .flex_1()
-                .min_w(px(0.0))
-                .items_center()
-                .gap(px(12.0))
-                .child(
-                    view()
-                        .size(px(36.0))
-                        .flex_shrink_0()
-                        .rounded(px(10.0))
-                        .bg(p.bg_card)
-                        .border_1()
-                        .border_color(p.border)
-                        .items_center()
-                        .justify_center()
-                        .child(icon_view(
-                            icon,
-                            18.0,
-                            if primary { p.accent } else { p.text_2 },
-                        )),
-                )
-                .child(
-                    view()
-                        .flex_col()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .gap(px(2.0))
-                        .child(
-                            text(title)
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_1),
-                        )
-                        .child(
-                            text(subtitle)
-                                .text_size(px(12.0))
-                                .text_color(p.text_2),
-                        ),
-                ),
-        )
-        .child(text("›").text_size(px(18.0)).text_color(p.text_3))
-        .into_element()
-}
 
 // ---------------------------------------------------------------------------
 // 3.2 Join: single screen (QR pairing code on top + "或" + smart input below)
@@ -1272,7 +1079,7 @@ fn gallery_header(
         .child(detail.map(|line| text(line).text_size(px(13.0)).text_color(p.text_2)))
 }
 
-fn style_input(input: nsh_base::Input, p: UiPalette) -> nsh_base::Input {
+pub(crate) fn style_input(input: nsh_base::Input, p: UiPalette) -> nsh_base::Input {
     input
         .w_full()
         .h(px(36.0))

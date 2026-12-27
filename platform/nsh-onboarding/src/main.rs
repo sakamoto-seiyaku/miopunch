@@ -5,7 +5,7 @@ fn main() -> std::process::ExitCode {
     use miocube_onboarding::launch::{LaunchConfig, LaunchMode};
     use nsh_core::{
         Points, Size,
-        desktop::{MainWindowOptions, TitleBarOptions, TitleBarStyle},
+        desktop::{Backdrop, MainWindowOptions, TitleBarOptions, TitleBarStyle},
         prelude::Appearance,
     };
 
@@ -120,6 +120,7 @@ fn main() -> std::process::ExitCode {
     title_bar.style = TitleBarStyle::Hidden;
     title_bar.height = Some(Points(38.0));
     window_options.attributes.title_bar = Some(title_bar);
+    window_options.attributes.backdrop = Some(Backdrop::Window);
     window_options.attributes.min_size = Some(Some(Size::new(Points(640.0), Points(480.0))));
     if launch.mode == LaunchMode::Tray && !launch.host_only {
         window_options.default_visible = Some(false);

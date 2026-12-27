@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use miocube_types::{
+    NodeId,
     host_ipc::{AclService, LocalApiAccessTier},
     notifications::NotificationPreviewPolicy as Preview,
 };
@@ -64,9 +65,9 @@ pub(crate) fn fluent_toggle_switch(
             text(move || if checked_text() { "开" } else { "关" })
                 .w(px(16.0))
                 .text_right()
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text_2),
+                .text_size(px(12.5))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(p.text_1),
         );
     }
 
@@ -157,6 +158,18 @@ fn trigger_add_device(ui: Ui) {
     }
 }
 
+fn shell_chrome_bg(p: UiPalette) -> Color {
+    #[cfg(windows)]
+    {
+        let _ = p;
+        Color::TRANSPARENT
+    }
+    #[cfg(not(windows))]
+    {
+        p.bg_rail
+    }
+}
+
 pub(crate) fn render_screen(ui: Ui, p: UiPalette) -> AnyElement {
     // Auto-collapse inspector silently if the selected peer leaves the member list.
     effect(move || {
@@ -188,6 +201,7 @@ pub(crate) fn render_screen(ui: Ui, p: UiPalette) -> AnyElement {
         .min_w(px(0.0))
         .min_h(px(0.0))
         .bg(p.bg_canvas)
+        .rounded_tl(px(8.0))
         .border_t_1()
         .border_l_1()
         .border_color(p.border)
@@ -215,9 +229,9 @@ pub(crate) fn render_screen(ui: Ui, p: UiPalette) -> AnyElement {
                 view()
                     .flex_col()
                     .flex_shrink_0()
-                    .w(px(344.0))
+                    .w(px(336.0))
                     .min_h(px(0.0))
-                    .bg(p.bg_card)
+                    .bg(Color::TRANSPARENT)
                     .border_l_1()
                     .border_color(p.border)
                     .overflow_hidden()
@@ -239,7 +253,7 @@ pub(crate) fn render_screen(ui: Ui, p: UiPalette) -> AnyElement {
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .bg(p.bg_rail)
+        .bg(shell_chrome_bg(p))
         .child(render_titlebar(ui, p))
         .child(body)
         .child(when(
@@ -357,12 +371,10 @@ fn render_titlebar(ui: Ui, p: UiPalette) -> View {
         let (label, kind, is_fault) = status_info.get();
         let (dot, bg, border, ink) = match kind {
             TitleStatusKind::Red => (p.red, p.red_soft, p.red_border, p.red_ink),
-            TitleStatusKind::Amber => (p.amber, p.amber_soft, p.amber_border, p.amber_ink),
-            TitleStatusKind::BlueInfo => (p.accent, p.accent_soft, p.accent_border, p.accent_ink),
+            TitleStatusKind::Amber => (p.amber, p.bg_card, p.border, p.text_1),
+            TitleStatusKind::BlueInfo => (p.accent, p.bg_card, p.border, p.text_1),
             #[cfg(any(windows, test, not(feature = "host-runtime")))]
-            TitleStatusKind::Controlling => {
-                (p.accent, p.accent_soft, p.accent_border, p.accent_ink)
-            }
+            TitleStatusKind::Controlling => (p.accent, p.bg_card, p.border, p.text_1),
             TitleStatusKind::Green => (p.green, p.bg_card, p.border, p.text_2),
             TitleStatusKind::Muted => (p.dot_offline, p.bg_card, p.border, p.text_2),
         };
@@ -458,7 +470,7 @@ fn render_titlebar(ui: Ui, p: UiPalette) -> View {
         .items_center()
         .h(px(38.0))
         .pl(px(14.0))
-        .bg(p.bg_rail)
+        .bg(Color::TRANSPARENT)
         .child(
             view()
                 .flex_row()
@@ -506,7 +518,6 @@ fn render_titlebar(ui: Ui, p: UiPalette) -> View {
 }
 
 fn render_nav_rail(ui: Ui, p: UiPalette) -> View {
-    let expanded = computed(move || ui.devices_home.width.get() >= 1080.0);
     let show_advanced =
         computed(move || ui.dev_lens_enabled.get() || ui.mesh_lens_enabled.get());
 
@@ -524,31 +535,28 @@ fn render_nav_rail(ui: Ui, p: UiPalette) -> View {
     view()
         .flex_col()
         .flex_shrink_0()
-        .w(move || px(if expanded.get() { 188.0 } else { 68.0 }))
+        .items_center()
+        .w(px(48.0))
         .min_h(px(0.0))
-        .px(px(6.0))
-        .pt(px(6.0))
-        .pb(px(10.0))
-        .gap(px(3.0))
-        .bg(p.bg_rail)
+        .px(px(4.0))
+        .pt(px(4.0))
+        .pb(px(8.0))
+        .gap(px(4.0))
+        .bg(Color::TRANSPARENT)
         .child(nav_item(
             ui,
             "我的设备",
-            "设备",
             UiIcon::Devices,
             Route::Devices,
             devices_sel,
-            expanded,
             p,
         ))
         .child(nav_item(
             ui,
             "本机协作",
-            "本机",
             UiIcon::CrossScreen,
             Route::LocalHost,
             local_sel,
-            expanded,
             p,
         ))
         .child(when(
@@ -556,77 +564,57 @@ fn render_nav_rail(ui: Ui, p: UiPalette) -> View {
             move || {
                 view()
                     .flex_col()
-                    .gap(px(3.0))
-                    .child(view().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(p.border))
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(view().w(px(24.0)).h(px(1.0)).my(px(4.0)).bg(p.border))
                     .child(when(
                         move || ui.dev_lens_enabled.get(),
                         move || {
-                            nav_item(
-                                ui,
-                                "远程开发",
-                                "开发",
-                                UiIcon::Terminal,
-                                Route::Dev,
-                                dev_sel,
-                                expanded,
-                                p,
-                            )
+                            nav_item(ui, "远程开发", UiIcon::Terminal, Route::Dev, dev_sel, p)
                         },
                     ))
                     .child(when(
                         move || ui.mesh_lens_enabled.get(),
                         move || {
-                            nav_item(
-                                ui,
-                                "虚拟私网",
-                                "私网",
-                                UiIcon::Network,
-                                Route::Mesh,
-                                mesh_sel,
-                                expanded,
-                                p,
-                            )
+                            nav_item(ui, "虚拟私网", UiIcon::Network, Route::Mesh, mesh_sel, p)
                         },
                     ))
             },
         ))
         .child(view().flex_1())
-        .child(view().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(p.border))
+        .child(view().w(px(24.0)).h(px(1.0)).my(px(4.0)).bg(p.border))
         .child(nav_item(
             ui,
-            "设置",
             "设置",
             UiIcon::Settings,
             Route::SettingsPage(SettingsSheetPage::Root),
             settings_sel,
-            expanded,
             p,
         ))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn nav_item(
     ui: Ui,
     full_label: &'static str,
-    short_label: &'static str,
     icon: UiIcon,
     target: Route,
     selected: Memo<bool>,
-    expanded: Memo<bool>,
     p: UiPalette,
 ) -> AnyElement {
     dynamic(move || {
-        let is_expanded = expanded.get();
         let is_selected = selected.get();
         let dest = target.clone();
-        let icon_color = if is_selected { p.accent } else { p.text_2 };
-        let label_color = if is_selected { p.text_1 } else { p.text_2 };
+        let icon_color = if is_selected { p.text_1 } else { p.text_2 };
 
         let mut btn = button()
             .accessibility_label(Some(SharedString::from(full_label)))
             .selected(is_selected)
             .relative()
-            .w_full()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .w(px(40.0))
+            .h(px(36.0))
             .flex_shrink_0()
             .rounded(px(4.0))
             .bg(if is_selected {
@@ -636,56 +624,15 @@ fn nav_item(
             })
             .hover(move |s| s.bg(p.bg_hover))
             .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
-            .on_press(move || ui.navigate(dest.clone()));
-
-        if is_expanded {
-            btn = btn
-                .flex_row()
-                .items_center()
-                .justify_start()
-                .h(px(36.0))
-                .pl(px(12.0))
-                .pr(px(10.0))
-                .gap(px(10.0))
-                .child(icon_view(icon, 16.0, icon_color))
-                .child(
-                    text(full_label)
-                        .text_size(px(13.0))
-                        .font_weight(if is_selected {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(label_color)
-                        .truncate(),
-                );
-        } else {
-            btn = btn
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .h(px(48.0))
-                .gap(px(3.0))
-                .child(icon_view(icon, 17.0, icon_color))
-                .child(
-                    text(short_label)
-                        .text_size(px(10.5))
-                        .font_weight(if is_selected {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if is_selected { p.accent } else { p.text_2 }),
-                );
-        }
+            .on_press(move || ui.navigate(dest.clone()))
+            .child(icon_view(icon, 17.0, icon_color));
 
         if is_selected {
-            let pill_top = if is_expanded { 10.0 } else { 16.0 };
             btn = btn.child(
                 view()
                     .absolute()
                     .left(px(0.0))
-                    .top(px(pill_top))
+                    .top(px(10.0))
                     .w(px(3.0))
                     .h(px(16.0))
                     .rounded_full()
@@ -722,6 +669,7 @@ fn preview_policy_label(policy: Preview) -> &'static str {
 
 pub(crate) fn render_local_host_page(ui: Ui, p: UiPalette) -> AnyElement {
     let paused = computed(move || ui.state.with(|s| s.network_paused));
+    let expanded_service = signal(None::<AclService>);
 
     let mute_tick = signal(0u64);
     nsh_core::element::set_interval(std::time::Duration::from_secs(30), move || {
@@ -737,17 +685,17 @@ pub(crate) fn render_local_host_page(ui: Ui, p: UiPalette) -> AnyElement {
         .child(
             view()
                 .flex_col()
-                .gap(px(3.0))
+                .gap(px(4.0))
                 .flex_1()
                 .min_w(px(200.0))
                 .child(
                     text("本机协作")
-                        .text_size(px(22.0))
+                        .text_size(px(26.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(p.text_1),
                 )
                 .child(
-                    text("管理其他成员设备可调用的本机能力")
+                    text("控制其他设备访问本机的能力，与单机设备设置实时同步。")
                         .text_size(px(12.5))
                         .text_color(p.text_2),
                 ),
@@ -763,30 +711,30 @@ pub(crate) fn render_local_host_page(ui: Ui, p: UiPalette) -> AnyElement {
             .items_center()
             .justify_between()
             .gap(px(10.0))
-            .px(px(14.0))
+            .px(px(16.0))
             .py(px(10.0))
-            .rounded(px(6.0))
-            .bg(p.amber_soft)
+            .rounded(px(8.0))
+            .bg(p.bg_card)
             .border_1()
-            .border_color(p.amber_border)
+            .border_color(p.border_strong)
             .child(
                 view()
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .child(icon_view(UiIcon::Pause, 15.0, p.amber_ink))
+                    .child(icon_view(UiIcon::Pause, 15.0, p.amber))
                     .child(
                         text("同步已暂停 · 恢复同步后可切换并启用本机协作能力")
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.amber_ink),
+                            .text_color(p.text_1),
                     ),
             )
             .child(
                 button()
                     .accessibility_label(Some(SharedString::from("恢复同步")))
-                    .h(px(26.0))
-                    .px(px(10.0))
+                    .h(px(28.0))
+                    .px(px(11.0))
                     .rounded(px(4.0))
                     .bg(p.accent)
                     .hover(move |s| s.bg(p.accent_hover))
@@ -805,34 +753,202 @@ pub(crate) fn render_local_host_page(ui: Ui, p: UiPalette) -> AnyElement {
     let cards = view()
         .flex_col()
         .gap(px(4.0))
-        .child(render_kvm_card(ui, paused, p))
-        .child(render_remote_desktop_card(ui, paused, p))
-        .child(render_clipboard_card(ui, paused, p))
-        .child(render_notifications_card(ui, paused, mute_tick, p))
-        .child(render_files_card(ui, paused, p));
+        .child(render_kvm_card(ui, paused, expanded_service, p))
+        .child(render_remote_desktop_card(ui, paused, expanded_service, p))
+        .child(render_clipboard_card(ui, paused, expanded_service, p))
+        .child(render_notifications_card(
+            ui,
+            paused,
+            mute_tick,
+            expanded_service,
+            p,
+        ))
+        .child(render_files_card(ui, paused, expanded_service, p));
 
     scroll()
         .flex_1()
         .min_h(px(0.0))
-        .bg(p.bg_canvas)
+        .w_full()
+        .bg(Color::TRANSPARENT)
         .child(
-            view()
-                .flex_col()
-                .w_full()
-                .max_w(px(900.0))
-                .px(px(24.0))
-                .py(px(20.0))
-                .pb(px(96.0))
-                .gap(px(16.0))
-                .child(header)
-                .child(paused_banner)
-                .child(cards),
+            view().w_full().items_center().child(
+                view()
+                    .flex_col()
+                    .w_full()
+                    .max_w(px(980.0))
+                    .px(px(28.0))
+                    .pt(px(22.0))
+                    .pb(px(96.0))
+                    .gap(px(16.0))
+                    .child(header)
+                    .child(paused_banner)
+                    .child(cards),
+            ),
         )
         .into_element()
 }
 
+/// WCT SettingsExpander child toggle row aligned to 1px vertical precision with parent ToggleSwitch:
+/// parent right offset = 16px pad + 20px chevron + 14px gap = 50px;
+/// parent text left offset = 16px pad + 18px icon + 14px gap = 48px.
+fn expander_toggle_row(
+    title: &'static str,
+    subtitle: Option<&'static str>,
+    checked: impl Fn() -> bool + 'static,
+    disabled: bool,
+    on_toggle: impl Fn(bool) + 'static,
+    p: UiPalette,
+) -> View {
+    let mut info = view()
+        .flex_col()
+        .gap(px(2.0))
+        .flex_1()
+        .min_w(px(0.0))
+        .child(
+            text(title)
+                .text_size(px(13.5))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(p.text_1)
+                .truncate(),
+        );
+    if let Some(desc) = subtitle {
+        info = info.child(
+            text(desc)
+                .text_size(px(12.0))
+                .text_color(p.text_2)
+                .truncate(),
+        );
+    }
+
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(14.0))
+        .min_h(px(48.0))
+        .pl(px(48.0))
+        .pr(px(50.0))
+        .py(px(8.0))
+        .border_t_1()
+        .border_t_color(p.border)
+        .child(info)
+        .child(fluent_toggle_switch(
+            Some(SharedString::from(title)),
+            checked,
+            disabled,
+            true,
+            on_toggle,
+            p,
+        ))
+}
+
+fn expander_peer_rows(ui: Ui, service: AclService, service_enabled: bool, p: UiPalette) -> AnyElement {
+    let peers = ui.state.with(|s| {
+        s.devices
+            .iter()
+            .filter(|d| !d.own)
+            .map(|d| {
+                let nid = d.id.parse::<NodeId>().ok();
+                let (supported, local_enabled, allowed) =
+                    crate::inspector_win11_v4::inbound_service_state(s, &d.id, nid, service);
+                let (conn_label, online, _) = crate::devices_v3::device_connection(s, d);
+                (
+                    d.id.clone(),
+                    nid,
+                    crate::peer_label(&s.devices, &d.id),
+                    if online { conn_label } else { "离线".to_owned() },
+                    supported && local_enabled && service_enabled,
+                    allowed,
+                )
+            })
+            .collect::<Vec<_>>()
+    });
+
+    if peers.is_empty() {
+        return view().into_element();
+    }
+
+    let mut container = view().flex_col().child(
+        view()
+            .pl(px(48.0))
+            .pr(px(50.0))
+            .pt(px(8.0))
+            .pb(px(4.0))
+            .border_t_1()
+            .border_t_color(p.border)
+            .child(
+                text("按设备放行")
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_3),
+            ),
+    );
+
+    for (peer_id, peer_node_id, peer_name, status_label, can_edit, allowed) in peers {
+        let toggle_peer = peer_id.clone();
+        let toggle_a11y = format!("允许 {peer_name} 使用此能力");
+        let disabled = !can_edit
+            || (matches!(
+                service,
+                AclService::DesktopStream | AclService::Notifications | AclService::Files
+            ) && peer_node_id.is_none());
+        container = container.child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(14.0))
+                .min_h(px(48.0))
+                .pl(px(48.0))
+                .pr(px(50.0))
+                .py(px(8.0))
+                .border_t_1()
+                .border_t_color(p.border)
+                .opacity(if service_enabled { 1.0_f32 } else { 0.5_f32 })
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            text(peer_name)
+                                .text_size(px(13.5))
+                                .text_color(p.text_1)
+                                .truncate(),
+                        )
+                        .child(
+                            text(status_label)
+                                .text_size(px(12.0))
+                                .text_color(p.text_2)
+                                .truncate(),
+                        ),
+                )
+                .child(fluent_toggle_switch(
+                    Some(SharedString::from(toggle_a11y)),
+                    move || allowed,
+                    disabled,
+                    true,
+                    move |next| {
+                        crate::inspector_win11_v4::dispatch_peer_acl(
+                            ui,
+                            &toggle_peer,
+                            peer_node_id,
+                            service,
+                            next,
+                        );
+                    },
+                    p,
+                )),
+        );
+    }
+
+    container.into_element()
+}
+
 #[allow(clippy::too_many_arguments)]
-fn settings_capability_card(
+fn settings_expander_card(
     ui: Ui,
     service: AclService,
     icon: UiIcon,
@@ -840,54 +956,64 @@ fn settings_capability_card(
     subtitle: impl Fn() -> String + 'static,
     active_on: Memo<bool>,
     disabled: Memo<bool>,
+    expanded_service: Signal<Option<AclService>>,
+    extra_subpref: Option<(&'static str, &'static str)>,
+    options_button_label: &'static str,
     on_options: impl Fn() + 'static,
     p: UiPalette,
 ) -> View {
     let toggle_label = SharedString::from(format!("开关{title}"));
-    let opts_label = SharedString::from(format!("{title}选项"));
+    let expand_label = SharedString::from(format!("展开{title}选项"));
+    let is_expanded = computed(move || expanded_service.get() == Some(service));
+    let on_options = Rc::new(on_options);
 
-    view()
+    let parent_row = view()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
-        .min_h(px(64.0))
+        .gap(px(14.0))
+        .min_h(px(62.0))
         .px(px(16.0))
         .py(px(12.0))
-        .rounded(px(8.0))
-        .bg(p.bg_card)
-        .border_1()
-        .border_color(p.border)
         .child(
-            view()
+            button()
+                .accessibility_label(Some(expand_label.clone()))
                 .flex_row()
                 .items_center()
-                .gap(px(12.0))
+                .gap(px(14.0))
                 .flex_1()
                 .min_w(px(0.0))
+                .bg(Color::TRANSPARENT)
+                .on_press(move || {
+                    expanded_service.update(|cur| {
+                        *cur = if *cur == Some(service) {
+                            None
+                        } else {
+                            Some(service)
+                        };
+                    });
+                })
                 .child(dynamic(move || {
                     let on = active_on.get();
                     view()
-                        .size(px(36.0))
+                        .w(px(18.0))
+                        .h(px(18.0))
                         .flex_shrink_0()
-                        .rounded(px(6.0))
-                        .bg(if on { p.accent_soft } else { p.bg_subtle })
-                        .border_1()
-                        .border_color(if on { p.accent_border } else { p.border })
                         .items_center()
                         .justify_center()
-                        .child(icon_view(icon, 17.0, if on { p.accent } else { p.text_3 }))
+                        .child(icon_view(icon, 17.0, if on { p.text_1 } else { p.text_2 }))
                 }))
                 .child(
                     view()
                         .flex_col()
+                        .items_start()
                         .gap(px(2.0))
                         .flex_1()
                         .min_w(px(0.0))
                         .child(
                             text(title)
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::NORMAL)
                                 .text_color(p.text_1)
                                 .truncate(),
                         )
@@ -896,69 +1022,7 @@ fn settings_capability_card(
                                 .text_size(px(12.0))
                                 .text_color(p.text_2)
                                 .truncate(),
-                        )
-                        .child(dynamic(move || {
-                            capability_fault_hint(ui, service).map(|fault| {
-                                let fault_key = fault.fault_key;
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .pt(px(2.0))
-                                    .child(icon_view(UiIcon::Warning, 12.0, p.amber_ink))
-                                    .child(
-                                        text(fault.summary)
-                                            .text_size(px(11.5))
-                                            .text_color(p.amber_ink)
-                                            .truncate(),
-                                    )
-                                    .child(
-                                        button()
-                                            .accessibility_label(Some(SharedString::from(
-                                                fault.action_label,
-                                            )))
-                                            .flex_shrink_0()
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
-                                            .bg(p.amber_soft)
-                                            .border_1()
-                                            .border_color(p.amber_border)
-                                            .on_press(move || match service {
-                                                AclService::Files => {
-                                                    ui.overlay.set(Some(Overlay::FilesOpts))
-                                                }
-                                                AclService::Notifications => ui.overlay.set(Some(
-                                                    Overlay::NotifOpts(NotifSheetPage::Root),
-                                                )),
-                                                _ => ui.open_diag(None),
-                                            })
-                                            .child(
-                                                text(fault.action_label)
-                                                    .text_size(px(11.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(p.amber_ink),
-                                            ),
-                                    )
-                                    .child(
-                                        button()
-                                            .accessibility_label(Some(SharedString::from(
-                                                "不再提示此异常",
-                                            )))
-                                            .size(px(20.0))
-                                            .flex_shrink_0()
-                                            .rounded(px(4.0))
-                                            .bg(Color::TRANSPARENT)
-                                            .hover(move |s| s.bg(p.amber_soft))
-                                            .items_center()
-                                            .justify_center()
-                                            .on_press(move || {
-                                                ui.dismiss_capability_fault(fault_key.clone());
-                                            })
-                                            .child(icon_view(UiIcon::Close, 10.5, p.amber_ink)),
-                                    )
-                            })
-                        })),
+                        ),
                 ),
         )
         .child(
@@ -966,27 +1030,7 @@ fn settings_capability_card(
                 .flex_row()
                 .flex_shrink_0()
                 .items_center()
-                .gap(px(12.0))
-                .child(
-                    button()
-                        .accessibility_label(Some(opts_label))
-                        .h(px(28.0))
-                        .px(px(10.0))
-                        .rounded(px(4.0))
-                        .bg(p.bg_subtle)
-                        .border_1()
-                        .border_color(p.border)
-                        .hover(move |s| s.bg(p.bg_hover))
-                        .items_center()
-                        .justify_center()
-                        .on_press(on_options)
-                        .child(
-                            text("选项")
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_1),
-                        ),
-                )
+                .gap(px(14.0))
                 .child(dynamic(move || {
                     let is_disabled = disabled.get();
                     fluent_toggle_switch(
@@ -997,11 +1041,191 @@ fn settings_capability_card(
                         move |next| ui.set_daily_service_enabled(service, next),
                         p,
                     )
-                })),
-        )
+                }))
+                .child(
+                    button()
+                        .accessibility_label(Some(expand_label))
+                        .size(px(20.0))
+                        .flex_shrink_0()
+                        .rounded(px(4.0))
+                        .bg(Color::TRANSPARENT)
+                        .hover(move |s| s.bg(p.bg_hover))
+                        .items_center()
+                        .justify_center()
+                        .on_press(move || {
+                            expanded_service.update(|cur| {
+                                *cur = if *cur == Some(service) {
+                                    None
+                                } else {
+                                    Some(service)
+                                };
+                            });
+                        })
+                        .child(
+                            text(move || if is_expanded.get() { "▴" } else { "▾" })
+                                .text_size(px(12.0))
+                                .text_color(p.text_2),
+                        ),
+                ),
+        );
+
+    let expanded_body = when(is_expanded, move || {
+        let on_opts = on_options.clone();
+        let subpref_row = extra_subpref.map(|(sub_title, sub_desc)| {
+            let subpref_checked = move || {
+                let prefs = ui.state.with(Snapshot::effective_daily_subprefs);
+                match service {
+                    AclService::Clipboard => prefs.clipboard_allow_images,
+                    AclService::Notifications => prefs.notification_sound_enabled,
+                    AclService::DesktopInput => prefs.desktop_input_sync_lock_screen,
+                    _ => false,
+                }
+            };
+            expander_toggle_row(
+                sub_title,
+                Some(sub_desc),
+                subpref_checked,
+                disabled.get_untracked(),
+                move |next| {
+                    let mut prefs = ui.state.with_untracked(Snapshot::effective_daily_subprefs);
+                    match service {
+                        AclService::Clipboard => prefs.clipboard_allow_images = next,
+                        AclService::Notifications => prefs.notification_sound_enabled = next,
+                        AclService::DesktopInput => prefs.desktop_input_sync_lock_screen = next,
+                        _ => return,
+                    }
+                    ui.send(Action::SetDailySubprefs(prefs));
+                },
+                p,
+            )
+        });
+
+        let options_row = view()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(14.0))
+            .min_h(px(46.0))
+            .pl(px(48.0))
+            .pr(px(16.0))
+            .py(px(8.0))
+            .border_t_1()
+            .border_t_color(p.border)
+            .child(
+                text(options_button_label)
+                    .text_size(px(13.0))
+                    .text_color(p.text_2),
+            )
+            .child(fluent_secondary_button("选项", true, true, p, move || {
+                on_opts();
+            }));
+
+        view()
+            .flex_col()
+            .bg(p.bg_subtle)
+            .child(subpref_row)
+            .child(dynamic(move || {
+                expander_peer_rows(ui, service, active_on.get(), p)
+            }))
+            .child(options_row)
+    });
+
+    let fault_strip = dynamic(move || {
+        capability_fault_hint(ui, service).map(|fault| {
+            let fault_key = fault.fault_key;
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .pl(px(48.0))
+                .pr(px(16.0))
+                .py(px(7.0))
+                .border_t_1()
+                .border_t_color(p.border)
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(icon_view(UiIcon::Warning, 12.0, p.amber_ink))
+                        .child(
+                            text(fault.summary)
+                                .text_size(px(11.5))
+                                .text_color(p.amber_ink)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            button()
+                                .accessibility_label(Some(SharedString::from(fault.action_label)))
+                                .flex_shrink_0()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(p.bg_subtle)
+                                .border_1()
+                                .border_color(p.border)
+                                .hover(move |s| s.bg(p.bg_hover))
+                                .on_press(move || match service {
+                                    AclService::Files => ui.overlay.set(Some(Overlay::FilesOpts)),
+                                    AclService::Notifications => ui
+                                        .overlay
+                                        .set(Some(Overlay::NotifOpts(NotifSheetPage::Root))),
+                                    _ => ui.open_diag(None),
+                                })
+                                .child(
+                                    text(fault.action_label)
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.amber_ink),
+                                ),
+                        )
+                        .child(
+                            button()
+                                .accessibility_label(Some(SharedString::from("不再提示此异常")))
+                                .size(px(20.0))
+                                .flex_shrink_0()
+                                .rounded(px(4.0))
+                                .bg(Color::TRANSPARENT)
+                                .hover(move |s| s.bg(p.bg_hover))
+                                .items_center()
+                                .justify_center()
+                                .on_press(move || {
+                                    ui.dismiss_capability_fault(fault_key.clone());
+                                })
+                                .child(icon_view(UiIcon::Close, 10.5, p.text_2)),
+                        ),
+                )
+        })
+    });
+
+    view()
+        .flex_col()
+        .rounded(px(8.0))
+        .bg(p.bg_card)
+        .border_1()
+        .border_color(p.border)
+        .overflow_hidden()
+        .child(parent_row)
+        .child(fault_strip)
+        .child(expanded_body)
 }
 
-fn render_kvm_card(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
+fn render_kvm_card(
+    ui: Ui,
+    paused: Memo<bool>,
+    expanded_service: Signal<Option<AclService>>,
+    p: UiPalette,
+) -> View {
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     let kvm = computed(move || {
         ui.state.with(|s| {
@@ -1042,7 +1266,7 @@ fn render_kvm_card(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
     let active_on = computed(move || !paused.get() && kvm.with(|v| v.1));
     let disabled = computed(move || paused.get() || !kvm.with(|v| v.0));
 
-    settings_capability_card(
+    settings_expander_card(
         ui,
         AclService::DesktopInput,
         UiIcon::CrossScreen,
@@ -1073,17 +1297,28 @@ fn render_kvm_card(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
             } else if denied > 0 {
                 format!("同网互通 · 已排除 {denied} 台")
             } else {
-                "已开启 · 点击选项编排屏幕".to_owned()
+                "已开启 · 展开可编排屏幕与锁屏联动".to_owned()
             }
         },
         active_on,
         disabled,
+        expanded_service,
+        Some((
+            "锁屏时同步锁定其他设备",
+            "本机锁定时同步锁定参与跨屏键鼠的其他设备",
+        )),
+        "屏幕布局与热区编排",
         move || ui.overlay.set(Some(Overlay::DeskMat)),
         p,
     )
 }
 
-fn render_remote_desktop_card(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
+fn render_remote_desktop_card(
+    ui: Ui,
+    paused: Memo<bool>,
+    expanded_service: Signal<Option<AclService>>,
+    p: UiPalette,
+) -> View {
     let stream_info = computed(move || {
         ui.state.with(|s| {
             let acl_row = s
@@ -1117,7 +1352,7 @@ fn render_remote_desktop_card(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View 
     let active_on = computed(move || !paused.get() && stream_info.with(|v| v.1));
     let disabled = computed(move || paused.get() || !stream_info.with(|v| v.0));
 
-    settings_capability_card(
+    settings_expander_card(
         ui,
         AclService::DesktopStream,
         UiIcon::Monitor,
@@ -1141,12 +1376,20 @@ fn render_remote_desktop_card(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View 
         },
         active_on,
         disabled,
+        expanded_service,
+        None,
+        "被控声音与桌面串流选项",
         move || ui.overlay.set(Some(Overlay::RemoteDesktopOpts)),
         p,
     )
 }
 
-fn render_clipboard_card(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
+fn render_clipboard_card(
+    ui: Ui,
+    paused: Memo<bool>,
+    expanded_service: Signal<Option<AclService>>,
+    p: UiPalette,
+) -> View {
     let clip = computed(move || {
         ui.state.with(|s| {
             let denied = local_service_denied_count(s, AclService::Clipboard);
@@ -1170,7 +1413,7 @@ fn render_clipboard_card(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
     let active_on = computed(move || !paused.get() && clip.with(|v| v.1));
     let disabled = computed(move || paused.get() || !clip.with(|v| v.0));
 
-    settings_capability_card(
+    settings_expander_card(
         ui,
         AclService::Clipboard,
         UiIcon::Clipboard,
@@ -1189,11 +1432,17 @@ fn render_clipboard_card(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
             } else if default_allow || allowed > 0 {
                 "文本、图片与文件接力".to_owned()
             } else {
-                "已开启 · 点击选项管理设备".to_owned()
+                "已开启 · 展开管理设备放行".to_owned()
             }
         },
         active_on,
         disabled,
+        expanded_service,
+        Some((
+            "同步剪贴板图片",
+            "复制截图与图片时同步传输到信任设备",
+        )),
+        "剪贴板高级选项",
         move || ui.overlay.set(Some(Overlay::ClipboardOpts)),
         p,
     )
@@ -1203,6 +1452,7 @@ fn render_notifications_card(
     ui: Ui,
     paused: Memo<bool>,
     mute_tick: Signal<u64>,
+    expanded_service: Signal<Option<AclService>>,
     p: UiPalette,
 ) -> View {
     let active = computed(move || ui.state.with(crate::notifications_v3::active));
@@ -1215,7 +1465,7 @@ fn render_notifications_card(
             .with(|s| local_service_denied_count(s, AclService::Notifications))
     });
 
-    settings_capability_card(
+    settings_expander_card(
         ui,
         AclService::Notifications,
         UiIcon::Bell,
@@ -1248,6 +1498,12 @@ fn render_notifications_card(
         },
         active_on,
         disabled,
+        expanded_service,
+        Some((
+            "收到提醒时播放提示音",
+            "有来自其他设备的新通知时在本机播放提示音",
+        )),
+        "预览策略、静音与历史通知",
         move || {
             ui.overlay
                 .set(Some(Overlay::NotifOpts(NotifSheetPage::Root)));
@@ -1256,7 +1512,12 @@ fn render_notifications_card(
     )
 }
 
-fn render_files_card(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
+fn render_files_card(
+    ui: Ui,
+    paused: Memo<bool>,
+    expanded_service: Signal<Option<AclService>>,
+    p: UiPalette,
+) -> View {
     let files_info = computed(move || {
         ui.state.with(|s| {
             let acl_row = s
@@ -1296,7 +1557,7 @@ fn render_files_card(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
     let active_on = computed(move || !paused.get() && files_info.with(|v| v.1));
     let disabled = computed(move || paused.get() || !files_info.with(|v| v.0));
 
-    settings_capability_card(
+    settings_expander_card(
         ui,
         AclService::Files,
         UiIcon::File,
@@ -1318,6 +1579,9 @@ fn render_files_card(ui: Ui, paused: Memo<bool>, p: UiPalette) -> View {
         },
         active_on,
         disabled,
+        expanded_service,
+        None,
+        "保存目录与文件接收设置",
         move || ui.overlay.set(Some(Overlay::FilesOpts)),
         p,
     )
