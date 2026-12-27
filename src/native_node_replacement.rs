@@ -432,6 +432,9 @@ async fn export_paused(
             crate::management_recovery_wire::RecoveryIntent {contact:binding.contact,attempt:binding.attempt,
                 authorization:proof.and_then(|p|p.authorization),complete:proof.is_some_and(|p|p.phase==3)}
         });
+        let signed_network_policy =
+            crate::native_network_policy::load_signed_policy_from_db(node.management_pool())
+                .await?;
         let backup = NodeBackup { package: pause.package.clone(), node: PortableNode {
             key: *node.node_key.as_bytes(), network: node.anchor, history: PortableHistory { records: bundle.management, operations },pending_records,
             authorization: auth.authorization_origin_at(node.status().node_id, &auth.tips(), false),
@@ -445,7 +448,7 @@ async fn export_paused(
             recovery_exported: recovery["exported"].as_bool().unwrap_or(false),
             recovery_saved: recovery["saved"].as_bool().unwrap_or(false), complete_invitation: invitation,
             services: bundle.services, guest: services.guest, custody,
-            recovery:recovery_intent,recoveries,admission,native_rotation,settings: pause.settings,
+            recovery:recovery_intent,recoveries,admission,native_rotation,signed_network_policy,settings: pause.settings,
         }};
         let destination = destination.to_owned();
         let passphrase = Zeroizing::new(passphrase.to_owned());
@@ -1249,6 +1252,10 @@ async fn import_native(
                 bytes[8..].copy_from_slice(secret);
                 write("admission.material", &*bytes)?;
             }
+            if let Some(signed_policy) = &n.signed_network_policy {
+                crate::native_network_policy::save_signed_policy_to_db(&store.pool, signed_policy)
+                    .await?;
+            }
             Ok::<_,ClientError>(())
         }.await;
         // No old precode counters are imported into a redeemable code table.
@@ -1270,11 +1277,13 @@ async fn import_native(
         }
         if let Some(guest) = &n.guest {
             let bytes = Zeroizing::new(guest.encode()?);
-            write("services.guest-invitation", &bytes)?;
+            let sealed = crate::native_services::seal_guest_invitation_bytes(&n.key, &bytes)?;
+            write("services.guest-invitation", &sealed)?;
         }
         if let Some(invitation) = &n.complete_invitation {
             let bytes = Zeroizing::new(invitation.encode()?);
-            write("client.invitation", &bytes)?;
+            let sealed = crate::client_contact::seal_invitation_bytes(&n.key, &bytes)?;
+            write("client.invitation", &sealed)?;
         }
         write("client.recovery-save",&serde_json::to_vec(&json!({"genesis":n.network.genesis,"exported":n.recovery_exported,"saved":n.recovery_saved}))?)?;
         write("device.operations",&crate::native_device_management::encode_journal(n.network, &n.history.operations)?)?;

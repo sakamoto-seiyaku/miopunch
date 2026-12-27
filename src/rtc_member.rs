@@ -530,7 +530,7 @@ async fn upgrade(
     let pc = preparation_io
         .while_current(tokio::time::timeout(
             budget.remaining()?,
-            rtc_probe::peer_with_trickle(trickle_tx, events.clone(), transport.ice_profile()),
+            rtc_probe::peer_with_trickle(trickle_tx, events.clone(), &transport.ice_profile()),
         ))
         .await???;
     // Dropping a hook future must retire its exact route and close the PC,
@@ -630,7 +630,7 @@ async fn upgrade(
                             let sig = sig.unwrap_or(LocalIceSignal::EndOfCandidates);
                             send_local_trickle(
                                 exchange,
-                                transport.ice_profile(),
+                                &transport.ice_profile(),
                                 &attempt,
                                 &binding_str,
                                 sig,
@@ -724,7 +724,7 @@ async fn upgrade(
                         let sig = sig.unwrap_or(LocalIceSignal::EndOfCandidates);
                         send_local_trickle(
                             exchange,
-                            transport.ice_profile(),
+                            &transport.ice_profile(),
                             &attempt,
                             &binding_str,
                             sig,
@@ -737,7 +737,7 @@ async fn upgrade(
                             if let Some(frame) = parse_trickle_frame(&value, &attempt, &binding_str)? {
                                 apply_remote_trickle(
                                     &pc,
-                                    transport.ice_profile(),
+                                    &transport.ice_profile(),
                                     frame,
                                     &mut remote_eoc_received,
                                 )
@@ -1054,6 +1054,7 @@ async fn upgrade(
                     None => None,
                 };
                 report["selectedPair"] = pair
+                    .as_ref()
                     .map(|pair| json!({"local":pair.local(),"remote":pair.remote()}))
                     .unwrap_or(Value::Null);
                 report["stats"] = stats(&pc).await;
@@ -1064,7 +1065,12 @@ async fn upgrade(
                 {
                     return Err(ControlFailure::IdentityOrAdmissionRejected.into_io());
                 }
-                let _ = writeln!(std::io::stderr(), "{}", json!({"event":"rtc-path","report":report}));
+                let _ = &report;
+                tracing::debug!(
+                    selected_local_type = ?pair.as_ref().map(|p| p.local().typ),
+                    selected_remote_type = ?pair.as_ref().map(|p| p.remote().typ),
+                    "RTC path established"
+                );
                 drop(current);
                 let mut task = owned_pump.take();
                 cancellation_cleanup.pc = None;

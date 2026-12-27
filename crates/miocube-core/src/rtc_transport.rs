@@ -52,7 +52,7 @@ fn check_address(address: &CustomAddr) -> io::Result<()> {
 }
 
 struct Registry {
-    ice_profile: crate::rtc_ice_profile::RtcIceProfile,
+    ice_profile: std::sync::RwLock<crate::rtc_ice_profile::RtcIceProfile>,
     routes: Mutex<BTreeMap<usize, Arc<Route>>>,
     addresses: Watchable<Vec<CustomAddr>>,
     retired: AtomicBool,
@@ -313,7 +313,7 @@ impl RtcTransport {
     pub fn with_ice_profile(profile: crate::rtc_ice_profile::RtcIceProfile) -> io::Result<Self> {
         profile.validate()?;
         Ok(Self(Arc::new(Registry {
-            ice_profile: profile,
+            ice_profile: std::sync::RwLock::new(profile),
             routes: Mutex::new(BTreeMap::new()),
             addresses: Watchable::new(Vec::new()),
             retired: AtomicBool::new(false),
@@ -341,8 +341,23 @@ impl RtcTransport {
             ready_input_fixture: Mutex::new(None),
         })))
     }
-    pub fn ice_profile(&self) -> &crate::rtc_ice_profile::RtcIceProfile {
-        &self.0.ice_profile
+    pub fn ice_profile(&self) -> crate::rtc_ice_profile::RtcIceProfile {
+        self.0
+            .ice_profile
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Hot-update the active ICE / STUN profile when network policy changes.
+    pub fn set_ice_profile(&self, profile: crate::rtc_ice_profile::RtcIceProfile) -> io::Result<()> {
+        profile.validate()?;
+        *self
+            .0
+            .ice_profile
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = profile;
+        Ok(())
     }
     /// Native fixture only: delay completion of one actual, matching protected
     /// Common Ready read for this M. No candidate or carrier bytes are created.

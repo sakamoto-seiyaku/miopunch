@@ -1299,6 +1299,7 @@ impl EndpointInner {
         member: Option<remote_map::MemberPathPolicy>,
     ) -> std::io::Result<()> {
         let (tx, rx) = oneshot::channel();
+        let relay_resource_policy = self.static_config.relay_resource_policy.clone();
         self.sock
             .try_send_remote_state_msg(
                 remote,
@@ -1306,6 +1307,7 @@ impl EndpointInner {
                     conn_id,
                     allowed_data_custom_ids,
                     member,
+                    relay_resource_policy,
                     tx,
                 }),
             )

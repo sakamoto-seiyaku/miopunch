@@ -201,11 +201,11 @@ impl FreshPathProbe {
 /// with events of the same [`Instant`] may be interleaved in any order with a
 /// call to [`handle_event`](Self::handle_event) at that same instant; however
 /// events or timeouts with different instants must not be interleaved.
-/// Dedicated IPv6 ULA prefix assigned by `iroh` to `miortc` (`0x6d696f727463`)
-/// custom transport paths (`fd15:070a:510b:0004::/64`). Inner QUIC packets on
-/// `miortc` are hard-capped at `MIORTC_PLPMTU_CAP` (1160B) so they never exceed
-/// `dcSCTP`'s 1191-byte single-chunk limit, while native UDP and other custom
-/// transports remain completely untouched.
+// Dedicated IPv6 ULA prefix assigned by `iroh` to `miortc` (`0x6d696f727463`)
+// custom transport paths (`fd15:070a:510b:0004::/64`). Inner QUIC packets on
+// `miortc` are hard-capped at `MIORTC_PLPMTU_CAP` (1160B) so they never exceed
+// `dcSCTP`'s 1191-byte single-chunk limit, while native UDP and other custom
+// transports remain completely untouched.
 const MIORTC_MAPPED_PREFIX: [u8; 8] = [0xfd, 0x15, 0x07, 0x0a, 0x51, 0x0b, 0x00, 0x04];
 const MIORTC_PLPMTU_CAP: u16 = 1160;
 
@@ -1787,7 +1787,12 @@ impl Connection {
                 && (self.side.is_client() || can_send.is_ack_eliciting() || needs_loss_probe)
             {
                 // https://www.rfc-editor.org/rfc/rfc9000.html#section-14.1
-                pad_datagram |= PadDatagram::ToMinMtu;
+                // Keep miortc paths within dcSCTP's 1191B single-chunk budget.
+                pad_datagram |= if is_miortc_network_path(self.path_data(path_id).network_path) {
+                    PadDatagram::ToSize(MIORTC_PLPMTU_CAP)
+                } else {
+                    PadDatagram::ToMinMtu
+                };
             }
             if space_id == SpaceId::Data && self.config.pad_to_mtu {
                 pad_datagram |= PadDatagram::ToSegmentSize;
@@ -2177,6 +2182,11 @@ impl Connection {
         if !prev_path.pending_challenge {
             return None;
         };
+        let pad_size = if is_miortc_network_path(prev_path.network_path) {
+            pad_size.min(MIORTC_PLPMTU_CAP)
+        } else {
+            pad_size
+        };
         path_options(prev_path.network_path)?;
         prev_path.pending_challenge = false;
         let token = self.rng.random();
@@ -2189,7 +2199,12 @@ impl Connection {
             SpaceKind::Data,
             "PATH_CHALLENGE queued without 1-RTT keys"
         );
-        let buf = &mut TransmitBuf::new(buf, NonZeroUsize::MIN, MIN_INITIAL_SIZE.into());
+        let buf_cap = if is_miortc_network_path(network_path) {
+            usize::from(MIORTC_PLPMTU_CAP)
+        } else {
+            MIN_INITIAL_SIZE.into()
+        };
+        let buf = &mut TransmitBuf::new(buf, NonZeroUsize::MIN, buf_cap);
         buf.start_new_datagram();
 
         // Use the previous CID to avoid linking the new path with the previous path. We
@@ -7893,6 +7908,18 @@ impl Connection {
     ///
     /// When multipath is enabled, this value is the minimum MTU across all available paths.
     pub fn current_mtu(&self) -> u16 {
+        let non_miortc_min = self
+            .paths
+            .iter()
+            .filter(|&(path_id, path_state)| {
+                !self.abandoned_paths.contains(path_id)
+                    && !is_miortc_network_path(path_state.data.network_path)
+            })
+            .map(|(_path_id, path_state)| path_state.data.current_mtu())
+            .min();
+        if let Some(mtu) = non_miortc_min {
+            return mtu;
+        }
         self.paths
             .iter()
             .filter(|&(path_id, _path_state)| !self.abandoned_paths.contains(path_id))

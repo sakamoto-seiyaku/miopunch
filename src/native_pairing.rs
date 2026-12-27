@@ -334,7 +334,9 @@ async fn save_pending(
             let matches = (|| -> Result<bool, ClientError> {
                 Ok(node.node_key.verifying_key() == key.verifying_key()
                     && node.anchor == invitation.anchor()?
-                    && std::fs::read(path.join("client.invitation"))? == invitation.encode()?)
+                    && crate::client_contact::load_invitation(&node)?
+                        .and_then(|saved| saved.encode().ok())
+                        == Some(invitation.encode()?))
             })();
             node.close().await;
             if !matches? {
@@ -603,6 +605,13 @@ mod tests {
         let blocked = test_delivery::BlockedDelivery::publish(&issuer, &info.text().unwrap())
             .await
             .unwrap();
+        let opened_before = NativeNetwork::open(&target).await.unwrap();
+        let saved_plain = crate::client_contact::load_invitation(&opened_before)
+            .unwrap()
+            .unwrap()
+            .encode()
+            .unwrap();
+        opened_before.close().await;
         let saved = std::fs::read(target.join("client.invitation")).unwrap();
         blocked.lose_ack().await;
         assert!(!receiver.received().await);
@@ -612,7 +621,7 @@ mod tests {
         test_delivery::EXTRA_HINT
             .scope("192.0.2.1:4444".parse().unwrap(), async {
                 let fresh = issuer.invitation().await.unwrap().encode().unwrap();
-                assert_ne!(fresh, saved);
+                assert_ne!(fresh, saved_plain);
                 issuer.deliver_pairing(&refreshed).await.unwrap();
             })
             .await;
@@ -623,7 +632,7 @@ mod tests {
         assert!(receipt.matches(&receiver));
         assert_eq!(
             receiver.invitation().await.unwrap().encode().unwrap(),
-            saved
+            saved_plain
         );
         assert_eq!(
             std::fs::read(target.join("client.invitation")).unwrap(),

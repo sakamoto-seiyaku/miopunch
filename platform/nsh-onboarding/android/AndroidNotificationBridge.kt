@@ -360,10 +360,20 @@ internal object AndroidNotificationBridge {
             }
             if (mirror.hidden) return
             mirror.revision = revision
-            val channel = NotificationChannel(MIRROR_CHANNEL, "其他设备的通知", NotificationManager.IMPORTANCE_LOW)
-            channel.setSound(null, null)
-            channel.enableVibration(false)
-            channel.setShowBadge(false)
+            val soundEnabled = data.optBoolean("sound_enabled", false)
+            val channelId = if (soundEnabled) "${MIRROR_CHANNEL}_sound" else MIRROR_CHANNEL
+            val channel = if (soundEnabled) {
+                NotificationChannel(channelId, "其他设备的通知（提醒）", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    enableVibration(true)
+                    setShowBadge(false)
+                }
+            } else {
+                NotificationChannel(channelId, "其他设备的通知", NotificationManager.IMPORTANCE_LOW).apply {
+                    setSound(null, null)
+                    enableVibration(false)
+                    setShowBadge(false)
+                }
+            }
             manager.createNotificationChannel(channel)
             val open = Intent(app, MioCubeAppActivity::class.java).setAction(OPEN)
                 .setIdentifier(mirror.token).putExtra("origin_device_id", key.origin)
@@ -372,7 +382,7 @@ internal object AndroidNotificationBridge {
             val immutable = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             // Android can retain notification history. Only the in-app feed
             // receives the preview selected by both endpoints, never SystemUI.
-            val notification = Notification.Builder(app, MIRROR_CHANNEL)
+            val notification = Notification.Builder(app, channelId)
                 .setSmallIcon(android.R.drawable.stat_notify_chat)
                 .setContentTitle("MioCube").setContentText("其他设备收到一条通知")
                 .setLocalOnly(true).setOnlyAlertOnce(true)

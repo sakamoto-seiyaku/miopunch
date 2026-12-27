@@ -703,7 +703,15 @@ pub struct Qualification {
     pub events: Vec<String>,
 }
 
+const MAX_QUALIFICATION_EVENTS: usize = 64;
+
 impl Qualification {
+    fn push_event(&mut self, event: impl Into<String>) {
+        if self.events.len() < MAX_QUALIFICATION_EVENTS {
+            self.events.push(event.into());
+        }
+    }
+
     /// Feed a parsed IRC line and return any immediate protocol replies (`PONG`, `JOIN`).
     pub fn receive(&mut self, line: &Line<'_>, nick: &str, channel: &str) -> io::Result<Vec<String>> {
         if self.retired {
@@ -721,7 +729,7 @@ impl Qualification {
             }
             "001" => {
                 self.registered = true;
-                self.events.push("001".into());
+                self.push_event("001");
                 replies.push(encode_join(channel)?);
             }
             "005" => {
@@ -751,7 +759,7 @@ impl Qualification {
                     if !line.prefix.is_empty() {
                         self.prefix_bytes = Some(line.prefix.len() + 2); // ":<prefix> "
                     }
-                    self.events.push("join".into());
+                    self.push_event("join");
                 }
             }
             "CHGHOST" => {
@@ -766,7 +774,7 @@ impl Qualification {
                 if self.registered && (chan.eq_ignore_ascii_case(channel) || self.joined) {
                     self.joined = true;
                     self.ready = true;
-                    self.events.push("366".into());
+                    self.push_event("366");
                 }
             }
             "KICK" => {
@@ -835,7 +843,7 @@ impl Qualification {
         self.ready = false;
         self.joined = false;
         self.retired = true;
-        self.events.push("retired".into());
+        self.push_event("retired");
     }
 }
 

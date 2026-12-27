@@ -301,14 +301,23 @@ fn format_authority(host: &str, port: u16) -> String {
     }
 }
 
-fn normalize_path(path: &str) -> String {
+fn normalize_path(path: &str) -> Result<String, HttpsObservationError> {
     let trimmed = path.trim();
+    if trimmed
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        return Err(HttpsObservationError::InvalidUrl {
+            url: path.to_owned(),
+            reason: "path contains forbidden control or whitespace bytes".to_owned(),
+        });
+    }
     if trimmed.is_empty() {
-        "/".to_owned()
+        Ok("/".to_owned())
     } else if trimmed.starts_with('/') {
-        trimmed.to_owned()
+        Ok(trimmed.to_owned())
     } else {
-        format!("/{trimmed}")
+        Ok(format!("/{trimmed}"))
     }
 }
 
@@ -345,7 +354,7 @@ fn parse_observer_url(
             reason: "port must be non-zero".to_owned(),
         });
     }
-    let mut path = normalize_path(parsed.path());
+    let mut path = normalize_path(parsed.path())?;
     if host.eq_ignore_ascii_case("observe.jasper1024.com") && path == "/" {
         path = miocube_types::network_policy::OFFICIAL_HTTPS_OBSERVER_DEFAULT_PATH.to_owned();
     }
@@ -481,7 +490,7 @@ pub async fn observe_https_udp_h3_on_socket(
         .map_err(|err| HttpsObservationError::QuicConnect(err.to_string()))?;
 
     let authority = format_authority(server_name, remote.port());
-    let normalized_path = normalize_path(path);
+    let normalized_path = normalize_path(path)?;
     let request_frame = encode_h3_get_request_frame(&authority, &normalized_path);
 
     let operation = async {
@@ -752,7 +761,7 @@ pub async fn observe_https_tcp_http1(
     let tls_server_name = ServerName::try_from(server_name.to_owned())
         .map_err(|_| HttpsObservationError::InvalidServerName(server_name.to_owned()))?;
     let authority = format_authority(server_name, remote.port());
-    let normalized_path = normalize_path(path);
+    let normalized_path = normalize_path(path)?;
 
     let operation = async {
         let socket = if remote.is_ipv4() {
@@ -816,10 +825,10 @@ pub fn parse_http1_observation_response(
     raw: &[u8],
     remote_observer: SocketAddr,
 ) -> Result<ObservedExternalAddr, HttpsObservationError> {
-    let header_bytes = match find_http1_header_end(raw) {
-        Some(idx) => &raw[..idx],
-        None => raw,
-    };
+    let header_end = find_http1_header_end(raw).ok_or_else(|| {
+        HttpsObservationError::Http1Protocol("truncated HTTP/1.1 response header block".to_owned())
+    })?;
+    let header_bytes = &raw[..header_end];
     let text = std::str::from_utf8(header_bytes)
         .map_err(|err| HttpsObservationError::Http1Protocol(err.to_string()))?;
     let mut lines = text.split("\r\n");

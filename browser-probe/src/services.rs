@@ -1652,7 +1652,10 @@ impl BrowserNetwork {
         }
         let provider: EndpointAddr = serde_json::from_str(&provider_address).map_err(error)?;
         let provider_id = VerifyingKey::from_bytes(provider.id.as_bytes()).map_err(error)?;
-        let (issuer, bootstrap) = self.contact();
+        let (issuer, mut bootstrap) = self.contact();
+        bootstrap.sanitize_for_guest();
+        let issuer = bootstrap.sanitize_endpoint_addr_for_guest(&issuer);
+        let provider = bootstrap.sanitize_endpoint_addr_for_guest(&provider);
         self.gate
             .update_saved(|saved| {
                 let access = saved.service_access()?;

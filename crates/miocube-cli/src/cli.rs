@@ -676,8 +676,14 @@ pub(crate) enum NetworkPolicyCmd {
     /// Probe a custom node URL and optional relay auth token without saving.
     ProbeNode {
         url: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["token_file", "token_stdin"])]
         token: Option<String>,
+        /// Read the relay auth token from a file (avoids exposing secrets in process argv).
+        #[arg(long, value_name = "PATH", conflicts_with = "token_stdin")]
+        token_file: Option<PathBuf>,
+        /// Read the relay auth token from stdin (avoids exposing secrets in process argv).
+        #[arg(long)]
+        token_stdin: bool,
     },
 }
 

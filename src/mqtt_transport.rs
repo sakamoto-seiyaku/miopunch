@@ -740,6 +740,12 @@ struct MqttEndpoint {
     receiver: tokio::sync::mpsc::Receiver<Packet>,
 }
 
+impl Drop for MqttEndpoint {
+    fn drop(&mut self) {
+        let _ = self.shared.shutdown.send(true);
+    }
+}
+
 /// Direct datagram handle for tests and standalone MQTT signaling consumers.
 pub struct MqttDatagram {
     endpoint: MqttEndpoint,

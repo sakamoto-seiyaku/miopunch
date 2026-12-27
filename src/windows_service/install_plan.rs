@@ -14,7 +14,7 @@ pub const DESKTOP_AUTOSTART_VALUE_NAME: &str = "MioCube";
 /// Linux XDG autostart desktop entry filename under `$XDG_CONFIG_HOME/autostart/`.
 pub const LINUX_AUTOSTART_DESKTOP_FILENAME: &str = "miocube.desktop";
 
-/// Render an XDG autostart `.desktop` entry launching `exe_path` minimized.
+/// Render an XDG autostart `.desktop` entry launching `exe_path` into tray.
 pub fn render_linux_autostart_desktop_entry(exe_path: &Path) -> String {
     let escaped = escape_desktop_exec_arg(&exe_path.to_string_lossy());
     format!(
@@ -23,7 +23,7 @@ pub fn render_linux_autostart_desktop_entry(exe_path: &Path) -> String {
          Version=1.0\n\
          Name=MioCube\n\
          Comment=MioCube Desktop Agent\n\
-         Exec={escaped} --minimized\n\
+         Exec={escaped} --tray\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n"
     )
@@ -49,11 +49,11 @@ fn escape_desktop_exec_arg(raw: &str) -> String {
     out
 }
 
-/// Format the Windows `HKCU\...\Run` command line for desktop autostart.
+/// Format the Windows `HKCU\...\Run` command line for desktop companion autostart.
 pub fn desktop_autostart_windows_command_line(exe_path: &Path) -> String {
     let raw = exe_path.to_string_lossy();
     let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-    format!("\"{}\" --minimized", trimmed.replace('"', ""))
+    format!("\"{}\" --tray", trimmed.replace('"', ""))
 }
 
 /// Hermetic helper: query whether Linux XDG desktop autostart is enabled inside `config_dir`
@@ -100,22 +100,24 @@ pub fn set_linux_desktop_autostart_in(
     Ok(true)
 }
 
-/// Hermetic helper: evaluate Windows desktop autostart state given injectable
-/// HKCU `Run` reader and optional Windows Service `AUTO_START` probe.
+/// Hermetic helper (Option A): evaluate Windows current-user desktop companion
+/// autostart state.
+///
+/// The background Windows Service stays installer-managed and never causes this
+/// toggle to read true when the user has disabled desktop companion autostart.
+/// `read_run_value` reads the per-user `HKCU\...\Run\MioCube` entry (or the
+/// installer-managed `HKLM\...\Run\MioCube` entry when approved); the second
+/// parameter is kept for signature compatibility and is intentionally ignored
+/// so background `SERVICE_AUTO_START` never overrides the desktop UI toggle.
 pub fn query_windows_desktop_autostart_with<FRun, FService>(
     read_run_value: FRun,
-    service_auto_start: FService,
+    _service_auto_start: FService,
 ) -> Result<bool, String>
 where
     FRun: FnOnce() -> Result<Option<String>, String>,
     FService: FnOnce() -> Result<bool, String>,
 {
-    if let Some(value) = read_run_value()?
-        && !value.trim().is_empty()
-    {
-        return Ok(true);
-    }
-    service_auto_start()
+    Ok(read_run_value()?.is_some_and(|value| !value.trim().is_empty()))
 }
 
 /// Hermetic helper: update Windows per-user HKCU `Run` autostart value using
@@ -165,28 +167,28 @@ fn linux_xdg_config_dir() -> Result<PathBuf, String> {
 mod windows_desktop_autostart {
     use windows::{
         Win32::{
-            Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SERVICE_DOES_NOT_EXIST, NO_ERROR},
+            Foundation::{ERROR_FILE_NOT_FOUND, NO_ERROR},
             System::{
                 Registry::{
-                    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
-                    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
-                    RegDeleteKeyValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+                    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE,
+                    REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+                    RegCreateKeyExW, RegDeleteKeyValueW, RegOpenKeyExW, RegQueryValueExW,
+                    RegSetValueExW,
                 },
-                Services::{
-                    CloseServiceHandle, OpenSCManagerW, OpenServiceW, QUERY_SERVICE_CONFIGW,
-                    QueryServiceConfigW, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_AUTO_START,
-                    SERVICE_QUERY_CONFIG,
-                },
+                RemoteDesktop::ProcessIdToSessionId,
+                Threading::GetCurrentProcessId,
             },
         },
         core::PCWSTR,
     };
 
-    use crate::windows_service::DEFAULT_SERVICE_NAME;
-
     use super::DESKTOP_AUTOSTART_VALUE_NAME;
 
-    const HKCU_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const STARTUP_APPROVED_RUN_SUBKEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    const STARTUP_APPROVED_ENABLED: [u8; 12] = [0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    const STARTUP_APPROVED_DISABLED: [u8; 12] = [0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
     struct RegKeyGuard(HKEY);
     impl Drop for RegKeyGuard {
@@ -197,25 +199,22 @@ mod windows_desktop_autostart {
         }
     }
 
-    struct ScHandleGuard(SC_HANDLE);
-    impl Drop for ScHandleGuard {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = CloseServiceHandle(self.0);
-            }
-        }
+    pub(super) fn is_session_zero() -> bool {
+        let mut session_id: u32 = 1;
+        let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id) }.is_ok();
+        ok && session_id == 0
     }
 
     fn encode_wide(value: &str) -> Vec<u16> {
         value.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub(super) fn read_hkcu_run_value() -> Result<Option<String>, String> {
-        let subkey = encode_wide(HKCU_RUN_SUBKEY);
+    fn read_run_value_in(root: HKEY) -> Result<Option<String>, String> {
+        let subkey = encode_wide(RUN_SUBKEY);
         let mut key = HKEY::default();
         let open = unsafe {
             RegOpenKeyExW(
-                HKEY_CURRENT_USER,
+                root,
                 PCWSTR(subkey.as_ptr()),
                 None,
                 KEY_QUERY_VALUE,
@@ -226,7 +225,7 @@ mod windows_desktop_autostart {
             return Ok(None);
         }
         if open != NO_ERROR {
-            return Err(format!("RegOpenKeyExW(HKCU Run): error {}", open.0));
+            return Err(format!("RegOpenKeyExW(Run): error {}", open.0));
         }
         let key = RegKeyGuard(key);
         let name = encode_wide(DESKTOP_AUTOSTART_VALUE_NAME);
@@ -246,7 +245,7 @@ mod windows_desktop_autostart {
             return Ok(None);
         }
         if probe != NO_ERROR || kind != REG_SZ || len > 131_072 {
-            return Err(format!("RegQueryValueExW(HKCU Run): error {}", probe.0));
+            return Err(format!("RegQueryValueExW(Run): error {}", probe.0));
         }
         let mut buf = vec![0u16; (len as usize).div_ceil(2)];
         let read = unsafe {
@@ -260,7 +259,7 @@ mod windows_desktop_autostart {
             )
         };
         if read != NO_ERROR || kind != REG_SZ || len % 2 != 0 {
-            return Err(format!("RegQueryValueExW(HKCU Run) read: error {}", read.0));
+            return Err(format!("RegQueryValueExW(Run) read: error {}", read.0));
         }
         buf.truncate(len as usize / 2);
         if buf.last() == Some(&0) {
@@ -271,8 +270,124 @@ mod windows_desktop_autostart {
             .map_err(|error| error.to_string())
     }
 
-    pub(super) fn write_hkcu_run_value(command: &str) -> Result<(), String> {
-        let subkey = encode_wide(HKCU_RUN_SUBKEY);
+    fn read_startup_approved_enabled() -> Result<Option<bool>, String> {
+        let subkey = encode_wide(STARTUP_APPROVED_RUN_SUBKEY);
+        let mut key = HKEY::default();
+        let open = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                None,
+                KEY_QUERY_VALUE,
+                &mut key,
+            )
+        };
+        if open == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if open != NO_ERROR {
+            return Err(format!("RegOpenKeyExW(StartupApproved): error {}", open.0));
+        }
+        let key = RegKeyGuard(key);
+        let name = encode_wide(DESKTOP_AUTOSTART_VALUE_NAME);
+        let mut kind = REG_VALUE_TYPE::default();
+        let mut buf = [0u8; 32];
+        let mut len = buf.len() as u32;
+        let read = unsafe {
+            RegQueryValueExW(
+                key.0,
+                PCWSTR(name.as_ptr()),
+                None,
+                Some(&mut kind),
+                Some(buf.as_mut_ptr()),
+                Some(&mut len),
+            )
+        };
+        if read == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if read != NO_ERROR || kind != REG_BINARY || len == 0 {
+            return Ok(None);
+        }
+        // Windows StartupApproved convention: even first byte (0x02/0x06) = enabled,
+        // odd first byte (0x03/0x07) = disabled.
+        Ok(Some(buf[0] % 2 == 0))
+    }
+
+    fn write_startup_approved(enabled: bool) -> Result<(), String> {
+        let subkey = encode_wide(STARTUP_APPROVED_RUN_SUBKEY);
+        let name = encode_wide(DESKTOP_AUTOSTART_VALUE_NAME);
+        let payload = if enabled {
+            &STARTUP_APPROVED_ENABLED
+        } else {
+            &STARTUP_APPROVED_DISABLED
+        };
+        let mut key = HKEY::default();
+        unsafe {
+            let created = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            );
+            if created != NO_ERROR {
+                return Err(format!("RegCreateKeyExW(StartupApproved): error {}", created.0));
+            }
+            let key = RegKeyGuard(key);
+            let written = RegSetValueExW(
+                key.0,
+                PCWSTR(name.as_ptr()),
+                None,
+                REG_BINARY,
+                Some(payload),
+            );
+            if written != NO_ERROR {
+                return Err(format!("RegSetValueExW(StartupApproved): error {}", written.0));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_effective_companion_run_value() -> Result<Option<String>, String> {
+        if is_session_zero() {
+            return Err("Session-0 service does not own per-user desktop autostart".into());
+        }
+        let approved = read_startup_approved_enabled()?;
+        if approved == Some(false) {
+            return Ok(None);
+        }
+        if let Some(hkcu) = read_run_value_in(HKEY_CURRENT_USER)?
+            && !hkcu.trim().is_empty()
+        {
+            return Ok(Some(hkcu));
+        }
+        if let Some(hklm) = read_run_value_in(HKEY_LOCAL_MACHINE)?
+            && !hklm.trim().is_empty()
+        {
+            return Ok(Some(hklm));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn write_companion_autostart(command: &str) -> Result<(), String> {
+        if is_session_zero() {
+            return Err("Session-0 service cannot toggle per-user desktop autostart".into());
+        }
+        let has_hklm = read_run_value_in(HKEY_LOCAL_MACHINE)?
+            .is_some_and(|v| !v.trim().is_empty());
+        if has_hklm {
+            // Installer-managed HKLM\...\Run entry: approve for current user via
+            // StartupApproved\Run without needing UAC elevation.
+            write_startup_approved(true)?;
+            let _ = delete_hkcu_run_value();
+            return Ok(());
+        }
+        let subkey = encode_wide(RUN_SUBKEY);
         let name = encode_wide(DESKTOP_AUTOSTART_VALUE_NAME);
         let bytes: Vec<u8> = encode_wide(command)
             .into_iter()
@@ -306,11 +421,24 @@ mod windows_desktop_autostart {
                 return Err(format!("RegSetValueExW(HKCU Run): error {}", written.0));
             }
         }
+        let _ = write_startup_approved(true);
         Ok(())
     }
 
-    pub(super) fn delete_hkcu_run_value() -> Result<(), String> {
-        let subkey = encode_wide(HKCU_RUN_SUBKEY);
+    pub(super) fn delete_companion_autostart() -> Result<(), String> {
+        if is_session_zero() {
+            return Err("Session-0 service cannot toggle per-user desktop autostart".into());
+        }
+        let has_hklm = read_run_value_in(HKEY_LOCAL_MACHINE)?
+            .is_some_and(|v| !v.trim().is_empty());
+        if has_hklm {
+            write_startup_approved(false)?;
+        }
+        delete_hkcu_run_value()
+    }
+
+    fn delete_hkcu_run_value() -> Result<(), String> {
+        let subkey = encode_wide(RUN_SUBKEY);
         let name = encode_wide(DESKTOP_AUTOSTART_VALUE_NAME);
         let result = unsafe {
             RegDeleteKeyValueW(
@@ -324,55 +452,19 @@ mod windows_desktop_autostart {
         }
         Ok(())
     }
-
-    pub(super) fn query_service_auto_start() -> Result<bool, String> {
-        let scm = match unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
-        {
-            Ok(handle) => ScHandleGuard(handle),
-            Err(_) => return Ok(false),
-        };
-        let service_name = encode_wide(DEFAULT_SERVICE_NAME);
-        let service = match unsafe {
-            OpenServiceW(scm.0, PCWSTR(service_name.as_ptr()), SERVICE_QUERY_CONFIG)
-        } {
-            Ok(handle) => ScHandleGuard(handle),
-            Err(error) if error.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => {
-                return Ok(false);
-            }
-            Err(_) => return Ok(false),
-        };
-        #[repr(align(8))]
-        struct Buffer([u8; 8192]);
-        let mut storage = Buffer([0; 8192]);
-        let mut needed = 0u32;
-        unsafe {
-            let config = storage.0.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
-            if QueryServiceConfigW(
-                service.0,
-                Some(config),
-                storage.0.len() as u32,
-                &mut needed,
-            )
-            .is_err()
-            {
-                return Ok(false);
-            }
-            let config = config.read();
-            Ok(config.dwStartType == SERVICE_AUTO_START)
-        }
-    }
 }
 
-/// Query whether MioCube desktop autostart is currently enabled for this user
-/// (on Windows: checks per-user `HKCU\...\Run\MioCube` or an installed
-/// `AUTO_START` MioCube Windows Service; on Linux: checks
-/// `$XDG_CONFIG_HOME/autostart/miocube.desktop`).
+/// Query whether MioCube desktop companion autostart is currently enabled for
+/// this interactive user (Option A: Windows Session-1 checks per-user
+/// `StartupApproved\Run` + `HKCU`/`HKLM` Run without falling back to the
+/// installer-managed Windows Service; Session-0 returns an error so callers
+/// omit the field; Linux checks `$XDG_CONFIG_HOME/autostart/miocube.desktop`).
 pub fn query_desktop_autostart_enabled() -> Result<bool, String> {
     #[cfg(windows)]
     {
         query_windows_desktop_autostart_with(
-            windows_desktop_autostart::read_hkcu_run_value,
-            windows_desktop_autostart::query_service_auto_start,
+            windows_desktop_autostart::read_effective_companion_run_value,
+            || Ok(false),
         )
     }
     #[cfg(target_os = "linux")]
@@ -386,10 +478,12 @@ pub fn query_desktop_autostart_enabled() -> Result<bool, String> {
     }
 }
 
-/// Enable or disable non-elevated per-user desktop autostart for MioCube.
+/// Enable or disable non-elevated per-user desktop companion autostart (Option A).
 ///
-/// - On Windows: writes or removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MioCube`
-///   without requiring UAC elevation.
+/// - On Windows (Session 1): toggles `StartupApproved\Run` when the installer's
+///   `HKLM\...\Run\MioCube` entry is present, or writes/removes
+///   `HKCU\...\Run\MioCube` with `--tray` in standalone mode. Never touches the
+///   background Windows Service or SYSTEM's `HKCU` in Session 0.
 /// - On Linux: writes or removes `$XDG_CONFIG_HOME/autostart/miocube.desktop`.
 pub fn set_desktop_autostart_enabled(
     enabled: bool,
@@ -400,8 +494,8 @@ pub fn set_desktop_autostart_enabled(
         set_windows_desktop_autostart_with(
             enabled,
             exe_path,
-            windows_desktop_autostart::write_hkcu_run_value,
-            windows_desktop_autostart::delete_hkcu_run_value,
+            windows_desktop_autostart::write_companion_autostart,
+            windows_desktop_autostart::delete_companion_autostart,
         )
     }
     #[cfg(target_os = "linux")]
@@ -2797,7 +2891,7 @@ pub mod release {
                 .join(super::super::LINUX_AUTOSTART_DESKTOP_FILENAME);
             let contents = std::fs::read_to_string(&desktop_path).unwrap();
             assert!(contents.contains("[Desktop Entry]"));
-            assert!(contents.contains("--minimized"));
+            assert!(contents.contains("--tray"));
             assert!(contents.contains("X-GNOME-Autostart-enabled=true"));
 
             assert!(!super::super::set_linux_desktop_autostart_in(dir.path(), false, None).unwrap());
@@ -2806,7 +2900,8 @@ pub mod release {
             // Disabling again when already absent stays idempotent.
             assert!(!super::super::set_linux_desktop_autostart_in(dir.path(), false, None).unwrap());
 
-            // Windows HKCU Run + SCM AUTO_START hermetic helpers.
+            // Windows desktop companion autostart (Option A): background service
+            // AUTO_START never forces the desktop companion toggle to report true.
             let hkcu_run: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
             assert!(
                 !super::super::query_windows_desktop_autostart_with(
@@ -2816,7 +2911,7 @@ pub mod release {
                 .unwrap()
             );
             assert!(
-                super::super::query_windows_desktop_autostart_with(
+                !super::super::query_windows_desktop_autostart_with(
                     || Ok(hkcu_run.borrow().clone()),
                     || Ok(true),
                 )
@@ -2841,7 +2936,7 @@ pub mod release {
             );
             assert_eq!(
                 hkcu_run.borrow().as_deref(),
-                Some(r#""C:\Program Files\MioCube\MioCube-Onboarding.exe" --minimized"#)
+                Some(r#""C:\Program Files\MioCube\MioCube-Onboarding.exe" --tray"#)
             );
             assert!(
                 super::super::query_windows_desktop_autostart_with(

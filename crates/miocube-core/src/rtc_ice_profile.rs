@@ -55,11 +55,14 @@ fn is_valid_routable_ip(address: IpAddr) -> bool {
     }
 }
 
-/// Validates an IPv4/IPv6 ICE candidate address. Permits loopback for local
-/// tests when `candidate_addresses` is unrestricted, while rejecting
-/// unspecified, multicast, IPv4-mapped IPv6, and non-routable link-local IPs.
-fn is_valid_candidate_ip(address: IpAddr) -> bool {
+/// Validates an IPv4/IPv6 ICE candidate address. Rejects loopback unless
+/// explicitly listed in `candidate_addresses`, as well as unspecified,
+/// multicast, IPv4-mapped IPv6, and non-routable link-local IPs.
+fn is_valid_candidate_ip(address: IpAddr, allow_loopback: bool) -> bool {
     if address.is_unspecified() || address.is_multicast() {
+        return false;
+    }
+    if address.is_loopback() && !allow_loopback {
         return false;
     }
     match address {
@@ -71,7 +74,7 @@ fn is_valid_candidate_ip(address: IpAddr) -> bool {
 /// Validates an explicit STUN observer IP (loopback allowed for local test
 /// observers; unspecified, multicast, link-local, and IPv4-mapped rejected).
 fn is_valid_observer_ip(address: IpAddr) -> bool {
-    is_valid_candidate_ip(address)
+    is_valid_candidate_ip(address, true)
 }
 
 fn is_valid_stun_domain(host: &str) -> bool {
@@ -273,7 +276,7 @@ impl RtcIceProfile {
         }
         let mut addresses = BTreeSet::new();
         for address in &self.candidate_addresses {
-            if !is_valid_routable_ip(*address) || !addresses.insert(*address) {
+            if !is_valid_candidate_ip(*address, true) || !addresses.insert(*address) {
                 return Err(invalid("RTC candidate publication address is invalid"));
             }
         }
@@ -347,13 +350,15 @@ impl RtcIceProfile {
                 "RTC direct profile rejects relay candidates",
             ));
         }
-        let parsed_ip = fields[4].parse::<IpAddr>().ok();
+        let raw_addr = fields[4].split('%').next().unwrap_or(fields[4]);
+        let parsed_ip = raw_addr.parse::<IpAddr>().ok();
+        let allow_loopback = self.candidate_addresses.iter().any(|ip| ip.is_loopback());
         if let Some(ip) = parsed_ip {
-            if !is_valid_candidate_ip(ip) {
+            if !is_valid_candidate_ip(ip, allow_loopback) {
                 return Ok(false);
             }
-        } else if !fields[4].to_ascii_lowercase().ends_with(".local") {
-            return Err(invalid("RTC candidate address is invalid"));
+        } else if !raw_addr.to_ascii_lowercase().ends_with(".local") {
+            return Ok(false);
         }
         if self.candidate_addresses.is_empty() {
             return Ok(true);
@@ -532,9 +537,18 @@ mod ice_profile_contract_tests {
 
         let empty = RtcIceProfile::default();
         assert_eq!(empty.native_bind_addresses().len(), 2);
-        assert!(empty.allow_local_candidate("candidate:1 1 udp 2122260223 ::1 5000 typ host").unwrap());
+        // Production default profile rejects loopback unless explicitly allowlisted.
+        assert!(!empty.allow_local_candidate("candidate:1 1 udp 2122260223 ::1 5000 typ host").unwrap());
+        assert!(!empty.allow_local_candidate("candidate:1 1 udp 2122260223 127.0.0.1 5000 typ host").unwrap());
+        assert!(empty.allow_local_candidate("candidate:1 1 udp 2122260223 2001:db8::2 5000 typ host").unwrap());
         assert!(!empty.allow_local_candidate("candidate:1 1 udp 2122260223 fe80::1 5000 typ host").unwrap());
         assert!(!empty.allow_local_candidate("candidate:1 1 udp 2122260223 :: 5000 typ host").unwrap());
+        let loopback_allowed = RtcIceProfile {
+            stun_servers: vec!["stun:[::1]:3478".into()],
+            candidate_addresses: vec!["::1".parse().unwrap()],
+            ..RtcIceProfile::default()
+        };
+        assert!(loopback_allowed.allow_local_candidate("candidate:1 1 udp 2122260223 ::1 5000 typ host").unwrap());
     }
 
     #[test]

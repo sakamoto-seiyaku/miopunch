@@ -198,6 +198,11 @@ pub async fn prepare_host_backup(
                         },
                         recovery_exported: recovery_save["exported"] == true,
                         recovery_saved: recovery_save["saved"] == true,
+                        signed_network_policy:
+                            crate::native_network_policy::load_signed_policy_from_db(
+                                node.management_pool(),
+                            )
+                            .await?,
                         complete_invitation: crate::client_contact::load_invitation(&node)?,
                         services: bundle.services,
                         guest: services.guest.clone(),

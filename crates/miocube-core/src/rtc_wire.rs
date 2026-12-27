@@ -7,7 +7,7 @@ use std::{collections::VecDeque, io};
 
 pub const MAX_CONTROL_FRAME: usize = 65536;
 pub const MAX_TRICKLE_CANDIDATE_BYTES: usize = 2048;
-pub const MAX_BUFFERED_TRICKLE_CANDIDATES: usize = 128;
+pub const MAX_BUFFERED_TRICKLE_CANDIDATES: usize = 32;
 
 pub const KIND_TRICKLE_CANDIDATE: &str = "trickleCandidate";
 pub const KIND_END_OF_CANDIDATES: &str = "endOfCandidates";

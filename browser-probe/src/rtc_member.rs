@@ -130,7 +130,7 @@ impl OwnedRtc {
             )
             .map_err(error)?;
         let owner = Self {
-            association: Rc::new(Association::datagram(connection, transport.ice_profile())?),
+            association: Rc::new(Association::datagram(connection, &transport.ice_profile())?),
             lease,
             attempt_live,
             drop_quic: Arc::new(AtomicBool::new(false)),
@@ -552,7 +552,7 @@ pub(super) async fn bootstrap_control_active(
             let answer = await_answer_with_trickle(
                 &exchange,
                 &owner.association,
-                transport.ice_profile(),
+                &transport.ice_profile(),
                 &attempt_id,
                 &protected_binding,
                 &mut local_eoc_sent,
@@ -602,7 +602,7 @@ pub(super) async fn bootstrap_control_active(
         wait_open_with_trickle(
             &exchange,
             &owner.association,
-            transport.ice_profile(),
+            &transport.ice_profile(),
             &attempt_id,
             &protected_binding,
             &mut local_eoc_sent,
@@ -932,7 +932,7 @@ pub(super) async fn bootstrap_control_inner(
                 let answer = await_answer_with_trickle(
                     &exchange,
                     &owner.association,
-                    transport.ice_profile(),
+                    &transport.ice_profile(),
                     &attempt,
                     &protected_binding,
                     &mut local_eoc_sent,
@@ -984,7 +984,7 @@ pub(super) async fn bootstrap_control_inner(
             wait_open_with_trickle(
                 &exchange,
                 &owner.association,
-                transport.ice_profile(),
+                &transport.ice_profile(),
                 &attempt,
                 &protected_binding,
                 &mut local_eoc_sent,

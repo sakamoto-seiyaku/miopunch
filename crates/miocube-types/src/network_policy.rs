@@ -224,7 +224,13 @@ impl NetworkAccessPolicy {
             if node.id.trim().is_empty() || !seen_ids.insert(node.id.as_str()) {
                 return Err(NetworkPolicyValidationError::DuplicateOrEmptyNodeId);
             }
-            if node.url.contains('?') || node.url.contains('#') || node.url.trim().is_empty() {
+            let trimmed_url = node.url.trim();
+            if trimmed_url.is_empty()
+                || trimmed_url.contains('?')
+                || trimmed_url.contains('#')
+                || trimmed_url.contains('@')
+                || trimmed_url.chars().any(char::is_whitespace)
+            {
                 return Err(NetworkPolicyValidationError::InvalidNodeUrl);
             }
             if node
@@ -235,11 +241,40 @@ impl NetworkAccessPolicy {
                 return Err(NetworkPolicyValidationError::EmptyAuthToken);
             }
         }
+        let is_valid_rule_ref = |raw: &str, allow_stun_colon: bool| -> bool {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('?')
+                || trimmed.contains('#')
+                || trimmed.contains('@')
+                || trimmed.chars().any(char::is_whitespace)
+            {
+                return false;
+            }
+            if trimmed.contains("://")
+                || (allow_stun_colon && trimmed.to_ascii_lowercase().starts_with("stun:"))
+            {
+                true
+            } else {
+                seen_ids.contains(trimmed)
+            }
+        };
+        for rule in &self.data_relays {
+            if let DataRelayRule::ExternalRelay { url, .. } = rule
+                && !is_valid_rule_ref(url, false)
+            {
+                return Err(NetworkPolicyValidationError::InvalidRuleUrl);
+            }
+        }
+        let mut any_valid_enabled_signaling = false;
         for rule in &self.signaling {
             match rule.kind {
                 SignalingTransportKind::MemberRelay => {
                     if rule.url.is_some() {
                         return Err(NetworkPolicyValidationError::InvalidRuleUrl);
+                    }
+                    if rule.enabled {
+                        any_valid_enabled_signaling = true;
                     }
                 }
                 SignalingTransportKind::IrohRelay
@@ -248,14 +283,20 @@ impl NetworkAccessPolicy {
                     let Some(url) = &rule.url else {
                         return Err(NetworkPolicyValidationError::InvalidRuleUrl);
                     };
-                    if url.trim().is_empty() || url.contains('?') || url.contains('#') {
+                    if !is_valid_rule_ref(url, false) {
                         return Err(NetworkPolicyValidationError::InvalidRuleUrl);
+                    }
+                    if rule.enabled {
+                        any_valid_enabled_signaling = true;
                     }
                 }
             }
         }
+        if !any_valid_enabled_signaling {
+            return Err(NetworkPolicyValidationError::AllSignalingDisabled);
+        }
         for rule in &self.observation {
-            if rule.url.trim().is_empty() || rule.url.contains('?') || rule.url.contains('#') {
+            if !is_valid_rule_ref(&rule.url, rule.kind == ObservationTransportKind::Stun) {
                 return Err(NetworkPolicyValidationError::InvalidRuleUrl);
             }
         }
@@ -308,17 +349,28 @@ pub fn split_url_and_token(raw_input: &str) -> Result<(String, Option<LocalApiSe
         Some((b, q)) => (b, Some(q)),
         None => (trimmed, None),
     };
-    let Some((scheme, rest)) = base.split_once("://") else {
-        return Err("URL 必须包含协议头（如 https://、stun://、mqtts://、ircs://）".to_owned());
+    let (scheme_lower, rest) = if let Some((scheme, rest)) = base.split_once("://") {
+        (scheme.to_ascii_lowercase(), rest)
+    } else if let Some(rest) = base
+        .strip_prefix("stun:")
+        .or_else(|| base.strip_prefix("STUN:"))
+    {
+        ("stun".to_owned(), rest)
+    } else {
+        return Err(
+            "URL 必须包含协议头（如 https://、stun://、mqtts://、wss://、ircs://）".to_owned(),
+        );
     };
-    let scheme_lower = scheme.to_ascii_lowercase();
     if !matches!(
         scheme_lower.as_str(),
-        "http" | "https" | "stun" | "mqtt" | "mqtts" | "irc" | "ircs"
+        "http" | "https" | "stun" | "mqtt" | "mqtts" | "ws" | "wss" | "irc" | "ircs"
     ) {
         return Err(format!("不支持的协议头: {scheme_lower}"));
     }
-    if rest.trim().is_empty() || rest.contains('@') {
+    if rest.trim().is_empty()
+        || rest.contains('@')
+        || rest.chars().any(char::is_whitespace)
+    {
         return Err("URL 主机无效或包含内联凭据".to_owned());
     }
     let mut extracted_token = None;
@@ -330,10 +382,11 @@ pub fn split_url_and_token(raw_input: &str) -> Result<(String, Option<LocalApiSe
                 return Err("URL 查询参数仅支持 ?token=...".to_owned());
             };
             if k.eq_ignore_ascii_case("token") {
-                if v.trim().is_empty() {
+                let decoded = percent_decode_query_value(v.trim())?;
+                if decoded.trim().is_empty() {
                     return Err("URL 中的 token 不能为空".to_owned());
                 }
-                extracted_token = Some(LocalApiSecret::from(v.trim().to_owned()));
+                extracted_token = Some(LocalApiSecret::from(decoded));
             } else {
                 return Err(format!("不支持的 URL 查询参数: {k}"));
             }
@@ -344,6 +397,31 @@ pub fn split_url_and_token(raw_input: &str) -> Result<(String, Option<LocalApiSe
         rest.trim_end_matches('/')
     );
     Ok((normalized_base, extracted_token))
+}
+
+fn percent_decode_query_value(raw: &str) -> Result<String, String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            if idx + 2 >= bytes.len() {
+                return Err("URL token 包含无效的百分号编码".to_owned());
+            }
+            let hi = (bytes[idx + 1] as char)
+                .to_digit(16)
+                .ok_or_else(|| "URL token 包含无效的百分号编码".to_owned())?;
+            let lo = (bytes[idx + 2] as char)
+                .to_digit(16)
+                .ok_or_else(|| "URL token 包含无效的百分号编码".to_owned())?;
+            out.push(((hi << 4) | lo) as u8);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "URL token 编码不是有效的 UTF-8".to_owned())
 }
 
 /// Redacted UI / CLI projection of `NetworkAccessPolicy` (never exposes raw `auth_token` strings

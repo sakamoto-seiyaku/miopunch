@@ -1010,6 +1010,7 @@ impl ResourceConfig {
                     address.id(),
                     crate::tcp_transport::DATA_TRANSPORT_ID
                         | crate::member_transport::DATA_TRANSPORT_ID
+                        | crate::rtc_transport::TRANSPORT_ID
                 ) && self.allows_custom(address)
             }
             _ => false,
@@ -1476,6 +1477,7 @@ impl ResourceEndpoint {
         &self,
         next: &ResourceConfig,
         preferred_peers: Vec<iroh::EndpointId>,
+        member_relay_forwarding_enabled: bool,
     ) -> std::io::Result<()> {
         let next_map = next.relay_map_for_transport()?;
         let previous_urls: BTreeSet<RelayUrl> = {
@@ -1501,7 +1503,12 @@ impl ResourceEndpoint {
             let _ = self.endpoint.remove_relay(stale_url).await;
         }
         if let Some(provider) = &self.member_relay {
+            provider.set_enabled(member_relay_forwarding_enabled);
             provider.transport.set_preferred_peers(preferred_peers);
+        }
+        #[cfg(feature = "rtc-probe")]
+        if let Some(rtc) = &self.rtc {
+            let _ = rtc.set_ice_profile(next.rtc_ice_profile());
         }
         Ok(())
     }

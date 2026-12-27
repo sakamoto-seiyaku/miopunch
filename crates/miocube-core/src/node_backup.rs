@@ -149,6 +149,8 @@ pub struct PortableNode {
     #[serde(default)]
     pub admission: crate::node_control_backup::AdmissionLedger,
     pub native_rotation: crate::node_control_backup::NativeRotationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_network_policy: Option<crate::network_policy::SignedNetworkPolicy>,
     pub settings: PortableSettings,
 }
 impl Drop for PortableNode {
@@ -575,6 +577,7 @@ mod tests {
                 ..Default::default()
             },
             native_rotation,
+            signed_network_policy: None,
             settings: PortableSettings {
                 source: SourceRuntime::Native,
                 native: None,

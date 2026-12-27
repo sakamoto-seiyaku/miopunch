@@ -92,6 +92,10 @@ mod b64_bytes {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
         let encoded = String::deserialize(deserializer)?;
+        let max_encoded = (super::MAX_POLICY_CIPHERTEXT_BYTES + 64).div_ceil(3) * 4;
+        if encoded.len() > max_encoded {
+            return Err(D::Error::custom("encoded policy field exceeds maximum length"));
+        }
         URL_SAFE_NO_PAD
             .decode(encoded.as_bytes())
             .map_err(D::Error::custom)
@@ -436,6 +440,68 @@ impl SignedNetworkPolicy {
             &policy,
         )
     }
+}
+
+/// Magic prefix for local node-key-sealed blobs (`client.invitation`,
+/// `services.guest-invitation`, `bootstrap.secrets`).
+const LOCAL_BLOB_MAGIC: &[u8; 8] = b"MCSEAL1\0";
+
+/// Encrypts a local-on-disk secret payload under a key derived from the node's
+/// 32-byte identity key and a domain `purpose` string (`XChaCha20Poly1305`).
+pub fn seal_local_blob(
+    node_key: &[u8; 32],
+    purpose: &str,
+    plaintext: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    let context = format!("miocube/local-sealed-file/v1/{purpose}");
+    let key = Zeroizing::new(blake3::derive_key(&context, node_key));
+    let mut nonce = [0u8; 24];
+    SysRng
+        .try_fill_bytes(&mut nonce)
+        .map_err(|_| std::io::Error::other("OS CSPRNG unavailable for local blob nonce"))?;
+    let cipher = XChaCha20Poly1305::new(key.as_slice().into());
+    let mut buffer = plaintext.to_vec();
+    let tag = cipher
+        .encrypt_in_place_detached(XNonce::from_slice(&nonce), context.as_bytes(), &mut buffer)
+        .map_err(|_| std::io::Error::other("local blob encryption failed"))?;
+    let mut out = Vec::with_capacity(LOCAL_BLOB_MAGIC.len() + nonce.len() + buffer.len() + TAG_LEN);
+    out.extend_from_slice(LOCAL_BLOB_MAGIC);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&buffer);
+    out.extend_from_slice(tag.as_slice());
+    Ok(out)
+}
+
+/// Decrypts a local-on-disk secret payload previously produced by [`seal_local_blob`].
+pub fn open_local_blob(
+    node_key: &[u8; 32],
+    purpose: &str,
+    stored: &[u8],
+) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    let min_len = LOCAL_BLOB_MAGIC.len() + 24 + TAG_LEN;
+    if stored.len() < min_len || &stored[..LOCAL_BLOB_MAGIC.len()] != LOCAL_BLOB_MAGIC {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid or unsealed local secret blob",
+        ));
+    }
+    let context = format!("miocube/local-sealed-file/v1/{purpose}");
+    let key = Zeroizing::new(blake3::derive_key(&context, node_key));
+    let nonce = &stored[LOCAL_BLOB_MAGIC.len()..LOCAL_BLOB_MAGIC.len() + 24];
+    let body_and_tag = &stored[LOCAL_BLOB_MAGIC.len() + 24..];
+    let (body, tag_bytes) = body_and_tag.split_at(body_and_tag.len() - TAG_LEN);
+    let cipher = XChaCha20Poly1305::new(key.as_slice().into());
+    let mut buffer = Zeroizing::new(body.to_vec());
+    let tag = Tag::from_slice(tag_bytes);
+    cipher
+        .decrypt_in_place_detached(XNonce::from_slice(nonce), context.as_bytes(), &mut buffer, tag)
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "local secret blob decryption failed",
+            )
+        })?;
+    Ok(buffer)
 }
 
 /// Projects a [`NetworkAccessPolicy`] into a UI/CLI-safe

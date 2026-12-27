@@ -33,7 +33,8 @@ use thiserror::Error;
 pub const POLICY_RESCUE_ALPN: &[u8] = b"miocube/policy-rescue/1";
 
 /// Hard upper bound on a single serialized rescue request or response frame.
-pub const MAX_RESCUE_FRAME_BYTES: usize = 4096;
+/// Aligned with the network policy envelope budget (decision 2A).
+pub const MAX_RESCUE_FRAME_BYTES: usize = 32 * 1024;
 
 /// Hard wall-clock timeout for one policy rescue dial + single exchange.
 pub const RESCUE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -130,6 +131,17 @@ pub fn relay_allowed_for_rescue(local_policy: &NetworkAccessPolicy, relay_url: &
         return false;
     }
 
+    let resolve_rule_url = |raw: &str| -> String {
+        let trimmed = raw.trim();
+        let resolved = local_policy
+            .custom_nodes
+            .iter()
+            .find(|node| node.id == trimmed)
+            .map(|node| node.url.as_str())
+            .unwrap_or(trimmed);
+        rescue_relay_key(resolved)
+    };
+
     let mut any_iroh_signaling_enabled = false;
     let mut matched_signaling_rule = false;
     let mut matched_signaling_enabled = false;
@@ -142,7 +154,7 @@ pub fn relay_allowed_for_rescue(local_policy: &NetworkAccessPolicy, relay_url: &
             any_iroh_signaling_enabled = true;
         }
         if let Some(url) = &rule.url
-            && rescue_relay_key(url) == target
+            && resolve_rule_url(url) == target
         {
             matched_signaling_rule = true;
             if rule.enabled {
@@ -164,7 +176,7 @@ pub fn relay_allowed_for_rescue(local_policy: &NetworkAccessPolicy, relay_url: &
         matches!(
             rule,
             DataRelayRule::ExternalRelay { url, enabled: false }
-                if rescue_relay_key(url) == target
+                if resolve_rule_url(url) == target
         )
     });
     !explicitly_disabled_data_relay
@@ -266,7 +278,13 @@ where
             .send_message(RESCUE_FORMAT, &raw_resp)
             .await
             .map_err(|err| PolicyRescueError::Transport(format!("server send_message: {err}")))?;
-        let _ = connection.revocation_handle().closed().await;
+        // Allow the peer a brief grace window to drain the FIN / close cleanly
+        // without blocking up to the full 5s RESCUE_TIMEOUT.
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            connection.revocation_handle().closed(),
+        )
+        .await;
 
         Ok(RescueServeOutcome {
             peer_known_revision,

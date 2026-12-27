@@ -1185,6 +1185,7 @@ struct ConnectionState {
     purpose: ConnectionPurpose,
     allowed_data_custom_ids: BTreeSet<u64>,
     custom_data_policy: bool,
+    relay_resource_policy: Option<crate::endpoint::RelayResourcePolicy>,
     member_paths: Option<MemberPaths>,
     /// Exact grant sealed by a restricted hook; never a type-wide permission.
     retained_control_custom: Option<iroh_base::CustomAddr>,

@@ -1669,45 +1669,6 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
 // Subpage 4: Access Policy (`Relay` / `RelayFromDiag`)
 // ---------------------------------------------------------------------------
 
-const CUSTOM_NODE_PRESETS: [(
-    &str,
-    &str,
-    &str,
-    &[CustomNodeCapability],
-); 4] = [
-    (
-        "独立公网节点",
-        "https://hk-node.mio.example",
-        "独立公网节点",
-        &[
-            CustomNodeCapability::DataRelay,
-            CustomNodeCapability::Signaling,
-            CustomNodeCapability::Observation,
-        ],
-    ),
-    (
-        "CF Tunnel 节点",
-        "https://relay-cf.mio.example",
-        "CF Tunnel 中继",
-        &[
-            CustomNodeCapability::DataRelay,
-            CustomNodeCapability::Signaling,
-        ],
-    ),
-    (
-        "MQTT 服务器",
-        "mqtts://mqtt.mio.example:8883",
-        "自建 MQTT",
-        &[CustomNodeCapability::Signaling],
-    ),
-    (
-        "观测服务器",
-        "https://obs-edge.mio.example",
-        "自建地址观测",
-        &[CustomNodeCapability::Observation],
-    ),
-];
-
 fn normalize_url_key(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
@@ -3534,52 +3495,6 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
             let is_edit = computed(move || editor_node_id.with(Option::is_some));
             let probe_state = computed(move || ui.state.with(|s| s.custom_node_probe.clone()));
 
-            let presets_row = when(
-                move || !is_edit.get(),
-                move || {
-                    let mut row = view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            text("快捷预设：")
-                                .text_size(px(11.5))
-                                .text_color(p.text_3),
-                        );
-                    for (tag, preset_url, preset_label, preset_caps) in CUSTOM_NODE_PRESETS {
-                        row = row.child(
-                            button()
-                                .accessibility_label(Some(SharedString::from(tag)))
-                                .h(px(28.0))
-                                .px(px(10.0))
-                                .rounded_full()
-                                .bg(p.bg_subtle)
-                                .hover(move |s| s.bg(p.bg_hover))
-                                .active(|s| s.opacity(0.84))
-                                .items_center()
-                                .justify_center()
-                                .on_press(move || {
-                                    editor_url.set(preset_url.to_owned());
-                                    editor_label.set(preset_label.to_owned());
-                                    editor_token.set(String::new());
-                                    editor_caps.set(preset_caps.iter().copied().collect());
-                                    editor_error.set(None);
-                                    editor_split_notice.set(None);
-                                    ui.send(Action::ClearCustomNodeProbe);
-                                })
-                                .child(
-                                    text(tag)
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text_1),
-                                ),
-                        );
-                    }
-                    row
-                },
-            );
-
             let caps_chips = dynamic(move || {
                 let current_caps = editor_caps.get();
                 let mut row = view().flex_row().flex_wrap().items_center().gap(px(8.0));
@@ -3828,7 +3743,6 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                                         .text_size(px(12.0))
                                                         .text_color(p.text_2),
                                                 )
-                                                .child(presets_row)
                                                 .child(
                                                     view()
                                                         .flex_col()

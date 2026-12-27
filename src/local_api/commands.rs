@@ -494,11 +494,21 @@ impl LocalApiServer {
                     .save_network_policy(policy.clone())
                     .await
                     .map_err(|err| {
-                        let msg = err.to_string();
-                        if msg.contains("genesis") || msg.contains("Genesis") {
-                            error(Code::PermissionDenied, msg)
+                        let is_perm = err
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io_err| {
+                                io_err.kind() == std::io::ErrorKind::PermissionDenied
+                            })
+                            || {
+                            let msg = err.to_string();
+                            msg.contains("genesis")
+                                || msg.contains("Genesis")
+                                || msg.contains("创世")
+                        };
+                        if is_perm {
+                            error(Code::PermissionDenied, err.to_string())
                         } else {
-                            error(Code::InvalidArgument, msg)
+                            error(Code::InvalidArgument, err.to_string())
                         }
                     })?;
                 Ok(Response::NetworkPolicy { snapshot })
@@ -508,9 +518,19 @@ impl LocalApiServer {
                     .reset_network_policy_official()
                     .await
                     .map_err(|err| {
-                        let msg = err.to_string();
-                        if msg.contains("genesis") || msg.contains("Genesis") {
-                            error(Code::PermissionDenied, msg)
+                        let is_perm = err
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io_err| {
+                                io_err.kind() == std::io::ErrorKind::PermissionDenied
+                            })
+                            || {
+                            let msg = err.to_string();
+                            msg.contains("genesis")
+                                || msg.contains("Genesis")
+                                || msg.contains("创世")
+                        };
+                        if is_perm {
+                            error(Code::PermissionDenied, err.to_string())
                         } else {
                             failed("could not reset network access policy")(err)
                         }

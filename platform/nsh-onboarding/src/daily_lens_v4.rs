@@ -1887,11 +1887,8 @@ fn peer_health_pill(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                             .bg(Color::TRANSPARENT)
                             .hover(move |s| s.bg(p.bg_hover))
                             .on_press(move || {
-                                if is_relay {
-                                    ui.navigate(Route::SettingsPage(SettingsSheetPage::Relay));
-                                } else {
-                                    ui.open_diag(Some(pid_nav.clone()));
-                                }
+                                let _ = is_relay;
+                                ui.open_diag(Some(pid_nav.clone()));
                             })
                             .child(
                                 text(link_label)

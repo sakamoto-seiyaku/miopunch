@@ -217,7 +217,7 @@ async fn handle_mqtt_client(
                         .lock()
                         .unwrap()
                         .connect_passwords
-                        .push(params.password);
+                        .push(params.password.clone());
                     if let Ok(ack) = encode_packet(&MqttPacket::ConnAck {
                         session_present: false,
                         return_code: 0,
@@ -586,6 +586,7 @@ fn sample_contact(sender_byte: u8, port: u16) -> ContactPayload {
     ContactPayload {
         kind: ContactMessageKind::Offer,
         sender: NodeId::from_bytes([sender_byte; 32]),
+        target: None,
         direct_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42)), port)],
         relay_urls: vec!["https://relay.example.invalid".into()],
         nonce: [sender_byte; 16],

@@ -4,10 +4,16 @@ use crate::{
     native_network::NativeNetwork,
     resources::{Resource, ResourceConfig, ResourceUse},
 };
+use miocube_core::network_policy::{open_local_blob, seal_local_blob};
 use std::{collections::BTreeSet, io};
 
 const SAVED_INVITATION: &str = "client.invitation";
+const INVITATION_SEAL_PURPOSE: &str = "client.invitation";
 type RejoinInvitations = ([u8; 16], Option<ClientInvitation>, ClientInvitation);
+
+pub(crate) fn seal_invitation_bytes(node_key: &[u8; 32], plaintext: &[u8]) -> io::Result<Vec<u8>> {
+    seal_local_blob(node_key, INVITATION_SEAL_PURPOSE, plaintext)
+}
 
 pub(crate) fn import_contact(
     mut local: ResourceConfig,
@@ -19,30 +25,46 @@ pub(crate) fn import_contact(
     // or any disabled origin/use.
     if local.replacement.is_none() {
         for relay in &contact.relays {
-            let role = if relay.data_relay {
-                ResourceUse::DataRelay
-            } else {
-                ResourceUse::Signaling
-            };
             if let Some(token) = &relay.auth_token {
                 local.set_relay_auth_token(&relay.url, Some(token.clone()));
             }
+            let is_official = miocube_types::network_policy::is_official_iroh_relay_url(&relay.url);
             if let Some(resource) = local
                 .defaults
                 .resources
                 .iter_mut()
                 .find(|r| r.url == relay.url)
             {
-                resource.uses.insert(role);
+                resource.uses.insert(ResourceUse::Signaling);
+                if relay.data_relay {
+                    resource.uses.insert(ResourceUse::DataRelay);
+                } else {
+                    resource.uses.remove(&ResourceUse::DataRelay);
+                }
+            } else if is_official && !relay.data_relay {
+                for resource in &mut local.defaults.resources {
+                    if miocube_types::network_policy::is_official_iroh_relay_url(&resource.url) {
+                        resource.uses.remove(&ResourceUse::DataRelay);
+                        resource.uses.insert(ResourceUse::Signaling);
+                    }
+                }
             } else {
+                let uses = if relay.data_relay {
+                    BTreeSet::from([ResourceUse::DataRelay, ResourceUse::Signaling])
+                } else {
+                    BTreeSet::from([ResourceUse::Signaling])
+                };
                 local.defaults.resources.push(Resource {
                     url: relay.url.clone(),
-                    uses: BTreeSet::from([role]),
+                    uses,
                     limitation: "trusted complete-invitation contact; not membership authority"
                         .into(),
                 });
             }
         }
+    }
+    if !contact.signaling.is_empty() {
+        local.bootstrap_signaling = contact.signaling.clone();
     }
     Ok(local)
 }
@@ -50,18 +72,18 @@ pub(crate) fn save_invitation(
     node: &NativeNetwork,
     invitation: &ClientInvitation,
 ) -> io::Result<()> {
-    crate::native_files::write_private_atomic(
-        &node.directory.join(SAVED_INVITATION),
-        &invitation.encode()?,
-    )
+    let raw = zeroize::Zeroizing::new(invitation.encode()?);
+    let sealed = seal_invitation_bytes(node.node_key.as_bytes(), &raw)?;
+    crate::native_files::write_private_atomic(&node.directory.join(SAVED_INVITATION), &sealed)
 }
 
 pub(crate) fn load_invitation(node: &NativeNetwork) -> io::Result<Option<ClientInvitation>> {
-    let bytes = match std::fs::read(node.directory.join(SAVED_INVITATION)) {
+    let stored = match std::fs::read(node.directory.join(SAVED_INVITATION)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
+    let bytes = open_local_blob(node.node_key.as_bytes(), INVITATION_SEAL_PURPOSE, &stored)?;
     if !bytes.starts_with(b"[") {
         return ClientInvitation::decode(&bytes).map(Some);
     }
@@ -95,8 +117,13 @@ pub(crate) fn stage_rejoin_invitation(
     request_id: [u8; 16],
 ) -> io::Result<()> {
     next.encode()?;
-    let bytes = serde_json::to_vec(&(request_id, load_invitation(node)?, next))?;
-    crate::native_files::write_private_atomic(&node.directory.join(SAVED_INVITATION), &bytes)
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&(
+        request_id,
+        load_invitation(node)?,
+        next,
+    ))?);
+    let sealed = seal_invitation_bytes(node.node_key.as_bytes(), &bytes)?;
+    crate::native_files::write_private_atomic(&node.directory.join(SAVED_INVITATION), &sealed)
 }
 
 /// Stage a replacement contact before changing the durable request binding.
@@ -108,10 +135,11 @@ pub(crate) fn stage_invitation(node: &NativeNetwork, next: &ClientInvitation) ->
             && previous_material != next.material_bytes()?
         {
             next.encode()?;
-            let bytes = serde_json::to_vec(&[&previous, next])?;
+            let bytes = zeroize::Zeroizing::new(serde_json::to_vec(&[&previous, next])?);
+            let sealed = seal_invitation_bytes(node.node_key.as_bytes(), &bytes)?;
             return crate::native_files::write_private_atomic(
                 &node.directory.join(SAVED_INVITATION),
-                &bytes,
+                &sealed,
             );
         }
     }

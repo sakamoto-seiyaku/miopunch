@@ -928,6 +928,30 @@ struct AccessProjection {
     access: Arc<ServiceAccess>,
 }
 
+pub(crate) const GUEST_INVITATION_SEAL_PURPOSE: &str = "services.guest-invitation";
+
+pub(crate) fn seal_guest_invitation_bytes(
+    node_key: &[u8; 32],
+    plaintext: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    miocube_core::network_policy::seal_local_blob(
+        node_key,
+        GUEST_INVITATION_SEAL_PURPOSE,
+        plaintext,
+    )
+}
+
+pub(crate) fn open_guest_invitation_bytes(
+    node_key: &[u8; 32],
+    stored: &[u8],
+) -> std::io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    miocube_core::network_policy::open_local_blob(
+        node_key,
+        GUEST_INVITATION_SEAL_PURPOSE,
+        stored,
+    )
+}
+
 impl NativeServices {
     pub(crate) fn set_service_sync_notify(&mut self, notify: Arc<Notify>) {
         self.service_sync_notify = Some(notify);
@@ -1113,12 +1137,16 @@ impl NativeServices {
         let directory = node.directory.clone();
         let auth = node.store.authorization_arc();
         let local = node.node_key.verifying_key();
+        let node_key_bytes = zeroize::Zeroizing::new(*node.node_key.as_bytes());
         let anchor = node.anchor;
         tokio::task::spawn_blocking(move || {
             let path = directory.join("services.records");
             let image = PolicyImage::read(&path)?;
             let guest = match std::fs::read(directory.join("services.guest-invitation")) {
-                Ok(bytes) => Some(GuestInvitation::decode(&bytes)?),
+                Ok(stored) => {
+                    let bytes = open_guest_invitation_bytes(&node_key_bytes, &stored)?;
+                    Some(GuestInvitation::decode(&bytes)?)
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(e.into()),
             };
@@ -2202,9 +2230,11 @@ impl crate::native_client::NativeClient {
         )
         .await?;
         node.save_resource_configuration(&config)?;
+        let raw_guest = zeroize::Zeroizing::new(invitation.encode()?);
+        let sealed_guest = seal_guest_invitation_bytes(node.node_key.as_bytes(), &raw_guest)?;
         crate::native_files::write_private(
             &node.directory.join("services.guest-invitation"),
-            &invitation.encode()?,
+            &sealed_guest,
         )?;
         Self::start(node, bind).await
     }
@@ -2235,6 +2265,16 @@ impl crate::native_client::NativeClient {
         provider: iroh::EndpointAddr,
         service: Service,
         expires: u64,
+    ) -> Result<GuestInvitation, ClientError> {
+        self.issue_service_guest_with_options(provider, service, expires, false)
+            .await
+    }
+    pub async fn issue_service_guest_with_options(
+        &self,
+        provider: iroh::EndpointAddr,
+        service: Service,
+        expires: u64,
+        allow_private_relay_tokens: bool,
     ) -> Result<GuestInvitation, ClientError> {
         let provider = crate::resources::bounded_contact_hint(
             provider,
@@ -2271,7 +2311,9 @@ impl crate::native_client::NativeClient {
                     },
                 )?;
                 let (issuer, mut bootstrap) = client_runtime.resources.invitation_contact()?;
-                bootstrap.sanitize_for_guest();
+                bootstrap.sanitize_for_guest_with_option(allow_private_relay_tokens);
+                let issuer = bootstrap.sanitize_endpoint_addr_for_guest(&issuer);
+                let provider = bootstrap.sanitize_endpoint_addr_for_guest(&provider);
                 let invitation = GuestInvitation {
                     anchor: tx.node.anchor,
                     issuer,

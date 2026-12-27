@@ -694,6 +694,7 @@ mod tests {
                     recoveries: Vec::new(),
                     admission: Default::default(),
                     native_rotation,
+                    signed_network_policy: None,
                     settings: PortableSettings {
                         source,
                         native: None,

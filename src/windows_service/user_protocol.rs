@@ -106,12 +106,12 @@ pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAcc
         | VirtualNetworkStatus
         | SubnetConflicts { .. }
         | VirtualNetworkAcl { .. }
-        | PortMappingStatus
-        | ProbeCustomNode { .. } => ReadOnly,
+        | PortMappingStatus => ReadOnly,
 
         // Notifications use the same operator gate for ACLs and toggles.
         // Card data and actions never enter this control plane.
         SuspendDesktopAppsForTrayExit
+        | ProbeCustomNode { .. }
         | PauseNetwork
         | ResumeNetwork
         | SetLocalServiceEnabled { .. }

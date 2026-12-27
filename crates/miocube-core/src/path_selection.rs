@@ -48,8 +48,13 @@ pub enum PathPreference {
 pub enum RelayPriorityEntry {
     /// Explicit member relay peer (`DataRelayRule::PreferredPeer`).
     PreferredPeer(iroh::EndpointId),
+    /// Opportunistic ordinary member relay (`DataRelayRule::MemberOpportunistic`).
+    MemberOpportunistic,
     /// Explicit external `iroh-relay` URL (`DataRelayRule::ExternalRelay`).
     ExternalRelay(iroh::RelayUrl),
+    /// Group of equivalent regional external relays sharing a single rank
+    /// (e.g. official n0 regional relays so RTT/geo selection decides among them).
+    ExternalRelayGroup(Vec<iroh::RelayUrl>),
 }
 
 /// Explicit relay priority ordering derived from the user's `DataRelay` table.
@@ -64,6 +69,9 @@ pub struct RelayPriorityPolicy {
     /// Unified table rank for each preferred member peer when interleaved with
     /// external relays in a single `DataRelay` table.
     pub preferred_peer_ranks: HashMap<iroh::EndpointId, u16>,
+    /// Unified table rank for opportunistic ordinary member relays
+    /// (`DataRelayRule::MemberOpportunistic`), ensuring P2 beats P3 when ranked above it.
+    pub member_opportunistic_rank: Option<u16>,
     /// Unified table rank for each external `iroh-relay` URL.
     pub external_relay_ranks: HashMap<iroh::RelayUrl, u16>,
 }
@@ -84,15 +92,18 @@ impl RelayPriorityPolicy {
         Self {
             preferred_peers,
             preferred_peer_ranks,
+            member_opportunistic_rank: None,
             external_relay_ranks: HashMap::new(),
         }
     }
 
     /// Build a unified relay priority policy from an ordered `DataRelay` table
-    /// containing interleaved `PreferredPeer` and `ExternalRelay` entries.
+    /// containing interleaved `PreferredPeer`, `MemberOpportunistic`, and
+    /// `ExternalRelay` / `ExternalRelayGroup` entries.
     pub fn from_ordered_relays(entries: impl IntoIterator<Item = RelayPriorityEntry>) -> Self {
         let mut preferred_peers = Vec::new();
         let mut preferred_peer_ranks = HashMap::new();
+        let mut member_opportunistic_rank = None;
         let mut external_relay_ranks = HashMap::new();
         let mut next_rank = 0u16;
         for entry in entries {
@@ -104,9 +115,27 @@ impl RelayPriorityPolicy {
                         next_rank = next_rank.saturating_add(1);
                     }
                 }
+                RelayPriorityEntry::MemberOpportunistic => {
+                    if member_opportunistic_rank.is_none() {
+                        member_opportunistic_rank = Some(next_rank);
+                        next_rank = next_rank.saturating_add(1);
+                    }
+                }
                 RelayPriorityEntry::ExternalRelay(url) => {
                     if !external_relay_ranks.contains_key(&url) {
                         external_relay_ranks.insert(url, next_rank);
+                        next_rank = next_rank.saturating_add(1);
+                    }
+                }
+                RelayPriorityEntry::ExternalRelayGroup(urls) => {
+                    let mut inserted_any = false;
+                    for url in urls {
+                        if !external_relay_ranks.contains_key(&url) {
+                            external_relay_ranks.insert(url, next_rank);
+                            inserted_any = true;
+                        }
+                    }
+                    if inserted_any {
                         next_rank = next_rank.saturating_add(1);
                     }
                 }
@@ -115,6 +144,7 @@ impl RelayPriorityPolicy {
         Self {
             preferred_peers,
             preferred_peer_ranks,
+            member_opportunistic_rank,
             external_relay_ranks,
         }
     }
@@ -139,7 +169,10 @@ impl RelayPriorityPolicy {
     pub fn relay_rank(&self, address: &iroh::TransportAddr) -> Option<u16> {
         match address {
             iroh::TransportAddr::Custom(custom) => crate::shared_member_relay::relay_via(custom)
-                .and_then(|via| self.preferred_peer_rank(&via)),
+                .and_then(|via| {
+                    self.preferred_peer_rank(&via)
+                        .or(self.member_opportunistic_rank)
+                }),
             iroh::TransportAddr::Relay(url) => self.external_relay_rank(url),
             _ => None,
         }

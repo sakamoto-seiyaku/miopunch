@@ -535,10 +535,29 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
         Command::NetworkPolicy(cmd) => match cmd {
             cli::NetworkPolicyCmd::Show => Request::NetworkPolicyGet,
             cli::NetworkPolicyCmd::Reset => Request::NetworkPolicyResetOfficial,
-            cli::NetworkPolicyCmd::ProbeNode { url, token } => Request::ProbeCustomNode {
+            cli::NetworkPolicyCmd::ProbeNode {
                 url,
-                token: token.map(Into::into),
-            },
+                token,
+                token_file,
+                token_stdin,
+            } => {
+                let resolved_token = if let Some(path) = token_file {
+                    let raw = std::fs::read_to_string(&path)?;
+                    let trimmed = raw.trim().to_owned();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                } else if token_stdin {
+                    let mut raw = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw)?;
+                    let trimmed = raw.trim().to_owned();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                } else {
+                    token
+                };
+                Request::ProbeCustomNode {
+                    url,
+                    token: resolved_token.map(Into::into),
+                }
+            }
             cli::NetworkPolicyCmd::Set { file } => {
                 let bytes = if file == Path::new("-") {
                     let mut buf = Vec::new();

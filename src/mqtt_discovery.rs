@@ -38,6 +38,8 @@ pub enum ContactMessageKind {
 pub struct ContactPayload {
     pub kind: ContactMessageKind,
     pub sender: NodeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<NodeId>,
     #[serde(default)]
     pub direct_addrs: Vec<SocketAddr>,
     #[serde(default)]
@@ -410,6 +412,7 @@ pub async fn publish_and_await_mqtt_reply(
                 if received.payload.kind == ContactMessageKind::Reply
                     && received.payload.nonce == query.nonce
                     && received.payload.sender != query.sender
+                    && target_node.is_none_or(|expected| received.payload.sender == expected)
                 {
                     break Ok(received.payload);
                 }

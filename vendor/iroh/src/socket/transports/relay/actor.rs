@@ -497,14 +497,23 @@ impl ActiveRelayActor {
                         .connected_at
                         .take()
                         .map_or(Duration::ZERO, |at| at.elapsed());
-                    if !stable_session(was_established, uptime) {
+                    if !self.is_home_relay && self.pending_send.is_none() {
+                        debug!("non-home relay idle after failure; parking until demand");
+                        match self.sleep_backoff(None).await {
+                            BackoffWake::Shutdown => break,
+                            BackoffWake::Retry => {}
+                            BackoffWake::ReconnectNow => {
+                                backoff = Self::build_backoff();
+                            }
+                        }
+                    } else if !stable_session(was_established, uptime) {
                         // An immediate Pong followed by EOF still counts as a failure.
                         let Some(delay) = backoff.next() else {
                             debug!("retries exceeded");
                             break;
                         };
                         debug!("retry in {delay:?}");
-                        match self.sleep_backoff(delay).await {
+                        match self.sleep_backoff(Some(delay)).await {
                             BackoffWake::Shutdown => break,
                             BackoffWake::Retry => {}
                             BackoffWake::ReconnectNow => {
@@ -533,8 +542,9 @@ impl ActiveRelayActor {
     /// dial can fail before it gets to them.
     ///
     /// Returns [`BackoffWake::Shutdown`] if the actor should shut down instead of retrying.
-    async fn sleep_backoff(&mut self, delay: Duration) -> BackoffWake {
-        let sleep = time::sleep(delay);
+    async fn sleep_backoff(&mut self, delay: Option<Duration>) -> BackoffWake {
+        let parked_idle = delay.is_none();
+        let sleep = time::sleep(delay.unwrap_or(Duration::from_secs(3600)));
         tokio::pin!(sleep);
         loop {
             tokio::select! {
@@ -569,18 +579,27 @@ impl ActiveRelayActor {
                             self.update_auth_token(token);
                             return BackoffWake::ReconnectNow;
                         }
+                        ActiveRelayMessage::SetHomeRelay(is_home) => {
+                            self.set_home_relay(is_home);
+                            if is_home && parked_idle {
+                                return BackoffWake::Retry;
+                            }
+                        }
                         other => self.handle_msg_while_disconnected(other),
                     }
                 }
                 pending = Self::next_pending(&mut self.relay_datagrams_send, &mut self.pending_send) => {
                     let Some(at) = pending else { return BackoffWake::Shutdown; };
                     self.note_demand(at);
+                    if parked_idle {
+                        return BackoffWake::Retry;
+                    }
                 }
                 _ = &mut self.inactive_timeout, if !self.is_home_relay => {
                     debug!(?RELAY_INACTIVE_CLEANUP_TIME, "Inactive, exiting.");
                     return BackoffWake::Shutdown;
                 }
-                _ = &mut sleep => return BackoffWake::Retry,
+                _ = &mut sleep, if !parked_idle => return BackoffWake::Retry,
             }
         }
     }
@@ -1265,6 +1284,9 @@ pub(super) struct RelayActor {
     /// URLs currently configured in `config.relay_map`, used to distinguish an
     /// explicit `remove_relay` from an on-demand peer relay outside the local map.
     known_relay_urls: BTreeSet<RelayUrl>,
+    /// Last seen auth tokens for configured relays, used to detect hot token
+    /// updates even after an `ActiveRelayActor` has already exited on `AuthDenied`.
+    known_relay_tokens: BTreeMap<RelayUrl, Option<RelayAuthToken>>,
     /// The tasks for the [`ActiveRelayActor`]s in `active_relays` above.
     active_relay_tasks: JoinSet<()>,
     cancel_token: CancellationToken,
@@ -1529,12 +1551,25 @@ impl RelayActor {
         relay_datagram_recv_queue: mpsc::Sender<RelayRecvDatagram>,
         cancel_token: CancellationToken,
     ) -> Self {
-        let known_relay_urls = config.relay_map.urls();
+        let known_relay_urls: BTreeSet<RelayUrl> = config.relay_map.urls();
+        let known_relay_tokens: BTreeMap<RelayUrl, Option<RelayAuthToken>> = known_relay_urls
+            .iter()
+            .map(|url| {
+                let tok = RelayAuthToken::from_opt(
+                    config
+                        .relay_map
+                        .get(url)
+                        .and_then(|cfg| cfg.auth_token.clone()),
+                );
+                (url.clone(), tok)
+            })
+            .collect();
         Self {
             config,
             relay_datagram_recv_queue,
             active_relays: Default::default(),
             known_relay_urls,
+            known_relay_tokens,
             active_relay_tasks: JoinSet::new(),
             cancel_token,
         }
@@ -1574,9 +1609,18 @@ impl RelayActor {
             .cloned()
     }
 
+    fn build_home_failover_backoff() -> impl Backoff {
+        ExponentialBuilder::new()
+            .with_min_delay(Duration::from_millis(500))
+            .with_max_delay(PING_INTERVAL / 2)
+            .with_jitter()
+            .without_max_times()
+            .build()
+    }
+
     pub(super) async fn run(mut self, mut receiver: mpsc::Receiver<RelayActorMessage>) {
         let mut home_retry = std::pin::pin!(MaybeFuture::None);
-        let mut home_backoff = ActiveRelayActor::build_backoff();
+        let mut home_backoff = Self::build_home_failover_backoff();
         let mut failed_homes = BTreeSet::new();
         let mut home_status = self.config.my_relay.watch();
         let mut relay_map_updates = self.config.my_relay.subscribe_relay_map_change();
@@ -1604,7 +1648,7 @@ impl RelayActor {
                     }
                     if sync.home_removed || !sync.updated_urls.is_empty() {
                         home_retry.as_mut().set_none();
-                        home_backoff = ActiveRelayActor::build_backoff();
+                        home_backoff = Self::build_home_failover_backoff();
                     }
                     if sync.home_removed {
                         if let Some(next) = self.pick_allowed_relay(&failed_homes) {
@@ -1617,16 +1661,27 @@ impl RelayActor {
                             self.set_home_relay(None).await;
                         }
                     } else if let Some(status) = self.config.my_relay.get() {
-                        if status.last_error().is_some()
-                            && let Some(candidate) = sync
+                        if status.last_error().is_some() {
+                            if sync
+                                .updated_urls
+                                .iter()
+                                .any(|url| *url == *status.url() && self.relay_transport_allowed(url))
+                            {
+                                let retry_url = status.url().clone();
+                                self.config
+                                    .my_relay
+                                    .set(retry_url.clone(), RelayConnectionState::Connecting);
+                                self.set_home_relay(Some(retry_url)).await;
+                            } else if let Some(candidate) = sync
                                 .updated_urls
                                 .iter()
                                 .find(|url| **url != *status.url() && self.relay_transport_allowed(url))
-                        {
-                            self.config
-                                .my_relay
-                                .set(candidate.clone(), RelayConnectionState::Connecting);
-                            self.set_home_relay(Some(candidate.clone())).await;
+                            {
+                                self.config
+                                    .my_relay
+                                    .set(candidate.clone(), RelayConnectionState::Connecting);
+                                self.set_home_relay(Some(candidate.clone())).await;
+                            }
                         }
                     } else if self.config.resource_policy.independent_uses
                         && let Some(next) = self.pick_allowed_relay(&failed_homes)
@@ -1637,11 +1692,11 @@ impl RelayActor {
                         self.set_home_relay(Some(next)).await;
                     }
                 }
-                _ = home_status.updated(), if self.config.initial_home.is_some() => {
+                _ = home_status.updated(), if self.config.initial_home.is_some() || self.config.my_relay.get().is_some() => {
                     if let Some(status) = home_status.get() {
                         if status.is_connected() {
                             failed_homes.clear();
-                            home_backoff = ActiveRelayActor::build_backoff();
+                            home_backoff = Self::build_home_failover_backoff();
                             home_retry.as_mut().set_none();
                         } else if status.last_error().is_some() && failed_homes.insert(status.url().clone()) {
                             let next = self.pick_allowed_relay(&failed_homes);
@@ -1791,6 +1846,23 @@ impl RelayActor {
             .filter(|url| self.relay_transport_allowed(url))
             .cloned()
             .collect();
+        self.known_relay_tokens
+            .retain(|url, _| current_urls.contains(url));
+        for url in &current_urls {
+            let new_token = RelayAuthToken::from_opt(
+                self.config
+                    .relay_map
+                    .get(url)
+                    .and_then(|cfg| cfg.auth_token.clone()),
+            );
+            let prev_token = self.known_relay_tokens.insert(url.clone(), new_token.clone());
+            if prev_token.as_ref() != Some(&new_token)
+                && self.relay_transport_allowed(url)
+                && !updated_urls.contains(url)
+            {
+                updated_urls.push(url.clone());
+            }
+        }
         let mut token_updates = Vec::new();
         for (url, handle) in &mut self.active_relays {
             let new_token = RelayAuthToken::from_opt(
@@ -3092,7 +3164,7 @@ mod tests {
         let mut actor = ActiveRelayActor::new(opts);
 
         let backoff = tokio::spawn(async move {
-            let keep_running = actor.sleep_backoff(Duration::from_secs(10)).await;
+            let keep_running = actor.sleep_backoff(Some(Duration::from_secs(10))).await;
             (actor, keep_running)
         });
 
@@ -3115,7 +3187,7 @@ mod tests {
         let (mut actor, keep_running) = backoff.await.expect("backoff task panicked");
         assert_eq!(
             keep_running,
-            BackoffWake::Retry,
+            super::BackoffWake::Retry,
             "backoff should complete normally"
         );
         _inbox_tx
@@ -3127,11 +3199,11 @@ mod tests {
         assert_eq!(
             tokio::time::timeout(
                 Duration::from_secs(1),
-                actor.sleep_backoff(Duration::from_secs(10))
+                actor.sleep_backoff(Some(Duration::from_secs(10)))
             )
             .await
             .unwrap(),
-            BackoffWake::Retry
+            super::BackoffWake::Retry
         );
     }
 

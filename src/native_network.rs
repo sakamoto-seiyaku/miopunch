@@ -40,6 +40,76 @@ const GENESIS_CREDENTIAL: &str = "genesis.credential";
 const ANCHOR: &str = "network.anchor";
 const ADMISSION_SECRET: &str = "admission.secret";
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SealedBootstrapSecrets {
+    #[serde(default)]
+    relay_auth_tokens: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    bootstrap_signaling: Vec<crate::client_invitation::BootstrapSignaling>,
+}
+
+fn write_sealed_bootstrap_secrets(
+    directory: &Path,
+    node_key: &[u8; 32],
+    config: &crate::resources::ResourceConfig,
+    atomic: bool,
+) -> std::io::Result<()> {
+    let path = directory.join(BOOTSTRAP_SECRETS);
+    if config.relay_auth_tokens.is_empty() && config.bootstrap_signaling.is_empty() {
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        return Ok(());
+    }
+    let payload = SealedBootstrapSecrets {
+        relay_auth_tokens: config
+            .relay_auth_tokens
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().to_owned()))
+            .collect(),
+        bootstrap_signaling: config.bootstrap_signaling.clone(),
+    };
+    let raw = zeroize::Zeroizing::new(
+        serde_json::to_vec(&payload).map_err(std::io::Error::other)?,
+    );
+    let sealed = miocube_core::network_policy::seal_local_blob(
+        node_key,
+        BOOTSTRAP_SECRETS_SEAL_PURPOSE,
+        &raw,
+    )?;
+    if atomic {
+        crate::native_files::write_private_atomic(&path, &sealed)
+    } else {
+        write_private(&path, &sealed).map_err(|err| std::io::Error::other(err.to_string()))
+    }
+}
+
+fn load_sealed_bootstrap_secrets(
+    directory: &Path,
+    node_key: &[u8; 32],
+    config: &mut crate::resources::ResourceConfig,
+) -> std::io::Result<()> {
+    let stored = match std::fs::read(directory.join(BOOTSTRAP_SECRETS)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let raw = miocube_core::network_policy::open_local_blob(
+        node_key,
+        BOOTSTRAP_SECRETS_SEAL_PURPOSE,
+        &stored,
+    )?;
+    let payload: SealedBootstrapSecrets = serde_json::from_slice(&raw)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    for (origin, token) in payload.relay_auth_tokens {
+        config.set_relay_auth_token(&origin, Some(token));
+    }
+    if !payload.bootstrap_signaling.is_empty() {
+        config.bootstrap_signaling = payload.bootstrap_signaling;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum CredentialFile {
     NodeKey,
@@ -116,6 +186,8 @@ const JOIN_BINDING: &str = "join.invitation";
 const ADMISSION_MATERIAL: &str = "admission.material";
 const RECOVERY_BINDING: &str = "recovery.binding";
 const RESOURCE_CONFIGURATION: &str = "resources.json";
+const BOOTSTRAP_SECRETS: &str = "bootstrap.secrets";
+const BOOTSTRAP_SECRETS_SEAL_PURPOSE: &str = "bootstrap.secrets";
 const MAINTENANCE_CONTACTS: &str = "maintenance.contacts.json";
 pub(crate) const DEVICE_NAMES: &str = "device-names.json";
 
@@ -154,6 +226,7 @@ impl NodeFileKind {
             | ADMISSION_MATERIAL
             | RECOVERY_BINDING
             | RESOURCE_CONFIGURATION
+            | BOOTSTRAP_SECRETS
             | MAINTENANCE_CONTACTS
             | DEVICE_NAMES
             | "services.records"
@@ -574,13 +647,15 @@ impl NativeNetwork {
             let mut genesis = None;
             let anchor = match initialization {
                 Initialization::Create(config) => {
+                    let (anchor, key, create, secret) = Self::prepare(staging)?;
                     if let Some(config) = config {
                         write_private(
                             &staging.join(RESOURCE_CONFIGURATION),
                             &serde_json::to_vec(&config).map_err(std::io::Error::other)?,
                         )?;
+                        let node_key = CredentialFile::NodeKey.read(staging)?;
+                        write_sealed_bootstrap_secrets(staging, &node_key, &config, false)?;
                     }
-                    let (anchor, key, create, secret) = Self::prepare(staging)?;
                     genesis = Some((key, create, secret));
                     anchor
                 }
@@ -588,12 +663,18 @@ impl NativeNetwork {
                     Self::prepare_join(staging, invitation, &SigningKey::generate())?
                 }
                 Initialization::Guest(invitation, config, bytes) => {
-                    let anchor = Self::prepare_join(staging, invitation, &SigningKey::generate())?;
+                    let key = SigningKey::generate();
+                    let anchor = Self::prepare_join(staging, invitation, &key)?;
                     write_private(
                         &staging.join(RESOURCE_CONFIGURATION),
                         &serde_json::to_vec(&config).map_err(std::io::Error::other)?,
                     )?;
-                    write_private(&staging.join("services.guest-invitation"), &bytes)?;
+                    write_sealed_bootstrap_secrets(staging, key.as_bytes(), &config, false)?;
+                    let sealed_guest = crate::native_services::seal_guest_invitation_bytes(
+                        key.as_bytes(),
+                        &bytes,
+                    )?;
+                    write_private(&staging.join("services.guest-invitation"), &sealed_guest)?;
                     anchor
                 }
                 Initialization::Migration(invitation, key) => {
@@ -609,7 +690,11 @@ impl NativeNetwork {
                         &staging.join(RESOURCE_CONFIGURATION),
                         &serde_json::to_vec(&config).map_err(std::io::Error::other)?,
                     )?;
-                    write_private(&staging.join("client.invitation"), &invitation.encode()?)?;
+                    write_sealed_bootstrap_secrets(staging, key.as_bytes(), &config, false)?;
+                    let raw_inv = zeroize::Zeroizing::new(invitation.encode()?);
+                    let sealed_inv =
+                        crate::client_contact::seal_invitation_bytes(key.as_bytes(), &raw_inv)?;
+                    write_private(&staging.join("client.invitation"), &sealed_inv)?;
                     anchor
                 }
                 Initialization::Recover(root, anchor, contact) => {
@@ -1328,6 +1413,7 @@ impl NativeNetwork {
     pub fn resource_configuration(&self) -> Result<crate::resources::ResourceConfig, NodeError> {
         let mut config =
             crate::resources::ResourceConfig::load(&self.directory.join(RESOURCE_CONFIGURATION))?;
+        load_sealed_bootstrap_secrets(&self.directory, self.node_key.as_bytes(), &mut config)?;
         if let Ok(Some(saved_inv)) = crate::client_contact::load_invitation(self) {
             for relay in &saved_inv.bootstrap().relays {
                 if let Some(token) = &relay.auth_token
@@ -1335,6 +1421,10 @@ impl NativeNetwork {
                 {
                     config.set_relay_auth_token(&relay.url, Some(token.clone()));
                 }
+            }
+            if config.bootstrap_signaling.is_empty() && !saved_inv.bootstrap().signaling.is_empty()
+            {
+                config.bootstrap_signaling = saved_inv.bootstrap().signaling.clone();
             }
         }
         Ok(config)
@@ -1397,6 +1487,7 @@ impl NativeNetwork {
             &self.directory.join(RESOURCE_CONFIGURATION),
             &serde_json::to_vec(config).map_err(std::io::Error::other)?,
         )?;
+        write_sealed_bootstrap_secrets(&self.directory, self.node_key.as_bytes(), config, true)?;
         Ok(())
     }
 

@@ -211,6 +211,7 @@ pub struct ClientBuilder {
     ///
     /// Sent as an `Authorization: Bearer` header on native targets and as
     /// a `?token=` query parameter under Wasm. See [`ClientBuilder::auth_token`].
+    #[debug("{}", auth_token.as_ref().map(|_| "[REDACTED]").unwrap_or("None"))]
     auth_token: Option<String>,
     /// Minimum relay protocol version to negotiate.
     min_protocol_version: ProtocolVersion,

@@ -345,16 +345,24 @@ impl NativeClient {
             runtime.resources.reset_contact(peer, class);
         }
 
-        // 2. Re-feed known endpoint hints into the live connection (if any) and
-        //    acquire or reuse the member session with an active trace.
+        // 2. Gather any known endpoint hints from live or saved member state,
+        //    re-feed them into the connection, and acquire/reuse the member session.
+        let mut target_addr = EndpointAddr::new(peer);
+        if let Some(existing) = owner.selected_connection(peer) {
+            for info in existing.paths().iter() {
+                target_addr.addrs.insert(info.remote_addr().clone());
+            }
+        }
         let mut trace = PingTrace::new(peer);
         trace.begin(MemberPingStage::Connect);
-        owner.learn_path_candidates(EndpointAddr::new(peer)).await;
+        if !target_addr.addrs.is_empty() {
+            owner.learn_path_candidates(target_addr.clone()).await;
+        }
         let connect_deadline = Instant::now() + crate::connection_budget::DEFAULT;
         let connection = runtime
             .resources
             .connect_member_observed(
-                EndpointAddr::new(peer),
+                target_addr,
                 connect_deadline,
                 &mut |acquisition| trace.acquired(acquisition),
             )

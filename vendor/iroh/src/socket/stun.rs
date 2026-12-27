@@ -427,7 +427,7 @@ impl EndpointInner {
         };
         check()?;
         let destinations = net_report::ObservationDestinations::new(observation_limit);
-        let mut pending_probes = Vec::new();
+        let mut qad_probes = Vec::new();
         for relay in &relays {
             let has_explicit_dial = relay.quic.as_ref().is_some_and(|quic| match family {
                 ObservationFamily::Ipv4 => quic.dial_addresses.ipv4.is_some(),
@@ -445,7 +445,7 @@ impl EndpointInner {
                     family,
                     Some(&destinations),
                 );
-                pending_probes.push(
+                qad_probes.push(
                     async move {
                         let sample = probe.await?;
                         Ok((
@@ -475,7 +475,7 @@ impl EndpointInner {
                 let qad_binding_ref = &qad_binding;
                 let destinations_ref = &destinations;
                 let resolved_cell = resolved_cell.clone();
-                pending_probes.push(
+                qad_probes.push(
                     async move {
                         let (pinned_relay, destination) = {
                             let resolved = resolved_cell
@@ -522,6 +522,7 @@ impl EndpointInner {
                 );
             }
         }
+        let mut stun_probes = Vec::new();
         for observer in &stun {
             let explicit = self
                 .static_config
@@ -546,7 +547,7 @@ impl EndpointInner {
                 let round_validity = round_validity.clone();
                 let destinations_ref = &destinations;
                 let resolved_cell = resolved_cell.clone();
-                pending_probes.push(
+                stun_probes.push(
                     async move {
                         let resolved_dest = if is_domain {
                             let resolved = resolved_cell
@@ -597,63 +598,71 @@ impl EndpointInner {
                 );
             }
         }
-        let waves = pending_probes
-            .len()
+        // Encrypted-first observation (decision B9): run encrypted QAD probes
+        // in wave 1 and only fall back to plaintext STUN probes in wave 2 if
+        // encrypted observation has not yet collected 2 distinct samples.
+        let total_probe_count = qad_probes.len() + stun_probes.len();
+        let waves = total_probe_count
             .min(observation_limit)
             .div_ceil(4)
             .max(1) as u32;
         let probe_budget = deadline.saturating_duration_since(tokio::time::Instant::now()) / waves;
-        let mut pending_probes = pending_probes.into_iter().map(|probe| async move {
-            if tokio::time::Instant::now() >= deadline {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            tokio::time::timeout_at(
-                deadline.min(tokio::time::Instant::now() + probe_budget),
-                probe,
-            )
-            .await
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "observation station time slice expired",
-                )
-            })?
-        });
-        let mut probes = FuturesUnordered::new();
-        for probe in pending_probes.by_ref().take(4) {
-            probes.push(probe);
-        }
         let mut samples: Vec<(UdpMappingSample, Option<n0_future::time::Instant>)> =
             Vec::with_capacity(2);
         let mut recheck = tokio::time::interval(Duration::from_millis(10));
-        while !probes.is_empty() {
-            tokio::select! {
-                biased;
-                _ = closed.cancelled() => check()?,
-                _ = recheck.tick() => check()?,
-                result = probes.next() => {
-                    check()?;
-                    match result {
-                        Some(Ok((sample, expiry))) if family.matches(sample.mapped)
-                            && sample.mapped.port() != 0 && !sample.mapped.ip().is_unspecified()
-                            && !samples.iter().any(|(s, _)| {
-                                net_report::ObservationDestKey::from_addr(s.destination)
-                                    == net_report::ObservationDestKey::from_addr(sample.destination)
-                            }) =>
-                        {
-                            samples.push((sample, expiry));
-                            if samples.len() == 2 {
-                                break;
+        for wave_probes in [qad_probes, stun_probes] {
+            if samples.len() >= 2 || wave_probes.is_empty() {
+                continue;
+            }
+            let mut pending_probes = wave_probes.into_iter().map(|probe| async move {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                tokio::time::timeout_at(
+                    deadline.min(tokio::time::Instant::now() + probe_budget),
+                    probe,
+                )
+                .await
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "observation station time slice expired",
+                    )
+                })?
+            });
+            let mut probes = FuturesUnordered::new();
+            for probe in pending_probes.by_ref().take(4) {
+                probes.push(probe);
+            }
+            while !probes.is_empty() {
+                tokio::select! {
+                    biased;
+                    _ = closed.cancelled() => check()?,
+                    _ = recheck.tick() => check()?,
+                    result = probes.next() => {
+                        check()?;
+                        match result {
+                            Some(Ok((sample, expiry))) if family.matches(sample.mapped)
+                                && sample.mapped.port() != 0 && !sample.mapped.ip().is_unspecified()
+                                && !samples.iter().any(|(s, _)| {
+                                    net_report::ObservationDestKey::from_addr(s.destination)
+                                        == net_report::ObservationDestKey::from_addr(sample.destination)
+                                }) =>
+                            {
+                                samples.push((sample, expiry));
+                                if samples.len() == 2 {
+                                    break;
+                                }
                             }
+                            Some(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => return Err(error),
+                            _ => {}
                         }
-                        Some(Err(error)) if error.kind() == io::ErrorKind::PermissionDenied => return Err(error),
-                        _ => {}
+                        if let Some(probe) = pending_probes.next() { probes.push(probe); }
                     }
-                    if let Some(probe) = pending_probes.next() { probes.push(probe); }
                 }
             }
+            drop(probes);
         }
-        drop(probes);
         check()?;
         samples.sort_by_key(|(sample, _)| sample.observed_at);
         let stun_deadline = samples.iter().filter_map(|(_, expiry)| *expiry).min();

@@ -1240,7 +1240,21 @@ impl NativeNetwork {
                 && let Ok(genesis) = self.saved_genesis_credential()
             {
                 let genesis_key = genesis.into_signing_key();
-                if let Ok(Some(resealed)) =
+                if let Some(policy_rt) = self.network_policy_listener.upgrade() {
+                    if let Ok(Some(resealed)) = policy_rt
+                        .reseal_and_apply_on_rotation(
+                            &self.store.pool,
+                            &genesis_key,
+                            &old_scope,
+                            &old_secret,
+                            &scope,
+                            &secret,
+                        )
+                        .await
+                    {
+                        resealed_policy = Some(resealed);
+                    }
+                } else if let Ok(Some(resealed)) =
                     crate::native_network_policy::reseal_persisted_policy_on_rotation(
                         &self.store.pool,
                         &genesis_key,

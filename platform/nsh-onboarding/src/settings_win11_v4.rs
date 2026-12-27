@@ -351,7 +351,11 @@ fn fluent_content_dialog(
                         .max_h(relative(0.88))
                         .flex_col()
                         .rounded(px(8.0))
-                        .bg(p.bg_card)
+                        .bg(if p.is_dark() {
+                            Color::rgba(44, 44, 44, 255)
+                        } else {
+                            Color::rgba(255, 255, 255, 255)
+                        })
                         .border_1()
                         .border_color(p.border_strong)
                         .overflow_hidden()
@@ -1610,50 +1614,6 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
 // ---------------------------------------------------------------------------
 // Subpage 4: Relay / RelayFromDiag (`接入策略` - NetworkAccessPolicy)
 // ---------------------------------------------------------------------------
-
-struct CustomNodePreset {
-    tag: &'static str,
-    url: &'static str,
-    label: &'static str,
-    relay: bool,
-    signal: bool,
-    obs: bool,
-}
-
-const CUSTOM_NODE_PRESETS: &[CustomNodePreset] = &[
-    CustomNodePreset {
-        tag: "独立公网节点",
-        url: "https://hk-node.mio.example",
-        label: "独立公网节点",
-        relay: true,
-        signal: true,
-        obs: true,
-    },
-    CustomNodePreset {
-        tag: "CF Tunnel 节点",
-        url: "https://relay-cf.mio.example",
-        label: "CF 私享中继",
-        relay: true,
-        signal: true,
-        obs: false,
-    },
-    CustomNodePreset {
-        tag: "MQTT 服务器",
-        url: "mqtts://mqtt.mio.example:8883",
-        label: "自建 MQTT",
-        relay: false,
-        signal: true,
-        obs: false,
-    },
-    CustomNodePreset {
-        tag: "探测服务器",
-        url: "https://obs-edge.mio.example",
-        label: "自定义观测",
-        relay: false,
-        signal: false,
-        obs: true,
-    },
-];
 
 #[derive(Clone, PartialEq, Eq)]
 struct RelayPeerCandidate {
@@ -3419,39 +3379,6 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                 "添加自定义服务器"
             };
 
-            let presets_row = (!is_edit).then(|| {
-                CUSTOM_NODE_PRESETS.iter().fold(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(text("快捷示例：").text_size(px(12.0)).text_color(p.text_3)),
-                    |row, preset| {
-                        let url = preset.url;
-                        let label = preset.label;
-                        let relay = preset.relay;
-                        let sig = preset.signal;
-                        let obs = preset.obs;
-                        row.child(action_button_xs(
-                            preset.tag,
-                            ButtonVariant::Secondary,
-                            p,
-                            move || {
-                                node_url_input.set(url.to_owned());
-                                node_label_input.set(label.to_owned());
-                                node_cap_relay.set(relay);
-                                node_cap_signal.set(sig);
-                                node_cap_obs.set(obs);
-                                node_modal_notice.set(None);
-                                last_applied_probe.set(None);
-                                ui.send(Action::ClearCustomNodeProbe);
-                            },
-                        ))
-                    },
-                )
-            });
-
             let probe_status_box = dynamic(move || {
                 let probe = state.with(|s| s.custom_node_probe.clone());
                 match probe {
@@ -3552,7 +3479,6 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                         .text_size(px(12.5))
                         .text_color(p.text_2),
                 )
-                .child(presets_row)
                 .child(
                     view()
                         .flex_col()

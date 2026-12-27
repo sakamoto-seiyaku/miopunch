@@ -518,6 +518,9 @@ pub async fn publish_and_await_irc_reply(
                 if received.payload.kind == crate::mqtt_discovery::ContactMessageKind::Reply
                     && received.payload.nonce == query.nonce
                     && received.payload.sender != query.sender
+                    && query
+                        .target
+                        .is_none_or(|expected| received.payload.sender == expected)
                 {
                     break Ok(received.payload);
                 }
@@ -892,6 +895,12 @@ struct IrcEndpoint {
     shared: Arc<Shared>,
     addresses: Watchable<Vec<CustomAddr>>,
     receiver: tokio::sync::mpsc::Receiver<Packet>,
+}
+
+impl Drop for IrcEndpoint {
+    fn drop(&mut self) {
+        let _ = self.shared.shutdown.send(true);
+    }
 }
 
 /// Direct datagram handle for tests and standalone IRC signaling consumers.

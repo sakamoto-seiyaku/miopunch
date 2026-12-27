@@ -361,13 +361,33 @@ pub fn decode_datagram(bytes: &[u8]) -> io::Result<(Route, Vec<u8>)> {
 // ---------------------------------------------------------------------------
 
 /// Parameters for an MQTT 3.1.1 `CONNECT` packet.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MqttConnectParams {
     pub client_id: String,
     pub keep_alive_secs: u16,
     pub clean_session: bool,
     pub username: Option<String>,
     pub password: Option<String>,
+}
+
+impl std::fmt::Debug for MqttConnectParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MqttConnectParams")
+            .field("client_id", &self.client_id)
+            .field("keep_alive_secs", &self.keep_alive_secs)
+            .field("clean_session", &self.clean_session)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+impl Drop for MqttConnectParams {
+    fn drop(&mut self) {
+        if let Some(pwd) = self.password.as_mut() {
+            zeroize::Zeroize::zeroize(pwd);
+        }
+    }
 }
 
 impl MqttConnectParams {

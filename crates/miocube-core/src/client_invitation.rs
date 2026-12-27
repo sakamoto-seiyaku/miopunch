@@ -263,9 +263,17 @@ impl BootstrapContact {
     /// side-channel brokers before embedding this contact into an external
     /// [`crate::GuestInvitation`].
     ///
-    /// When at least one unauthenticated public relay is enabled, all token-gated
-    /// private relays are dropped so external guests never learn team relay tokens.
+    /// By default (`allow_private_relay_tokens = false`, decision 1A), all
+    /// token-gated private relays are stripped so external guests never learn
+    /// private team relay bearer tokens.
     pub fn sanitize_for_guest(&mut self) {
+        self.sanitize_for_guest_with_option(false);
+    }
+
+    /// Variant of [`Self::sanitize_for_guest`] that only keeps private
+    /// token-gated relays when the caller explicitly authorizes issuing relay
+    /// bootstrap credentials to this guest (`allow_private_relay_tokens = true`).
+    pub fn sanitize_for_guest_with_option(&mut self, allow_private_relay_tokens: bool) {
         self.signaling.clear();
         let has_public_data_relay = self
             .relays
@@ -277,7 +285,25 @@ impl BootstrapContact {
                 .retain(|relay| relay.data_relay && relay.auth_token.is_none());
         } else if has_any_public_relay {
             self.relays.retain(|relay| relay.auth_token.is_none());
+        } else if !allow_private_relay_tokens {
+            self.relays.retain(|relay| relay.auth_token.is_none());
         }
+    }
+
+    /// Removes any `TransportAddr::Relay` from `addr` that is not present in
+    /// this sanitized guest bootstrap contact, preventing private relay URLs
+    /// from leaking through `issuer` / `provider` endpoint hints.
+    pub fn sanitize_endpoint_addr_for_guest(&self, addr: &EndpointAddr) -> EndpointAddr {
+        let allowed: BTreeSet<String> = self
+            .relays
+            .iter()
+            .map(|relay| canonical_url_key(&relay.url))
+            .collect();
+        let filtered = addr.addrs.iter().filter(|transport| match transport {
+            iroh::TransportAddr::Relay(url) => allowed.contains(&canonical_url_key(url.as_str())),
+            _ => true,
+        });
+        EndpointAddr::new(addr.id).with_addrs(filtered.cloned())
     }
 
     /// Builds a valid cold-start [`NetworkAccessPolicy`] seeded from this

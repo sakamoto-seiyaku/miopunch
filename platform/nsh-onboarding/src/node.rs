@@ -1513,6 +1513,9 @@ pub(super) mod linux {
                         standalone = true;
                         continue;
                     }
+                    Some("--tray") | Some("--minimized") => {
+                        continue;
+                    }
                     Some("--data-dir") if base.is_none() => &mut base,
                     Some("--socket-path") if socket.is_none() => &mut socket,
                     Some(url)
@@ -2057,10 +2060,47 @@ pub(super) mod linux {
             SaveAlias(alias) => Request::SetConfig(ConfigEdit::SetAlias { alias }),
             UseSystemName => Request::SetConfig(ConfigEdit::UseSystemName {}),
             Create(name) => Request::Init { alias: alias(name) },
-            CreateTeamWithPolicy { display_name, .. } => Request::Init {
-                alias: display_name.and_then(alias),
+            CreateTeamWithPolicy {
+                display_name,
+                policy,
+            } => {
+                let init_resp = companion
+                    .dispatch(
+                        scope,
+                        Request::Init {
+                            alias: display_name.and_then(alias),
+                        },
+                    )
+                    .await
+                    .map_err(|_| "连接或权限已变化，请刷新后重试。".to_string())?;
+                if let Some(policy) = policy {
+                    return companion
+                        .dispatch(scope, Request::NetworkPolicySet { policy })
+                        .await
+                        .map_err(|_| "网络策略保存失败，请刷新后重试。".to_string());
+                }
+                return Ok(init_resp);
+            }
+            SaveNetworkPolicy { policy, .. } => Request::NetworkPolicySet { policy },
+            ResetNetworkPolicyOfficial => Request::NetworkPolicyResetOfficial,
+            ProbeCustomNode { url, auth_token } => Request::ProbeCustomNode {
+                url,
+                token: auth_token.map(miocube_types::host_ipc::LocalApiSecret::from),
             },
-            ReprobeMemberDirect { .. } => Request::Netcheck,
+            ClearCustomNodeProbe => Request::Status,
+            SaveLocalNetworkPrefs(prefs) => Request::NetworkPrefsSet { prefs },
+            SetDailySubprefs(subprefs) => Request::DailySubprefsSet {
+                clipboard_allow_images: Some(subprefs.clipboard_allow_images),
+                notification_sound_enabled: Some(subprefs.notification_sound_enabled),
+                desktop_input_sync_lock_screen: Some(subprefs.desktop_input_sync_lock_screen),
+            },
+            SetDesktopAutostart(enabled) => {
+                miocube_native::windows_service::install_plan::set_desktop_autostart_enabled(
+                    enabled, None,
+                )?;
+                Request::Status
+            }
+            ReprobeMemberDirect { peer_id } => Request::ReprobeMemberDirect { peer: peer_id },
             Join {
                 invitation,
                 alias: name,
@@ -2340,7 +2380,9 @@ pub(super) mod linux {
                 | Request::AcknowledgeRecoverySaved
                 | Request::SetVirtualNetworkPool { .. }
                 | Request::ApproveSubnetRoute { .. }
-                | Request::RevokeSubnetRoute { .. },
+                | Request::RevokeSubnetRoute { .. }
+                | Request::NetworkPolicySet { .. }
+                | Request::NetworkPolicyResetOfficial,
                 Tier::Operator,
             ) => return Err("此操作需要本机管理员权限。".into()),
             _ => {}

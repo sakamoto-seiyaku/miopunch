@@ -52,6 +52,7 @@ pub(crate) enum MioCubeMessage {
         conn_id: usize,
         allowed_data_custom_ids: Vec<u64>,
         member: Option<MemberPathPolicy>,
+        relay_resource_policy: crate::endpoint::RelayResourcePolicy,
         tx: oneshot::Sender<Result<(), &'static str>>,
     },
     /// Start the same member UDP owner before business handoff.
@@ -159,10 +160,15 @@ impl RemoteStateActor {
                 conn_id,
                 allowed_data_custom_ids,
                 member,
+                relay_resource_policy,
                 tx,
             } => {
-                let result =
-                    self.authorize_candidates(ConnId(conn_id), allowed_data_custom_ids, member);
+                let result = self.authorize_candidates(
+                    ConnId(conn_id),
+                    allowed_data_custom_ids,
+                    member,
+                    relay_resource_policy,
+                );
                 let _ = tx.send(result);
             }
             #[cfg(not(wasm_browser))]
@@ -758,6 +764,7 @@ impl RemoteStateActor {
         conn_id: ConnId,
         allowed_data_custom_ids: Vec<u64>,
         member: Option<MemberPathPolicy>,
+        relay_resource_policy: crate::endpoint::RelayResourcePolicy,
     ) -> Result<(), &'static str> {
         let state = self
             .connections
@@ -781,16 +788,21 @@ impl RemoteStateActor {
         {
             return Err("retained data route lost current qualification before release");
         }
+        state.relay_resource_policy = Some(relay_resource_policy.clone());
         let allowed: BTreeSet<_> = allowed_data_custom_ids.into_iter().collect();
         let mapped = self.state.mapped_addrs.clone();
         let packet_allowed = allowed.clone();
         let retired = state.retired_custom.clone();
+        let packet_relay_policy = relay_resource_policy;
         conn.restrict_paths(move |addr| match mapped.to_transport_addr(addr) {
             Some(transports::Addr::Custom(custom)) => {
                 packet_allowed.contains(&custom.id())
                     || (retired.allows_exact_grant()
                         && exact.as_ref() == Some(&custom)
                         && mapped.qualifies_connection_owned_custom(&custom, conn_id.0))
+            }
+            Some(transports::Addr::Relay(url, _)) => {
+                packet_relay_policy.allows(&url, crate::endpoint::RelayResourceUse::DataRelay)
             }
             Some(_) => true,
             None => false,
@@ -2557,6 +2569,14 @@ impl ConnectionState {
         self.member_paths
             .as_ref()
             .is_some_and(|member| !member.policy.permits(path.remote()))
+            || (self.member_paths.is_none()
+                && matches!(
+                    path.remote(),
+                    transports::Addr::Relay(url, _)
+                        if self.relay_resource_policy.as_ref().is_some_and(|policy| {
+                            !policy.allows(&url, crate::endpoint::RelayResourceUse::DataRelay)
+                        })
+                ))
             || matches!(&path.address, transports::FourTuple::Custom { remote, .. }
                 if self.retired_custom.contains(remote)
                     || (self.custom_data_policy
@@ -3382,6 +3402,7 @@ impl RemoteStateActor {
                 },
                 allowed_data_custom_ids: BTreeSet::new(),
                 custom_data_policy: false,
+                relay_resource_policy: None,
                 member_paths: None,
                 retained_control_custom: None,
                 retired_custom,

@@ -2853,9 +2853,7 @@ impl Controller {
     #[cfg(not(target_os = "android"))]
     async fn open_saved_standalone(&mut self) -> Result<(), ClientError> {
         let client = NativeClient::open(&self.path, Ipv4Addr::UNSPECIFIED).await?;
-        self.invitation = std::fs::read(self.path.join("client.invitation"))
-            .ok()
-            .and_then(|bytes| ClientInvitation::decode(&bytes).ok());
+        self.invitation = client.saved_invitation().await.ok().flatten();
         self.set_client(client).await;
         Ok(())
     }
@@ -2891,9 +2889,7 @@ impl Controller {
         if self.client.is_none()
             && let Some(client) = &host.client
         {
-            self.invitation = std::fs::read(self.path.join("client.invitation"))
-                .ok()
-                .and_then(|bytes| ClientInvitation::decode(&bytes).ok());
+            self.invitation = client.saved_invitation().await.ok().flatten();
             self.attach_client(client.clone());
         }
         self.publish_android_host(&host);

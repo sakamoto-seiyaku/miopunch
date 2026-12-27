@@ -184,7 +184,7 @@ fn hermetic_desktop_autostart_enable_disable_roundtrip() {
     let rendered = std::fs::read_to_string(&entry_file).unwrap();
     assert_eq!(rendered, render_linux_autostart_desktop_entry(&exe));
     assert!(rendered.contains("Exec=\""));
-    assert!(rendered.contains("--minimized"));
+    assert!(rendered.contains("--tray"));
 
     // Respect `Hidden=true` as disabled even if the file exists.
     std::fs::write(
@@ -200,18 +200,17 @@ fn hermetic_desktop_autostart_enable_disable_roundtrip() {
     assert!(!query_linux_desktop_autostart_in(dir.path()).unwrap());
     assert!(!set_linux_desktop_autostart_in(dir.path(), false, None).unwrap());
 
-    // 2. Windows HKCU Run + SCM AUTO_START logic via injectable callbacks.
-    let mut hkcu_value: Option<String> = None;
+    // 2. Windows Option A: desktop companion autostart does NOT fall back to SCM AUTO_START.
+    let hkcu_value: Option<String> = None;
     assert!(!query_windows_desktop_autostart_with(|| Ok(hkcu_value.clone()), || Ok(false)).unwrap());
     let hkcu_value = std::cell::RefCell::new(None::<String>);
-    // Installed AUTO_START service reports autostart enabled even when HKCU Run is empty.
-    assert!(query_windows_desktop_autostart_with(|| Ok(hkcu_value.borrow().clone()), || Ok(true)).unwrap());
+    assert!(!query_windows_desktop_autostart_with(|| Ok(hkcu_value.borrow().clone()), || Ok(true)).unwrap());
 
     let win_exe = PathBuf::from(r"\\?\C:\Program Files\MioCube\MioCube-Onboarding.exe");
     let expected_cmd = desktop_autostart_windows_command_line(&win_exe);
     assert_eq!(
         expected_cmd,
-        r#""C:\Program Files\MioCube\MioCube-Onboarding.exe" --minimized"#
+        r#""C:\Program Files\MioCube\MioCube-Onboarding.exe" --tray"#
     );
     assert!(
         set_windows_desktop_autostart_with(

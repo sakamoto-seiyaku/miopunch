@@ -275,7 +275,7 @@ fn home_relay_status_strip(ui: Ui, p: UiPalette) -> Option<View> {
                     .bg(Color::TRANSPARENT)
                     .active(|s| s.opacity(0.8))
                     .on_press(move || {
-                        ui.navigate(Route::SettingsPage(SettingsSheetPage::Relay));
+                        ui.open_diag(None);
                     })
                     .child(view().size(px(7.0)).flex_shrink_0().rounded_full().bg(p.amber))
                     .child(

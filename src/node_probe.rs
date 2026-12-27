@@ -446,17 +446,35 @@ async fn probe_iroh_relay(
         Ok(Ok(mut client)) => {
             // Confirm active relay protocol with a Ping/Pong frame roundtrip.
             let nonce: [u8; 8] = rand::random();
-            let _ = tokio::time::timeout(timeout, async {
-                if client.send(ClientToRelayMsg::Ping(nonce)).await.is_ok() {
-                    while let Some(Ok(msg)) = client.next().await {
-                        if matches!(msg, RelayToClientMsg::Pong(reply) if reply == nonce) {
+            let pong_matched = tokio::time::timeout(timeout, async {
+                if client.send(ClientToRelayMsg::Ping(nonce)).await.is_err() {
+                    let _ = client.close().await;
+                    return false;
+                }
+                let mut matched = false;
+                while let Some(item) = client.next().await {
+                    match item {
+                        Ok(RelayToClientMsg::Pong(reply)) if reply == nonce => {
+                            matched = true;
                             break;
                         }
+                        Ok(_) => continue,
+                        Err(_) => break,
                     }
                 }
                 let _ = client.close().await;
+                matched
             })
-            .await;
+            .await
+            .unwrap_or(false);
+
+            if !pong_matched {
+                return RelayProbeSubresult {
+                    outcome: RelayAuthProbeOutcome::NotIrohRelay,
+                    rtt_ms: min_rtt(ping_rtt, Some(elapsed_ms(started))),
+                    detail: Some("中继未返回匹配的 Ping/Pong 协议帧".to_owned()),
+                };
+            }
 
             let outcome = if token.is_some() {
                 RelayAuthProbeOutcome::Authenticated
@@ -1193,11 +1211,22 @@ async fn exchange_irc_probe<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<(), String> {
     let mut probe_cmd = String::new();
     if let Some(tok) = token {
-        probe_cmd.push_str("PASS ");
-        probe_cmd.push_str(tok.as_str());
+        let raw_tok = tok.as_str();
+        if raw_tok.is_empty()
+            || raw_tok
+                .bytes()
+                .any(|b| b == b'\r' || b == b'\n' || b == b'\0' || b.is_ascii_control())
+        {
+            return Err("IRC 密码包含非法控制字符".to_owned());
+        }
+        probe_cmd.push_str("PASS :");
+        probe_cmd.push_str(raw_tok);
         probe_cmd.push_str("\r\n");
     }
-    probe_cmd.push_str("CAP LS 302\r\nPING :miocube-probe\r\n");
+    let nick_suffix = hex::encode(rand::random::<[u8; 3]>());
+    probe_cmd.push_str(&format!(
+        "CAP LS 302\r\nNICK mcp{nick_suffix}\r\nUSER mcp{nick_suffix} 0 * :miocube-probe\r\nPING :miocube-probe\r\n"
+    ));
 
     stream
         .write_all(probe_cmd.as_bytes())

@@ -434,7 +434,7 @@ async fn trickle_ice_establishes_datachannel_fast_with_unreachable_stun_and_earl
     let blackhole_port = blackhole_stun.local_addr().unwrap().port();
     let profile = RtcIceProfile {
         stun_servers: vec![format!("stun:127.0.0.1:{blackhole_port}")],
-        candidate_addresses: vec![],
+        candidate_addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
         local_bind_addresses: vec![],
     };
 
@@ -967,7 +967,11 @@ async fn high_throughput_4mib_stream_burst_completes_over_512kib_window_without_
     assert_eq!(QUEUE_BYTES, 512 * 1024);
 
     tokio::time::timeout(Duration::from_secs(30), async {
-        let profile = RtcIceProfile::default();
+        let profile = RtcIceProfile {
+            stun_servers: vec!["stun:192.0.2.1:3478".into()],
+            candidate_addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            local_bind_addresses: vec![],
+        };
         let (offerer, off_dc, answerer, ans_dc, _elapsed, _) =
             establish_trickle_webrtc_pair(&profile, false).await;
 

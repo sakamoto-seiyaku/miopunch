@@ -119,6 +119,7 @@ impl SavedNode {
                 recoveries: self.served_recoveries.clone(),
                 admission,
                 native_rotation: self.portable_rotation()?,
+                signed_network_policy: None,
                 settings: source.settings.clone(),
             },
         };

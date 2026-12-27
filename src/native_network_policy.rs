@@ -312,6 +312,9 @@ pub(crate) struct ProjectedNetworkConfig {
     pub resource_config: ResourceConfig,
     pub preferred_peers: Vec<EndpointId>,
     pub https_observers: Vec<String>,
+    /// Whether this local device should act as a member data-relay provider
+    /// (paused when `pause_member_relay_on_metered` is enabled on a metered link).
+    pub member_relay_forwarding_enabled: bool,
 }
 
 /// Live network-policy & local-preferences state attached to [`NativeClientRuntime`].
@@ -319,9 +322,9 @@ pub(crate) struct NetworkPolicyRuntime {
     register: Mutex<NetworkPolicyRegister>,
     local_prefs: RwLock<LocalNetworkPrefs>,
     daily_subprefs: RwLock<PersistedDailySubprefs>,
-    contact_listener: Mutex<Option<ContactListenerControl>>,
+    contact_listener: Mutex<Option<(u64, ContactListenerControl)>>,
     side_channel_breaker: Arc<SideChannelCircuitBreaker>,
-    observed_external_addrs: RwLock<Vec<SocketAddr>>,
+    observed_external_addrs: Arc<RwLock<Vec<SocketAddr>>>,
 }
 
 pub(crate) async fn ensure_policy_table(pool: &SqlitePool) -> Result<(), sqlx::Error> {
@@ -499,15 +502,14 @@ pub(crate) fn project_network_config(
     let mut https_observers = Vec::new();
 
     let metered_pause = local_prefs.pause_member_relay_on_metered && is_local_network_metered();
+    let member_relay_forwarding_enabled = !metered_pause;
 
     if !apply_network_policy {
-        if metered_pause {
-            cfg.member_data_relay_disabled = true;
-        }
         return Ok(ProjectedNetworkConfig {
             resource_config: cfg,
             preferred_peers,
             https_observers,
+            member_relay_forwarding_enabled,
         });
     }
 
@@ -560,29 +562,33 @@ pub(crate) fn project_network_config(
                     .or_else(|| (!url.trim().is_empty()).then_some(url.as_str()))
                     .unwrap_or(OFFICIAL_IROH_RELAY_URL);
                 let tok = resolved.and_then(|n| n.auth_token.as_ref().map(|s| s.as_str()));
-                for expanded in expand_policy_relay_targets(target) {
-                    if let Some(canonical) = upsert_resource(&expanded, ResourceUse::DataRelay, tok)
+                let expanded = expand_policy_relay_targets(target);
+                let mut group = Vec::with_capacity(expanded.len());
+                for item in expanded {
+                    if let Some(canonical) = upsert_resource(&item, ResourceUse::DataRelay, tok)
                         && let Ok(parsed_url) = canonical.parse::<RelayUrl>()
                     {
-                        relay_priority_entries.push(RelayPriorityEntry::ExternalRelay(parsed_url));
+                        group.push(parsed_url);
                     }
+                }
+                if group.len() > 1 {
+                    relay_priority_entries.push(RelayPriorityEntry::ExternalRelayGroup(group));
+                } else if let Some(single) = group.into_iter().next() {
+                    relay_priority_entries.push(RelayPriorityEntry::ExternalRelay(single));
                 }
             }
             DataRelayRule::PreferredPeer { peer, enabled } if *enabled => {
-                if !metered_pause {
-                    any_preferred_peer_or_member_relay = true;
-                    if let Ok(ep_id) = EndpointId::from_bytes(peer.as_bytes()) {
-                        if !preferred_peers.contains(&ep_id) {
-                            preferred_peers.push(ep_id);
-                        }
-                        relay_priority_entries.push(RelayPriorityEntry::PreferredPeer(ep_id));
+                any_preferred_peer_or_member_relay = true;
+                if let Ok(ep_id) = EndpointId::from_bytes(peer.as_bytes()) {
+                    if !preferred_peers.contains(&ep_id) {
+                        preferred_peers.push(ep_id);
                     }
+                    relay_priority_entries.push(RelayPriorityEntry::PreferredPeer(ep_id));
                 }
             }
             DataRelayRule::MemberOpportunistic { enabled } if *enabled => {
-                if !metered_pause {
-                    any_preferred_peer_or_member_relay = true;
-                }
+                any_preferred_peer_or_member_relay = true;
+                relay_priority_entries.push(RelayPriorityEntry::MemberOpportunistic);
             }
             _ => {}
         }
@@ -669,15 +675,7 @@ pub(crate) fn project_network_config(
                     .map(|n| n.url.as_str())
                     .or_else(|| (!rule.url.trim().is_empty()).then_some(rule.url.as_str()))
                     .unwrap_or(OFFICIAL_CLOUDFLARE_STUN_URL);
-                let trimmed = raw
-                    .trim()
-                    .trim_start_matches("stun://")
-                    .trim_end_matches('/');
-                let stun_url = if trimmed.contains(':') {
-                    format!("stun://{trimmed}/")
-                } else {
-                    format!("stun://{trimmed}:3478/")
-                };
+                let stun_url = normalize_stun_observer_url(raw);
                 upsert_resource(&stun_url, ResourceUse::Observation, None);
             }
         }
@@ -706,13 +704,15 @@ pub(crate) fn project_network_config(
     }
     cfg.bootstrap_signaling = bootstrap_signaling;
     cfg.relay_priority = RelayPriorityPolicy::from_ordered_relays(relay_priority_entries);
-    cfg.member_data_relay_disabled =
-        metered_pause || !(any_preferred_peer_or_member_relay || any_member_signaling);
+    // Signaling-only member relay must never silently enable member DataRelay.
+    let _ = any_member_signaling;
+    cfg.member_data_relay_disabled = !any_preferred_peer_or_member_relay;
 
     Ok(ProjectedNetworkConfig {
         resource_config: cfg,
         preferred_peers,
         https_observers,
+        member_relay_forwarding_enabled,
     })
 }
 
@@ -766,7 +766,7 @@ impl NetworkPolicyRuntime {
                 daily_subprefs: RwLock::new(daily_subprefs),
                 contact_listener: Mutex::new(None),
                 side_channel_breaker: Arc::new(SideChannelCircuitBreaker::default()),
-                observed_external_addrs: RwLock::new(Vec::new()),
+                observed_external_addrs: Arc::new(RwLock::new(Vec::new())),
             }),
             projected,
         ))
@@ -830,14 +830,20 @@ impl NetworkPolicyRuntime {
         let cfg = OrderedObservationConfig::default();
         match run_ordered_observation(&rules, &cfg).await {
             Ok(outcome) => {
-                let mut addrs: Vec<SocketAddr> =
-                    outcome.samples.iter().map(|s| s.observed_addr).collect();
-                addrs.dedup();
-                if !addrs.is_empty() {
-                    *self
-                        .observed_external_addrs
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner()) = addrs;
+                // Only cache observed external addresses for holepunching when the
+                // observation socket explicitly shared a bound local port; never
+                // pollute `observed_external_addrs` with ephemeral `0.0.0.0:0` ports
+                // (decision B9).
+                if cfg.local_bind.is_some_and(|bind| bind.port() != 0) {
+                    let mut addrs: Vec<SocketAddr> =
+                        outcome.samples.iter().map(|s| s.observed_addr).collect();
+                    addrs.dedup();
+                    if !addrs.is_empty() {
+                        *self
+                            .observed_external_addrs
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) = addrs;
+                    }
                 }
                 outcome.samples
             }
@@ -846,6 +852,38 @@ impl NetworkPolicyRuntime {
                 Vec::new()
             }
         }
+    }
+
+    /// Atomically re-seals the persisted [`SignedNetworkPolicy`] during
+    /// `AdmissionSecret` rotation while holding the register mutex to avoid
+    /// TOCTOU races against concurrent Genesis policy updates.
+    pub(crate) async fn reseal_and_apply_on_rotation(
+        &self,
+        pool: &SqlitePool,
+        genesis_key: &p2panda_core::SigningKey,
+        old_scope: &AdmissionScope,
+        old_secret: &AdmissionSecret,
+        new_scope: &AdmissionScope,
+        new_secret: &AdmissionSecret,
+    ) -> Result<Option<SignedNetworkPolicy>, ClientError> {
+        let mut reg = self.register.lock().await;
+        let resealed = reseal_persisted_policy_on_rotation(
+            pool,
+            genesis_key,
+            old_scope,
+            old_secret,
+            new_scope,
+            new_secret,
+        )
+        .await?;
+        if let Some(ref signed) = resealed {
+            let _ = reg.apply_if_newer(
+                signed.clone(),
+                new_scope.secret_generation(),
+                new_secret,
+            );
+        }
+        Ok(resealed)
     }
 
     /// Updates the live in-memory register after `AdmissionSecret` rotation reseals
@@ -893,12 +931,13 @@ impl NetworkPolicyRuntime {
         let custom_nodes = policy.custom_nodes.clone();
         if resolve_side_channel_rules(&rules, &custom_nodes).is_empty() {
             resources.config().live_override.set_side_channel_dialer(None);
-            if let Some(existing) = self.contact_listener.lock().await.as_ref() {
-                let _ = existing.update_rules(Vec::new(), Vec::new()).await;
+            if let Some((_, existing)) = self.contact_listener.lock().await.take() {
+                existing.shutdown().await;
             }
             return;
         }
 
+        let current_generation = scope.secret_generation();
         let key = SideChannelKey::from_admission(&scope, &secret);
         let local_node_id = NodeId::from_bytes(*node.local_verifying_key().as_bytes());
         let dial_rules = rules.clone();
@@ -906,14 +945,14 @@ impl NetworkPolicyRuntime {
         let dial_key = key.clone();
         let dial_breaker = Arc::clone(&self.side_channel_breaker);
         let dial_resources = Arc::downgrade(resources);
-        let cached_obs = self.observed_external_addrs();
+        let obs_addrs_dial = Arc::clone(&self.observed_external_addrs);
         let side_dialer: SideChannelDialer = Arc::new(move |peer_ep: EndpointId, budget: Duration| {
             let rules = dial_rules.clone();
             let custom_nodes = dial_custom_nodes.clone();
             let key = dial_key.clone();
             let breaker = Arc::clone(&dial_breaker);
             let weak_res = dial_resources.clone();
-            let extra_obs = cached_obs.clone();
+            let obs_addrs_dial = Arc::clone(&obs_addrs_dial);
             Box::pin(async move {
                 let res = weak_res
                     .upgrade()
@@ -922,6 +961,10 @@ impl NetworkPolicyRuntime {
                 let local_addr = res.endpoint().addr();
                 drop(res);
                 let mut direct_addrs: Vec<SocketAddr> = local_addr.ip_addrs().copied().collect();
+                let extra_obs = obs_addrs_dial
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 for obs in extra_obs {
                     if !direct_addrs.contains(&obs) {
                         direct_addrs.push(obs);
@@ -944,6 +987,7 @@ impl NetworkPolicyRuntime {
                 let query = ContactPayload {
                     kind: ContactMessageKind::Query,
                     sender: local_node_id,
+                    target: Some(target_node),
                     direct_addrs,
                     relay_urls,
                     nonce,
@@ -975,23 +1019,38 @@ impl NetworkPolicyRuntime {
             .set_side_channel_dialer(Some(side_dialer));
 
         let mut guard = self.contact_listener.lock().await;
-        if let Some(existing) = guard.as_ref() {
-            let _ = existing.update_rules(rules, custom_nodes).await;
-            return;
+        if let Some((bound_generation, existing)) = guard.as_ref() {
+            if *bound_generation == current_generation {
+                let _ = existing.update_rules(rules, custom_nodes).await;
+                return;
+            }
+            // Secret generation rotated: shut down the old listener so revoked
+            // SideChannelKey material is never retained.
+            if let Some((_, old_control)) = guard.take() {
+                old_control.shutdown().await;
+            }
         }
 
-        let listener_cfg = ContactListenerConfig::default();
+        let mut listener_cfg = ContactListenerConfig::default();
+        listener_cfg.target_node = Some(local_node_id);
         let handle = OrderedContactListener::spawn(rules, custom_nodes, key, listener_cfg);
         let (control, mut incoming_rx) = handle.split();
         let responder_control = control.clone();
         let weak_resources = Arc::downgrade(resources);
-        let extra_obs_reply = self.observed_external_addrs();
+        let obs_addrs_reply = Arc::clone(&self.observed_external_addrs);
         tokio::spawn(async move {
             while let Some(msg) = incoming_rx.recv().await {
                 let Some(resources_clone) = weak_resources.upgrade() else {
                     break;
                 };
                 if msg.payload.sender == local_node_id {
+                    continue;
+                }
+                if msg
+                    .payload
+                    .target
+                    .is_some_and(|expected| expected != local_node_id)
+                {
                     continue;
                 }
                 let Ok(peer_id) = EndpointId::from_bytes(msg.payload.sender.as_bytes()) else {
@@ -1017,6 +1076,10 @@ impl NetworkPolicyRuntime {
                     drop(resources_clone);
                     let mut direct_addrs: Vec<SocketAddr> =
                         local_addr.ip_addrs().copied().collect();
+                    let extra_obs_reply = obs_addrs_reply
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
                     for obs in &extra_obs_reply {
                         if !direct_addrs.contains(obs) {
                             direct_addrs.push(*obs);
@@ -1035,6 +1098,7 @@ impl NetworkPolicyRuntime {
                     let reply = ContactPayload {
                         kind: ContactMessageKind::Reply,
                         sender: local_node_id,
+                        target: Some(msg.payload.sender),
                         direct_addrs,
                         relay_urls,
                         nonce: msg.payload.nonce,
@@ -1045,18 +1109,18 @@ impl NetworkPolicyRuntime {
                 }
             }
         });
-        *guard = Some(control);
+        *guard = Some((current_generation, control));
     }
 
     pub(crate) async fn stop(&self, resources: &ResourceEndpoint) {
         resources.config().live_override.set_side_channel_dialer(None);
-        if let Some(control) = self.contact_listener.lock().await.take() {
+        if let Some((_, control)) = self.contact_listener.lock().await.take() {
             control.shutdown().await;
         }
     }
 
     pub(crate) async fn shutdown(&self) {
-        if let Some(control) = self.contact_listener.lock().await.take() {
+        if let Some((_, control)) = self.contact_listener.lock().await.take() {
             control.shutdown().await;
         }
     }
@@ -1200,14 +1264,48 @@ impl NetworkPolicyRuntime {
         let base = node.resource_configuration()?;
         let projected =
             project_network_config(&base, &policy, &local_prefs, signed.is_some())?;
-        // Persist updated non-secret resource configuration (fixed port, relay
-        // URLs without tokens) for next daemon startup.
-        let _ = node.save_resource_configuration(&projected.resource_config);
+        // Never write projected custom policy relay URLs back to plaintext
+        // `resources.json` (decision B2). Local fixed listen port lives in
+        // `local-network-prefs.json` and the policy lives encrypted in SQLite.
         resources
-            .apply_live_resource_config(&projected.resource_config, projected.preferred_peers)
+            .apply_live_resource_config(
+                &projected.resource_config,
+                projected.preferred_peers,
+                projected.member_relay_forwarding_enabled,
+            )
             .await?;
         self.reconcile_side_channel_listener(node, resources).await;
         Ok(())
+    }
+}
+
+fn normalize_stun_observer_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let with_scheme = if let Some(rest) = trimmed.strip_prefix("stun://") {
+        format!("stun://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("stun:") {
+        format!("stun://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("STUN://") {
+        format!("stun://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("STUN:") {
+        format!("stun://{rest}")
+    } else {
+        format!("stun://{trimmed}")
+    };
+    if let Ok(parsed) = url::Url::parse(&with_scheme)
+        && let Some(host) = parsed.host()
+    {
+        let port = parsed.port().unwrap_or(3478);
+        return match host {
+            url::Host::Ipv6(v6) => format!("stun://[{v6}]:{port}/"),
+            url::Host::Ipv4(v4) => format!("stun://{v4}:{port}/"),
+            url::Host::Domain(domain) => format!("stun://{domain}:{port}/"),
+        };
+    }
+    if with_scheme.ends_with('/') {
+        with_scheme
+    } else {
+        format!("{with_scheme}/")
     }
 }
 

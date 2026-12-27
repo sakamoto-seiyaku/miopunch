@@ -1231,6 +1231,25 @@ impl NativeClientRuntime {
                                     }
                                     return;
                                 }
+                                #[cfg(feature = "rtc-probe")]
+                                if alpn == crate::connection_coordinator::ACTIVE_IMPROVEMENT_ALPN {
+                                    if let Ok(Ok(connection)) =
+                                        tokio::time::timeout_at(deadline, accepting.into_control()).await
+                                    {
+                                        let handler = node
+                                            .lock()
+                                            .await
+                                            .active_improvement_handler(resources.clone());
+                                        let _ = tokio::time::timeout_at(
+                                            deadline,
+                                            iroh::protocol::ControlProtocolHandler::accept(
+                                                &handler, connection,
+                                            ),
+                                        )
+                                        .await;
+                                    }
+                                    return;
+                                }
                                 if alpn == crate::policy_rescue::POLICY_RESCUE_ALPN {
                                     if let Ok(Ok(connection)) = tokio::time::timeout_at(deadline, accepting.into_control()).await {
                                         let _ = crate::native_network_policy::handle_incoming_policy_rescue(
@@ -2593,6 +2612,11 @@ impl NativeClient {
     pub async fn invitation(&self) -> Result<ClientInvitation, ClientError> {
         let client_runtime = self.runtime();
         client_runtime.ordinary_invitation(client_runtime.invitation_material().await?)
+    }
+    pub async fn saved_invitation(&self) -> Result<Option<ClientInvitation>, ClientError> {
+        let client_runtime = self.runtime();
+        let node = client_runtime.node.lock().await;
+        Ok(crate::client_contact::load_invitation(&node)?)
     }
     pub async fn issue_precode(
         &self,

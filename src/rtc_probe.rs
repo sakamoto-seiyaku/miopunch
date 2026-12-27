@@ -98,6 +98,7 @@ impl PeerConnectionEventHandler for Handler {
         self.event("connection", state);
     }
 }
+#[cfg(any(test, feature = "miocube-test-hooks"))]
 pub(crate) fn sockets() -> usize {
     std::fs::read_dir("/proc/self/fd")
         .into_iter()
@@ -106,6 +107,11 @@ pub(crate) fn sockets() -> usize {
         .filter_map(|entry| std::fs::read_link(entry.path()).ok())
         .filter(|path| path.to_string_lossy().starts_with("socket:"))
         .count()
+}
+
+#[cfg(not(any(test, feature = "miocube-test-hooks")))]
+pub(crate) fn sockets() -> usize {
+    0
 }
 pub(crate) async fn frame(send: &mut SendStream, value: &Value) -> Result<()> {
     Ok(crate::rtc_wire::write_frame(send, value).await?)
@@ -185,7 +191,7 @@ async fn peer_with_options(
     allow_loopback: bool,
 ) -> Result<Arc<dyn PeerConnection>> {
     profile.validate()?;
-    let observers = profile
+    let observers: Vec<_> = profile
         .stun_servers
         .iter()
         .map(|url| webrtc::peer_connection::RTCIceServer {
@@ -194,39 +200,54 @@ async fn peer_with_options(
             credential: String::new(),
         })
         .collect();
-    let mut builder = PeerConnectionBuilder::new()
-        .with_configuration(
-            RTCConfigurationBuilder::default()
-                .with_ice_servers(observers)
-                .build(),
-        )
-        .with_setting_engine(
-            SettingEngineBuilder::default()
-                .with_dtls_cipher_suites(PINNED_DTLS_CIPHER_SUITES.to_vec())
-                .with_sctp_max_receive_buffer_size(QUEUE_BYTES as u32)
-                .with_include_loopback_candidate(allow_loopback)
-                .build(),
-        )
-        .with_data_channel_send_buffer_limit(QUEUE_BYTES)
-        .with_handler(Arc::new(Handler {
-            started: Instant::now(),
-            gathered,
-            trickle,
-            eoc_emitted: AtomicBool::new(false),
-            events,
-        }))
-        .with_udp_addrs(if allow_loopback {
-            vec![std::net::SocketAddr::from((
-                std::net::Ipv4Addr::LOCALHOST,
-                0,
-            ))]
-        } else {
-            profile.native_bind_addresses()
-        });
-    if let Some(runtime) = runtime {
-        builder = builder.with_runtime(runtime);
+    let bind_addrs = if allow_loopback {
+        vec![std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            0,
+        ))]
+    } else {
+        profile.native_bind_addresses()
+    };
+    let build_with = |addrs: Vec<std::net::SocketAddr>,
+                      runtime_opt: Option<Arc<dyn webrtc::runtime::Runtime>>| {
+        let mut b = PeerConnectionBuilder::new()
+            .with_configuration(
+                RTCConfigurationBuilder::default()
+                    .with_ice_servers(observers.clone())
+                    .build(),
+            )
+            .with_setting_engine(
+                SettingEngineBuilder::default()
+                    .with_dtls_cipher_suites(PINNED_DTLS_CIPHER_SUITES.to_vec())
+                    .with_sctp_max_receive_buffer_size(QUEUE_BYTES as u32)
+                    .with_include_loopback_candidate(allow_loopback)
+                    .build(),
+            )
+            .with_data_channel_send_buffer_limit(QUEUE_BYTES)
+            .with_handler(Arc::new(Handler {
+                started: Instant::now(),
+                gathered: gathered.clone(),
+                trickle: trickle.clone(),
+                eoc_emitted: AtomicBool::new(false),
+                events: events.clone(),
+            }))
+            .with_udp_addrs(addrs);
+        if let Some(rt) = runtime_opt {
+            b = b.with_runtime(rt);
+        }
+        b
+    };
+    let has_v6 = bind_addrs.iter().any(|a| a.is_ipv6());
+    let has_v4 = bind_addrs.iter().any(|a| a.is_ipv4());
+    match build_with(bind_addrs.clone(), runtime.clone()).build().await {
+        Ok(pc) => Ok(Arc::new(pc)),
+        Err(err) if has_v6 && has_v4 => {
+            // Fall back to IPv4-only UDP bind on IPv4-only hosts (EAFNOSUPPORT).
+            let v4_only: Vec<_> = bind_addrs.into_iter().filter(|a| a.is_ipv4()).collect();
+            Ok(Arc::new(build_with(v4_only, runtime).build().await?))
+        }
+        Err(err) => Err(err.into()),
     }
-    Ok(Arc::new(builder.build().await?))
 }
 
 pub(crate) async fn channel_attributes(channel: &Arc<dyn DataChannel>) -> Result<Value> {
