@@ -1746,7 +1746,21 @@ pub(crate) fn inject_wheel(marker: usize, horizontal: bool, delta: i32) -> io::R
     send_mouse(marker, flags, delta as u32, 0, 0)
 }
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn LockWorkStation() -> i32;
+}
+
 fn send_key(marker: usize, key: PhysicalKey, down: bool) -> io::Result<()> {
+    // HID Consumer Page Terminal Lock (0x0c, 0x019e) cannot be synthesized via
+    // SendInput; invoke Win32 LockWorkStation() directly on press and ignore
+    // release so synchronized screen-lock succeeds without killing the session.
+    if key.page == 0x0c && key.usage == 0x019e {
+        if down {
+            let _ = unsafe { LockWorkStation() };
+        }
+        return Ok(());
+    }
     let (vk, scan, flags) = key_send_encoding(key, down)?;
     send_input(INPUT {
         r#type: INPUT_KEYBOARD,

@@ -335,6 +335,7 @@ fn network_protocols(rtc_installed: bool) -> Vec<Vec<u8>> {
         crate::admission_rotation::ADMISSION_ROTATION_ALPN.to_vec(),
         crate::admission_rotation::ROTATION_DELIVERY_ALPN.to_vec(),
         crate::policy_rescue::POLICY_RESCUE_ALPN.to_vec(),
+        crate::policy_rescue::POLICY_SYNC_ALPN.to_vec(),
     ];
     if rtc_installed {
         alpns.push(crate::connection_coordinator::ACTIVE_IMPROVEMENT_ALPN.to_vec());

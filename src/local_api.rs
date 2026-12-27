@@ -560,6 +560,9 @@ impl LocalControl {
                     | Request::SubnetConflicts { .. }
                     | Request::VirtualNetworkAclBy { .. }
                     | Request::VirtualNetworkAcl { .. }
+                    | Request::NetworkPolicyGet
+                    | Request::NetworkPrefsGet
+                    | Request::DailySubprefsGet
             )
         {
             return Err(error(

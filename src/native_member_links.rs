@@ -375,6 +375,7 @@ impl NativeClient {
         let mut udp_attempted = false;
         let mut repair_attempted = false;
         if !direct_before {
+            connection.reset_punch_cooldown();
             let cancel = tokio_util::sync::CancellationToken::new();
             udp_attempted = true;
             let udp_deadline = Instant::now() + DIRECT_UDP_BUDGET;

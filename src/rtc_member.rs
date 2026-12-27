@@ -349,6 +349,7 @@ async fn apply_remote_trickle(
     profile: &crate::rtc_ice_profile::RtcIceProfile,
     frame: RtcTrickleFrame,
     remote_eoc_received: &mut bool,
+    remote_candidates_applied: &mut usize,
 ) -> Result<()> {
     match frame {
         RtcTrickleFrame::TrickleCandidate {
@@ -356,6 +357,13 @@ async fn apply_remote_trickle(
             sdp_mid,
             sdp_mline_index,
         } => {
+            if *remote_candidates_applied >= crate::rtc_wire::MAX_BUFFERED_TRICKLE_CANDIDATES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "RTC remote trickle candidate limit exceeded",
+                )
+                .into());
+            }
             profile.check_remote_candidate(&candidate)?;
             pc.add_ice_candidate(RTCIceCandidateInit {
                 candidate,
@@ -365,6 +373,7 @@ async fn apply_remote_trickle(
                 url: None,
             })
             .await?;
+            *remote_candidates_applied += 1;
         }
         RtcTrickleFrame::EndOfCandidates => {
             *remote_eoc_received = true;
@@ -703,6 +712,7 @@ async fn upgrade(
             tokio::pin!(open_sleep);
             let mut dc_poll = Box::pin(dc.poll());
             let mut read_fut = Box::pin(crate::rtc_wire::read_control(exchange));
+            let mut remote_candidates_applied: usize = 0;
             loop {
                 tokio::select! { biased;
                     _ = &mut open_sleep => {
@@ -740,6 +750,7 @@ async fn upgrade(
                                     &transport.ice_profile(),
                                     frame,
                                     &mut remote_eoc_received,
+                                    &mut remote_candidates_applied,
                                 )
                                 .await?;
                             } else if value["kind"] == "failed" {
@@ -748,6 +759,9 @@ async fn upgrade(
                             if !remote_eoc_received {
                                 read_fut = Box::pin(crate::rtc_wire::read_control(exchange));
                             }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                            return Err(err.into());
                         }
                         Err(_) => {
                             remote_eoc_received = true;

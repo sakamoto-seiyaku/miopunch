@@ -708,6 +708,15 @@ impl RestrictedEndpoint {
         self.inner.home_relay_status()
     }
 
+    /// Status of every configured relay (including non-home relays and auth denials).
+    pub fn relay_statuses(
+        &self,
+    ) -> impl n0_watcher::Watcher<
+               Value = std::collections::BTreeMap<crate::RelayUrl, super::RelayStatus>,
+           > + use<> {
+        self.inner.relay_statuses()
+    }
+
     /// Configured address lookup services. Results remain untrusted contacts.
     pub fn address_lookup(
         &self,
@@ -1427,6 +1436,14 @@ impl ControlHandle {
         &self,
     ) -> impl n0_watcher::Watcher<Value = Vec<super::RelayStatus>> + use<> {
         self.endpoint.home_relay_status()
+    }
+    /// Status of every configured relay (including non-home relays and auth denials).
+    pub fn relay_statuses(
+        &self,
+    ) -> impl n0_watcher::Watcher<
+               Value = std::collections::BTreeMap<crate::RelayUrl, super::RelayStatus>,
+           > + use<> {
+        self.endpoint.relay_statuses()
     }
     /// Start validating one custom candidate under the original connection guards.
     pub async fn open_control_path(&self, remote: iroh_base::CustomAddr) -> io::Result<()> {

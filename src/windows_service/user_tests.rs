@@ -3907,6 +3907,7 @@ async fn explicit_quit_suspends_only_desktop_hosts_until_a_new_companion_attache
         interactive,
         monitors: vec![Rect::new(0, 0, 800, 600)],
         cursor: Point::new(20, 20),
+        refresh_hz: Vec::new(),
     };
     write_control_with_timeout(&mut agent_io, &desktop(true), WRITE_TIMEOUT).await?;
     client

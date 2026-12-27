@@ -300,6 +300,8 @@ enum Reply {
     Standby,
     QuietStandby {
         monitors: Vec<Rect>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        refresh_hz: Vec<Option<u16>>,
     },
 }
 
@@ -1175,7 +1177,7 @@ impl NativeDesktopInput {
         peer: VerifyingKey,
         refresh_hz: &[Option<u16>],
     ) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let allowed = state
             .access
             .as_ref()
@@ -1190,88 +1192,97 @@ impl NativeDesktopInput {
     }
 
     pub(crate) fn status(&self) -> DesktopInputStatus {
-        let state = self.state.lock().unwrap();
-        let host = state.host.as_ref();
-        let focus = state
-            .focus
-            .as_ref()
-            .filter(|focus| focus.established && !focus.stop.token.is_cancelled());
-        let mut display_sizes = state.displays.clone();
-        let mut display_refresh_hz = state.display_refresh_hz.clone();
-        if let (Some(access), Some(host)) = (&state.access, host) {
-            let local_monitors = host.monitor_snapshot().to_vec();
-            let local_refresh_hz = host.monitor_refresh_hz_snapshot();
-            display_sizes.insert(access.local, local_monitors);
-            let has_measured_hz = local_refresh_hz.iter().any(Option::is_some);
-            if !local_refresh_hz.is_empty()
-                && (has_measured_hz || !display_refresh_hz.contains_key(&access.local))
-            {
-                display_refresh_hz.insert(access.local, local_refresh_hz);
-            }
-        }
-        DesktopInputStatus {
-            capable: host.is_some() || state.parked_host.is_some(),
-            enabled: (host.is_some() || state.parked_host.is_some()) && state.settings.enabled,
-            available: host.is_some_and(|host| host.interactive()),
-            drop_error: state.drop_error.clone(),
-            last_reason: state.last_reason,
-            standby: state
-                .standby
-                .iter()
-                .filter_map(|(&peer, link)| {
-                    (link.ready && !state.stream_viewers.contains_key(&peer)).then_some(peer)
-                })
-                .collect(),
-            suspended_for_stream: state.stream_viewers.keys().copied().collect(),
-            drag: if focus.is_some_and(|focus| focus.dragging) {
-                DesktopDragStatus::Hovering
-            } else if state.drops_in_progress > 0 {
-                DesktopDragStatus::Transferring(state.drops_in_progress)
-            } else {
-                DesktopDragStatus::Idle
-            },
-            arrangement: state
-                .settings
-                .layout
+        let (local_host_and_id, mut status) = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let host = state.host.as_ref();
+            let focus = state
+                .focus
                 .as_ref()
-                .map(|layout| layout.arrangement.clone()),
-            layout_version: state.settings.layout.as_ref().map(SavedLayout::version),
-            layout_pending_peers: state.access.as_ref().and_then(|access| {
-                let layout = state
+                .filter(|focus| focus.established && !focus.stop.token.is_cancelled());
+            let local_host_and_id = state
+                .access
+                .as_ref()
+                .zip(host)
+                .map(|(access, host)| (access.local, Arc::clone(host)));
+            let status = DesktopInputStatus {
+                capable: host.is_some() || state.parked_host.is_some(),
+                enabled: (host.is_some() || state.parked_host.is_some()) && state.settings.enabled,
+                available: host.is_some_and(|host| host.interactive()),
+                drop_error: state.drop_error.clone(),
+                last_reason: state.last_reason,
+                standby: state
+                    .standby
+                    .iter()
+                    .filter_map(|(&peer, link)| {
+                        (link.ready && !state.stream_viewers.contains_key(&peer)).then_some(peer)
+                    })
+                    .collect(),
+                suspended_for_stream: state.stream_viewers.keys().copied().collect(),
+                drag: if focus.is_some_and(|focus| focus.dragging) {
+                    DesktopDragStatus::Hovering
+                } else if state.drops_in_progress > 0 {
+                    DesktopDragStatus::Transferring(state.drops_in_progress)
+                } else {
+                    DesktopDragStatus::Idle
+                },
+                arrangement: state
                     .settings
                     .layout
                     .as_ref()
-                    .filter(|l| l.author == access.local)?;
-                Some(
-                    layout
-                        .arrangement
-                        .placements()
+                    .map(|layout| layout.arrangement.clone()),
+                layout_version: state.settings.layout.as_ref().map(SavedLayout::version),
+                layout_pending_peers: state.access.as_ref().and_then(|access| {
+                    let layout = state
+                        .settings
+                        .layout
+                        .as_ref()
+                        .filter(|l| l.author == access.local)?;
+                    Some(
+                        layout
+                            .arrangement
+                            .placements()
+                            .iter()
+                            .filter(|p| {
+                                member_pair(access, p.node) && !state.layout_acks.contains(&p.node)
+                            })
+                            .count(),
+                    )
+                }),
+                controlling: focus
+                    .filter(|focus| focus.direction == Direction::Outgoing)
+                    .map(|focus| focus.peer),
+                controlled_by: focus
+                    .filter(|focus| focus.direction == Direction::Incoming)
+                    .map(|focus| focus.peer),
+                permitted_members: state.access.as_ref().map_or_else(BTreeSet::new, |access| {
+                    access
+                        .auth
+                        .nodes()
                         .iter()
-                        .filter(|p| {
-                            member_pair(access, p.node) && !state.layout_acks.contains(&p.node)
-                        })
-                        .count(),
-                )
-            }),
-            controlling: focus
-                .filter(|focus| focus.direction == Direction::Outgoing)
-                .map(|focus| focus.peer),
-            controlled_by: focus
-                .filter(|focus| focus.direction == Direction::Incoming)
-                .map(|focus| focus.peer),
-            permitted_members: state.access.as_ref().map_or_else(BTreeSet::new, |access| {
-                access
-                    .auth
-                    .nodes()
-                    .iter()
-                    .map(|(node, _)| *node)
-                    .filter(|peer| permitted(access, *peer, Direction::Incoming))
-                    .collect()
-            }),
-            display_sizes,
-            display_refresh_hz,
-            handoff_issue: state.handoff_issue,
+                        .map(|(node, _)| *node)
+                        .filter(|peer| permitted(access, *peer, Direction::Incoming))
+                        .collect()
+                }),
+                display_sizes: state.displays.clone(),
+                display_refresh_hz: state.display_refresh_hz.clone(),
+                handoff_issue: state.handoff_issue,
+            };
+            (local_host_and_id, status)
+        };
+        // Query OS display geometry & refresh rates outside the desktop-input
+        // mutex so Win32 GDI/EnumDisplaySettings calls never stall hot input.
+        if let Some((local_id, host)) = local_host_and_id {
+            let local_monitors = host.monitor_snapshot().to_vec();
+            let local_refresh_hz = host.monitor_refresh_hz_snapshot();
+            status.display_sizes.insert(local_id, local_monitors);
+            let has_measured_hz = local_refresh_hz.iter().any(Option::is_some);
+            if !local_refresh_hz.is_empty()
+                && (has_measured_hz || !status.display_refresh_hz.contains_key(&local_id))
+            {
+                status.display_refresh_hz.insert(local_id, local_refresh_hz);
+            }
         }
+        status
     }
 
     #[cfg(any(windows, target_os = "linux", test))]
@@ -2338,8 +2349,14 @@ impl NativeDesktopInput {
                 let reply: Reply = stream.read_control().await?;
                 let interval = match reply {
                     Reply::Standby => STANDBY_INTERVAL,
-                    Reply::QuietStandby { monitors } => {
+                    Reply::QuietStandby {
+                        monitors,
+                        refresh_hz,
+                    } => {
                         self.remember_display(peer, &monitors);
+                        if !refresh_hz.is_empty() {
+                            self.remember_display_refresh_hz(peer, &refresh_hz);
+                        }
                         QUIET_STANDBY_INTERVAL
                     }
                     Reply::Declined(DesktopInputIssue::LayoutChanged) => {
@@ -2988,7 +3005,14 @@ impl NativeDesktopInput {
                         let (reply, interval) = if quiet {
                             let (host, _) = self.host_and_access()?;
                             let monitors = host.monitor_snapshot().to_vec();
-                            (Reply::QuietStandby { monitors }, QUIET_STANDBY_INTERVAL)
+                            let refresh_hz = host.monitor_refresh_hz_snapshot();
+                            (
+                                Reply::QuietStandby {
+                                    monitors,
+                                    refresh_hz,
+                                },
+                                QUIET_STANDBY_INTERVAL,
+                            )
                         } else {
                             (Reply::Standby, STANDBY_INTERVAL)
                         };

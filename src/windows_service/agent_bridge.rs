@@ -620,6 +620,7 @@ struct AgentDesktopInputState {
     capture_enabled: AtomicBool,
     focus_generation: AtomicU64,
     monitors: Mutex<Arc<[Rect]>>,
+    refresh_hz: Mutex<Vec<Option<u16>>>,
     confirmations: Mutex<InputConfirmations>,
     confirmed: Condvar,
     held: Mutex<(Instant, HeldInput)>,
@@ -636,6 +637,7 @@ impl Default for AgentDesktopInputState {
             capture_enabled: AtomicBool::new(false),
             focus_generation: AtomicU64::new(0),
             monitors: Mutex::new(Arc::from([])),
+            refresh_hz: Mutex::new(Vec::new()),
             confirmations: Mutex::new(InputConfirmations::default()),
             confirmed: Condvar::new(),
             held: Mutex::new((Instant::now(), HeldInput::default())),
@@ -656,6 +658,10 @@ impl AgentDesktopInputState {
         }
         self.confirmed.notify_all();
         *self.monitors.lock().unwrap_or_else(|e| e.into_inner()) = Arc::from([]);
+        self.refresh_hz
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.focus_generation.fetch_add(1, Ordering::AcqRel);
         *self.held.lock().unwrap() = (Instant::now(), HeldInput::default());
         if let Some((_, stop)) = self.active_route.lock().unwrap().take() {
@@ -663,8 +669,15 @@ impl AgentDesktopInputState {
         }
     }
 
-    fn apply_snapshot(&self, interactive: bool, monitors: Vec<Rect>, cursor: Point) {
-        *self.monitors.lock().unwrap() = Arc::from(monitors);
+    fn apply_snapshot(
+        &self,
+        interactive: bool,
+        monitors: Vec<Rect>,
+        cursor: Point,
+        refresh_hz: Vec<Option<u16>>,
+    ) {
+        *self.monitors.lock().unwrap_or_else(|e| e.into_inner()) = Arc::from(monitors);
+        *self.refresh_hz.lock().unwrap_or_else(|e| e.into_inner()) = refresh_hz;
         let mut state = self.confirmations.lock().unwrap();
         state.observe_local_cursor(cursor);
         self.interactive.store(interactive, Ordering::Release);
@@ -1523,9 +1536,10 @@ impl AgentBridgeHub {
                     interactive,
                     monitors,
                     cursor,
+                    refresh_hz,
                 } => {
                     self.desktop_input
-                        .apply_snapshot(interactive, monitors, cursor);
+                        .apply_snapshot(interactive, monitors, cursor, refresh_hz);
                 }
                 ControlMessage::DesktopInputCursorEcho { point, motion_seq } => {
                     self.desktop_input
@@ -2453,6 +2467,20 @@ impl DesktopHost for AgentDesktopHost {
 
     fn monitor_snapshot(&self) -> Arc<[Rect]> {
         self.hub.desktop_input.monitors.lock().unwrap().clone()
+    }
+
+    fn monitor_refresh_hz_snapshot(&self) -> Vec<Option<u16>> {
+        let hz = self
+            .hub
+            .desktop_input
+            .refresh_hz
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !hz.is_empty() {
+            return hz;
+        }
+        vec![None; self.monitor_snapshot().len()]
     }
 
     fn cursor(&self) -> io::Result<Point> {
@@ -3495,6 +3523,7 @@ mod generation_state_tests {
                 interactive: true,
                 monitors,
                 cursor: Point::new(5, 6),
+                refresh_hz: Vec::new(),
             })
         };
         assert!(!hub.handle_agent_frame(2, 1, &egress, snapshot(vec![monitor])));

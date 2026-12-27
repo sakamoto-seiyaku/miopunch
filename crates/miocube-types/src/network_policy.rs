@@ -447,6 +447,8 @@ pub struct NetworkPolicySnapshotDto {
     pub data_relays: Vec<DataRelayRule>,
     pub signaling: Vec<SignalingRule>,
     pub observation: Vec<ObservationRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_auth_error: Option<String>,
 }
 
 impl NetworkPolicySnapshotDto {
@@ -469,6 +471,7 @@ impl NetworkPolicySnapshotDto {
             data_relays: policy.data_relays.clone(),
             signaling: policy.signaling.clone(),
             observation: policy.observation.clone(),
+            relay_auth_error: None,
         }
     }
 }

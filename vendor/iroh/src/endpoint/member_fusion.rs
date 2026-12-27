@@ -1739,6 +1739,14 @@ impl MemberConnection {
         open_repair_exchange(&self.0.connection).await
     }
 
+    /// Clear any active per-connection UDP traversal cooldown so an explicit
+    /// user-triggered reprobe can run immediately.
+    pub fn reset_punch_cooldown(&self) {
+        if let Some(udp) = self.0.udp.as_ref() {
+            udp.reset_cooldown();
+        }
+    }
+
     /// Coordinate and execute one enhanced UDP round on this admitted original.
     /// Final settlement requires both applications to confirm business on the selected winner.
     pub async fn coordinate_udp_traversal(

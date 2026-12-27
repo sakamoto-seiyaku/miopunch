@@ -206,6 +206,7 @@ impl MockAgentBackend {
                 interactive: true,
                 monitors: vec![Rect::new(0, 0, 1920, 1080)],
                 cursor: Point::new(100, 100),
+                refresh_hz: Vec::new(),
             }),
             capture_enabled: AtomicBool::new(false),
             active_route_gen: Mutex::new(None),
@@ -1403,6 +1404,7 @@ async fn cursor_and_landing_fail_on_disconnect_without_waiting_for_a_late_ack() 
             interactive: true,
             monitors: vec![Rect::new(0, 0, 800, 600)],
             cursor: Point::new(20, 20),
+            refresh_hz: Vec::new(),
         },
         WRITE_TIMEOUT,
     )
@@ -2843,6 +2845,7 @@ impl AgentBackend for SlowStartBackend {
             interactive: true,
             monitors: vec![Rect::new(0, 0, 1920, 1080)],
             cursor: Point::new(0, 0),
+            refresh_hz: Vec::new(),
         }
     }
 
@@ -3335,6 +3338,7 @@ async fn stream_input_wouldblock_isolates_to_stream_without_disconnecting_agent_
                 interactive: true,
                 monitors: vec![Rect::new(0, 0, 1920, 1080)],
                 cursor: Point::new(0, 0),
+                refresh_hz: Vec::new(),
             }
         }
 

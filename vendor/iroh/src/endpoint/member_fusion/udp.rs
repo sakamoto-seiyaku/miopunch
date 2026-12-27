@@ -344,6 +344,11 @@ impl Planning {
             planning.request_maintenance();
         }
     }
+    pub(super) fn reset_cooldown(&self) {
+        for planning in &self.families {
+            planning.reset_cooldown();
+        }
+    }
     pub(super) async fn maintain(&self, activity: &Activity) {
         futures_util::future::join_all(
             self.families
@@ -683,6 +688,10 @@ impl FamilyPlanning {
             && self.check_scope(&plan.scope).is_ok()
             && plan.evidence.check().is_ok())
         .then_some(plan)
+    }
+
+    fn reset_cooldown(&self) {
+        *self.last_work.lock().expect("peer UDP pacing") = None;
     }
 
     fn cooldown(&self) -> Option<(ObservationValidity, Instant)> {

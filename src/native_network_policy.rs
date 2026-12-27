@@ -52,8 +52,8 @@ use crate::{
     native_files::write_private_atomic,
     native_network::NativeNetwork,
     policy_rescue::{
-        POLICY_RESCUE_ALPN, PolicyRescueError, exchange_policy_rescue,
-        serve_policy_rescue_with_ingest,
+        POLICY_RESCUE_ALPN, POLICY_SYNC_ALPN, PolicyRescueError, exchange_policy_rescue,
+        exchange_policy_sync, serve_policy_rescue_with_ingest, serve_policy_sync_with_ingest,
     },
     resources::{
         ContactClass, Resource, ResourceConfig, ResourceEndpoint, ResourceUse, SideChannelDialer,
@@ -102,25 +102,41 @@ pub(crate) fn is_local_network_metered() -> bool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
+fn is_cellular_interface_name(iface: &str) -> bool {
+    let lower = iface.to_ascii_lowercase();
+    lower.starts_with("rmnet")
+        || lower.starts_with("ccmni")
+        || lower.starts_with("wwan")
+        || lower.starts_with("pdp")
+        || lower.starts_with("clat")
+        || lower.starts_with("usb0")
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn detect_linux_cellular_default_route() -> bool {
-    let Ok(routes) = std::fs::read_to_string("/proc/net/route") else {
-        return false;
-    };
-    for line in routes.lines().skip(1) {
-        let mut cols = line.split_whitespace();
-        let Some(iface) = cols.next() else {
-            continue;
-        };
-        let Some(dest) = cols.next() else {
-            continue;
-        };
-        if dest == "00000000" {
-            let lower = iface.to_ascii_lowercase();
-            if lower.starts_with("rmnet")
-                || lower.starts_with("ccmni")
-                || lower.starts_with("wwan")
-                || lower.starts_with("pdp")
-                || lower.starts_with("clat")
+    if let Ok(routes) = std::fs::read_to_string("/proc/net/route") {
+        for line in routes.lines().skip(1) {
+            let mut cols = line.split_whitespace();
+            let Some(iface) = cols.next() else {
+                continue;
+            };
+            let Some(dest) = cols.next() else {
+                continue;
+            };
+            if dest == "00000000" && is_cellular_interface_name(iface) {
+                return true;
+            }
+        }
+    }
+    // Also inspect IPv6 default routes (`::/0`) so IPv6-only cellular links
+    // are recognized as metered.
+    if let Ok(v6_routes) = std::fs::read_to_string("/proc/net/ipv6_route") {
+        for line in v6_routes.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 10
+                && cols[0] == "00000000000000000000000000000000"
+                && cols[1] == "00"
+                && is_cellular_interface_name(cols[9])
             {
                 return true;
             }
@@ -317,6 +333,8 @@ pub(crate) struct ProjectedNetworkConfig {
     pub member_relay_forwarding_enabled: bool,
 }
 
+type ResealedBroadcastHook = Arc<dyn Fn(SignedNetworkPolicy) + Send + Sync>;
+
 /// Live network-policy & local-preferences state attached to [`NativeClientRuntime`].
 pub(crate) struct NetworkPolicyRuntime {
     register: Mutex<NetworkPolicyRegister>,
@@ -325,6 +343,9 @@ pub(crate) struct NetworkPolicyRuntime {
     contact_listener: Mutex<Option<(u64, ContactListenerControl)>>,
     side_channel_breaker: Arc<SideChannelCircuitBreaker>,
     observed_external_addrs: Arc<RwLock<Vec<SocketAddr>>>,
+    on_resealed_broadcast: std::sync::Mutex<Option<ResealedBroadcastHook>>,
+    last_metered_state: std::sync::atomic::AtomicBool,
+    pending_generation_mismatch: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) async fn ensure_policy_table(pool: &SqlitePool) -> Result<(), sqlx::Error> {
@@ -742,10 +763,19 @@ impl NetworkPolicyRuntime {
         )
         .map_err(|err| io::Error::other(err.to_string()))?;
 
+        let mut generation_mismatch = false;
         if let Some(signed) = load_signed_policy_from_db(node.management_pool()).await? {
             if let Some((generation, secret)) = node.current_admission_secret() {
                 match register.apply_if_newer(signed, generation, &secret) {
                     Ok(_) => {}
+                    Err(miocube_core::network_policy::NetworkPolicyError::SecretGenerationMismatch {
+                        ..
+                    }) => {
+                        generation_mismatch = true;
+                        tracing::warn!(
+                            "saved SignedNetworkPolicy uses an older admission secret generation; preserving DB row and awaiting peer sync"
+                        );
+                    }
                     Err(err) => {
                         tracing::warn!(%err, "ignoring unverifiable saved SignedNetworkPolicy on startup");
                     }
@@ -756,6 +786,7 @@ impl NetworkPolicyRuntime {
         let local_prefs = load_local_network_prefs(&node.directory);
         let daily_subprefs = load_persisted_daily_subprefs(&node.directory);
         let has_signed = register.signed().is_some();
+        let initial_metered = is_local_network_metered();
         let projected =
             project_network_config(base_config, register.policy(), &local_prefs, has_signed)?;
 
@@ -767,14 +798,60 @@ impl NetworkPolicyRuntime {
                 contact_listener: Mutex::new(None),
                 side_channel_breaker: Arc::new(SideChannelCircuitBreaker::default()),
                 observed_external_addrs: Arc::new(RwLock::new(Vec::new())),
+                on_resealed_broadcast: std::sync::Mutex::new(None),
+                last_metered_state: std::sync::atomic::AtomicBool::new(initial_metered),
+                pending_generation_mismatch: std::sync::atomic::AtomicBool::new(
+                    generation_mismatch,
+                ),
             }),
             projected,
         ))
     }
 
-    pub(crate) async fn snapshot_dto(&self, holds_genesis: bool) -> NetworkPolicySnapshotDto {
+    pub(crate) fn set_resealed_broadcast_hook(&self, hook: ResealedBroadcastHook) {
+        *self
+            .on_resealed_broadcast
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    pub(crate) async fn snapshot_dto(
+        &self,
+        holds_genesis: bool,
+        relay_auth_error: Option<String>,
+    ) -> NetworkPolicySnapshotDto {
         let reg = self.register.lock().await;
-        reg.snapshot_dto(holds_genesis, None)
+        let last_error = relay_auth_error.or_else(|| {
+            self.pending_generation_mismatch
+                .load(Ordering::Relaxed)
+                .then(|| "等待从在线设备同步轮换后的网络策略".to_owned())
+        });
+        let mut dto = reg.snapshot_dto(holds_genesis, None);
+        dto.relay_auth_error = last_error;
+        dto
+    }
+
+    /// Re-evaluates the OS metered-network status when network connectivity
+    /// changes and toggles local member relay forwarding without restarting
+    /// the endpoint.
+    pub(crate) async fn refresh_metered_forwarding(
+        &self,
+        node: &NativeNetwork,
+        resources: &Arc<ResourceEndpoint>,
+    ) -> Result<bool, ClientError> {
+        let now_metered = is_local_network_metered();
+        let prev = self
+            .last_metered_state
+            .swap(now_metered, Ordering::AcqRel);
+        if prev == now_metered {
+            return Ok(false);
+        }
+        let local_prefs = self.local_network_prefs();
+        if !local_prefs.pause_member_relay_on_metered {
+            return Ok(false);
+        }
+        self.apply_current_to_live(node, resources).await?;
+        Ok(true)
     }
 
     pub(crate) fn local_network_prefs(&self) -> LocalNetworkPrefs {
@@ -815,10 +892,14 @@ impl NetworkPolicyRuntime {
             .clone()
     }
 
-    /// Runs the active ordered observation rules (encrypted HTTPS HTTP/3 + HTTP/1.1 first)
-    /// when any `HttpsObserve` rule is enabled, caching external addresses for
+    /// Runs the active ordered observation rules (encrypted HTTPS HTTP/1.1 on the
+    /// shared TCP listener port when available, or HTTP/3 otherwise) when any
+    /// `HttpsObserve` rule is enabled, caching verified external addresses for
     /// side-channel punch replies and returning samples for `netcheck`.
-    pub(crate) async fn run_policy_https_observation(&self) -> Vec<ObservedExternalAddr> {
+    pub(crate) async fn run_policy_https_observation(
+        &self,
+        shared_tcp_bind: Option<SocketAddr>,
+    ) -> Vec<ObservedExternalAddr> {
         let (policy, _) = self.current_policy_and_signed().await;
         let rules = materialize_observation_rules(&policy);
         if !rules
@@ -827,7 +908,18 @@ impl NetworkPolicyRuntime {
         {
             return Vec::new();
         }
-        let cfg = OrderedObservationConfig::default();
+        let mut cfg = OrderedObservationConfig::default();
+        if let Some(bind) = shared_tcp_bind.filter(|addr| addr.port() != 0) {
+            cfg.local_bind = Some(bind);
+            // Reuse the active TCP listener port via SO_REUSEADDR/SO_REUSEPORT
+            // so the observed NAT mapping matches our real TCP punch socket.
+            cfg.use_udp_http3 = false;
+            cfg.family = if bind.is_ipv6() {
+                crate::https_observation::ObservationAddressFamily::Ipv6
+            } else {
+                crate::https_observation::ObservationAddressFamily::Ipv4
+            };
+        }
         match run_ordered_observation(&rules, &cfg).await {
             Ok(outcome) => {
                 // Only cache observed external addresses for holepunching when the
@@ -887,15 +979,28 @@ impl NetworkPolicyRuntime {
     }
 
     /// Updates the live in-memory register after `AdmissionSecret` rotation reseals
-    /// the persisted `SignedNetworkPolicy` under `new_generation`.
+    /// the persisted `SignedNetworkPolicy` under `new_generation` and triggers
+    /// immediate peer fanout when a broadcast hook is installed.
     pub(crate) async fn apply_resealed_on_rotation(
         &self,
         resealed: SignedNetworkPolicy,
         new_generation: u64,
         new_secret: &AdmissionSecret,
     ) {
-        let mut reg = self.register.lock().await;
-        let _ = reg.apply_if_newer(resealed, new_generation, new_secret);
+        {
+            let mut reg = self.register.lock().await;
+            let _ = reg.apply_if_newer(resealed.clone(), new_generation, new_secret);
+        }
+        self.pending_generation_mismatch
+            .store(false, Ordering::Release);
+        let hook = self
+            .on_resealed_broadcast
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(resealed);
+        }
     }
 
     pub(crate) async fn current_policy_and_signed(
@@ -1113,6 +1218,10 @@ impl NetworkPolicyRuntime {
     }
 
     pub(crate) async fn stop(&self, resources: &ResourceEndpoint) {
+        *self
+            .on_resealed_broadcast
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         resources.config().live_override.set_side_channel_dialer(None);
         if let Some((_, control)) = self.contact_listener.lock().await.take() {
             control.shutdown().await;
@@ -1120,6 +1229,10 @@ impl NetworkPolicyRuntime {
     }
 
     pub(crate) async fn shutdown(&self) {
+        *self
+            .on_resealed_broadcast
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         if let Some((_, control)) = self.contact_listener.lock().await.take() {
             control.shutdown().await;
         }
@@ -1200,8 +1313,10 @@ impl NetworkPolicyRuntime {
         };
 
         save_signed_policy_to_db(node.management_pool(), &signed).await?;
+        self.pending_generation_mismatch
+            .store(false, Ordering::Release);
         self.apply_current_to_live(node, resources).await?;
-        let dto = self.snapshot_dto(true).await;
+        let dto = self.snapshot_dto(true, None).await;
         Ok((dto, signed))
     }
 
@@ -1230,6 +1345,8 @@ impl NetworkPolicyRuntime {
             }
         };
         if accepted {
+            self.pending_generation_mismatch
+                .store(false, Ordering::Release);
             save_signed_policy_to_db(node.management_pool(), incoming).await?;
             self.apply_current_to_live(node, resources).await?;
         }
@@ -1374,10 +1491,33 @@ pub(crate) async fn handle_incoming_policy_rescue<C: AuthenticatedControl + ?Siz
     .map(|_| ())
 }
 
-/// Dials `peer` over `POLICY_RESCUE_ALPN` (using bounded control-only admission
-/// that succeeds even over signaling-only relays when all data relays are off),
-/// optionally pushes `push_offer`, and ingests any newer `SignedNetworkPolicy`
-/// returned by `peer`.
+/// Handles an incoming standard `POLICY_SYNC_ALPN` connection (full 64 KiB
+/// encrypted policy envelope over regular member control streams).
+pub(crate) async fn handle_incoming_policy_sync<C: AuthenticatedControl + ?Sized>(
+    connection: &C,
+    node: &Mutex<NativeNetwork>,
+    resources: &Arc<ResourceEndpoint>,
+    runtime_policy: &Arc<NetworkPolicyRuntime>,
+) -> Result<(), PolicyRescueError> {
+    serve_policy_sync_with_ingest(connection, |request| async move {
+        if let Some(offered) = &request.offered_policy {
+            let guard = node.lock().await;
+            let _ = runtime_policy
+                .ingest_peer_signed_policy(&guard, resources, offered)
+                .await;
+        }
+        let (_, current_signed) = runtime_policy.current_policy_and_signed().await;
+        current_signed
+    })
+    .await
+    .map(|_| ())
+}
+
+/// Dials `peer` first over standard `POLICY_SYNC_ALPN` (supports the full 64 KiB
+/// policy budget), falling back to bounded `POLICY_RESCUE_ALPN` (which succeeds
+/// even over signaling-only relays when all data relays are disabled), optionally
+/// pushes `push_offer`, and ingests any newer `SignedNetworkPolicy` returned by
+/// `peer`.
 pub(crate) async fn sync_policy_with_peer(
     peer: EndpointId,
     node: &Mutex<NativeNetwork>,
@@ -1396,6 +1536,43 @@ pub(crate) async fn sync_policy_with_peer(
         (network_id_for_node(&guard), gen_, sec)
     };
 
+    // 1) Try standard full-size member policy sync stream first (decision 2A).
+    if let Ok((control, attempt)) = resources
+        .connect_control_attempt(EndpointAddr::new(peer), POLICY_SYNC_ALPN, class)
+        .await
+    {
+        match exchange_policy_sync(
+            &control,
+            known_revision,
+            push_offer.clone(),
+            network_id,
+            network_id.root,
+            generation,
+            &secret,
+        )
+        .await
+        {
+            Ok(Some((signed, _))) => {
+                attempt.succeeded();
+                let guard = node.lock().await;
+                let applied = runtime_policy
+                    .ingest_peer_signed_policy(&guard, resources, &signed)
+                    .await
+                    .unwrap_or(false);
+                return Ok(applied);
+            }
+            Ok(None) => {
+                attempt.succeeded();
+                return Ok(false);
+            }
+            Err(err) => {
+                let _ = attempt.failed(err.to_string());
+                tracing::debug!(%err, "regular policy sync failed; falling back to rescue ALPN");
+            }
+        }
+    }
+
+    // 2) Fallback to bounded signaling-capable POLICY_RESCUE_ALPN.
     let Ok((control, attempt)) = resources
         .connect_control_attempt(EndpointAddr::new(peer), POLICY_RESCUE_ALPN, class)
         .await

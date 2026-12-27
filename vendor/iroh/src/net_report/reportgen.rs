@@ -770,7 +770,7 @@ async fn relay_lookup_ipv4_staggered_many(
                                 SocketAddrV4::new(ip, port)
                             }
                             IpAddr::V4(_) => continue,
-                            IpAddr::V6(_) => unreachable!("bad DNS lookup: {:?}", ip),
+                            IpAddr::V6(_) => continue,
                         };
                         if !resolved.iter().any(|existing: &SocketAddrV4| existing.ip() == addr.ip()) {
                             resolved.push(addr);
@@ -827,7 +827,7 @@ async fn relay_lookup_ipv6_staggered_many(
                     let mut resolved = Vec::with_capacity(limit);
                     for addr in addrs {
                         let addr = match addr {
-                            IpAddr::V4(_) => unreachable!("bad DNS lookup: {:?}", addr),
+                            IpAddr::V4(_) => continue,
                             IpAddr::V6(ip) if !ip.is_unspecified() && !ip.is_multicast() => {
                                 SocketAddrV6::new(ip, port, 0, 0)
                             }

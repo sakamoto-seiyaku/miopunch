@@ -733,7 +733,7 @@ impl EndpointInner {
             {
                 Ok(addrs) => addrs,
                 Err(error) => {
-                    eprintln!("STUN_UDP_OBSERVATION_FAILED observer={observer} error={error}");
+                    tracing::debug!(%error, "STUN UDP observation address resolution failed");
                     continue;
                 }
             };

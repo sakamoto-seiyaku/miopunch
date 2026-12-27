@@ -389,6 +389,8 @@ pub enum ControlMessage {
         interactive: bool,
         monitors: Vec<Rect>,
         cursor: Point,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        refresh_hz: Vec<Option<u16>>,
     },
     /// Service -> Agent: enable or disable low-level desktop input capture hooks.
     DesktopInputCapture {

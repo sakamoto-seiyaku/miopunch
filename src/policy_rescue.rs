@@ -32,15 +32,27 @@ use thiserror::Error;
 /// Dedicated control-only ALPN for single-exchange network policy rescue.
 pub const POLICY_RESCUE_ALPN: &[u8] = b"miocube/policy-rescue/1";
 
+/// Standard member control-stream ALPN for full-size network policy sync
+/// (supports the complete 64 KiB policy budget and WASM member sync; decision 2A).
+pub const POLICY_SYNC_ALPN: &[u8] = b"miocube/policy-sync/1";
+
 /// Hard upper bound on a single serialized rescue request or response frame.
 /// Aligned with the network policy envelope budget (decision 2A).
 pub const MAX_RESCUE_FRAME_BYTES: usize = 32 * 1024;
+
+/// Hard upper bound on a single serialized regular policy sync frame (covers the
+/// full 64 KiB encrypted policy payload plus base64/JSON envelope overhead).
+pub const MAX_SYNC_FRAME_BYTES: usize = 96 * 1024;
 
 /// Hard wall-clock timeout for one policy rescue dial + single exchange.
 pub const RESCUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const RESCUE_FORMAT: ControlMessageFormat = ControlMessageFormat::EndTerminated {
     maximum: MAX_RESCUE_FRAME_BYTES,
+};
+
+const SYNC_FORMAT: ControlMessageFormat = ControlMessageFormat::EndTerminated {
+    maximum: MAX_SYNC_FRAME_BYTES,
 };
 
 pub(crate) const CLOSE_CODE_DONE: VarInt = VarInt::from_u32(0);
@@ -89,8 +101,15 @@ pub enum PolicyRescueError {
 
 /// Serializes a rescue frame while strictly enforcing [`MAX_RESCUE_FRAME_BYTES`].
 pub fn encode_rescue_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, PolicyRescueError> {
+    encode_frame_with_limit(value, MAX_RESCUE_FRAME_BYTES)
+}
+
+fn encode_frame_with_limit<T: Serialize>(
+    value: &T,
+    limit: usize,
+) -> Result<Vec<u8>, PolicyRescueError> {
     let bytes = serde_json::to_vec(value).map_err(|_| PolicyRescueError::InvalidFrame)?;
-    if bytes.len() > MAX_RESCUE_FRAME_BYTES {
+    if bytes.len() > limit {
         return Err(PolicyRescueError::FrameTooLarge {
             actual: bytes.len(),
         });
@@ -100,10 +119,17 @@ pub fn encode_rescue_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, PolicyRes
 
 /// Deserializes a rescue frame while strictly enforcing [`MAX_RESCUE_FRAME_BYTES`].
 pub fn decode_rescue_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, PolicyRescueError> {
+    decode_frame_with_limit(bytes, MAX_RESCUE_FRAME_BYTES)
+}
+
+fn decode_frame_with_limit<T: DeserializeOwned>(
+    bytes: &[u8],
+    limit: usize,
+) -> Result<T, PolicyRescueError> {
     if bytes.is_empty() {
         return Err(PolicyRescueError::InvalidFrame);
     }
-    if bytes.len() > MAX_RESCUE_FRAME_BYTES {
+    if bytes.len() > limit {
         return Err(PolicyRescueError::FrameTooLarge {
             actual: bytes.len(),
         });
@@ -301,6 +327,155 @@ where
     match &outcome {
         Ok(_) => connection.close(CLOSE_CODE_DONE, b"policy-rescue-done"),
         Err(_) => connection.close(CLOSE_CODE_PROTOCOL_ERROR, b"policy-rescue-error"),
+    }
+    outcome
+}
+
+/// Serves one regular [`POLICY_SYNC_ALPN`] exchange supporting the full 64 KiB
+/// encrypted policy envelope over standard authenticated member control streams.
+pub async fn serve_policy_sync_with_ingest<C, F, Fut>(
+    connection: &C,
+    on_request: F,
+) -> Result<RescueServeOutcome, PolicyRescueError>
+where
+    C: AuthenticatedControl + ?Sized,
+    F: FnOnce(RescueRequest) -> Fut,
+    Fut: std::future::Future<Output = Option<SignedNetworkPolicy>>,
+{
+    if connection.alpn() != POLICY_SYNC_ALPN {
+        connection.close(CLOSE_CODE_WRONG_ALPN, b"wrong-alpn");
+        return Err(PolicyRescueError::WrongAlpn);
+    }
+    serve_policy_framed(connection, SYNC_FORMAT, MAX_SYNC_FRAME_BYTES, on_request).await
+}
+
+async fn serve_policy_framed<C, F, Fut>(
+    connection: &C,
+    format: ControlMessageFormat,
+    limit: usize,
+    on_request: F,
+) -> Result<RescueServeOutcome, PolicyRescueError>
+where
+    C: AuthenticatedControl + ?Sized,
+    F: FnOnce(RescueRequest) -> Fut,
+    Fut: std::future::Future<Output = Option<SignedNetworkPolicy>>,
+{
+    let result = tokio::time::timeout(RESCUE_TIMEOUT, async {
+        let exchange = connection
+            .accept_control_exchange()
+            .await
+            .map_err(|err| PolicyRescueError::Transport(err.to_string()))?;
+
+        let raw_req = exchange.recv_message(format).await.map_err(map_recv_error)?;
+        let request: RescueRequest = decode_frame_with_limit(&raw_req, limit)?;
+        let peer_known_revision = request.known_revision;
+        let current_signed = on_request(request).await;
+
+        let signed_policy = current_signed.filter(|signed| signed.revision > peer_known_revision);
+        let sent_revision = signed_policy.as_ref().map(|s| s.revision);
+        let response = RescueResponse { signed_policy };
+        let raw_resp = encode_frame_with_limit(&response, limit)?;
+
+        exchange
+            .send_message(format, &raw_resp)
+            .await
+            .map_err(|err| PolicyRescueError::Transport(format!("server send_message: {err}")))?;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            connection.revocation_handle().closed(),
+        )
+        .await;
+
+        Ok(RescueServeOutcome {
+            peer_known_revision,
+            sent_revision,
+        })
+    })
+    .await;
+
+    let outcome = match result {
+        Ok(inner) => inner,
+        Err(_) => Err(PolicyRescueError::Timeout),
+    };
+
+    match &outcome {
+        Ok(_) => connection.close(CLOSE_CODE_DONE, b"policy-sync-done"),
+        Err(_) => connection.close(CLOSE_CODE_PROTOCOL_ERROR, b"policy-sync-error"),
+    }
+    outcome
+}
+
+/// Performs one full-size [`POLICY_SYNC_ALPN`] exchange on an already-connected
+/// member control connection.
+#[allow(clippy::too_many_arguments)]
+pub async fn exchange_policy_sync<C: AuthenticatedControl + ?Sized>(
+    connection: &C,
+    known_revision: u64,
+    offered_policy: Option<SignedNetworkPolicy>,
+    expected_network_id: NetworkId,
+    expected_genesis_root: VerifyingKeyId,
+    expected_secret_generation: u64,
+    admission_secret: &AdmissionSecret,
+) -> Result<Option<(SignedNetworkPolicy, NetworkAccessPolicy)>, PolicyRescueError> {
+    if connection.alpn() != POLICY_SYNC_ALPN {
+        connection.close(CLOSE_CODE_WRONG_ALPN, b"wrong-alpn");
+        return Err(PolicyRescueError::WrongAlpn);
+    }
+    let is_push = offered_policy.is_some();
+    let result = tokio::time::timeout(RESCUE_TIMEOUT, async {
+        let exchange = connection
+            .open_control_exchange()
+            .await
+            .map_err(|err| PolicyRescueError::Transport(format!("open_control_exchange: {err}")))?;
+
+        let raw_req = encode_frame_with_limit(
+            &RescueRequest {
+                known_revision,
+                offered_policy,
+            },
+            MAX_SYNC_FRAME_BYTES,
+        )?;
+        exchange
+            .send_message(SYNC_FORMAT, &raw_req)
+            .await
+            .map_err(|err| PolicyRescueError::Transport(format!("send_message: {err}")))?;
+
+        let raw_resp = exchange
+            .recv_message(SYNC_FORMAT)
+            .await
+            .map_err(map_recv_error)?;
+        let response: RescueResponse = decode_frame_with_limit(&raw_resp, MAX_SYNC_FRAME_BYTES)?;
+
+        let Some(signed) = response.signed_policy else {
+            return Ok(None);
+        };
+        if signed.revision <= known_revision {
+            if is_push {
+                return Ok(None);
+            }
+            return Err(PolicyRescueError::Policy(NetworkPolicyError::StaleRevision {
+                current: known_revision,
+                incoming: signed.revision,
+            }));
+        }
+        let decrypted = signed.verify_and_decrypt(
+            expected_network_id,
+            expected_genesis_root,
+            expected_secret_generation,
+            admission_secret,
+        )?;
+        Ok(Some((signed, decrypted)))
+    })
+    .await;
+
+    let outcome = match result {
+        Ok(inner) => inner,
+        Err(_) => Err(PolicyRescueError::Timeout),
+    };
+
+    match &outcome {
+        Ok(_) => connection.close(CLOSE_CODE_DONE, b"policy-sync-done"),
+        Err(_) => connection.close(CLOSE_CODE_PROTOCOL_ERROR, b"policy-sync-error"),
     }
     outcome
 }

@@ -2283,7 +2283,7 @@ impl ResourceEndpoint {
         let side_channel = self.config.live_override.side_channel_dialer();
         let now = tokio::time::Instant::now();
         let remaining = deadline.saturating_duration_since(now);
-        let primary_deadline = if side_channel.is_some() && remaining >= Duration::from_millis(4500)
+        let primary_deadline = if side_channel.is_some() && remaining >= Duration::from_millis(1500)
         {
             now + (remaining * 2 / 3)
         } else {
@@ -2314,10 +2314,10 @@ impl ResourceEndpoint {
                     return Err(primary_err);
                 };
                 let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if left < Duration::from_millis(800) {
+                if left < Duration::from_millis(400) {
                     return Err(primary_err);
                 }
-                let sc_budget = (left * 2 / 3).max(Duration::from_millis(600));
+                let sc_budget = (left * 2 / 3).max(Duration::from_millis(350));
                 let Ok((direct_addrs, home_relay)) = dial_side_channel(peer, sc_budget).await
                 else {
                     return Err(primary_err);
@@ -2451,8 +2451,11 @@ impl ResourceEndpoint {
         if !has_allowed_relay
             && !has_allowed_direct
             && let Some(dial_side_channel) = self.config.live_override.side_channel_dialer()
-            && let Ok((direct_addrs, home_relay)) =
-                dial_side_channel(target.id, Duration::from_secs(4)).await
+            && let Ok((direct_addrs, home_relay)) = dial_side_channel(
+                target.id,
+                Duration::from_millis(self.config.maintenance.contact_timeout_ms.clamp(600, 2500)),
+            )
+            .await
         {
             let mut learned = Vec::new();
             for addr in direct_addrs {

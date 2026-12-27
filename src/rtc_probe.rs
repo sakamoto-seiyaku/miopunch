@@ -87,7 +87,7 @@ impl PeerConnectionEventHandler for Handler {
             if !self.eoc_emitted.swap(true, Ordering::AcqRel)
                 && let Some(trickle) = &self.trickle
             {
-                let _ = trickle.try_send(LocalIceSignal::EndOfCandidates);
+                let _ = trickle.send(LocalIceSignal::EndOfCandidates).await;
             }
         }
     }
@@ -201,10 +201,24 @@ async fn peer_with_options(
         })
         .collect();
     let bind_addrs = if allow_loopback {
-        vec![std::net::SocketAddr::from((
-            std::net::Ipv4Addr::LOCALHOST,
-            0,
-        ))]
+        let wants_v4 = profile.candidate_addresses.is_empty()
+            || profile.candidate_addresses.iter().any(|ip| ip.is_ipv4());
+        let wants_v6 = profile.candidate_addresses.is_empty()
+            || profile.candidate_addresses.iter().any(|ip| ip.is_ipv6());
+        let mut addrs = Vec::new();
+        if wants_v4 {
+            addrs.push(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::LOCALHOST,
+                0,
+            )));
+        }
+        if wants_v6 {
+            addrs.push(std::net::SocketAddr::from((
+                std::net::Ipv6Addr::LOCALHOST,
+                0,
+            )));
+        }
+        addrs
     } else {
         profile.native_bind_addresses()
     };
@@ -375,12 +389,14 @@ async fn serve_inner(
         let sleep = tokio::time::sleep_until(deadline);
         tokio::pin!(sleep);
         let mut dc_poll = Box::pin(dc.poll());
+        let mut frame_reader = crate::rtc_wire::CancelSafeFrameReader::new();
+        let mut remote_candidates_applied: usize = 0;
         let mut opened = false;
         while !opened {
             if let Some(recv_stream) = recv.as_deref_mut()
                 && !remote_eoc_received
             {
-                let mut read_fut = Box::pin(crate::rtc_wire::read_optional_frame(
+                let mut read_fut = Box::pin(frame_reader.read_optional(
                     recv_stream,
                     crate::rtc_wire::MAX_CONTROL_FRAME,
                 ));
@@ -430,6 +446,9 @@ async fn serve_inner(
                                                 sdp_mid,
                                                 sdp_mline_index,
                                             } => {
+                                                if remote_candidates_applied >= crate::rtc_wire::MAX_BUFFERED_TRICKLE_CANDIDATES {
+                                                    return Err("RTC remote trickle candidate limit exceeded".into());
+                                                }
                                                 profile.check_remote_candidate(&candidate)?;
                                                 pc.add_ice_candidate(RTCIceCandidateInit {
                                                     candidate,
@@ -439,12 +458,16 @@ async fn serve_inner(
                                                     url: None,
                                                 })
                                                 .await?;
+                                                remote_candidates_applied += 1;
                                             }
                                             RtcTrickleFrame::EndOfCandidates => {
                                                 remote_eoc_received = true;
                                             }
                                         }
                                     }
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                                    return Err(err.into());
                                 }
                                 Ok(None) | Err(_) => {
                                     remote_eoc_received = true;

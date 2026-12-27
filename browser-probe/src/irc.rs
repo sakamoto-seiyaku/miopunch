@@ -85,7 +85,7 @@ struct ConnectRequest {
     #[serde(default)]
     disabled: Vec<String>,
     #[serde(default)]
-    auth_token: Option<String>,
+    auth_token: Option<miocube_types::host_ipc::LocalApiSecret>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -111,7 +111,7 @@ struct State {
     route: Route,
     nick: String,
     channel: String,
-    auth_token: Option<String>,
+    auth_token: Option<miocube_types::host_ipc::LocalApiSecret>,
     profile: Profile,
     bounded_attempt: bool,
     started_ms: u64,
@@ -171,7 +171,7 @@ impl State {
 
     fn on_open(&mut self, socket: &JsWebSocket) -> Result<(), JsValue> {
         if let Some(token) = &self.auth_token {
-            let pass = wire::encode_pass(token).map_err(js_error)?;
+            let pass = wire::encode_pass(token.as_str()).map_err(js_error)?;
             self.send_line(socket, &pass)?;
         }
         let nick_line = wire::encode_nick(&self.nick).map_err(js_error)?;

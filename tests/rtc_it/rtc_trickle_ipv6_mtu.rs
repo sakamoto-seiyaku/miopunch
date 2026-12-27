@@ -486,6 +486,62 @@ async fn trickle_ice_establishes_datachannel_fast_with_unreachable_stun_and_earl
     drop(blackhole_stun);
 }
 
+#[tokio::test]
+async fn ipv6_loopback_webrtc_datachannel_establishes_over_real_v6_socket() {
+    // Skip cleanly only if the host kernel has IPv6 loopback disabled.
+    let Ok(blackhole_stun_v6) =
+        tokio::net::UdpSocket::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))).await
+    else {
+        return;
+    };
+    let stun_v6_addr = blackhole_stun_v6.local_addr().unwrap();
+
+    // Restrict candidate publication strictly to IPv6 loopback so `rtc_probe`
+    // binds ONLY `[::1]:0` (no IPv4 socket) and proves real IPv6 WebRTC
+    // ICE + DTLS + SCTP DataChannel connectivity.
+    let profile = RtcIceProfile {
+        stun_servers: vec![format!("stun:[{}]:{}", stun_v6_addr.ip(), stun_v6_addr.port())],
+        candidate_addresses: vec![IpAddr::V6(Ipv6Addr::LOCALHOST)],
+        local_bind_addresses: vec![],
+    };
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (offerer, off_dc, answerer, ans_dc, _elapsed, _buffered) =
+            establish_trickle_webrtc_pair(&profile, false).await;
+
+        off_dc
+            .send(BytesMut::from(&b"ipv6-ping"[..]))
+            .await
+            .expect("IPv6 offerer send failed");
+        let got_ping = loop {
+            match ans_dc.poll().await {
+                Some(DataChannelEvent::OnMessage(msg)) => break msg.data.to_vec(),
+                Some(_) => continue,
+                None => panic!("IPv6 answerer DataChannel closed before receiving ping"),
+            }
+        };
+        assert_eq!(got_ping, b"ipv6-ping");
+
+        ans_dc
+            .send(BytesMut::from(&b"ipv6-pong"[..]))
+            .await
+            .expect("IPv6 answerer send failed");
+        let got_pong = loop {
+            match off_dc.poll().await {
+                Some(DataChannelEvent::OnMessage(msg)) => break msg.data.to_vec(),
+                Some(_) => continue,
+                None => panic!("IPv6 offerer DataChannel closed before receiving pong"),
+            }
+        };
+        assert_eq!(got_pong, b"ipv6-pong");
+
+        let _ = offerer.close().await;
+        let _ = answerer.close().await;
+    })
+    .await
+    .expect("IPv6 loopback WebRTC DataChannel establishment timed out");
+}
+
 // ---------------------------------------------------------------------------
 // Shared helper: restricted iroh endpoint pair bridged over `miortc`
 // ---------------------------------------------------------------------------

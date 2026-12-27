@@ -44,7 +44,7 @@
   - **R19-03**：原生与浏览器共享端点在 [`member_fusion/session.rs`](iroh/src/endpoint/member_fusion/session.rs) 按成员合并尚未交付的选择，仅弱引用最新连接。128 是清理失效项的阈值，不限制存活成员数；独立端点仍按有界队列背压。回归：`member_fusion::session::tests::shared_accept`、`scripts/verify.py` 的浏览器双向 Ping。
   - **R11-W3**：[`member_fusion/session.rs`](iroh/src/endpoint/member_fusion/session.rs) 统一管理共享首拨、加入与取消、候选计数、完成清槽和唤醒。入站候选未决时，原生端立即返回 `PermissionDenied`，浏览器等待入站结果或调用期限。回归：`member_fusion::session::tests`、`transport_it::member_building`、`signaling_it::member_standby`。
   - **R8-W2**：[`src/endpoint/restricted.rs`](iroh/src/endpoint/restricted.rs) 在准入前记录 `ControlConnection::initial_carrier`，不拿后续选路替代初始联系载体。`ControlHandle::qualify_permitted_data_path` 在端点内选择获准路径并绑定地址确认；仅原连接存活且已观察的路径消失时报告退役。成员准入复核原资格后才能在同一截止时间内重选并取得新 ACK。地址改变、许可拒绝和连接关闭不触发重选；控制专用分支不交付业务句柄。
-  - `src/endpoint.rs`（`+115 / -24`）、`src/endpoint/connection.rs`（`+96 / -40`）：挂载 `RestrictedEndpoint`（禁 TLS 0-RTT、准入前拦截业务流暴露）、`AttemptContext`（每次拨号独立的 bootstrap 路由、绝对截止时钟与取消令牌）与 `close-on-drop` 准入守卫，并委托扩展方法至 `src/endpoint_miocube.rs` / `src/connection_miocube.rs`。
+  - `src/endpoint.rs`（`+115 / -24`）、`src/endpoint/connection.rs`（`+96 / -40`）：挂载 `RestrictedEndpoint`（禁 TLS 0-RTT、准入前拦截业务流暴露、暴露 `relay_statuses()` 透传非 Home 中继状态与鉴权拒绝原因）、`AttemptContext`（每次拨号独立的 bootstrap 路由、绝对截止时钟与取消令牌）与 `close-on-drop` 准入守卫，并委托扩展方法至 `src/endpoint_miocube.rs` / `src/connection_miocube.rs`。
   - `src/endpoint/hooks.rs`（`+16 / -2`）：新增默认方法 `EndpointHooks::before_connect_with_context`，经 `DynEndpointHooks` / `EndpointHooksList` 向钩子透传每次连接尝试上下文。
   - `src/endpoint/quic.rs`（`+31 / -1`）：增加 `with_active_connection_id_limit`、`with_congestion_control`（默认接管 `iroh_relay::quic::CongestionControl` BBRv3）及对应 builder 配置入口；每路径 MTU 提示优先通过 `PoolSocket::pinned_interface_for_noq_socket` 查询 `netwatch::egress_udp_payload_cap_for_interface`，缺省回退至 `egress_udp_payload_cap`。
   - `src/protocol.rs`（`+209 / -9`）：新增 `RestrictedRouter` / `RestrictedRouterBuilder` 与 `ControlProtocolHandler`，将 `ProtocolMap` 拆分为 `business` 与 `control` 两张 `BTreeMap` 并支持 `restricted_timeout` 与准入后业务分派。
@@ -182,6 +182,7 @@ Paths below are relative to `vendor/`: **I** = `iroh/src`, **M** = `iroh/src/end
 | R2P1-19 | DEFERRED_WITH_REASON | `p2panda-net/src/codec.rs:67,99` is outside Lane 2's whitelist. The codec and ControlExchange adapter must agree on payload-only framing. |
 | R2P1-20 | IMPLEMENTED | `portmapper/src/lib.rs:229,496,747,759,932,943`, `I/portmapper.rs:80`, `I/socket.rs:765`: jittered acquisition backoff capped at 240 s, per-service protocol and source/gateway/port reset, off-worker gateway snapshot; renewal bypasses cooldown. |
 | R3P1-09 | IMPLEMENTED | `M/activity.rs:20,175,395,467`, `M/session.rs:1378`: stable weak enrollment, constant-time enrolled check completion, unlink on activation/end and pressure-only pruning. |
+| WaveB1 | IMPLEMENTED | `I/endpoint/restricted.rs:712,1441` (`relay_statuses()`), `I/endpoint/member_fusion.rs:1745` + `M/udp.rs:345,688` (`reset_punch_cooldown()`), `I/net_report/reportgen.rs:773,832` (cross-family DNS `continue`), `I/socket/stun.rs:735` (`tracing::debug!` replaces `eprintln!`). |
 
 ### Lane 2 public API additions
 

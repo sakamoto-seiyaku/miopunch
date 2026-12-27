@@ -237,6 +237,94 @@ pub async fn read_optional_frame(
         .map_err(io::Error::other)
 }
 
+/// Cancel-safe incremental reader for length-prefixed JSON control frames on
+/// a QUIC [`RecvStream`]. Dropping a pending future mid-read preserves all
+/// partially read header/body bytes so subsequent reads never desynchronize.
+#[derive(Debug, Default)]
+pub struct CancelSafeFrameReader {
+    header: [u8; 4],
+    header_pos: usize,
+    body: Vec<u8>,
+    body_pos: usize,
+    reading_body: bool,
+}
+
+impl CancelSafeFrameReader {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn read_optional(
+        &mut self,
+        recv: &mut RecvStream,
+        maximum: usize,
+    ) -> io::Result<Option<Value>> {
+        if !self.reading_body {
+            while self.header_pos < self.header.len() {
+                match recv
+                    .read(&mut self.header[self.header_pos..])
+                    .await
+                    .map_err(io::Error::other)?
+                {
+                    None if self.header_pos == 0 => return Ok(None),
+                    None => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "RTC control header incomplete",
+                        ));
+                    }
+                    Some(n) => self.header_pos += n,
+                }
+            }
+            let length = u32::from_be_bytes(self.header) as usize;
+            if length > maximum.min(MAX_CONTROL_FRAME) {
+                self.header_pos = 0;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "RTC control frame exceeds bound",
+                ));
+            }
+            self.body.resize(length, 0);
+            self.body_pos = 0;
+            self.reading_body = true;
+        }
+        while self.body_pos < self.body.len() {
+            match recv
+                .read(&mut self.body[self.body_pos..])
+                .await
+                .map_err(io::Error::other)?
+            {
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "RTC control body incomplete",
+                    ));
+                }
+                Some(n) => self.body_pos += n,
+            }
+        }
+        let parsed = serde_json::from_slice(&self.body)
+            .map(Some)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
+        self.header_pos = 0;
+        self.body.clear();
+        self.body_pos = 0;
+        self.reading_body = false;
+        parsed
+    }
+
+    pub async fn read_frame(&mut self, recv: &mut RecvStream) -> io::Result<Value> {
+        self.read_optional(recv, MAX_CONTROL_FRAME)
+            .await?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "RTC private control stream ended",
+                )
+            })
+    }
+}
+
 pub async fn read_frame(recv: &mut RecvStream) -> io::Result<Value> {
     read_optional_frame(recv, MAX_CONTROL_FRAME)
         .await?

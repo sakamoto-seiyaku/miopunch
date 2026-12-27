@@ -1547,30 +1547,76 @@ fn render_response(
         LocalApiResponse::StreamOpened { stream_id, .. } => {
             writeln!(out, "Opened stream {stream_id}")
         }
-        LocalApiResponse::NetworkPolicy { snapshot } => writeln!(
-            out,
-            "Network policy revision={} editable={} custom_nodes={} data_relays={} signaling={} observation={}",
-            snapshot.revision,
-            snapshot.editable_by_local,
-            snapshot.custom_nodes.len(),
-            snapshot.data_relays.len(),
-            snapshot.signaling.len(),
-            snapshot.observation.len(),
-        ),
-        LocalApiResponse::CustomNodeProbe { result } => writeln!(
-            out,
-            "Probe {}: rtt_ms={} caps={:?} auth={:?}{}",
-            terminal_text(&result.canonical_url),
-            result
-                .rtt_ms
-                .map_or_else(|| "-".to_owned(), |ms| ms.to_string()),
-            result.detected_capabilities,
-            result.relay_auth,
-            result
-                .detail
-                .as_deref()
-                .map_or_else(String::new, |e| format!(" detail={}", terminal_text(e))),
-        ),
+        LocalApiResponse::NetworkPolicy { snapshot } => {
+            writeln!(
+                out,
+                "Network policy revision={} editable={} custom_nodes={} data_relays={} signaling={} observation={}",
+                snapshot.revision,
+                snapshot.editable_by_local,
+                snapshot.custom_nodes.len(),
+                snapshot.data_relays.len(),
+                snapshot.signaling.len(),
+                snapshot.observation.len(),
+            )?;
+            if let Some(err) = snapshot.relay_auth_error.as_deref() {
+                writeln!(out, "Relay auth warning: {err}")?;
+            }
+            Ok(())
+        }
+        LocalApiResponse::CustomNodeProbe { result } => {
+            let caps = if result.detected_capabilities.is_empty() {
+                "none".to_owned()
+            } else {
+                result
+                    .detected_capabilities
+                    .iter()
+                    .map(|cap| match cap {
+                        miocube_types::network_policy::CustomNodeCapability::DataRelay => {
+                            "data-relay"
+                        }
+                        miocube_types::network_policy::CustomNodeCapability::Signaling => {
+                            "signaling"
+                        }
+                        miocube_types::network_policy::CustomNodeCapability::Observation => {
+                            "observation"
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let auth = match result.relay_auth {
+                Some(miocube_types::network_policy::RelayAuthProbeOutcome::Authenticated) => {
+                    "authenticated"
+                }
+                Some(miocube_types::network_policy::RelayAuthProbeOutcome::OpenNoTokenRequired) => {
+                    "open"
+                }
+                Some(miocube_types::network_policy::RelayAuthProbeOutcome::AuthDenied) => {
+                    "auth-denied"
+                }
+                Some(miocube_types::network_policy::RelayAuthProbeOutcome::Unreachable) => {
+                    "unreachable"
+                }
+                Some(miocube_types::network_policy::RelayAuthProbeOutcome::NotIrohRelay) => {
+                    "not-iroh-relay"
+                }
+                None => "n/a",
+            };
+            writeln!(
+                out,
+                "Probe {}: rtt_ms={} caps={} auth={}{}",
+                terminal_text(&result.canonical_url),
+                result
+                    .rtt_ms
+                    .map_or_else(|| "-".to_owned(), |ms| ms.to_string()),
+                caps,
+                auth,
+                result
+                    .detail
+                    .as_deref()
+                    .map_or_else(String::new, |e| format!(" detail={}", terminal_text(e))),
+            )
+        }
         LocalApiResponse::NetworkPrefs { prefs } => writeln!(
             out,
             "listen_port={} pause_member_relay_on_metered={}",

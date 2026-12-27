@@ -82,6 +82,7 @@ pub struct AgentDesktopSnapshot {
     pub interactive: bool,
     pub monitors: Vec<Rect>,
     pub cursor: Point,
+    pub refresh_hz: Vec<Option<u16>>,
 }
 
 /// Parameters passed to [`AgentBackend::start_stream`] when the Service starts
@@ -142,6 +143,7 @@ impl AgentDesktopEvents {
                 interactive: snapshot.interactive,
                 monitors: snapshot.monitors.clone(),
                 cursor: snapshot.cursor,
+                refresh_hz: snapshot.refresh_hz.clone(),
             })
     }
 
@@ -2460,10 +2462,16 @@ mod windows_backend {
     impl AgentBackend for WindowsAgentBackend {
         fn snapshot(&self) -> AgentDesktopSnapshot {
             let cursor = bound_desktop().and_then(|desktop| physical_cursor(&desktop));
+            let monitors = monitor_rects().unwrap_or_default();
+            let refresh_hz =
+                crate::desktop_stream::WindowsCaptureHost::query_display_refresh_hz_for_rects(
+                    &monitors,
+                );
             AgentDesktopSnapshot {
                 interactive: self.input.interactive() && cursor.is_ok(),
-                monitors: monitor_rects().unwrap_or_default(),
+                monitors,
                 cursor: cursor.unwrap_or_default(),
+                refresh_hz,
             }
         }
 
@@ -3088,6 +3096,7 @@ mod capture_exit_tests {
                 interactive: true,
                 monitors: vec![],
                 cursor: Point::default(),
+                refresh_hz: vec![],
             }
         }
 

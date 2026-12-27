@@ -708,7 +708,16 @@ async fn build_host_netcheck(
             let config = Some(runtime.resources.config().clone());
             let mut observation = NatObservation::from_endpoint(runtime.resources.endpoint());
             if observation.ipv4.is_none() && observation.ipv6.is_none() {
-                let samples = runtime.network_policy.run_policy_https_observation().await;
+                let bound = runtime
+                    .resources
+                    .endpoint()
+                    .bound_sockets()
+                    .into_iter()
+                    .next();
+                let samples = runtime
+                    .network_policy
+                    .run_policy_https_observation(bound)
+                    .await;
                 if !samples.is_empty() {
                     let mut mapping_samples = Vec::new();
                     for sample in &samples {

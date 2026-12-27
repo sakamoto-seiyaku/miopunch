@@ -981,9 +981,18 @@ impl NativeAdmission {
                     crate::resources::ResourceConfig::is_restricted_contact_carrier(address.id())
                 }
                 TransportAddr::Relay(url) => {
-                    self.coordinator.resources.as_ref().is_some_and(|cfg| {
-                        !cfg.allows(url.as_str(), crate::resources::ResourceUse::DataRelay)
-                    })
+                    if let Some(cfg) = self.coordinator.resources.as_ref() {
+                        let allows_data =
+                            cfg.allows(url.as_str(), crate::resources::ResourceUse::DataRelay);
+                        let allows_sig =
+                            cfg.allows(url.as_str(), crate::resources::ResourceUse::Signaling);
+                        if !allows_data && !allows_sig {
+                            return Err(ControlFailure::DataPathUnavailable.into_io());
+                        }
+                        !allows_data
+                    } else {
+                        false
+                    }
                 }
                 _ => false,
             };

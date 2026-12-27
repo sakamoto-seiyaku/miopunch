@@ -708,11 +708,13 @@ impl BrowserMemberConnection {
             let mut open_fut = Box::pin(association.wait_open()).fuse();
             let mut pending_report: Option<Value> = None;
             let mut opened = false;
+            let mut frame_reader = crate::rtc_wire::CancelSafeFrameReader::new();
+            let mut remote_candidates_applied: usize = 0;
             while !opened {
                 let mut read_fut = if remote_eoc_received {
                     Fuse::terminated()
                 } else {
-                    Box::pin(read_frame(&mut recv)).fuse()
+                    Box::pin(frame_reader.read_frame(&mut recv)).fuse()
                 };
                 let mut next_sig = if local_eoc_sent {
                     Fuse::terminated()
@@ -755,10 +757,14 @@ impl BrowserMemberConnection {
                                     if let Some(trickle) = parse_trickle_frame(&message, &attempt, &binding).map_err(error)? {
                                         match trickle {
                                             RtcTrickleFrame::TrickleCandidate { candidate, sdp_mid, sdp_mline_index } => {
+                                                if remote_candidates_applied >= crate::rtc_wire::MAX_BUFFERED_TRICKLE_CANDIDATES {
+                                                    return Err(error("RTC remote trickle candidate limit exceeded"));
+                                                }
                                                 association.ice_profile.check_remote_candidate(&candidate).map_err(error)?;
                                                 association
                                                     .add_remote_ice_candidate(&candidate, sdp_mid.as_deref(), sdp_mline_index)
                                                     .await?;
+                                                remote_candidates_applied += 1;
                                             }
                                             RtcTrickleFrame::EndOfCandidates => {
                                                 remote_eoc_received = true;
@@ -768,6 +774,9 @@ impl BrowserMemberConnection {
                                         pending_report = Some(message);
                                         remote_eoc_received = true;
                                     }
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                                    return Err(error(err));
                                 }
                                 Err(_) => {
                                     remote_eoc_received = true;
@@ -804,7 +813,7 @@ impl BrowserMemberConnection {
                 report
             } else {
                 loop {
-                    let msg = read_frame(&mut recv).await?;
+                    let msg = frame_reader.read_frame(&mut recv).await.map_err(error)?;
                     if parse_trickle_frame(&msg, &attempt, &binding)
                         .map_err(error)?
                         .is_none()

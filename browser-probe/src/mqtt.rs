@@ -80,11 +80,11 @@ struct ConnectRequest {
     #[serde(default)]
     disabled: Vec<String>,
     #[serde(default)]
-    auth_token: Option<String>,
+    auth_token: Option<miocube_types::host_ipc::LocalApiSecret>,
     #[serde(default)]
     network_id_hex: Option<String>,
     #[serde(default)]
-    secret_hex: Option<String>,
+    secret_hex: Option<miocube_types::host_ipc::LocalApiSecret>,
     #[serde(default)]
     generation: u64,
 }
@@ -104,7 +104,7 @@ struct State {
     service: Service,
     route: Route,
     key: Option<SideChannelKey>,
-    auth_token: Option<String>,
+    auth_token: Option<miocube_types::host_ipc::LocalApiSecret>,
     qualification: Qualification,
     pending: Vec<u8>,
     incoming: VecDeque<(Route, Vec<u8>)>,
@@ -164,7 +164,7 @@ impl State {
         let mut params = MqttConnectParams::new(client_id, 20);
         if let Some(token) = &self.auth_token {
             params.username = Some("miocube".into());
-            params.password = Some(token.clone());
+            params.password = Some(token.as_str().to_owned());
         }
         let wire_bytes = wire::encode_connect(&params).map_err(js_error)?;
         self.send_raw(socket, &wire_bytes)
@@ -284,11 +284,13 @@ impl BrowserMqttDatagram {
                     .map_err(js_error)?
                     .try_into()
                     .map_err(|_| js_error("network_id_hex must be 32 bytes"))?;
-                let sec: [u8; 32] = hex::decode(sec_hex)
+                let mut sec: [u8; 32] = hex::decode(sec_hex.as_str())
                     .map_err(js_error)?
                     .try_into()
                     .map_err(|_| js_error("secret_hex must be 32 bytes"))?;
-                Some(SideChannelKey::derive(&net, &sec, req.generation))
+                let derived = SideChannelKey::derive(&net, &sec, req.generation);
+                sec.fill(0);
+                Some(derived)
             }
             _ => None,
         };

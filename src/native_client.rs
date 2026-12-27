@@ -705,6 +705,8 @@ impl NativeClientRuntime {
         node.admission_gate()
             .register_protocol(crate::file_transfer::FILE_ALPN, ProtocolScope::Member);
         node.admission_gate()
+            .register_protocol(crate::policy_rescue::POLICY_SYNC_ALPN, ProtocolScope::Bootstrap);
+        node.admission_gate()
             .register_protocol(crate::service_policy::POLICY_ALPN, ProtocolScope::Member);
         node.admission_gate()
             .register_protocol(crate::device_operation::DEVICE_ALPN, ProtocolScope::Member);
@@ -875,6 +877,7 @@ impl NativeClientRuntime {
                 ADMISSION_ROTATION_ALPN.to_vec(),
                 ROTATION_DELIVERY_ALPN.to_vec(),
                 crate::policy_rescue::POLICY_RESCUE_ALPN.to_vec(),
+                crate::policy_rescue::POLICY_SYNC_ALPN.to_vec(),
                 MEMBER_MESSAGE.to_vec(),
                 crate::connection_coordinator::MEMBER_ALPN.to_vec(),
                 #[cfg(feature = "rtc-probe")]
@@ -904,6 +907,48 @@ impl NativeClientRuntime {
         let cancel = CancellationToken::new();
         let rotation_confirmation = Arc::new(RotationConfirmation::default());
         let removal_commits = tokio_util::task::TaskTracker::new();
+        {
+            let fanout_node = node.clone();
+            let fanout_resources = Arc::downgrade(&resources);
+            let fanout_policy = network_policy.clone();
+            let fanout_tracker = removal_commits.clone();
+            let fanout_cancel = cancel.clone();
+            network_policy.set_resealed_broadcast_hook(Arc::new(move |signed| {
+                let Some(resources) = fanout_resources.upgrade() else {
+                    return;
+                };
+                let node = fanout_node.clone();
+                let net_policy = fanout_policy.clone();
+                let tracker = fanout_tracker.clone();
+                let inner_tracker = tracker.clone();
+                let cancel = fanout_cancel.clone();
+                tracker.spawn(async move {
+                    let gate = node.lock().await.admission_gate().clone();
+                    if let Some((_, peers)) = gate.member_contact_snapshot(None) {
+                        for peer in peers {
+                            let node = node.clone();
+                            let resources = resources.clone();
+                            let net_policy = net_policy.clone();
+                            let offered = signed.clone();
+                            let cancel = cancel.clone();
+                            inner_tracker.spawn(async move {
+                                tokio::select! {
+                                    _ = cancel.cancelled() => {},
+                                    _ = crate::native_network_policy::sync_policy_with_peer(
+                                        peer,
+                                        &node,
+                                        &resources,
+                                        &net_policy,
+                                        Some(offered),
+                                        crate::resources::ContactClass::Foreground,
+                                    ) => {},
+                                }
+                            });
+                        }
+                    }
+                });
+            }));
+        }
         let replacement_qualification = Arc::new(ReplacementQualification {
             node: node.clone(),
             services: services.clone(),
@@ -1062,6 +1107,50 @@ impl NativeClientRuntime {
                         loop {
                             files.wait_for_reconciliation().await;
                             files.reconcile_receives(&resources).await;
+                        }
+                    });
+                }
+                // Watch relay/network transitions + periodic check so
+                // `pause_member_relay_on_metered` dynamically reacts when
+                // switching between Wi-Fi and cellular/metered links.
+                {
+                    let node = node.clone();
+                    let resources = resources.clone();
+                    let net_policy = network_policy_for_listener.clone();
+                    let cancel = cancel.clone();
+                    background.spawn(async move {
+                        use n0_watcher::Watcher as _;
+                        let mut relay_stream = resources.endpoint().home_relay_status().stream();
+                        let mut interval = tokio::time::interval(Duration::from_secs(15));
+                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        let mut obs_tick: u32 = 0;
+                        loop {
+                            let network_changed = tokio::select! {
+                                _ = cancel.cancelled() => break,
+                                _ = interval.tick() => {
+                                    obs_tick = obs_tick.wrapping_add(1);
+                                    obs_tick == 1 || obs_tick.is_multiple_of(20)
+                                }
+                                next = futures_util::StreamExt::next(&mut relay_stream) => {
+                                    if next.is_none() {
+                                        break;
+                                    }
+                                    true
+                                }
+                            };
+                            let guard = node.lock().await;
+                            let _ = net_policy
+                                .refresh_metered_forwarding(&guard, &resources)
+                                .await;
+                            drop(guard);
+                            if network_changed {
+                                let bound = resources
+                                    .endpoint()
+                                    .bound_sockets()
+                                    .into_iter()
+                                    .next();
+                                let _ = net_policy.run_policy_https_observation(bound).await;
+                            }
                         }
                     });
                 }
@@ -1245,6 +1334,18 @@ impl NativeClientRuntime {
                                             iroh::protocol::ControlProtocolHandler::accept(
                                                 &handler, connection,
                                             ),
+                                        )
+                                        .await;
+                                    }
+                                    return;
+                                }
+                                if alpn == crate::policy_rescue::POLICY_SYNC_ALPN {
+                                    if let Ok(Ok(connection)) = tokio::time::timeout_at(deadline, accepting.into_control()).await {
+                                        let _ = crate::native_network_policy::handle_incoming_policy_sync(
+                                            &connection,
+                                            &node,
+                                            &resources,
+                                            &policy_runtime,
                                         )
                                         .await;
                                     }
@@ -5004,9 +5105,24 @@ impl NativeClient {
     pub async fn network_policy_snapshot(
         &self,
     ) -> Result<miocube_types::network_policy::NetworkPolicySnapshotDto, ClientError> {
+        use n0_watcher::Watcher as _;
         let runtime = self.runtime();
         let holds_genesis = runtime.node.lock().await.saved_genesis_credential().is_ok();
-        Ok(runtime.network_policy.snapshot_dto(holds_genesis).await)
+        let relay_auth_error = runtime
+            .resources
+            .endpoint()
+            .relay_statuses()
+            .get()
+            .into_iter()
+            .find_map(|(url, status)| {
+                status
+                    .auth_denied_reason()
+                    .map(|reason| format!("中继 {url} 鉴权被拒绝：{reason}"))
+            });
+        Ok(runtime
+            .network_policy
+            .snapshot_dto(holds_genesis, relay_auth_error)
+            .await)
     }
 
     pub async fn save_network_policy(
@@ -5021,9 +5137,9 @@ impl NativeClient {
                 .seal_and_apply_genesis_policy(&node, &runtime.resources, policy)
                 .await?
         };
-        // Immediately fan out the newly sealed SignedNetworkPolicy in the
-        // background over bounded POLICY_RESCUE_ALPN so online peers converge
-        // without waiting for the next maintenance tick.
+        // Immediately fan out the newly sealed SignedNetworkPolicy using the
+        // runtime's tracked task set & cancel token so shutdown cleanly aborts
+        // any in-flight broadcasts.
         let gate = runtime.node.lock().await.admission_gate().clone();
         if let Some((_, peers)) = gate.member_contact_snapshot(None) {
             for peer in peers {
@@ -5031,16 +5147,19 @@ impl NativeClient {
                 let resources = runtime.resources.clone();
                 let net_policy = runtime.network_policy.clone();
                 let offered = signed.clone();
-                tokio::spawn(async move {
-                    let _ = crate::native_network_policy::sync_policy_with_peer(
-                        peer,
-                        &node,
-                        &resources,
-                        &net_policy,
-                        Some(offered),
-                        crate::resources::ContactClass::Foreground,
-                    )
-                    .await;
+                let cancel = runtime.cancel.clone();
+                runtime.removal_commits.spawn(async move {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {},
+                        _ = crate::native_network_policy::sync_policy_with_peer(
+                            peer,
+                            &node,
+                            &resources,
+                            &net_policy,
+                            Some(offered),
+                            crate::resources::ContactClass::Foreground,
+                        ) => {},
+                    }
                 });
             }
         }
@@ -5077,9 +5196,20 @@ impl NativeClient {
         url: &str,
         auth_token: Option<&str>,
     ) -> Result<miocube_types::network_policy::CustomNodeProbeResult, ClientError> {
+        let saved_token = if auth_token.is_none_or(|t| t.trim().is_empty()) {
+            let runtime = self.runtime();
+            let (current_policy, _) = runtime.network_policy.current_policy_and_signed().await;
+            current_policy.relay_auth_token(url).cloned()
+        } else {
+            None
+        };
+        let effective_token = auth_token
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .or_else(|| saved_token.as_ref().map(|s| s.as_str()));
         crate::node_probe::probe_custom_node(
             url,
-            auth_token,
+            effective_token,
             std::time::Duration::from_secs(5),
         )
         .await
