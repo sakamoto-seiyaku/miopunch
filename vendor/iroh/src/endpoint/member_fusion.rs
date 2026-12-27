@@ -461,11 +461,21 @@ impl<A: MemberFusionAdmission> Admission<A> {
         if let Some(allowed) = &self.custom_data_limit {
             custom.retain(|id| allowed.contains(id));
         }
-        let permit = if connection.paths().iter().any(|path| {
+        let relay_policy = &connection.endpoint.inner.static_config.relay_resource_policy;
+        let is_restricted_bootstrap = connection.paths().iter().any(|path| {
             path.id() == PathId::ZERO
-                && matches!(path.remote_addr(), TransportAddr::Custom(address)
-                    if self.inner.permits_restricted_contact(address))
-        }) {
+                && match path.remote_addr() {
+                    TransportAddr::Custom(address) => {
+                        self.inner.permits_restricted_contact(address)
+                    }
+                    TransportAddr::Relay(url) => {
+                        !relay_policy.allows(url, RelayResourceUse::DataRelay)
+                            && relay_policy.allows(url, RelayResourceUse::Signaling)
+                    }
+                    _ => false,
+                }
+        });
+        let permit = if is_restricted_bootstrap {
             if let Some(outcome) = self.inner.prepare_member_data(connection, &custom).await? {
                 return Ok(outcome);
             }

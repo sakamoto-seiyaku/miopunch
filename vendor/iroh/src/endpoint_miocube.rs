@@ -64,7 +64,7 @@ pub use crate::socket::{
 };
 
 /// Independent relay and address-observation permission at resource access.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RelayResourceUse {
     /// Encrypted endpoint packets via the relay actor.
     DataRelay,

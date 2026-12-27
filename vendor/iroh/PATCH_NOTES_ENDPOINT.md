@@ -44,3 +44,9 @@ traversal and waits for its physical work to release before taking over.
 A confirmed relay connection failure releases its candidate slot promptly,
 while retries stay inside the original validation window with bounded backoff.
 Other permitted candidates can advance without losing transient relay recovery.
+
+Signaling-only `iroh-relay` URLs (`!allows(DataRelay) && allows(Signaling)`)
+are routed into the `restricted` bootstrap bucket in `member_fusion/dial.rs`
+and treated as `restricted_bootstrap` on initial `PathId::ZERO` control setup,
+never qualifying as business data paths; `RestrictedEndpoint::remove_relay`
+supports live hot-removal alongside `insert_relay`.

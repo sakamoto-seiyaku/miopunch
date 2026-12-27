@@ -610,9 +610,9 @@ mod tests {
         settings.transport.business_channel.recovery_ms = 1500;
         settings.transport.congestion_control = Some(iroh::endpoint::CongestionControl::Cubic);
         assert!(
-            crate::client_invitation::BootstrapContact {
-                relays: settings.contact.relays.clone()
-            }
+            crate::client_invitation::BootstrapContact::from_relay_urls(
+                settings.contact.relays.clone()
+            )
             .validate()
             .is_err()
         );

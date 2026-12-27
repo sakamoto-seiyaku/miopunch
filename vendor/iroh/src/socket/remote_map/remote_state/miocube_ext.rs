@@ -686,7 +686,7 @@ impl RemoteStateActor {
             let _ = path.set_status(PathStatus::Available);
         }
         for (id, addr) in &state.paths {
-            if addr.is_custom() {
+            if addr.is_custom() || addr.is_relay() {
                 if let Some(path) = conn.path(*id) {
                     match path.close() {
                         Ok(()) | Err(noq_proto::ClosePathError::ClosedPath) => {
@@ -2054,7 +2054,9 @@ impl State {
         {
             return Ok(None);
         }
-        if conn_state.purpose == ConnectionPurpose::Data && open_4tuple.is_custom() {
+        if conn_state.purpose == ConnectionPurpose::Data
+            && (open_4tuple.is_custom() || open_4tuple.is_relay())
+        {
             return Err("control path forbidden on data connection");
         }
         if conn_state.forbids(open_4tuple) {
@@ -4083,7 +4085,8 @@ impl RemoteStateActor {
                 let Some(path) = conn.path(*path_id) else {
                     continue;
                 };
-                if (conn_state.purpose == ConnectionPurpose::Data && path_fourtuple.is_custom())
+                if (conn_state.purpose == ConnectionPurpose::Data
+                    && (path_fourtuple.is_custom() || path_fourtuple.is_relay()))
                     || conn_state.forbids(path_fourtuple)
                 {
                     let _ = path.close();

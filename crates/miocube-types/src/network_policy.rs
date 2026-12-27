@@ -8,10 +8,41 @@ use serde::{Deserialize, Serialize};
 use crate::{VerifyingKeyId, host_ipc::LocalApiSecret};
 
 pub const OFFICIAL_HTTPS_OBSERVER_URL: &str = "https://observe.jasper1024.com";
+pub const OFFICIAL_HTTPS_OBSERVER_DEFAULT_PATH: &str = "/observe.txt";
 pub const OFFICIAL_IROH_RELAY_URL: &str = "https://relay.n0.iroh.link";
+pub const OFFICIAL_IROH_REGIONAL_RELAY_URLS: [&str; 4] = [
+    "https://aps1-1.relay.n0.iroh.link.",
+    "https://euc1-1.relay.n0.iroh.link.",
+    "https://use1-1.relay.n0.iroh.link.",
+    "https://usw1-1.relay.n0.iroh.link.",
+];
 pub const OFFICIAL_CLOUDFLARE_STUN_URL: &str = "stun://stun.cloudflare.com:3478";
 pub const OFFICIAL_MQTT_SIGNALING_URL: &str = "mqtts://broker.emqx.io:8883";
 pub const OFFICIAL_IRC_SIGNALING_URL: &str = "ircs://irc.ergo.chat:6697";
+
+fn trim_relay_url_for_compare(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    lower.strip_suffix('.').unwrap_or(&lower).to_owned()
+}
+
+/// Returns `true` when `raw` is the logical official Iroh relay pool handle
+/// (`https://relay.n0.iroh.link`).
+pub fn is_official_iroh_relay_handle(raw: &str) -> bool {
+    trim_relay_url_for_compare(raw) == OFFICIAL_IROH_RELAY_URL
+}
+
+/// Returns `true` when `raw` is either [`OFFICIAL_IROH_RELAY_URL`] or one of the
+/// upstream official Number0 regional production relay servers.
+pub fn is_official_iroh_relay_url(raw: &str) -> bool {
+    let candidate = trim_relay_url_for_compare(raw);
+    if candidate == OFFICIAL_IROH_RELAY_URL {
+        return true;
+    }
+    OFFICIAL_IROH_REGIONAL_RELAY_URLS
+        .iter()
+        .any(|regional| trim_relay_url_for_compare(regional) == candidate)
+}
 
 pub const MAX_CUSTOM_NODES: usize = 32;
 pub const MAX_POLICY_RULES_PER_TABLE: usize = 64;

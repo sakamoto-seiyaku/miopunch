@@ -1568,7 +1568,7 @@ mod tests {
     #[test]
     fn concurrent_tx_capacity_check_and_enqueue_never_race_to_full() {
         let queue = Arc::new(DatagramQueue::new(64, 64));
-        queue.open();
+        let _ = queue.open();
         let lock = Arc::new(Mutex::new(()));
         let done = Arc::new(AtomicBool::new(false));
         let payload = [0xABu8; 32];

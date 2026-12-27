@@ -43,6 +43,109 @@ pub enum PathPreference {
     PreferRelay,
 }
 
+/// Ordered data-relay table entry used to rank permitted relay candidates.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RelayPriorityEntry {
+    /// Explicit member relay peer (`DataRelayRule::PreferredPeer`).
+    PreferredPeer(iroh::EndpointId),
+    /// Explicit external `iroh-relay` URL (`DataRelayRule::ExternalRelay`).
+    ExternalRelay(iroh::RelayUrl),
+}
+
+/// Explicit relay priority ordering derived from the user's `DataRelay` table.
+///
+/// Lower rank values have higher priority (`Some(0)` is highest). Unranked
+/// fallback member relays and unranked external relays receive `None` and sort
+/// after all ranked entries.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RelayPriorityPolicy {
+    /// User-ordered preferred member relay peers (index 0 is highest priority).
+    pub preferred_peers: Vec<iroh::EndpointId>,
+    /// Unified table rank for each preferred member peer when interleaved with
+    /// external relays in a single `DataRelay` table.
+    pub preferred_peer_ranks: HashMap<iroh::EndpointId, u16>,
+    /// Unified table rank for each external `iroh-relay` URL.
+    pub external_relay_ranks: HashMap<iroh::RelayUrl, u16>,
+}
+
+impl RelayPriorityPolicy {
+    /// Build a relay priority policy from an ordered list of preferred member relay peers.
+    pub fn with_preferred_peers(peers: impl IntoIterator<Item = iroh::EndpointId>) -> Self {
+        let mut preferred_peers = Vec::new();
+        let mut preferred_peer_ranks = HashMap::new();
+        for peer in peers {
+            if !preferred_peer_ranks.contains_key(&peer)
+                && let Ok(rank) = u16::try_from(preferred_peers.len())
+            {
+                preferred_peer_ranks.insert(peer, rank);
+                preferred_peers.push(peer);
+            }
+        }
+        Self {
+            preferred_peers,
+            preferred_peer_ranks,
+            external_relay_ranks: HashMap::new(),
+        }
+    }
+
+    /// Build a unified relay priority policy from an ordered `DataRelay` table
+    /// containing interleaved `PreferredPeer` and `ExternalRelay` entries.
+    pub fn from_ordered_relays(entries: impl IntoIterator<Item = RelayPriorityEntry>) -> Self {
+        let mut preferred_peers = Vec::new();
+        let mut preferred_peer_ranks = HashMap::new();
+        let mut external_relay_ranks = HashMap::new();
+        let mut next_rank = 0u16;
+        for entry in entries {
+            match entry {
+                RelayPriorityEntry::PreferredPeer(peer) => {
+                    if !preferred_peer_ranks.contains_key(&peer) {
+                        preferred_peer_ranks.insert(peer, next_rank);
+                        preferred_peers.push(peer);
+                        next_rank = next_rank.saturating_add(1);
+                    }
+                }
+                RelayPriorityEntry::ExternalRelay(url) => {
+                    if !external_relay_ranks.contains_key(&url) {
+                        external_relay_ranks.insert(url, next_rank);
+                        next_rank = next_rank.saturating_add(1);
+                    }
+                }
+            }
+        }
+        Self {
+            preferred_peers,
+            preferred_peer_ranks,
+            external_relay_ranks,
+        }
+    }
+
+    /// Explicit 0-based rank for a preferred member relay peer, if configured.
+    pub fn preferred_peer_rank(&self, peer: &iroh::EndpointId) -> Option<u16> {
+        self.preferred_peer_ranks.get(peer).copied().or_else(|| {
+            self.preferred_peers
+                .iter()
+                .position(|candidate| candidate == peer)
+                .and_then(|idx| u16::try_from(idx).ok())
+        })
+    }
+
+    /// Explicit 0-based rank for an external `iroh-relay` URL, if configured.
+    pub fn external_relay_rank(&self, url: &iroh::RelayUrl) -> Option<u16> {
+        self.external_relay_ranks.get(url).copied()
+    }
+
+    /// Explicit 0-based rank for a relay transport address (`MID1` member relay
+    /// or external `iroh-relay`), or `None` for unranked / direct paths.
+    pub fn relay_rank(&self, address: &iroh::TransportAddr) -> Option<u16> {
+        match address {
+            iroh::TransportAddr::Custom(custom) => crate::shared_member_relay::relay_via(custom)
+                .and_then(|via| self.preferred_peer_rank(&via)),
+            iroh::TransportAddr::Relay(url) => self.external_relay_rank(url),
+            _ => None,
+        }
+    }
+}
+
 /// Bounded reevaluation of existing paths, separate from discovery/probe budgets.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -73,6 +176,28 @@ impl PathSelectionPolicy {
     ) -> std::io::Result<Arc<dyn ConnectionPathSelector>> {
         let carriers = CarrierClasses::native(rtc_installed);
         self.selector_with_carriers(carriers)
+    }
+
+    /// Build a native selector with explicit ordered `DataRelay` priority rankings.
+    pub fn native_selector_with_relay_priority(
+        &self,
+        rtc_installed: bool,
+        relay_priority: RelayPriorityPolicy,
+    ) -> std::io::Result<Arc<dyn ConnectionPathSelector>> {
+        let carriers = CarrierClasses::native(rtc_installed).with_relay_priority(relay_priority);
+        self.selector_with_carriers(carriers)
+    }
+
+    /// Build a native selector with an ordered list of preferred member relay peers.
+    pub fn selector_with_preferred_peers(
+        &self,
+        rtc_installed: bool,
+        preferred_peers: impl IntoIterator<Item = iroh::EndpointId>,
+    ) -> std::io::Result<Arc<dyn ConnectionPathSelector>> {
+        self.native_selector_with_relay_priority(
+            rtc_installed,
+            RelayPriorityPolicy::with_preferred_peers(preferred_peers),
+        )
     }
 
     /// Only browser-installed carriers participate; never inherit native TCP.
@@ -108,6 +233,8 @@ impl PathSelectionPolicy {
 pub struct CarrierClasses {
     direct: Arc<[u64]>,
     relay: Arc<[u64]>,
+    relay_priority: RelayPriorityPolicy,
+    live_relay_priority: Option<Arc<std::sync::RwLock<RelayPriorityPolicy>>>,
 }
 
 impl CarrierClasses {
@@ -118,7 +245,42 @@ impl CarrierClasses {
         Self {
             direct: direct.into_iter().collect(),
             relay: relay.into_iter().collect(),
+            relay_priority: RelayPriorityPolicy::default(),
+            live_relay_priority: None,
         }
+    }
+
+    pub fn with_relay_priority(mut self, relay_priority: RelayPriorityPolicy) -> Self {
+        self.relay_priority = relay_priority;
+        self
+    }
+
+    pub fn with_live_relay_priority(
+        mut self,
+        live_relay_priority: Arc<std::sync::RwLock<RelayPriorityPolicy>>,
+    ) -> Self {
+        self.live_relay_priority = Some(live_relay_priority);
+        self
+    }
+
+    pub fn with_preferred_peers(
+        mut self,
+        preferred_peers: impl IntoIterator<Item = iroh::EndpointId>,
+    ) -> Self {
+        self.relay_priority = RelayPriorityPolicy::with_preferred_peers(preferred_peers);
+        self
+    }
+
+    pub fn relay_priority(&self) -> &RelayPriorityPolicy {
+        &self.relay_priority
+    }
+
+    pub fn relay_rank(&self, address: &iroh::TransportAddr) -> Option<u16> {
+        if let Some(live) = &self.live_relay_priority {
+            let guard = live.read().unwrap_or_else(|e| e.into_inner());
+            return guard.relay_rank(address);
+        }
+        self.relay_priority.relay_rank(address)
     }
 
     pub fn native(rtc_installed: bool) -> Self {
@@ -222,8 +384,10 @@ enum PeerStatus {
 /// The score uses measured RTT after carrier preference, with unchanged jitter
 /// hysteresis. Keeping this value separate makes the same rule testable without
 /// constructing or authorizing a synthetic connection path.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct PathScore(u8, Duration);
+#[cfg(test)]
 impl PathScore {
     pub(crate) fn should_replace(self, current: Option<Self>) -> bool {
         current.is_none_or(|old| {
@@ -275,10 +439,14 @@ impl ConnectionPathSelector for QualityPathSelector {
                     });
                 let sample = path.sample;
                 let baseline_rtt = sample.min_rtt.unwrap_or(sample.rtt);
+                let preferred_peer_rank = (!is_direct)
+                    .then(|| self.carriers.relay_rank(&path.remote))
+                    .flatten();
                 MemberCandidate {
                     index,
                     path_id: path.path_id,
                     tier,
+                    preferred_peer_rank,
                     is_current: path.current,
                     is_suspect: path.suspect,
                     fresh_ack: path.fresh_ack,
@@ -348,22 +516,67 @@ fn biased_baseline(baseline: Duration, remote_ip: Option<IpAddr>) -> i128 {
     (baseline.as_nanos() as i128).saturating_sub(bias)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct OrdinaryScore {
+    tier: u8,
+    is_direct: bool,
+    relay_rank: Option<u16>,
+    rtt: Duration,
+}
+
+impl OrdinaryScore {
+    fn is_better_than(self, other: Self) -> bool {
+        if self.tier != other.tier {
+            return self.tier < other.tier;
+        }
+        if !self.is_direct && !other.is_direct {
+            let a = self.relay_rank.unwrap_or(u16::MAX);
+            let b = other.relay_rank.unwrap_or(u16::MAX);
+            if a != b {
+                return a < b;
+            }
+        }
+        self.rtt < other.rtt
+    }
+
+    fn should_replace(self, current: Option<Self>) -> bool {
+        current.is_none_or(|old| {
+            if self.tier != old.tier {
+                return self.tier < old.tier;
+            }
+            if !self.is_direct && !old.is_direct {
+                let a = self.relay_rank.unwrap_or(u16::MAX);
+                let b = old.relay_rank.unwrap_or(u16::MAX);
+                if a != b {
+                    return a < b;
+                }
+            }
+            self.rtt.saturating_add(Duration::from_millis(5)) <= old.rtt
+        })
+    }
+}
+
 fn decide_ordinary<'round>(
     round: QualifiedRound<'round, '_>,
     current_suspect: bool,
 ) -> PathDecision<'round> {
     let mut decision = PathDecision::empty(round.identity);
-    let mut best = None;
+    let mut best: Option<(usize, OrdinaryScore)> = None;
     let mut current = None;
     for path in round.candidates {
         if path.is_suspect || (current_suspect && !path.fresh_ack) {
             continue;
         }
-        let score = PathScore(path.tier, path.rtt);
+        let score = OrdinaryScore {
+            tier: path.tier,
+            is_direct: path.is_direct,
+            relay_rank: path.preferred_peer_rank,
+            rtt: path.rtt,
+        };
         if path.is_current {
             current = Some(score);
         }
-        if best.is_none_or(|(_, previous)| score < previous) {
+        if best.is_none_or(|(_, previous)| score.is_better_than(previous)) {
             best = Some((path.index, score));
         }
     }
@@ -606,6 +819,8 @@ struct MemberCandidate {
     index: usize,
     path_id: u32,
     tier: u8,
+    /// Explicit 0-based `DataRelay` priority rank for relay paths (`None` = unranked).
+    preferred_peer_rank: Option<u16>,
     is_current: bool,
     is_suspect: bool,
     fresh_ack: bool,
@@ -658,14 +873,26 @@ fn baseline_upgrade_margin(current_baseline: Duration) -> Duration {
 
 struct InitialRanking {
     degraded: BTreeSet<u32>,
-    minima: HashMap<(bool, u8), i128>,
+    minima: HashMap<(bool, u8, u16), i128>,
 }
 
 impl InitialRanking {
+    fn relay_rank_key(candidate: &MemberCandidate) -> u16 {
+        if candidate.is_direct {
+            0
+        } else {
+            candidate.preferred_peer_rank.unwrap_or(u16::MAX)
+        }
+    }
+
     fn new(candidates: &[MemberCandidate], degraded: BTreeSet<u32>) -> Self {
-        let mut minima: HashMap<(bool, u8), i128> = HashMap::new();
+        let mut minima: HashMap<(bool, u8, u16), i128> = HashMap::new();
         for candidate in candidates.iter().filter(|candidate| !candidate.is_suspect) {
-            let group = (degraded.contains(&candidate.path_id), candidate.tier);
+            let group = (
+                degraded.contains(&candidate.path_id),
+                candidate.tier,
+                Self::relay_rank_key(candidate),
+            );
             minima
                 .entry(group)
                 .and_modify(|min| *min = (*min).min(candidate.biased_baseline_ns))
@@ -675,8 +902,16 @@ impl InitialRanking {
     }
 
     fn compare(&self, a: &MemberCandidate, b: &MemberCandidate) -> std::cmp::Ordering {
-        let group_a = (self.degraded.contains(&a.path_id), a.tier);
-        let group_b = (self.degraded.contains(&b.path_id), b.tier);
+        let group_a = (
+            self.degraded.contains(&a.path_id),
+            a.tier,
+            Self::relay_rank_key(a),
+        );
+        let group_b = (
+            self.degraded.contains(&b.path_id),
+            b.tier,
+            Self::relay_rank_key(b),
+        );
         let within = |candidate: &MemberCandidate, group| {
             let min = self
                 .minima
@@ -1114,6 +1349,10 @@ fn decide<'round>(
                     && !is_degraded(best)
                     && best.path_id != current.path_id =>
             {
+                let relay_priority_upgrade = !best.is_direct
+                    && !current.is_direct
+                    && best.preferred_peer_rank.unwrap_or(u16::MAX)
+                        < current.preferred_peer_rank.unwrap_or(u16::MAX);
                 let same_scope_udp_over_tcp = best.is_direct
                     && current.is_direct
                     && current.is_tcp
@@ -1124,7 +1363,11 @@ fn decide<'round>(
                             .biased_baseline_ns
                             .saturating_add(SAME_SCOPE_UDP_TOLERANCE_NS);
 
-                if same_scope_udp_over_tcp {
+                if relay_priority_upgrade {
+                    conn.upgrade_candidate = None;
+                    conn.udp_takeover = None;
+                    decision.switch_to = Some(best.index);
+                } else if same_scope_udp_over_tcp {
                     conn.upgrade_candidate = None;
                     let ready = match conn.udp_takeover {
                         Some(state)
@@ -1379,6 +1622,7 @@ mod member_fusion_selector_tests {
             index,
             path_id,
             tier: 0,
+            preferred_peer_rank: None,
             is_current: false,
             is_suspect: false,
             fresh_ack: false,
@@ -1406,6 +1650,7 @@ mod member_fusion_selector_tests {
             index,
             path_id,
             tier: 1,
+            preferred_peer_rank: None,
             is_current: false,
             is_suspect: false,
             fresh_ack: false,
@@ -1462,6 +1707,50 @@ mod member_fusion_selector_tests {
             &[relay2, direct2],
         );
         assert_eq!(d2.switch_to, Some(0));
+    }
+
+    #[test]
+    fn member_decide_promotes_higher_ranked_preferred_peer_and_fails_over_when_degraded() {
+        let mut mem = MemberFusionMemory::default();
+        let t0 = Instant::now();
+
+        let mut fallback = make_relay(0, 10, 15);
+        fallback.is_current = true;
+        fallback.preferred_peer_rank = None;
+
+        let mut preferred_1 = make_relay(1, 11, 50);
+        preferred_1.preferred_peer_rank = Some(1);
+
+        let mut preferred_0 = make_relay(2, 12, 80);
+        preferred_0.preferred_peer_rank = Some(0);
+
+        // Immediately promotes from unranked fallback to preferred_0 (rank 0) with 0 cooldown.
+        let d1 = evaluate_member_fusion(
+            &mut mem,
+            &(77, 1),
+            Some(true),
+            false,
+            t0,
+            &[fallback.clone(), preferred_1.clone(), preferred_0.clone()],
+        );
+        assert_eq!(d1.switch_to, Some(2));
+
+        // If rank 0 becomes degraded (PTO burst >= 3), fail over to rank 1 (preferred_1),
+        // not unranked fallback despite fallback's lower RTT.
+        let mut degraded_0 = preferred_0;
+        degraded_0.is_current = true;
+        degraded_0.pto_count = 3;
+        fallback.is_current = false;
+
+        let d2 = evaluate_member_fusion(
+            &mut mem,
+            &(77, 1),
+            Some(true),
+            false,
+            t0 + Duration::from_secs(2),
+            &[fallback, preferred_1, degraded_0],
+        );
+        assert_eq!(d2.switch_to, Some(1));
     }
 
     #[test]
@@ -3101,5 +3390,88 @@ mod unified_path_selection_tests {
             assert_eq!(select(Some(0), 20, Some(15), false), Some(1));
             assert_eq!(select(Some(1), 15, Some(20), false), Some(0));
         }
+    }
+
+    #[test]
+    fn ordered_preferred_peer_relay_priority_outranks_fallback_and_lower_external_relay() {
+        use super::{RelayPriorityEntry, RelayPriorityPolicy};
+        use crate::shared_member_relay::relay_address;
+        use iroh::{TransportAddr, endpoint::transports::PathSelectionContext};
+
+        let p0 = iroh::SecretKey::generate().public();
+        let p1 = iroh::SecretKey::generate().public();
+        let fallback = iroh::SecretKey::generate().public();
+        let ext_low: iroh::RelayUrl = "https://low.relay.example/".parse().unwrap();
+        let ext_high: iroh::RelayUrl = "https://high.relay.example/".parse().unwrap();
+
+        let addr_p0 = TransportAddr::Custom(relay_address(p0, [1; 16]));
+        let addr_p1 = TransportAddr::Custom(relay_address(p1, [2; 16]));
+        let addr_fallback = TransportAddr::Custom(relay_address(fallback, [3; 16]));
+        let addr_ext_low = TransportAddr::Relay(ext_low.clone());
+        let addr_ext_high = TransportAddr::Relay(ext_high.clone());
+
+        // Table order: p0 (rank 0) > p1 (rank 1) > ext_low (rank 2) > unranked fallback (None).
+        let priority = RelayPriorityPolicy::from_ordered_relays([
+            RelayPriorityEntry::PreferredPeer(p0),
+            RelayPriorityEntry::PreferredPeer(p1),
+            RelayPriorityEntry::ExternalRelay(ext_low.clone()),
+        ]);
+        assert_eq!(priority.relay_rank(&addr_p0), Some(0));
+        assert_eq!(priority.relay_rank(&addr_p1), Some(1));
+        assert_eq!(priority.relay_rank(&addr_ext_low), Some(2));
+        assert_eq!(priority.relay_rank(&addr_fallback), None);
+
+        let selector = PathSelectionPolicy::default()
+            .native_selector_with_relay_priority(false, priority)
+            .unwrap();
+
+        // Even when fallback and ext_low have much lower RTT, rank 0 (p0) wins.
+        assert_eq!(
+            PathSelectionContext::test_observed_selection(
+                selector.as_ref(),
+                None,
+                &[
+                    (addr_fallback.clone(), Some(Duration::from_millis(5))),
+                    (addr_ext_low.clone(), Some(Duration::from_millis(10))),
+                    (addr_p1.clone(), Some(Duration::from_millis(40))),
+                    (addr_p0.clone(), Some(Duration::from_millis(90))),
+                ],
+            ),
+            Some(3),
+        );
+
+        // When currently on unranked fallback (idx 0) and p1 (idx 2) is open, switch to p1.
+        assert_eq!(
+            PathSelectionContext::test_observed_selection(
+                selector.as_ref(),
+                Some(0),
+                &[
+                    (addr_fallback.clone(), Some(Duration::from_millis(5))),
+                    (addr_ext_low.clone(), Some(Duration::from_millis(10))),
+                    (addr_p1.clone(), Some(Duration::from_millis(80))),
+                ],
+            ),
+            Some(2),
+        );
+
+        // When an external relay is explicitly ranked above a preferred peer, honor table order.
+        let ext_first = RelayPriorityPolicy::from_ordered_relays([
+            RelayPriorityEntry::ExternalRelay(ext_high),
+            RelayPriorityEntry::PreferredPeer(p0),
+        ]);
+        let ext_first_selector = PathSelectionPolicy::default()
+            .native_selector_with_relay_priority(false, ext_first)
+            .unwrap();
+        assert_eq!(
+            PathSelectionContext::test_observed_selection(
+                ext_first_selector.as_ref(),
+                None,
+                &[
+                    (addr_p0.clone(), Some(Duration::from_millis(10))),
+                    (addr_ext_high.clone(), Some(Duration::from_millis(75))),
+                ],
+            ),
+            Some(1),
+        );
     }
 }

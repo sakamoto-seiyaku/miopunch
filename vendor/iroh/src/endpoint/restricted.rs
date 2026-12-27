@@ -817,6 +817,11 @@ impl RestrictedEndpoint {
         self.inner.insert_relay(relay, config).await;
     }
 
+    /// Remove a relay from this endpoint's active transport relay map.
+    pub async fn remove_relay(&self, relay: &crate::RelayUrl) -> Option<Arc<crate::RelayConfig>> {
+        self.inner.remove_relay(relay).await
+    }
+
     /// Build a server configuration for [`RestrictedIncoming::accept_with`].
     ///
     /// Custom TLS configuration does not expose early business handles or bypass

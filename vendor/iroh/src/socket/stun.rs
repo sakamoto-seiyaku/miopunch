@@ -20,6 +20,8 @@ use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use n0_watcher::Watcher as _;
 
 const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
+/// Maximum number of distinct Anycast IPs resolved per observer hostname and address family.
+const MAX_OBSERVATION_IPS_PER_FAMILY: usize = 2;
 type Transaction = [u8; 12];
 
 #[derive(Debug)]
@@ -188,12 +190,19 @@ impl EndpointInner {
         }
     }
 
-    pub(crate) async fn resolve_observation_addr(
+    pub(crate) async fn resolve_observation_addrs(
         &self,
         observer: &RelayUrl,
         family: ObservationFamily,
         default_port: u16,
-    ) -> io::Result<SocketAddr> {
+    ) -> io::Result<Vec<SocketAddr>> {
+        let port = observer.port().unwrap_or(default_port);
+        if port == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid observer destination",
+            ));
+        }
         let addresses = self
             .static_config
             .relay_resource_policy
@@ -202,36 +211,63 @@ impl EndpointInner {
             ObservationFamily::Ipv4 => addresses.ipv4.map(IpAddr::V4),
             ObservationFamily::Ipv6 => addresses.ipv6.map(IpAddr::V6),
         };
-        let ip = match explicit {
-            Some(ip) => ip,
+        let ips: Vec<IpAddr> = match explicit {
+            Some(ip) => vec![ip],
             None => match observer.host() {
-                Some(url::Host::Ipv4(ip)) if family == ObservationFamily::Ipv4 => IpAddr::V4(ip),
-                Some(url::Host::Ipv6(ip)) if family == ObservationFamily::Ipv6 => IpAddr::V6(ip),
+                Some(url::Host::Ipv4(ip)) if family == ObservationFamily::Ipv4 => {
+                    vec![IpAddr::V4(ip)]
+                }
+                Some(url::Host::Ipv6(ip)) if family == ObservationFamily::Ipv6 => {
+                    vec![IpAddr::V6(ip)]
+                }
                 // Non-special URL schemes, including stun, retain numeric
                 // hosts as domains. They are already resolved addresses.
                 Some(url::Host::Domain(host)) if host.parse::<IpAddr>().is_ok() => {
                     match (host.parse::<IpAddr>().expect("numeric observer"), family) {
                         (ip @ IpAddr::V4(_), ObservationFamily::Ipv4)
-                        | (ip @ IpAddr::V6(_), ObservationFamily::Ipv6) => ip,
+                        | (ip @ IpAddr::V6(_), ObservationFamily::Ipv6) => vec![ip],
                         _ => return Err(io::ErrorKind::AddrNotAvailable.into()),
                     }
                 }
-                Some(url::Host::Domain(host)) => match family {
-                    ObservationFamily::Ipv4 => self
-                        .sock
-                        .dns_resolver
-                        .lookup_ipv4(host.to_owned(), Duration::from_secs(2))
-                        .await
-                        .map(|mut ips| ips.next()),
-                    ObservationFamily::Ipv6 => self
-                        .sock
-                        .dns_resolver
-                        .lookup_ipv6(host.to_owned(), Duration::from_secs(2))
-                        .await
-                        .map(|mut ips| ips.next()),
+                Some(url::Host::Domain(host)) => {
+                    let resolved = match family {
+                        ObservationFamily::Ipv4 => self
+                            .sock
+                            .dns_resolver
+                            .lookup_ipv4(host.to_owned(), Duration::from_secs(2))
+                            .await
+                            .map_err(io::Error::other)?
+                            .map(|ip| ip.to_canonical())
+                            .collect::<Vec<_>>(),
+                        ObservationFamily::Ipv6 => self
+                            .sock
+                            .dns_resolver
+                            .lookup_ipv6(host.to_owned(), Duration::from_secs(2))
+                            .await
+                            .map_err(io::Error::other)?
+                            .map(|ip| ip.to_canonical())
+                            .collect::<Vec<_>>(),
+                    };
+                    let mut distinct = Vec::with_capacity(MAX_OBSERVATION_IPS_PER_FAMILY);
+                    for ip in resolved {
+                        if ip.is_unspecified()
+                            || ip.is_multicast()
+                            || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+                        {
+                            continue;
+                        }
+                        if !distinct.contains(&ip) {
+                            distinct.push(ip);
+                            if distinct.len() >= MAX_OBSERVATION_IPS_PER_FAMILY {
+                                break;
+                            }
+                        }
+                    }
+                    if distinct.is_empty() {
+                        return Err(io::Error::other("observer has no address for family"));
+                    }
+                    distinct
                 }
-                .map_err(io::Error::other)?
-                .ok_or_else(|| io::Error::other("observer has no address for family"))?,
                 _ => {
                     return Err(io::Error::new(
                         io::ErrorKind::AddrNotAvailable,
@@ -240,14 +276,33 @@ impl EndpointInner {
                 }
             },
         };
-        let destination = SocketAddr::new(ip, observer.port().unwrap_or(default_port));
-        if destination.port() == 0 || ip.is_unspecified() || ip.is_multicast() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid observer destination",
-            ));
+        let mut destinations = Vec::with_capacity(ips.len());
+        for ip in ips {
+            if ip.is_unspecified()
+                || ip.is_multicast()
+                || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid observer destination",
+                ));
+            }
+            destinations.push(SocketAddr::new(ip, port));
         }
-        Ok(destination)
+        Ok(destinations)
+    }
+
+    pub(crate) async fn resolve_observation_addr(
+        &self,
+        observer: &RelayUrl,
+        family: ObservationFamily,
+        default_port: u16,
+    ) -> io::Result<SocketAddr> {
+        self.resolve_observation_addrs(observer, family, default_port)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| io::Error::other("observer has no address for family"))
     }
 
     pub(crate) async fn observe_udp_stun_for_family(
@@ -260,6 +315,7 @@ impl EndpointInner {
             family,
             self.begin_udp_stun_observation(family),
             &|| {},
+            None,
             None,
             None,
         )
@@ -373,58 +429,173 @@ impl EndpointInner {
         let destinations = net_report::ObservationDestinations::new(observation_limit);
         let mut pending_probes = Vec::new();
         for relay in &relays {
-            let probe = net_report::observe_mapping_sample(
-                relay.clone(),
-                self.qad_client.clone(),
-                self.sock.dns_resolver.clone(),
-                closed.child_token(),
-                Some(&qad_binding),
-                family,
-                Some(&destinations),
-            );
-            pending_probes.push(
-                async move {
-                    let sample = probe.await?;
-                    Ok((
-                        UdpMappingSample {
-                            observer: sample.observer,
-                            destination: sample.destination,
-                            mapped: sample.mapped,
-                            observed_at: sample.observed_at,
-                        },
-                        None,
-                    ))
-                }
-                .boxed(),
-            );
+            let has_explicit_dial = relay.quic.as_ref().is_some_and(|quic| match family {
+                ObservationFamily::Ipv4 => quic.dial_addresses.ipv4.is_some(),
+                ObservationFamily::Ipv6 => quic.dial_addresses.ipv6.is_some(),
+            });
+            let is_domain = !has_explicit_dial
+                && matches!(relay.url.host(), Some(url::Host::Domain(host)) if host.parse::<IpAddr>().is_err());
+            if !is_domain {
+                let probe = net_report::observe_mapping_sample(
+                    relay.clone(),
+                    self.qad_client.clone(),
+                    self.sock.dns_resolver.clone(),
+                    closed.child_token(),
+                    Some(&qad_binding),
+                    family,
+                    Some(&destinations),
+                );
+                pending_probes.push(
+                    async move {
+                        let sample = probe.await?;
+                        Ok((
+                            UdpMappingSample {
+                                observer: sample.observer,
+                                destination: sample.destination,
+                                mapped: sample.mapped,
+                                observed_at: sample.observed_at,
+                            },
+                            None,
+                        ))
+                    }
+                    .boxed(),
+                );
+                continue;
+            }
+            let resolved_cell: Arc<
+                tokio::sync::OnceCell<
+                    Result<Vec<(Arc<iroh_relay::RelayConfig>, SocketAddr)>, (io::ErrorKind, String)>,
+                >,
+            > = Arc::new(tokio::sync::OnceCell::new());
+            for slot in 0..MAX_OBSERVATION_IPS_PER_FAMILY {
+                let relay = relay.clone();
+                let client = self.qad_client.clone();
+                let dns = self.sock.dns_resolver.clone();
+                let cancel = closed.child_token();
+                let qad_binding_ref = &qad_binding;
+                let destinations_ref = &destinations;
+                let resolved_cell = resolved_cell.clone();
+                pending_probes.push(
+                    async move {
+                        let (pinned_relay, destination) = {
+                            let resolved = resolved_cell
+                                .get_or_init(|| async {
+                                    net_report::resolve_mapping_observers(relay, &dns, family)
+                                        .await
+                                        .map_err(|err| (err.kind(), err.to_string()))
+                                })
+                                .await;
+                            let targets = match resolved {
+                                Ok(targets) => targets,
+                                Err((kind, msg)) => {
+                                    return Err(io::Error::new(*kind, msg.clone()));
+                                }
+                            };
+                            let Some((pinned_relay, destination)) = targets.get(slot).cloned()
+                            else {
+                                return Err(io::ErrorKind::AddrNotAvailable.into());
+                            };
+                            (pinned_relay, destination)
+                        };
+                        let sample = net_report::observe_mapping_sample_resolved(
+                            pinned_relay,
+                            destination,
+                            client,
+                            dns,
+                            cancel,
+                            Some(qad_binding_ref),
+                            family,
+                            Some(destinations_ref),
+                        )
+                        .await?;
+                        Ok((
+                            UdpMappingSample {
+                                observer: sample.observer,
+                                destination: sample.destination,
+                                mapped: sample.mapped,
+                                observed_at: sample.observed_at,
+                            },
+                            None,
+                        ))
+                    }
+                    .boxed(),
+                );
+            }
         }
         for observer in &stun {
-            let probe = self.observe_udp_stun_in_sequence(
-                observer,
-                family,
-                round_validity.clone(),
-                on_work,
-                Some(&destinations),
-                source,
-            );
-            pending_probes.push(
-                async move {
-                    let sample = probe.await?;
-                    if sample.local_addr != configured {
-                        return Err(io::Error::other("STUN received on a different UDP binding"));
+            let explicit = self
+                .static_config
+                .relay_resource_policy
+                .observation_addresses(observer);
+            let has_explicit = match family {
+                ObservationFamily::Ipv4 => explicit.ipv4.is_some(),
+                ObservationFamily::Ipv6 => explicit.ipv6.is_some(),
+            };
+            let is_domain = !has_explicit
+                && matches!(observer.host(), Some(url::Host::Domain(host)) if host.parse::<IpAddr>().is_err());
+            let slots = if is_domain {
+                MAX_OBSERVATION_IPS_PER_FAMILY
+            } else {
+                1
+            };
+            let resolved_cell: Arc<
+                tokio::sync::OnceCell<Result<Vec<SocketAddr>, (io::ErrorKind, String)>>,
+            > = Arc::new(tokio::sync::OnceCell::new());
+            for slot in 0..slots {
+                let observer = *observer;
+                let round_validity = round_validity.clone();
+                let destinations_ref = &destinations;
+                let resolved_cell = resolved_cell.clone();
+                pending_probes.push(
+                    async move {
+                        let resolved_dest = if is_domain {
+                            let resolved = resolved_cell
+                                .get_or_init(|| async {
+                                    self.resolve_observation_addrs(observer, family, 3478)
+                                        .await
+                                        .map_err(|err| (err.kind(), err.to_string()))
+                                })
+                                .await;
+                            let destination = match resolved {
+                                Ok(targets) => match targets.get(slot) {
+                                    Some(&destination) => destination,
+                                    None => return Err(io::ErrorKind::AddrNotAvailable.into()),
+                                },
+                                Err((kind, msg)) => {
+                                    return Err(io::Error::new(*kind, msg.clone()));
+                                }
+                            };
+                            Some(destination)
+                        } else {
+                            None
+                        };
+                        let sample = self
+                            .observe_udp_stun_in_sequence(
+                                observer,
+                                family,
+                                round_validity,
+                                on_work,
+                                Some(destinations_ref),
+                                source,
+                                resolved_dest,
+                            )
+                            .await?;
+                        if sample.local_addr != configured {
+                            return Err(io::Error::other("STUN received on a different UDP binding"));
+                        }
+                        Ok((
+                            UdpMappingSample {
+                                observer: sample.observer.to_string(),
+                                destination: sample.destination,
+                                mapped: sample.mapped,
+                                observed_at: sample.observed_at.into(),
+                            },
+                            Some(n0_future::time::Instant::from(sample.valid_until)),
+                        ))
                     }
-                    Ok((
-                        UdpMappingSample {
-                            observer: sample.observer.to_string(),
-                            destination: sample.destination,
-                            mapped: sample.mapped,
-                            observed_at: sample.observed_at.into(),
-                        },
-                        Some(n0_future::time::Instant::from(sample.valid_until)),
-                    ))
-                }
-                .boxed(),
-            );
+                    .boxed(),
+                );
+            }
         }
         let waves = pending_probes
             .len()
@@ -465,7 +636,10 @@ impl EndpointInner {
                     match result {
                         Some(Ok((sample, expiry))) if family.matches(sample.mapped)
                             && sample.mapped.port() != 0 && !sample.mapped.ip().is_unspecified()
-                            && !samples.iter().any(|(s, _)| s.destination == sample.destination) =>
+                            && !samples.iter().any(|(s, _)| {
+                                net_report::ObservationDestKey::from_addr(s.destination)
+                                    == net_report::ObservationDestKey::from_addr(sample.destination)
+                            }) =>
                         {
                             samples.push((sample, expiry));
                             if samples.len() == 2 {
@@ -518,7 +692,7 @@ impl EndpointInner {
     ) -> io::Result<UdpMappingSequence> {
         let validity = self.begin_udp_stun_observation(ObservationFamily::Ipv4);
         let network_validity = self.udp_network_generation();
-        let mut destinations = HashSet::new();
+        let mut destinations: HashSet<net_report::ObservationDestKey> = HashSet::new();
         let mut samples = Vec::new();
         let mut local_addr = None;
         for observer in observers {
@@ -531,42 +705,81 @@ impl EndpointInner {
                     "STUN sequence invalidated",
                 ));
             }
-            match self
-                .observe_udp_stun_in_sequence(
-                    observer,
-                    ObservationFamily::Ipv4,
-                    validity.clone(),
-                    on_work,
-                    None,
-                    None,
-                )
+            if observer.scheme() != "stun"
+                || observer.username() != ""
+                || observer.password().is_some()
+                || !self
+                    .static_config
+                    .relay_resource_policy
+                    .allows(observer, crate::endpoint::RelayResourceUse::Observation)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "STUN observation resource denied",
+                ));
+            }
+            let resolved_addrs = match self
+                .resolve_observation_addrs(observer, ObservationFamily::Ipv4, 3478)
                 .await
             {
-                Ok(result) => {
-                    if local_addr.is_some_and(|address| address != result.local_addr) {
-                        return Err(io::Error::other("STUN sequence changed UDP socket"));
-                    }
-                    local_addr = Some(result.local_addr);
-                    eprintln!(
-                        "STUN_UDP_OBSERVED observer={} destination={} local_addr={} mapped={} current={}",
-                        result.observer,
-                        result.destination,
-                        result.local_addr,
-                        result.mapped,
-                        result.is_fresh()
-                    );
-                    if destinations.insert(result.destination) {
-                        samples.push(UdpMappingSample {
-                            observer: result.observer.to_string(),
-                            destination: result.destination,
-                            mapped: result.mapped,
-                            observed_at: result.observed_at.into(),
-                        });
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Err(error),
+                Ok(addrs) => addrs,
                 Err(error) => {
-                    eprintln!("STUN_UDP_OBSERVATION_FAILED observer={observer} error={error}")
+                    eprintln!("STUN_UDP_OBSERVATION_FAILED observer={observer} error={error}");
+                    continue;
+                }
+            };
+            for destination in resolved_addrs {
+                if !validity.is_current()
+                    || !network_validity.is_current()
+                    || self.sock.shutdown.is_closed()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "STUN sequence invalidated",
+                    ));
+                }
+                match self
+                    .observe_udp_stun_in_sequence(
+                        observer,
+                        ObservationFamily::Ipv4,
+                        validity.clone(),
+                        on_work,
+                        None,
+                        None,
+                        Some(destination),
+                    )
+                    .await
+                {
+                    Ok(result) => {
+                        if local_addr.is_some_and(|address| address != result.local_addr) {
+                            return Err(io::Error::other("STUN sequence changed UDP socket"));
+                        }
+                        local_addr = Some(result.local_addr);
+                        eprintln!(
+                            "STUN_UDP_OBSERVED observer={} destination={} local_addr={} mapped={} current={}",
+                            result.observer,
+                            result.destination,
+                            result.local_addr,
+                            result.mapped,
+                            result.is_fresh()
+                        );
+                        if destinations
+                            .insert(net_report::ObservationDestKey::from_addr(result.destination))
+                        {
+                            samples.push(UdpMappingSample {
+                                observer: result.observer.to_string(),
+                                destination: result.destination,
+                                mapped: result.mapped,
+                                observed_at: result.observed_at.into(),
+                            });
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        eprintln!("STUN_UDP_OBSERVATION_FAILED observer={observer} error={error}")
+                    }
                 }
             }
         }
@@ -607,6 +820,7 @@ impl EndpointInner {
         on_work: &(impl Fn() + Sync),
         destinations: Option<&net_report::ObservationDestinations>,
         source: Option<IpAddr>,
+        resolved_destination: Option<SocketAddr>,
     ) -> io::Result<UdpStunObservation> {
         if observer.scheme() != "stun"
             || observer.username() != ""
@@ -635,9 +849,13 @@ impl EndpointInner {
         let closed = self.sock.shutdown.at_close_start.child_token();
         let mut sends = 0;
         let operation = async {
-            let destination = self
-                .resolve_observation_addr(observer, family, 3478)
-                .await?;
+            let destination = match resolved_destination {
+                Some(destination) => destination,
+                None => {
+                    self.resolve_observation_addr(observer, family, 3478)
+                        .await?
+                }
+            };
             let binding = match source {
                 Some(ip) => SocketAddr::new(ip, 0),
                 None => self.udp_punching_binding_for(destination).await?,

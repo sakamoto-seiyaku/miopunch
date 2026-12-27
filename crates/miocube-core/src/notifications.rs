@@ -1860,6 +1860,7 @@ impl Subscription {
                 user_session: self.scope.user_session,
                 item: self.feed_item(card, now),
                 popup,
+                sound_enabled: true,
             },
             out,
         );
@@ -3839,6 +3840,7 @@ mod tests {
                         user_session: USER,
                         item: old[0].clone(),
                         popup: false,
+                        sound_enabled: true,
                     }
                 ));
                 assert!(next_user.snapshot(604).is_empty());

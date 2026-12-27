@@ -446,6 +446,41 @@ pub enum LocalApiRequest {
     RevokeSubnetRoute {
         offer_id: DigestId,
     },
+    /// Read the active network access policy snapshot.
+    NetworkPolicyGet,
+    /// Save and broadcast a Genesis-signed network access policy.
+    NetworkPolicySet {
+        policy: crate::network_policy::NetworkAccessPolicy,
+    },
+    /// Reset the network access policy to official defaults (Genesis only).
+    NetworkPolicyResetOfficial,
+    /// Probe a custom node's capabilities and relay auth outcome without persisting it.
+    ProbeCustomNode {
+        url: String,
+        #[serde(default)]
+        token: Option<LocalApiSecret>,
+    },
+    /// Read local-only network preferences (listen port, metered member-relay pause).
+    NetworkPrefsGet,
+    /// Update local-only network preferences.
+    NetworkPrefsSet {
+        prefs: crate::network_policy::LocalNetworkPrefs,
+    },
+    /// Clear NAT punch backoff and re-probe direct paths to a member peer.
+    ReprobeMemberDirect {
+        peer: String,
+    },
+    /// Read local daily collaboration sub-preferences.
+    DailySubprefsGet,
+    /// Update local daily collaboration sub-preferences.
+    DailySubprefsSet {
+        #[serde(default)]
+        clipboard_allow_images: Option<bool>,
+        #[serde(default)]
+        notification_sound_enabled: Option<bool>,
+        #[serde(default)]
+        desktop_input_sync_lock_screen: Option<bool>,
+    },
 }
 
 impl std::fmt::Debug for LocalApiRequest {
@@ -520,6 +555,15 @@ impl std::fmt::Debug for LocalApiRequest {
             Self::WithdrawSubnetRoute { .. } => "WithdrawSubnetRoute",
             Self::ApproveSubnetRoute { .. } => "ApproveSubnetRoute",
             Self::RevokeSubnetRoute { .. } => "RevokeSubnetRoute",
+            Self::NetworkPolicyGet => "NetworkPolicyGet",
+            Self::NetworkPolicySet { .. } => "NetworkPolicySet",
+            Self::NetworkPolicyResetOfficial => "NetworkPolicyResetOfficial",
+            Self::ProbeCustomNode { .. } => "ProbeCustomNode",
+            Self::NetworkPrefsGet => "NetworkPrefsGet",
+            Self::NetworkPrefsSet { .. } => "NetworkPrefsSet",
+            Self::ReprobeMemberDirect { .. } => "ReprobeMemberDirect",
+            Self::DailySubprefsGet => "DailySubprefsGet",
+            Self::DailySubprefsSet { .. } => "DailySubprefsSet",
         })
     }
 }
@@ -867,6 +911,18 @@ pub enum LocalApiResponse {
     SubnetRouteApproved {
         route_id: String,
         site_id: u32,
+    },
+    NetworkPolicy {
+        snapshot: crate::network_policy::NetworkPolicySnapshotDto,
+    },
+    CustomNodeProbe {
+        result: crate::network_policy::CustomNodeProbeResult,
+    },
+    NetworkPrefs {
+        prefs: crate::network_policy::LocalNetworkPrefs,
+    },
+    DailySubprefs {
+        subprefs: crate::network_policy::DailyServiceSubprefsDto,
     },
 }
 

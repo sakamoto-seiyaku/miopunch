@@ -705,11 +705,39 @@ fn preview_preferred_relay(reports: &Reports, r: &mut Report) {
     }
 }
 
+/// Deduplication key for remote observation targets.
+///
+/// Non-loopback destinations deduplicate by canonical remote `IpAddr` so two
+/// Anycast IPs of a single observer domain count as two independent targets,
+/// while repeated probes to the same remote IP (even on different ports) never
+/// double-count. Loopback addresses retain `(IpAddr, port)` granularity so
+/// local test harnesses hosting multiple mock observers on `127.0.0.1` ports
+/// remain distinct while exact aliases (`localhost:P` vs `127.0.0.1:P`) still
+/// deduplicate.
+#[cfg(not(wasm_browser))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ObservationDestKey {
+    Ip(std::net::IpAddr),
+    Loopback(SocketAddr),
+}
+
+#[cfg(not(wasm_browser))]
+impl ObservationDestKey {
+    pub(crate) fn from_addr(addr: SocketAddr) -> Self {
+        let ip = addr.ip().to_canonical();
+        if ip.is_loopback() {
+            Self::Loopback(SocketAddr::new(ip, addr.port()))
+        } else {
+            Self::Ip(ip)
+        }
+    }
+}
+
 /// One physical-observation budget, shared by QAD and STUN before submission.
 #[cfg(not(wasm_browser))]
 pub(crate) struct ObservationDestinations {
     limit: usize,
-    destinations: std::sync::Mutex<std::collections::HashSet<SocketAddr>>,
+    destinations: std::sync::Mutex<std::collections::HashSet<ObservationDestKey>>,
 }
 
 #[cfg(not(wasm_browser))]
@@ -723,8 +751,50 @@ impl ObservationDestinations {
 
     pub(crate) fn admit(&self, destination: SocketAddr) -> bool {
         let mut destinations = self.destinations.lock().expect("observation destinations");
-        destinations.len() < self.limit && destinations.insert(destination)
+        let key = ObservationDestKey::from_addr(destination);
+        destinations.len() < self.limit && destinations.insert(key)
     }
+}
+
+#[cfg(not(wasm_browser))]
+pub(crate) async fn resolve_mapping_observers(
+    relay: Arc<RelayConfig>,
+    dns: &DnsResolver,
+    family: iroh_relay::ObservationFamily,
+) -> std::io::Result<Vec<(Arc<RelayConfig>, SocketAddr)>> {
+    let destinations: Vec<SocketAddr> = match family {
+        iroh_relay::ObservationFamily::Ipv4 => reportgen::get_relay_addrs_ipv4(dns, &relay)
+            .await
+            .map(|addrs| addrs.into_iter().map(SocketAddr::V4).collect()),
+        iroh_relay::ObservationFamily::Ipv6 => reportgen::get_relay_addrs_ipv6(dns, &relay)
+            .await
+            .map(|addrs| addrs.into_iter().map(SocketAddr::V6).collect()),
+    }
+    .map_err(std::io::Error::other)?;
+    let mut resolved = Vec::with_capacity(destinations.len());
+    let mut saw_excluded = false;
+    for destination in destinations {
+        if netwatch::interfaces::is_excluded_virtual_ip(destination.ip()) {
+            saw_excluded = true;
+            continue;
+        }
+        let mut pinned = (*relay).clone();
+        if let Some(quic) = &mut pinned.quic {
+            match destination.ip() {
+                std::net::IpAddr::V4(ip) => quic.dial_addresses.ipv4 = Some(ip),
+                std::net::IpAddr::V6(ip) => quic.dial_addresses.ipv6 = Some(ip),
+            }
+        }
+        resolved.push((Arc::new(pinned), destination));
+    }
+    if resolved.is_empty() {
+        return Err(if saw_excluded {
+            std::io::ErrorKind::PermissionDenied.into()
+        } else {
+            std::io::Error::other("observer has no usable address for family")
+        });
+    }
+    Ok(resolved)
 }
 
 #[cfg(not(wasm_browser))]
@@ -733,26 +803,11 @@ async fn resolve_mapping_observer(
     dns: &DnsResolver,
     family: iroh_relay::ObservationFamily,
 ) -> std::io::Result<(Arc<RelayConfig>, SocketAddr)> {
-    let destination = match family {
-        iroh_relay::ObservationFamily::Ipv4 => reportgen::get_relay_addr_ipv4(dns, &relay)
-            .await
-            .map(SocketAddr::V4),
-        iroh_relay::ObservationFamily::Ipv6 => reportgen::get_relay_addr_ipv6(dns, &relay)
-            .await
-            .map(SocketAddr::V6),
-    }
-    .map_err(std::io::Error::other)?;
-    if netwatch::interfaces::is_excluded_virtual_ip(destination.ip()) {
-        return Err(std::io::ErrorKind::PermissionDenied.into());
-    }
-    let mut relay = (*relay).clone();
-    if let Some(quic) = &mut relay.quic {
-        match destination.ip() {
-            std::net::IpAddr::V4(ip) => quic.dial_addresses.ipv4 = Some(ip),
-            std::net::IpAddr::V6(ip) => quic.dial_addresses.ipv6 = Some(ip),
-        }
-    }
-    Ok((Arc::new(relay), destination))
+    resolve_mapping_observers(relay, dns, family)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| std::io::Error::other("observer has no usable address for family"))
 }
 
 /// A single, ordered QAD result from the same noq endpoint as application QUIC.
@@ -765,8 +820,9 @@ pub(crate) struct MappingProbeSample {
 }
 
 #[cfg(not(wasm_browser))]
-pub(crate) async fn observe_mapping_sample(
+pub(crate) async fn observe_mapping_sample_resolved(
     relay: Arc<RelayConfig>,
+    destination: SocketAddr,
     client: QuicClient,
     dns: DnsResolver,
     cancel: CancellationToken,
@@ -774,7 +830,6 @@ pub(crate) async fn observe_mapping_sample(
     family: iroh_relay::ObservationFamily,
     destinations: Option<&ObservationDestinations>,
 ) -> std::io::Result<MappingProbeSample> {
-    let (relay, destination) = resolve_mapping_observer(relay, &dns, family).await?;
     if destinations.is_some_and(|destinations| !destinations.admit(destination)) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
@@ -805,6 +860,30 @@ pub(crate) async fn observe_mapping_sample(
     })
 }
 
+#[cfg(not(wasm_browser))]
+pub(crate) async fn observe_mapping_sample(
+    relay: Arc<RelayConfig>,
+    client: QuicClient,
+    dns: DnsResolver,
+    cancel: CancellationToken,
+    qad: Option<&QadSubmission>,
+    family: iroh_relay::ObservationFamily,
+    destinations: Option<&ObservationDestinations>,
+) -> std::io::Result<MappingProbeSample> {
+    let (relay, destination) = resolve_mapping_observer(relay, &dns, family).await?;
+    observe_mapping_sample_resolved(
+        relay,
+        destination,
+        client,
+        dns,
+        cancel,
+        qad,
+        family,
+        destinations,
+    )
+    .await
+}
+
 /// Run one observer at a time. Net report's parallel results and aggregate
 /// `mapping_varies_by_dest` cannot establish port allocation order.
 #[cfg(not(wasm_browser))]
@@ -818,70 +897,93 @@ pub(crate) async fn observe_mapping_sequence(
     use std::io;
 
     let relays = servers.relays::<Vec<_>>();
-    if relays.len() < 2 {
+    if relays.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "at least two configured QAD observers required",
         ));
     }
-    let mut results: Vec<MappingProbeSample> = Vec::with_capacity(relays.len());
+    let mut results: Vec<MappingProbeSample> = Vec::with_capacity(relays.len().max(2));
     let mut last_error = None;
     for relay in relays {
-        let started = Instant::now();
-        let probe = time::timeout(
-            QAD_PROBE_TIMEOUT,
-            run_probe_v4(
-                relay.clone(),
-                client.clone(),
-                dns_resolver.clone(),
-                cancel.child_token(),
-                qad,
-            ),
-        );
-        let result = tokio::select! {
+        let resolved_targets = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(io::Error::new(
                 io::ErrorKind::Interrupted, "mapping observation cancelled",
             )),
-            result = probe => result
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mapping observation timed out"))
-                .and_then(|result| result.map_err(|error| io::Error::other(format!("QAD mapping observation: {error:#}")))),
-        };
-        match result {
-            Ok((report, conn)) => {
-                event!(
-                    target: "iroh::_events::qad::ordered_observation",
-                    Level::DEBUG,
-                    observer = %relay.url,
-                    destination = %report.destination,
-                    outcome = "succeeded",
-                    elapsed_ms = started.elapsed().as_millis(),
-                );
-                // Aliases for one destination are not independent mapping evidence.
-                if !results
-                    .iter()
-                    .any(|sample| sample.destination == report.destination)
-                {
-                    results.push(MappingProbeSample {
-                        observer: relay.url.to_string(),
-                        destination: report.destination,
-                        mapped: report.addr,
-                        observed_at: Instant::now(),
-                    });
+            resolved = time::timeout(
+                QAD_PROBE_TIMEOUT,
+                resolve_mapping_observers(relay.clone(), &dns_resolver, iroh_relay::ObservationFamily::Ipv4),
+            ) => match resolved {
+                Ok(Ok(targets)) => targets,
+                Ok(Err(error)) => {
+                    last_error = Some(error);
+                    continue;
                 }
-                conn.conn
-                    .close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
-            }
-            Err(error) => {
-                event!(
-                    target: "iroh::_events::qad::ordered_observation",
-                    Level::DEBUG,
-                    observer = %relay.url,
-                    outcome = "skipped",
-                    error_kind = ?error.kind(),
-                    elapsed_ms = started.elapsed().as_millis(),
-                );
-                last_error = Some(error);
+                Err(_) => {
+                    last_error = Some(io::Error::new(io::ErrorKind::TimedOut, "mapping observation timed out"));
+                    continue;
+                }
+            },
+        };
+        for (pinned_relay, _dest) in resolved_targets {
+            let started = Instant::now();
+            let probe = time::timeout(
+                QAD_PROBE_TIMEOUT,
+                run_probe_v4(
+                    pinned_relay.clone(),
+                    client.clone(),
+                    dns_resolver.clone(),
+                    cancel.child_token(),
+                    qad,
+                ),
+            );
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(io::Error::new(
+                    io::ErrorKind::Interrupted, "mapping observation cancelled",
+                )),
+                result = probe => result
+                    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "mapping observation timed out"))
+                    .and_then(|result| result.map_err(|error| io::Error::other(format!("QAD mapping observation: {error:#}")))),
+            };
+            match result {
+                Ok((report, conn)) => {
+                    event!(
+                        target: "iroh::_events::qad::ordered_observation",
+                        Level::DEBUG,
+                        observer = %pinned_relay.url,
+                        destination = %report.destination,
+                        outcome = "succeeded",
+                        elapsed_ms = started.elapsed().as_millis(),
+                    );
+                    // Aliases or multiple ports on one remote IP are not independent mapping evidence.
+                    let key = ObservationDestKey::from_addr(report.destination);
+                    if !results
+                        .iter()
+                        .any(|sample| ObservationDestKey::from_addr(sample.destination) == key)
+                    {
+                        results.push(MappingProbeSample {
+                            observer: pinned_relay.url.to_string(),
+                            destination: report.destination,
+                            mapped: report.addr,
+                            observed_at: Instant::now(),
+                        });
+                    }
+                    conn.conn
+                        .close(QUIC_ADDR_DISC_CLOSE_CODE, QUIC_ADDR_DISC_CLOSE_REASON);
+                }
+                Err(error) => {
+                    event!(
+                        target: "iroh::_events::qad::ordered_observation",
+                        Level::DEBUG,
+                        observer = %pinned_relay.url,
+                        outcome = "skipped",
+                        error_kind = ?error.kind(),
+                        elapsed_ms = started.elapsed().as_millis(),
+                    );
+                    last_error = Some(error);
+                }
             }
         }
     }
@@ -1109,6 +1211,22 @@ mod tests {
 
     use super::*;
     use crate::net_report::probes::Probe;
+
+    #[cfg(not(wasm_browser))]
+    #[test]
+    fn observation_destinations_deduplicate_by_remote_ip() {
+        let budget = ObservationDestinations::new(4);
+        // Two distinct Anycast IPs of one domain both admit.
+        assert!(budget.admit("104.21.40.101:443".parse().unwrap()));
+        assert!(budget.admit("172.67.184.88:443".parse().unwrap()));
+        // Repeated probe to the same remote IP on another port is rejected.
+        assert!(!budget.admit("104.21.40.101:3478".parse().unwrap()));
+        assert!(!budget.admit("172.67.184.88:7842".parse().unwrap()));
+        // Loopback aliases collapse while distinct loopback IPs or ports remain distinct.
+        assert!(budget.admit("127.0.0.1:4430".parse().unwrap()));
+        assert!(!budget.admit("127.0.0.1:4430".parse().unwrap()));
+        assert!(budget.admit("127.0.0.2:4430".parse().unwrap()));
+    }
 
     #[test]
     fn relay_tls_server_names() {

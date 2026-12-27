@@ -431,18 +431,18 @@ mod tests {
         assert!(PairingInfo::decode(&encoded).is_ok());
         assert!(PairingInfo::decode(small.text().unwrap().as_bytes()).is_ok());
 
-        let bootstrap = BootstrapContact {
-            relays: vec!["https://example.com/".into()],
-        };
+        let bootstrap = BootstrapContact::from_relay_urls(["https://example.com/".to_owned()]);
         let mut boundary = PairingInfo::new(address, bootstrap);
         let base_len = serde_json::to_vec(&boundary).unwrap().len();
-        boundary.bootstrap.relays[0].push_str(&"a".repeat(MAX_INVITATION_BYTES - base_len));
+        boundary.bootstrap.relays[0]
+            .url
+            .push_str(&"a".repeat(MAX_INVITATION_BYTES - base_len));
         let encoded = boundary.encode().unwrap();
         assert_eq!(encoded.len(), MAX_INVITATION_BYTES);
         assert!(PairingInfo::decode(&encoded).is_ok());
         assert!(PairingInfo::decode(boundary.text().unwrap().as_bytes()).is_ok());
 
-        boundary.bootstrap.relays[0].push('a');
+        boundary.bootstrap.relays[0].url.push('a');
         assert!(boundary.validate().is_ok());
         assert_eq!(
             serde_json::to_vec(&boundary).unwrap().len(),
@@ -459,13 +459,11 @@ mod tests {
         let addr = EndpointAddr::from_parts(id, [relay.clone()]);
         let mut info = PairingInfo::new(
             addr.clone(),
-            BootstrapContact {
-                relays: vec!["https://relay.example/".into()],
-            },
+            BootstrapContact::from_relay_urls(["https://relay.example/".to_owned()]),
         );
         info.capability = [u8::MAX; 32];
         let spare = MAX_INVITATION_BYTES - info.encode().unwrap().len();
-        info.bootstrap.relays[0].push_str(&"a".repeat(spare));
+        info.bootstrap.relays[0].url.push_str(&"a".repeat(spare));
         let fitted = info.with_ranked_routes([relay.clone()]).unwrap();
         assert_eq!(fitted.encode().unwrap().len(), MAX_INVITATION_BYTES);
 
@@ -475,7 +473,7 @@ mod tests {
         assert_eq!(decoded.address(), &addr);
         assert_eq!(decoded.capability, info.capability);
 
-        info.bootstrap.relays[0].push('a');
+        info.bootstrap.relays[0].url.push('a');
         assert!(info.encode().is_ok());
         let err = info.with_ranked_routes([relay]).err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -488,7 +486,7 @@ mod snapshot_tests {
     #[test]
     fn refresh_changes_only_addresses() {
         let id = iroh::SecretKey::generate().public();
-        let old = PairingInfo::new(EndpointAddr::new(id), BootstrapContact { relays: vec![] });
+        let old = PairingInfo::new(EndpointAddr::new(id), BootstrapContact::default());
         let addr = EndpointAddr::new(id).with_ip_addr("192.0.2.1:8080".parse().unwrap());
         let next = old.with_address(addr.clone()).unwrap();
         assert_eq!(next.address(), &addr);

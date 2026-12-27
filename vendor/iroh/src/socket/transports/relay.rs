@@ -485,9 +485,12 @@ impl RelaySender {
                     }
                     SendRoute::Ready { sender, route } => {
                         if route.queue.is_closed()
-                            || !self
+                            || !(self
                                 .resource_policy
                                 .allows(&route.url, crate::endpoint::RelayResourceUse::DataRelay)
+                                || self
+                                    .resource_policy
+                                    .allows(&route.url, crate::endpoint::RelayResourceUse::Signaling))
                         {
                             entry.remove();
                             continue;

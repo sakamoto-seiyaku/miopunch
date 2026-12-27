@@ -23,6 +23,10 @@ pub(crate) struct MtuDiscovery {
     /// evidence (local OS egress MTU hint, synchronous `EMSGSIZE` at `<= 1200B`, mirrored peer
     /// `< 1200B` validation packet, or a `< 1200B` `PATH_CHALLENGE` confirmed by `PATH_RESPONSE`).
     proven_sub_base_cap: Option<u16>,
+    /// Permanent per-path PLPMTU ceiling (e.g. `1160` bytes for `miortc` WebRTC DataChannel
+    /// paths). Prevents DPLPMTUD from ever probing upward past this cap across search rounds
+    /// and interval refreshes.
+    hard_upper_bound: Option<u16>,
     /// Validation padding / MTU size at which each in-flight on-path `PATH_CHALLENGE` token was
     /// transmitted, so a late response to an earlier `>= 1200B` challenge never confirms a
     /// subsequent `< 1200B` step-down.
@@ -70,6 +74,7 @@ impl MtuDiscovery {
             black_hole_detector: BlackHoleDetector::new(min_mtu),
             sub_base_floor: None,
             proven_sub_base_cap: None,
+            hard_upper_bound: None,
             challenge_sent_mtus: Vec::new(),
         }
     }
@@ -119,6 +124,31 @@ impl MtuDiscovery {
             }
         }
         true
+    }
+
+    /// Permanently caps this path's PLPMTU ceiling at `cap` (clamped at `floor_mtu`),
+    /// applying [`Self::set_initial_cap`] and preventing upward DPLPMTUD probing past `cap`
+    /// across all subsequent search rounds, interval refreshes, and peer transport parameter
+    /// updates.
+    pub(crate) fn set_hard_upper_bound(&mut self, cap: u16, floor_mtu: u16) -> bool {
+        let clamped_cap = cap.max(floor_mtu);
+        let new_hard_cap = match self.hard_upper_bound {
+            Some(existing) => existing.min(clamped_cap),
+            None => clamped_cap,
+        };
+        self.hard_upper_bound = Some(new_hard_cap);
+        let changed = self.set_initial_cap(new_hard_cap, floor_mtu, true);
+        if let Some(state) = self.state.as_mut() {
+            state.hard_upper_bound = Some(new_hard_cap);
+            state.peer_max_udp_payload_size = state.peer_max_udp_payload_size.min(new_hard_cap);
+            if let Phase::Searching(search) = &mut state.phase {
+                search.upper_bound = search
+                    .upper_bound
+                    .min(new_hard_cap)
+                    .max(search.lower_bound);
+            }
+        }
+        changed
     }
 
     /// Confirms a proven `< BASE_PLPMTU` capacity for this path (e.g., when a `< 1200B`
@@ -189,8 +219,11 @@ impl MtuDiscovery {
             return false;
         }
         let restored = self.base_min_mtu.max(crate::MIN_INITIAL_SIZE);
+        let restored = self
+            .hard_upper_bound
+            .map_or(restored, |cap| restored.min(cap));
         let target = if let Some(state) = self.state.as_ref() {
-            restored.min(state.peer_max_udp_payload_size)
+            restored.min(state.effective_peer_max())
         } else {
             restored
         };
@@ -206,7 +239,7 @@ impl MtuDiscovery {
             state.initial_upper_bound = None;
             state.phase = Phase::Searching(SearchState::new(
                 target,
-                state.peer_max_udp_payload_size,
+                state.effective_peer_max(),
                 &state.config,
             ));
         }
@@ -311,7 +344,7 @@ impl MtuDiscovery {
         if let Some(state) = self.state.as_mut() {
             let mut search = SearchState::new(
                 target,
-                state.peer_max_udp_payload_size,
+                state.effective_peer_max(),
                 &state.config,
             );
             if let Some(upper) = upper_cap {
@@ -340,7 +373,12 @@ impl MtuDiscovery {
     /// Notifies the [`MtuDiscovery`] that the peer's `max_udp_payload_size` transport parameter has
     /// been received
     pub(crate) fn on_peer_max_udp_payload_size_received(&mut self, peer_max_udp_payload_size: u16) {
-        self.current_mtu = self.current_mtu.min(peer_max_udp_payload_size);
+        let effective_peer_max = self
+            .hard_upper_bound
+            .map_or(peer_max_udp_payload_size, |cap| {
+                peer_max_udp_payload_size.min(cap)
+            });
+        self.current_mtu = self.current_mtu.min(effective_peer_max);
 
         if let Some(state) = self.state.as_mut() {
             // It is possible for black hole detection to trigger before the connection has been
@@ -351,7 +389,7 @@ impl MtuDiscovery {
                 !matches!(state.phase, Phase::Searching(_)),
                 "Transport parameters received after MTU probing started"
             );
-            state.peer_max_udp_payload_size = peer_max_udp_payload_size;
+            state.peer_max_udp_payload_size = effective_peer_max;
         }
     }
 
@@ -446,6 +484,8 @@ struct EnabledMtuDiscovery {
     /// Optional first-round upper bound hint (e.g. local egress MTU cap). Cleared after the
     /// initial search starts so later `interval` refreshes can detect MTU increases.
     initial_upper_bound: Option<u16>,
+    /// Permanent per-path PLPMTU ceiling (e.g. `1160` bytes for `miortc` paths).
+    hard_upper_bound: Option<u16>,
 }
 
 impl EnabledMtuDiscovery {
@@ -455,7 +495,15 @@ impl EnabledMtuDiscovery {
             peer_max_udp_payload_size: MAX_UDP_PAYLOAD,
             config,
             initial_upper_bound: None,
+            hard_upper_bound: None,
         }
+    }
+
+    fn effective_peer_max(&self) -> u16 {
+        self.hard_upper_bound
+            .map_or(self.peer_max_udp_payload_size, |cap| {
+                self.peer_max_udp_payload_size.min(cap)
+            })
     }
 
     /// Returns the amount of bytes that should be sent as an MTU probe, if any.
@@ -471,7 +519,7 @@ impl EnabledMtuDiscovery {
             // Start the first search
             let mut search = SearchState::new(
                 current_mtu,
-                self.peer_max_udp_payload_size,
+                self.effective_peer_max(),
                 &self.config,
             );
             if let Some(upper_hint) = self.initial_upper_bound.take() {
@@ -486,7 +534,7 @@ impl EnabledMtuDiscovery {
             // Start a new search (we have reached the next activation time)
             self.phase = Phase::Searching(SearchState::new(
                 current_mtu,
-                self.peer_max_udp_payload_size,
+                self.effective_peer_max(),
                 &self.config,
             ));
         }
@@ -1556,5 +1604,43 @@ mod tests {
         assert!(!mtud.clear_unverified_sub_base_step_down());
         assert_eq!(mtud.current_mtu(), 1152);
         assert_eq!(mtud.proven_sub_base_cap(), Some(1152));
+    }
+
+    #[test]
+    fn hard_upper_bound_caps_miortc_at_1160_across_initial_peer_params_and_interval_refresh() {
+        let now = Instant::now();
+        let config = MtuDiscoveryConfig::default();
+        let interval = config.interval;
+        let mut mtud = MtuDiscovery::new(1200, 1200, None, config);
+        assert!(mtud.set_hard_upper_bound(1160, crate::config::SUB_BASE_PLPMTU_FLOOR));
+        assert_eq!(mtud.current_mtu(), 1160);
+
+        // Peer advertising 1452B must never lift the hard 1160B cap.
+        mtud.on_peer_max_udp_payload_size_received(1452);
+        assert_eq!(mtud.current_mtu(), 1160);
+        assert_eq!(mtud.poll_transmit(now, 1), None);
+
+        // Interval refresh must also stay capped at 1160B.
+        let refreshed = now + interval + Duration::from_secs(1);
+        assert_eq!(mtud.poll_transmit(refreshed, 2), None);
+        assert_eq!(mtud.current_mtu(), 1160);
+
+        // Stepping down further (e.g. 960B) may probe back up, but never above 1160B.
+        assert!(mtud.on_low_mtu_fallback(
+            refreshed,
+            960,
+            crate::config::SUB_BASE_PLPMTU_FLOOR,
+            None,
+        ));
+        let mut pn = 10;
+        while let Some(probe) = mtud.poll_transmit(refreshed, pn) {
+            assert!(
+                probe <= 1160,
+                "hard-capped path must never probe above 1160B, got {probe}"
+            );
+            mtud.on_acked(SpaceKind::Data, pn, probe);
+            pn += 1;
+        }
+        assert!(mtud.current_mtu() <= 1160);
     }
 }

@@ -297,20 +297,36 @@ impl Dial<'_> {
             .admission
             .as_ref()
             .and_then(|policy| policy.member_relay_transport());
+        let policy = &endpoint.static_config.relay_resource_policy;
         let is_data_relay = |route: &TransportAddr| match route {
-            TransportAddr::Relay(_) => true,
+            TransportAddr::Relay(url) => policy.allows(url, RelayResourceUse::DataRelay),
             TransportAddr::Custom(address) => member_relay == Some(address.id()),
+            _ => false,
+        };
+        let is_signaling_only_relay = |route: &TransportAddr| match route {
+            TransportAddr::Relay(url) => {
+                !policy.allows(url, RelayResourceUse::DataRelay)
+                    && policy.allows(url, RelayResourceUse::Signaling)
+            }
             _ => false,
         };
         let mut active = Vec::new();
         let mut recent_direct = Vec::new();
         let mut relays = Vec::new();
+        let mut signaling_relays = Vec::new();
         target.addrs.retain(|route| {
             let priority = options.priority.get(route);
-            if matches!(priority, Some((MemberDialSource::Active, _))) {
+            if matches!(priority, Some((MemberDialSource::Active, _)))
+                && !is_signaling_only_relay(route)
+            {
                 active.push(route.clone());
             } else if is_data_relay(route) {
                 relays.push(route.clone());
+            } else if is_signaling_only_relay(route) {
+                signaling_relays.push(route.clone());
+            } else if matches!(route, TransportAddr::Relay(_)) {
+                // Disabled in both DataRelay and Signaling tables: drop so it
+                // cannot fall through to cold direct routes.
             } else if priority.is_some()
                 && (route.is_ip()
                     || matches!(route,
@@ -331,22 +347,33 @@ impl Dial<'_> {
         active.sort_by_key(rank);
         recent_direct.sort_by_key(rank);
         relays.sort_by_key(rank);
+        signaling_relays.sort_by_key(rank);
         for relay in options.relay_fallbacks {
-            let relay = TransportAddr::Relay(relay);
-            if !relays.contains(&relay) {
-                relays.push(relay);
+            let route = TransportAddr::Relay(relay);
+            if is_data_relay(&route) {
+                if !relays.contains(&route) {
+                    relays.push(route);
+                }
+            } else if is_signaling_only_relay(&route) && !signaling_relays.contains(&route) {
+                signaling_relays.push(route);
             }
         }
         relays.retain(|route| self.relay_available(route));
         let mut seen = BTreeSet::new();
-        let restricted = options
+        let mut restricted = options
             .restricted
             .into_iter()
-            .filter(|route| {
-                target.addrs.remove(&TransportAddr::Custom(route.clone()));
-                seen.insert(route.clone())
+            .filter_map(|route| {
+                let addr = TransportAddr::Custom(route);
+                target.addrs.remove(&addr);
+                seen.insert(addr.clone()).then_some(addr)
             })
             .collect::<Vec<_>>();
+        for route in signaling_relays {
+            if seen.insert(route.clone()) {
+                restricted.push(route);
+            }
+        }
         let combined = !restricted.is_empty() && !relays.is_empty();
         let contact_budget = options.contact_budget.as_deref();
         let cold = target.addrs.into_iter().collect::<Vec<_>>();
@@ -520,13 +547,26 @@ impl Dial<'_> {
     async fn contact(
         &self,
         id: EndpointId,
-        mut routes: Vec<iroh_base::CustomAddr>,
+        mut routes: Vec<TransportAddr>,
         end: Instant,
         progress: &RouteProgress<'_>,
         budget: Option<&ContactBudget>,
     ) -> io::Result<()> {
-        let ready = |route: &iroh_base::CustomAddr| {
-            self.endpoint.inner.inner.permits_custom_bootstrap(route)
+        let ready = |route: &TransportAddr| match route {
+            TransportAddr::Custom(custom) => {
+                self.endpoint.inner.inner.permits_custom_bootstrap(custom)
+            }
+            TransportAddr::Relay(url) => {
+                let policy = &self
+                    .endpoint
+                    .inner
+                    .inner
+                    .static_config
+                    .relay_resource_policy;
+                !policy.allows(url, RelayResourceUse::DataRelay)
+                    && policy.allows(url, RelayResourceUse::Signaling)
+            }
+            _ => false,
         };
         let Some(mut next) = routes.iter().position(&ready) else {
             return Err(io::ErrorKind::NotConnected.into());
@@ -542,7 +582,7 @@ impl Dial<'_> {
             .transpose()?;
         let mut failure = None;
         let result = loop {
-            let route = TransportAddr::Custom(routes.remove(next));
+            let route = routes.remove(next);
             let share = split_deadline(end, (routes.len() + 1) as u32);
             let error = match self
                 .route(id, route, end, progress, None, Some(share))

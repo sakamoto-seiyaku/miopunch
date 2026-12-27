@@ -29,6 +29,16 @@ const RELAY_MAPPED_SUBNET: [u8; 2] = [0x00, 0x01];
 /// The Subnet ID for [`CustomMappedAddr`]: fd15:70a:510b:3::/64.
 const CUSTOM_MAPPED_SUBNET: [u8; 2] = [0x00, 0x03];
 
+/// The Subnet ID for WebRTC (`miortc`, transport ID `0x6d696f727463`)
+/// [`CustomMappedAddr`]s: fd15:70a:510b:4::/64.
+/// `noq-proto` recognizes this prefix to apply a per-path 1160B PLPMTU cap
+/// strictly on `miortc` paths without affecting other custom transports (`miotcp`,
+/// `miodat`) or native UDP paths.
+const CUSTOM_RTC_MAPPED_SUBNET: [u8; 2] = [0x00, 0x04];
+
+/// Custom transport ID for `miortc` (`"miortc"` in ASCII big-endian).
+const MIORTC_TRANSPORT_ID: u64 = 0x6d696f727463;
+
 /// The Subnet ID for [`EndpointIdMappedAddr`]: fd15:70a:510b::/64.
 const ENDPOINT_ID_SUBNET: [u8; 2] = [0x00, 0x00];
 
@@ -250,6 +260,26 @@ impl std::fmt::Display for RelayMappedAddr {
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub(crate) struct CustomMappedAddr(Ipv6Addr);
 
+impl CustomMappedAddr {
+    /// Generates a new mapped address in the dedicated `miortc` subnet
+    /// (`fd15:70a:510b:4::/64`) when `transport_id == MIORTC_TRANSPORT_ID`,
+    /// or in the general custom transport subnet (`fd15:70a:510b:3::/64`)
+    /// for all other custom transports.
+    pub(crate) fn generate_for_transport_id(transport_id: u64) -> Self {
+        let mut addr = [0u8; 16];
+        addr[0] = ADDR_PREFIXL;
+        addr[1..6].copy_from_slice(&ADDR_GLOBAL_ID);
+        if transport_id == MIORTC_TRANSPORT_ID {
+            addr[6..8].copy_from_slice(&CUSTOM_RTC_MAPPED_SUBNET);
+        } else {
+            addr[6..8].copy_from_slice(&CUSTOM_MAPPED_SUBNET);
+        }
+        rand::rng().fill_bytes(&mut addr[8..16]);
+
+        Self(Ipv6Addr::from(addr))
+    }
+}
+
 impl MappedAddr for CustomMappedAddr {
     /// Generates a globally unique fake UDP address.
     ///
@@ -294,7 +324,7 @@ impl TryFrom<Ipv6Addr> for CustomMappedAddr {
         let octets = value.octets();
         if octets[0] == ADDR_PREFIXL
             && octets[1..6] == ADDR_GLOBAL_ID
-            && octets[6..8] == CUSTOM_MAPPED_SUBNET
+            && (octets[6..8] == CUSTOM_MAPPED_SUBNET || octets[6..8] == CUSTOM_RTC_MAPPED_SUBNET)
         {
             return Ok(Self(value));
         }
@@ -343,12 +373,16 @@ where
     }
 
     pub(super) fn intern(&self, key: &K) -> (V, bool) {
+        self.intern_with(key, V::generate)
+    }
+
+    pub(super) fn intern_with(&self, key: &K, generate: impl Fn() -> V) -> (V, bool) {
         let mut inner = self.inner.lock().expect("poisoned");
         match inner.addrs.get(key) {
             Some(addr) => (*addr, false),
             None => {
                 let addr = loop {
-                    let candidate = V::generate();
+                    let candidate = generate();
                     if !inner.lookup.contains_key(&candidate) {
                         break candidate;
                     }
@@ -415,4 +449,34 @@ fn drained_generations_retire_both_directions() {
     }
     let inner = map.inner.lock().unwrap();
     assert!(inner.lookup.is_empty() && inner.addrs.is_empty());
+}
+
+#[test]
+fn miortc_custom_mapped_addr_uses_dedicated_subnet_and_decodes_cleanly() {
+    let map = AddrMap::<u64, CustomMappedAddr>::default();
+    let (rtc_mapped, created) = map.intern_with(&MIORTC_TRANSPORT_ID, || {
+        CustomMappedAddr::generate_for_transport_id(MIORTC_TRANSPORT_ID)
+    });
+    assert!(created);
+    let rtc_sock = rtc_mapped.private_socket_addr();
+    let IpAddr::V6(rtc_v6) = rtc_sock.ip() else {
+        panic!("expected mapped IPv6");
+    };
+    assert_eq!(rtc_v6.octets()[6..8], CUSTOM_RTC_MAPPED_SUBNET);
+    assert_eq!(CustomMappedAddr::try_from(rtc_v6).unwrap(), rtc_mapped);
+    assert!(matches!(
+        MultipathMappedAddr::from(rtc_sock),
+        MultipathMappedAddr::Custom(decoded) if decoded == rtc_mapped
+    ));
+    assert_eq!(map.lookup(&rtc_mapped), Some(MIORTC_TRANSPORT_ID));
+
+    let other_id = 0x6d696f746370u64; // "miotcp"
+    let (tcp_mapped, _) = map.intern_with(&other_id, || {
+        CustomMappedAddr::generate_for_transport_id(other_id)
+    });
+    let IpAddr::V6(tcp_v6) = tcp_mapped.private_socket_addr().ip() else {
+        panic!("expected mapped IPv6");
+    };
+    assert_eq!(tcp_v6.octets()[6..8], CUSTOM_MAPPED_SUBNET);
+    assert_eq!(map.lookup(&tcp_mapped), Some(other_id));
 }

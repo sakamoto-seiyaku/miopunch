@@ -112,6 +112,12 @@ impl From<String> for RecoveryPassphrase {
     }
 }
 
+impl From<&str> for RecoveryPassphrase {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
 impl std::ops::Deref for RecoveryPassphrase {
     type Target = str;
 
@@ -538,6 +544,30 @@ pub enum UserControlRequest {
     RevokeSubnetRoute {
         offer_id: DigestId,
     },
+
+    // Network access policy, custom node probing, local network prefs & daily subprefs
+    CreateTeamWithPolicy {
+        alias: Option<String>,
+        policy: crate::network_policy::NetworkAccessPolicy,
+    },
+    SaveNetworkPolicy {
+        policy: crate::network_policy::NetworkAccessPolicy,
+    },
+    ResetNetworkPolicyOfficial,
+    ProbeCustomNode {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_token: Option<LocalApiSecret>,
+    },
+    SaveLocalNetworkPrefs {
+        prefs: crate::network_policy::LocalNetworkPrefs,
+    },
+    SetDailyServiceSubprefs {
+        subprefs: crate::network_policy::DailyServiceSubprefsDto,
+    },
+    ReprobeMemberDirect {
+        peer: String,
+    },
 }
 
 /// The result of one host request, independent of how the client reaches the host.
@@ -670,6 +700,18 @@ pub enum UserControlResponse {
     SubnetRouteApproved {
         route_id: String,
         site_id: u32,
+    },
+    NetworkPolicySaved {
+        snapshot: crate::network_policy::NetworkPolicySnapshotDto,
+    },
+    CustomNodeProbed {
+        result: crate::network_policy::CustomNodeProbeResult,
+    },
+    LocalNetworkPrefsSaved {
+        prefs: crate::network_policy::LocalNetworkPrefs,
+    },
+    DailyServiceSubprefsSaved {
+        subprefs: crate::network_policy::DailyServiceSubprefsDto,
     },
 }
 

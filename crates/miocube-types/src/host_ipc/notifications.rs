@@ -84,7 +84,15 @@ pub enum NotificationCapabilityState {
     Ready,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+const fn default_true() -> bool {
+    true
+}
+
+const fn is_true(value: &bool) -> bool {
+    *value
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NotificationHostStatus {
     pub enabled: bool,
@@ -93,10 +101,26 @@ pub struct NotificationHostStatus {
     pub popup: NotificationCapabilityState,
     pub active_subscriptions: u16,
     pub visible_cards: u16,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub sound_enabled: bool,
+}
+
+impl Default for NotificationHostStatus {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            capture: NotificationCapabilityState::default(),
+            receive: NotificationCapabilityState::default(),
+            popup: NotificationCapabilityState::default(),
+            active_subscriptions: 0,
+            visible_cards: 0,
+            sound_enabled: true,
+        }
+    }
 }
 
 /// User-private selectors, not a network ACL. None means all ordinary apps.
-#[derive(Clone, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NotificationPreferencesDto {
     pub enabled: bool,
@@ -108,6 +132,23 @@ pub struct NotificationPreferencesDto {
     pub hidden_app_names: Vec<String>,
     pub allow_dismiss: bool,
     pub allow_reply: bool,
+    #[serde(default = "default_true")]
+    pub sound_enabled: bool,
+}
+
+impl Default for NotificationPreferencesDto {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preview: NotificationPreviewPolicy::default(),
+            app_blocklist: Vec::new(),
+            app_allowlist: None,
+            hidden_app_names: Vec::new(),
+            allow_dismiss: false,
+            allow_reply: false,
+            sound_enabled: true,
+        }
+    }
 }
 
 impl NotificationPreferencesDto {
@@ -431,6 +472,8 @@ pub enum NotificationHostCommand {
         user_session: NotificationCounter,
         item: NotificationFeedItemDto,
         popup: bool,
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        sound_enabled: bool,
     },
     Hide {
         user_session: NotificationCounter,
@@ -675,5 +718,42 @@ mod tests {
             NotificationClickTarget::resolve(origin_device_id, false),
             NotificationClickTarget::OpenDeviceDetail { origin_device_id }
         );
+    }
+
+    #[test]
+    fn sound_enabled_defaults_true_and_roundtrips_cleanly() {
+        let default_status = NotificationHostStatus::default();
+        assert!(default_status.sound_enabled);
+        let default_json = serde_json::to_value(&default_status).unwrap();
+        assert!(default_json.get("sound_enabled").is_none());
+        let decoded_status: NotificationHostStatus = serde_json::from_str("{}").unwrap();
+        assert_eq!(decoded_status, default_status);
+        assert!(decoded_status.sound_enabled);
+
+        let muted_status = NotificationHostStatus {
+            sound_enabled: false,
+            ..Default::default()
+        };
+        let muted_json = serde_json::to_string(&muted_status).unwrap();
+        assert!(muted_json.contains("\"sound_enabled\":false"));
+        let decoded_muted: NotificationHostStatus = serde_json::from_str(&muted_json).unwrap();
+        assert_eq!(decoded_muted, muted_status);
+        assert!(!decoded_muted.sound_enabled);
+
+        let default_prefs = NotificationPreferencesDto::default();
+        assert!(default_prefs.sound_enabled);
+        let decoded_prefs: NotificationPreferencesDto = serde_json::from_str("{}").unwrap();
+        assert_eq!(decoded_prefs, default_prefs);
+        assert!(decoded_prefs.sound_enabled);
+
+        let muted_prefs = NotificationPreferencesDto {
+            enabled: true,
+            sound_enabled: false,
+            ..Default::default()
+        };
+        let roundtrip: NotificationPreferencesDto =
+            serde_json::from_str(&serde_json::to_string(&muted_prefs).unwrap()).unwrap();
+        assert_eq!(roundtrip, muted_prefs);
+        assert!(!roundtrip.sound_enabled);
     }
 }

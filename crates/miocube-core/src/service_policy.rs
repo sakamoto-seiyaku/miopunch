@@ -7435,6 +7435,73 @@ mod virtual_network_tests {
                 .enabled
         );
     }
+
+    #[test]
+    fn guest_invitation_preserves_authenticated_relay_and_signaling_bootstrap() {
+        use crate::client_invitation::{BootstrapContact, BootstrapRelay, BootstrapSignaling};
+
+        let network = Network::new();
+        let token = [0x3c; 32];
+        let issuer_key = SigningKey::generate();
+        let issuer_addr = iroh::EndpointAddr::new(
+            iroh::EndpointId::from_bytes(issuer_key.verifying_key().as_bytes()).unwrap(),
+        );
+        let record = Header::builder()
+            .build(
+                &issuer_key,
+                Extension {
+                    version: 1,
+                    anchor: network.anchor,
+                    nonce: [9; 16],
+                    management: network.auth.tips(),
+                    command: ServiceAction::InviteGuest {
+                        provider: issuer_key.verifying_key(),
+                        service: Service::Files,
+                        token_hash: Hash::digest(token.as_slice()),
+                        created: 10,
+                        expires: 100,
+                    },
+                    dependencies: Vec::new(),
+                    dependency_chunks: None,
+                },
+            )
+            .encode();
+        let bootstrap = BootstrapContact {
+            relays: vec![
+                BootstrapRelay::new("https://relay.corp.example/")
+                    .with_auth_token("guest-bootstrap-token")
+                    .with_data_relay(false),
+            ],
+            signaling: vec![
+                BootstrapSignaling::Mqtt {
+                    url: "mqtts://broker.corp.example:8883".into(),
+                },
+                BootstrapSignaling::Irc {
+                    url: "ircs://irc.corp.example:6697".into(),
+                },
+            ],
+        };
+        let invitation = GuestInvitation {
+            anchor: network.anchor,
+            issuer: issuer_addr.clone(),
+            provider: issuer_addr,
+            bootstrap: bootstrap.clone(),
+            record,
+            token,
+        };
+        let link = invitation.text().expect("encode guest link");
+        let decoded = GuestInvitation::decode(link.as_bytes()).expect("decode guest link");
+        assert_eq!(decoded.bootstrap, bootstrap);
+        let ordinary = decoded.ordinary_contact().expect("ordinary contact");
+        assert_eq!(ordinary.bootstrap(), &bootstrap);
+
+        // Invalid signaling URL inside guest invitation bootstrap is rejected on decode.
+        let mut bad = invitation;
+        bad.bootstrap.signaling.push(BootstrapSignaling::Mqtt {
+            url: "https://wrong-scheme.example/".into(),
+        });
+        assert!(bad.encode().is_err());
+    }
 }
 
 #[cfg(test)]

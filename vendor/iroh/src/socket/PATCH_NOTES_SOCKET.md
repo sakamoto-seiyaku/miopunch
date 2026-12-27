@@ -13,3 +13,4 @@
 `AddressLookupServices` receives both the MioCube resource policy and the endpoint's shared address-lookup metrics.
 
 The standalone iroh library tests include the relay isolation, bounded-Initial, direct-Initial and original MioCube regressions.
+- Relay transport residency and live `RelayMapChange` reconciliation support signaling-only relays (`DataRelay || Signaling`), automatically reconnect `ActiveRelayActor` when `RelayConfig.auth_token` changes, expose non-home `RelayStatus` failures, retire non-`DataRelay` relay paths in `commit_data_path`, and sample up to two distinct Anycast `IpAddr`s per observation hostname (deduplicating NAT mapping observations by distinct remote `IpAddr`).

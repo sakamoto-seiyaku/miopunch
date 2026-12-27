@@ -303,6 +303,7 @@ pub struct DesktopInputStatus {
     pub controlled_by: Option<VerifyingKeyId>,
     pub permitted_members: BTreeSet<VerifyingKeyId>,
     pub display_sizes: BTreeMap<VerifyingKeyId, Vec<Rect>>,
+    pub display_refresh_hz: BTreeMap<VerifyingKeyId, Vec<Option<u16>>>,
     pub handoff_issue: Option<(VerifyingKeyId, DesktopInputIssue)>,
 }
 

@@ -7,8 +7,11 @@ use std::{
     task::{Context, Poll},
 };
 
-pub const QUEUE_BYTES: usize = 64 * 1024;
+pub const QUEUE_BYTES: usize = 512 * 1024;
 pub const DATAGRAM_BYTES: usize = 1200;
+/// Inner QUIC PLPMTU cap on `miortc` DataChannel paths so every QUIC packet
+/// fits in a single `dcSCTP` 1191-byte chunk without SCTP fragmentation.
+pub const MIORTC_PLPMTU_CAP: u16 = 1160;
 
 pub const CHANNEL_ID: u16 = 0;
 pub const CHANNEL_LABEL: &str = "mio-rtc-synthetic/1";
@@ -19,6 +22,7 @@ pub const DATAGRAM_CHANNEL_LABEL: &str = "mio-quic-datagram/1";
 pub const DATAGRAM_CHANNEL_PROTOCOL: &str = "miocube/quic-datagram/1";
 pub const UNIFIED_RTC_PROTOCOL: &str = "miocube/session/rtc-candidate/1";
 pub const CONTINUITY_MARKER: &[u8; 4] = b"MRS1";
+pub const RTC_PROBE_TRICKLE_MARKER: &[u8; 4] = b"MRP2";
 pub const CONTINUITY_BINDING_LABEL: &[u8] = b"miocube/rtc-original-stream/1";
 
 /// The same qualified reliability semantics, with an explicit data-purpose profile.

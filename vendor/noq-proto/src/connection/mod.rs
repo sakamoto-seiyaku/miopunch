@@ -201,6 +201,35 @@ impl FreshPathProbe {
 /// with events of the same [`Instant`] may be interleaved in any order with a
 /// call to [`handle_event`](Self::handle_event) at that same instant; however
 /// events or timeouts with different instants must not be interleaved.
+/// Dedicated IPv6 ULA prefix assigned by `iroh` to `miortc` (`0x6d696f727463`)
+/// custom transport paths (`fd15:070a:510b:0004::/64`). Inner QUIC packets on
+/// `miortc` are hard-capped at `MIORTC_PLPMTU_CAP` (1160B) so they never exceed
+/// `dcSCTP`'s 1191-byte single-chunk limit, while native UDP and other custom
+/// transports remain completely untouched.
+const MIORTC_MAPPED_PREFIX: [u8; 8] = [0xfd, 0x15, 0x07, 0x0a, 0x51, 0x0b, 0x00, 0x04];
+const MIORTC_PLPMTU_CAP: u16 = 1160;
+
+#[inline]
+fn is_miortc_network_path(network_path: FourTuple) -> bool {
+    match network_path.remote().ip() {
+        core::net::IpAddr::V6(v6) => v6.octets()[..8] == MIORTC_MAPPED_PREFIX,
+        core::net::IpAddr::V4(_) => false,
+    }
+}
+
+fn apply_miortc_plpmtu_cap(data: &mut PathData) -> bool {
+    if data
+        .mtud
+        .set_hard_upper_bound(MIORTC_PLPMTU_CAP, crate::config::SUB_BASE_PLPMTU_FLOOR)
+    {
+        let new_mtu = data.mtud.current_mtu();
+        data.congestion.on_mtu_update(new_mtu);
+        true
+    } else {
+        false
+    }
+}
+
 pub struct Connection {
     endpoint_config: Arc<EndpointConfig>,
     config: Arc<TransportConfig>,
@@ -451,6 +480,11 @@ impl Connection {
         #[cfg(test)]
         let crypto_state = crypto_state.with_key_phase_size(config.initial_key_phase_size);
 
+        let mut initial_path = PathData::new(network_path, allow_mtud, None, 0, now, &config);
+        if is_miortc_network_path(network_path) {
+            apply_miortc_plpmtu_cap(&mut initial_path);
+        }
+
         let mut this = Self {
             endpoint_config,
             miocube: MiocubeConnFields::default(),
@@ -461,7 +495,7 @@ impl Connection {
             paths: BTreeMap::from_iter([(
                 PathId::ZERO,
                 PathState {
-                    data: PathData::new(network_path, allow_mtud, None, 0, now, &config),
+                    data: initial_path,
                     prev: None,
                 },
             )]),
@@ -1055,8 +1089,10 @@ impl Connection {
         let valid_path = self.find_validated_path_on_network_path(network_path);
         let validated = valid_path.is_some();
         let initial_rtt = valid_path.map(|(_, path)| path.data.rtt.conservative());
-        let sub_base_eligible =
-            path_id != PathId::ZERO && self.is_sub_base_plpmtu_eligible(network_path);
+        let is_miortc = is_miortc_network_path(network_path);
+        let sub_base_eligible = !is_miortc
+            && path_id != PathId::ZERO
+            && self.is_sub_base_plpmtu_eligible(network_path);
         let (local_cap, known_cap) = if sub_base_eligible {
             let local_cap = self.query_local_egress_cap(network_path);
             let known_cap = self.low_mtu_cap_for_tuple(network_path, now);
@@ -1089,7 +1125,17 @@ impl Connection {
             now,
             &self.config,
         );
-        if sub_base_eligible {
+        if is_miortc {
+            if apply_miortc_plpmtu_cap(&mut data) {
+                let new_mtu = data.mtud.current_mtu();
+                debug!(
+                    %path_id,
+                    ?network_path,
+                    new_mtu,
+                    "initialized miortc path with hard 1160B PLPMTU cap"
+                );
+            }
+        } else if sub_base_eligible {
             data.mtud
                 .enable_sub_base_plpmtu(crate::config::SUB_BASE_PLPMTU_FLOOR);
             let initial_cap = match (local_cap, known_cap) {
@@ -1850,7 +1896,16 @@ impl Connection {
                 "SendableFrames was {can_send:?}, but only ACKs have been written"
             );
             if builder.sent_frames().requires_padding {
-                pad_datagram |= if space_id == SpaceId::Data && self.config.allow_sub_base_plpmtu {
+                pad_datagram |= if space_id == SpaceId::Data
+                    && is_miortc_network_path(self.path_data(path_id).network_path)
+                {
+                    let cap = self
+                        .path_data(path_id)
+                        .current_mtu()
+                        .min(MIORTC_PLPMTU_CAP)
+                        .max(crate::config::SUB_BASE_PLPMTU_FLOOR);
+                    PadDatagram::ToSize(cap)
+                } else if space_id == SpaceId::Data && self.config.allow_sub_base_plpmtu {
                     PadDatagram::ToSize(self.effective_validation_pad_size(path_id))
                 } else {
                     PadDatagram::ToMinMtu
@@ -2211,7 +2266,12 @@ impl Connection {
 
         // TODO: make off-path probes unlinkable.
         let cid = cid_queue.active();
-        let pad_target = self.next_off_path_response_pad_size(network_path, now);
+        let pad_target = if is_miortc_network_path(network_path) {
+            self.next_off_path_response_pad_size(network_path, now)
+                .min(MIORTC_PLPMTU_CAP)
+        } else {
+            self.next_off_path_response_pad_size(network_path, now)
+        };
 
         // PATH_RESPONSE (off-path)
         let frame = frame::PathResponse(token);
@@ -6464,14 +6524,18 @@ impl Connection {
             let peer_max_udp_payload_size =
                 u16::try_from(self.peer_params.max_udp_payload_size.into_inner())
                     .unwrap_or(u16::MAX);
-            PathData::new(
+            let mut migrated = PathData::new(
                 network_path,
                 self.allow_mtud,
                 Some(peer_max_udp_payload_size),
                 self.path_generation_counter,
                 now,
                 &self.config,
-            )
+            );
+            if is_miortc_network_path(network_path) {
+                apply_miortc_plpmtu_cap(&mut migrated);
+            }
+            migrated
         };
         new_path_data.status = path.data.status.clone();
         new_path_data.last_observed_addr_report = path.data.last_observed_addr_report.clone();
@@ -6902,7 +6966,11 @@ impl Connection {
             );
         }
 
-        let validation_pad_size = if self.config.allow_sub_base_plpmtu
+        let validation_pad_size = if is_miortc_network_path(path.network_path) {
+            path.current_mtu()
+                .min(MIORTC_PLPMTU_CAP)
+                .max(crate::config::SUB_BASE_PLPMTU_FLOOR)
+        } else if self.config.allow_sub_base_plpmtu
             && self.state.is_established()
             && path_id != PathId::ZERO
         {
@@ -9089,5 +9157,33 @@ mod tests {
         assert!(t.contains(&PathId(2)));
         assert!(t.contains(&PathId(3)));
         assert_eq!(t.max(), Some(PathId(3)));
+    }
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn miortc_paths_are_hard_capped_at_1160_while_native_udp_and_other_custom_stay_at_1200_plus() {
+        let (now, mut conn) = crate::tests::established_test_connection();
+
+        let miortc = FourTuple::from_remote("[fd15:070a:510b:0004::1234]:12345".parse().unwrap());
+        let miotcp = FourTuple::from_remote("[fd15:070a:510b:0003::1234]:12345".parse().unwrap());
+        let udp = FourTuple::from_remote("198.51.100.20:42000".parse().unwrap());
+
+        conn.create_path(PathId(1), miortc, now, None);
+        conn.create_path(PathId(2), miotcp, now, None);
+        conn.create_path(PathId(3), udp, now, None);
+
+        assert_eq!(conn.path_data(PathId(1)).current_mtu(), MIORTC_PLPMTU_CAP);
+        assert_eq!(conn.path_data(PathId(2)).current_mtu(), MIN_INITIAL_SIZE);
+        assert_eq!(conn.path_data(PathId(3)).current_mtu(), MIN_INITIAL_SIZE);
+
+        // No upward MTU probe past 1160B is ever emitted on the miortc path.
+        assert_eq!(conn.path_data_mut(PathId(1)).mtud.poll_transmit(now, 1), None);
+        // Native UDP path still probes upward above 1200B.
+        assert!(
+            conn.path_data_mut(PathId(3))
+                .mtud
+                .poll_transmit(now, 1)
+                .is_some_and(|probe| probe > MIN_INITIAL_SIZE)
+        );
     }
 }

@@ -23,7 +23,8 @@ set `min_protocol_version = "iroh-relay-v3"` to require v3.
   keeps Initial SNI fragmentation and upstream's stream and datagram limits.
 - `ObservationDialAddresses` can override IPv4 and IPv6 destinations
   independently. These addresses do not change resource authorization or
-  the relay hostname used for TLS.
+  the relay hostname used for TLS. `RelayConfig` compares `auth_token`
+  for live credential hot-reload while redacting bearer tokens in `Debug`.
 - Opt-in `[MIO140-RELAY]` diagnostics retain native TLS, WebSocket, and QAD
   timing. Browser connections do not emit these diagnostics.
 - Both manifests build the Rust library only. MioCube does not use a relay C

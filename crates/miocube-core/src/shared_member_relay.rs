@@ -106,7 +106,7 @@ impl ReceiveBatch {
     }
 }
 
-pub(crate) fn relay_address(via: EndpointId, route: Route) -> CustomAddr {
+pub fn relay_address(via: EndpointId, route: Route) -> CustomAddr {
     CustomAddr::from_parts(
         wire::DATA_TRANSPORT_ID,
         &wire::address_data(via.as_bytes(), route),
@@ -122,6 +122,35 @@ fn relay_via_bytes(address: &CustomAddr) -> Option<&[u8; 32]> {
 
 pub fn relay_via(address: &CustomAddr) -> Option<EndpointId> {
     EndpointId::from_bytes(relay_via_bytes(address)?).ok()
+}
+
+/// Deduplicate preferred member relay peers while preserving their exact table order.
+fn normalize_preferred_peers(peers: Vec<EndpointId>) -> Vec<EndpointId> {
+    let mut seen = BTreeSet::new();
+    let mut normalized = Vec::with_capacity(peers.len());
+    for peer in peers {
+        if seen.insert(peer) {
+            normalized.push(peer);
+        }
+    }
+    normalized
+}
+
+/// Compute the explicit 0-based priority rank for a preferred member relay peer.
+pub fn preferred_peer_rank(peer: EndpointId, preferred_peers: &[EndpointId]) -> Option<u16> {
+    preferred_peers
+        .iter()
+        .position(|&candidate| candidate == peer)
+        .and_then(|index| u16::try_from(index).ok())
+}
+
+/// Stably order member relay candidates so user-ordered `PreferredPeer` entries
+/// appear first in exact table order, followed by unranked fallback member relays.
+pub fn sort_member_relay_peers(peers: &mut [EndpointId], preferred_peers: &[EndpointId]) {
+    if preferred_peers.is_empty() {
+        return;
+    }
+    peers.sort_by_key(|peer| preferred_peer_rank(*peer, preferred_peers).unwrap_or(u16::MAX));
 }
 
 fn has_member_relay(connection: &MemberConnection) -> bool {
@@ -334,6 +363,8 @@ struct Tracked {
 #[derive(Debug)]
 struct State {
     enabled: Option<CancellationToken>,
+    /// User-ordered `DataRelayRule::PreferredPeer` peers (index 0 is highest priority).
+    preferred_peers: Vec<EndpointId>,
     outers: BTreeMap<EndpointId, Tracked>,
     // Live revisions only. Coalesced watch notifications cannot lose an
     // addition; a removed generation cannot be rediscovered by a late wake.
@@ -349,6 +380,10 @@ struct State {
 }
 
 impl State {
+    fn preferred_peer_rank(&self, peer: EndpointId) -> Option<u16> {
+        preferred_peer_rank(peer, &self.preferred_peers)
+    }
+
     fn remove_outer(&mut self, peer: EndpointId) {
         if let Some(old) = self.outers.remove(&peer) {
             old.generation.retired.cancel();
@@ -365,10 +400,13 @@ impl State {
             *cursor
         };
         *cursor = self.revision;
-        self.additions
+        let mut changed: Vec<EndpointId> = self
+            .additions
             .range((Excluded(after), Unbounded))
             .filter_map(|(_, &via)| (via != peer).then_some(via))
-            .collect()
+            .collect();
+        sort_member_relay_peers(&mut changed, &self.preferred_peers);
+        changed
     }
 }
 
@@ -387,9 +425,16 @@ pub struct MemberRelay(Arc<Shared>);
 
 impl MemberRelay {
     pub fn new(enabled: bool) -> Self {
+        Self::new_with_preferred_peers(enabled, Vec::new())
+    }
+
+    /// Construct a member relay transport with an explicit user-ordered list of
+    /// `PreferredPeer` relay candidates.
+    pub fn new_with_preferred_peers(enabled: bool, preferred_peers: Vec<EndpointId>) -> Self {
         Self(Arc::new(Shared {
             state: Mutex::new(State {
                 enabled: enabled.then(CancellationToken::new),
+                preferred_peers: normalize_preferred_peers(preferred_peers),
                 outers: BTreeMap::new(),
                 additions: BTreeMap::new(),
                 revision: 0,
@@ -404,6 +449,46 @@ impl MemberRelay {
             budget: Semaphore::new(FIND_CONCURRENCY),
             mappings: Arc::default(),
         }))
+    }
+
+    /// Update the user-ordered `PreferredPeer` list live. Re-publishes active
+    /// relay links in priority order and wakes candidate discovery.
+    pub fn set_preferred_peers(&self, preferred_peers: Vec<EndpointId>) {
+        let normalized = normalize_preferred_peers(preferred_peers);
+        let changed = {
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.preferred_peers == normalized {
+                false
+            } else {
+                state.preferred_peers = normalized;
+                state.revision += 1;
+                state.enabled_at = state.revision;
+                self.publish(&state);
+                true
+            }
+        };
+        if changed {
+            self.wake_topology();
+        }
+    }
+
+    /// Current user-ordered `PreferredPeer` list.
+    pub fn preferred_peers(&self) -> Vec<EndpointId> {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .preferred_peers
+            .clone()
+    }
+
+    /// Explicit 0-based priority rank for `peer`, or `None` for unranked fallback relays.
+    pub fn preferred_peer_rank(&self, peer: EndpointId) -> Option<u16> {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .preferred_peer_rank(peer)
     }
 
     pub fn enabled(&self) -> bool {
@@ -484,12 +569,17 @@ impl MemberRelay {
     }
 
     fn publish(&self, state: &State) {
+        let mut live_links: Vec<(Option<u16>, EndpointId, Route)> = state
+            .links
+            .iter()
+            .filter(|(_, link)| link.live())
+            .map(|(via, link)| (state.preferred_peer_rank(*via), *via, link.route))
+            .collect();
+        live_links.sort_by_key(|(rank, via, _)| (rank.unwrap_or(u16::MAX), *via));
         let _ = self.0.addresses.set(
-            state
-                .links
-                .iter()
-                .filter(|(_, link)| link.live())
-                .map(|(via, link)| relay_address(*via, link.route))
+            live_links
+                .into_iter()
+                .map(|(_, via, route)| relay_address(via, route))
                 .collect(),
         );
     }
@@ -564,7 +654,7 @@ impl MemberRelay {
         retry: Option<&mut u64>,
         maintenance: bool,
     ) -> Option<impl Stream<Item = CustomAddr> + use<>> {
-        let mut outers = {
+        let (mut ranked_outers, mut fallback_outers) = {
             let state = self.0.state.lock().unwrap();
             state.enabled.as_ref()?;
             let changed = if let Some(last) = retry {
@@ -581,20 +671,26 @@ impl MemberRelay {
             } else {
                 state.changed_since(cursor, peer)
             };
-            changed
-                .into_iter()
-                .map(|via| {
-                    let item = &state.outers[&via];
-                    (item.outer.connection.clone(), item.generation.clone())
-                })
-                .collect::<Vec<_>>()
+            let mut ranked = Vec::new();
+            let mut fallback = Vec::new();
+            for via in changed {
+                let item = &state.outers[&via];
+                let entry = (item.outer.connection.clone(), item.generation.clone());
+                if state.preferred_peer_rank(via).is_some() {
+                    ranked.push(entry);
+                } else {
+                    fallback.push(entry);
+                }
+            }
+            (ranked, fallback)
         };
-        outers.retain(|(outer, _)| eligible_outer(outer));
-        if outers.is_empty() {
+        ranked_outers.retain(|(outer, _)| eligible_outer(outer));
+        fallback_outers.retain(|(outer, _)| eligible_outer(outer));
+        if ranked_outers.is_empty() && fallback_outers.is_empty() {
             return None;
         }
         let relay = self.clone();
-        Some(stream::iter(outers).map(move |(outer, generation)| {
+        let make_find = move |(outer, generation): (MemberConnection, Arc<Generation>)| {
             let relay = relay.clone();
             async move {
                 tokio::select! {
@@ -603,7 +699,20 @@ impl MemberRelay {
                     result = timeout(STREAM_SETUP, relay.find(&outer, &generation, peer, maintenance)) => result.ok().flatten(),
                 }
             }
-        }).buffer_unordered(FIND_CONCURRENCY).filter_map(std::future::ready))
+        };
+        // Probe preferred peers concurrently while yielding in exact table order,
+        // then fall back to unranked opportunistic member relays (fastest-first).
+        let ranked_stream = stream::iter(ranked_outers)
+            .map(make_find.clone())
+            .buffered(FIND_CONCURRENCY);
+        let fallback_stream = stream::iter(fallback_outers)
+            .map(make_find)
+            .buffer_unordered(FIND_CONCURRENCY);
+        Some(
+            ranked_stream
+                .chain(fallback_stream)
+                .filter_map(std::future::ready),
+        )
     }
 
     async fn find(
@@ -1642,5 +1751,36 @@ mod receive_queue_tests {
         original.close(0u32.into(), b"owned test ended");
         remote.close(0u32.into(), b"owned test ended");
         tokio::join!(a.close(), b.close());
+    }
+
+    #[test]
+    fn preferred_peers_rank_and_sort_preserve_exact_table_order() {
+        let p0 = iroh::SecretKey::generate().public();
+        let p1 = iroh::SecretKey::generate().public();
+        let p2 = iroh::SecretKey::generate().public();
+        let fallback_a = iroh::SecretKey::generate().public();
+        let fallback_b = iroh::SecretKey::generate().public();
+
+        let relay = MemberRelay::new_with_preferred_peers(true, vec![p1, p0, p1, p2]);
+        assert_eq!(relay.preferred_peers(), vec![p1, p0, p2]);
+        assert_eq!(relay.preferred_peer_rank(p1), Some(0));
+        assert_eq!(relay.preferred_peer_rank(p0), Some(1));
+        assert_eq!(relay.preferred_peer_rank(p2), Some(2));
+        assert_eq!(relay.preferred_peer_rank(fallback_a), None);
+
+        let mut candidates = vec![fallback_a, p2, fallback_b, p0, p1];
+        sort_member_relay_peers(&mut candidates, &relay.preferred_peers());
+        assert_eq!(candidates, vec![p1, p0, p2, fallback_a, fallback_b]);
+
+        // Live update reorders preferred peers and deduplicates.
+        relay.set_preferred_peers(vec![p2, p1, p2]);
+        assert_eq!(relay.preferred_peers(), vec![p2, p1]);
+        assert_eq!(relay.preferred_peer_rank(p2), Some(0));
+        assert_eq!(relay.preferred_peer_rank(p1), Some(1));
+        assert_eq!(relay.preferred_peer_rank(p0), None);
+
+        let mut reordered = vec![fallback_a, p0, p1, p2];
+        sort_member_relay_peers(&mut reordered, &relay.preferred_peers());
+        assert_eq!(reordered, vec![p2, p1, fallback_a, p0]);
     }
 }

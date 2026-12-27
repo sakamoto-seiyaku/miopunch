@@ -367,6 +367,15 @@ impl QuicClient {
         )
     }
 
+    /// Bind an ephemeral client QUIC endpoint and construct a [`QuicClient`].
+    #[cfg(not(target_family = "wasm"))]
+    pub fn bind_client(
+        bind_addr: SocketAddr,
+        client_config: rustls::ClientConfig,
+    ) -> std::io::Result<Self> {
+        Ok(Self::new(noq::Endpoint::client(bind_addr)?, client_config))
+    }
+
     /// Creates an address discovery client using the endpoint's congestion controller factory.
     ///
     /// # Panics

@@ -413,6 +413,7 @@ pub(crate) struct Socket {
     /// Local addresses
     local_addrs_watch: LocalAddrsWatch,
     home_relay_watch: HomeRelayWatcher,
+    relay_watch: HomeRelayWatch,
     /// Currently bound IP addresses of all sockets
     #[cfg(not(wasm_browser))]
     ip_bind_addrs: Vec<SocketAddr>,
@@ -567,6 +568,12 @@ impl Socket {
 
     pub(crate) fn home_relay_status(&self) -> impl Watcher<Value = Vec<RelayStatus>> + use<> {
         self.home_relay_watch.clone()
+    }
+
+    pub(crate) fn relay_statuses(
+        &self,
+    ) -> impl Watcher<Value = BTreeMap<RelayUrl, RelayStatus>> + use<> {
+        self.relay_watch.watch_all()
     }
 
     /// Stores a new set of direct addresses.
@@ -972,6 +979,9 @@ impl EndpointInner {
                     static_config
                         .relay_resource_policy
                         .allows(&config.url, crate::endpoint::RelayResourceUse::DataRelay)
+                        || static_config
+                            .relay_resource_policy
+                            .allows(&config.url, crate::endpoint::RelayResourceUse::Signaling)
                 },
             ));
         let explicit_qad_servers = observation_servers.is_some();
@@ -1005,14 +1015,26 @@ impl EndpointInner {
 
         let ipv6_reported = Arc::new(AtomicBool::new(false));
 
+        let relay_watch = HomeRelayWatch::default();
+        let initial_home = static_config
+            .relay_resource_policy
+            .independent_uses
+            .then(|| {
+                let urls = relay_map.urls::<Vec<_>>();
+                urls.iter()
+                    .find(|url| {
+                        static_config
+                            .relay_resource_policy
+                            .allows(url, crate::endpoint::RelayResourceUse::DataRelay)
+                    })
+                    .or_else(|| urls.first())
+                    .cloned()
+            })
+            .flatten();
         let relay_actor_config = RelayActorConfig {
-            initial_home: static_config
-                .relay_resource_policy
-                .independent_uses
-                .then(|| relay_map.urls::<Vec<_>>().into_iter().next())
-                .flatten(),
+            initial_home,
             resource_policy: static_config.relay_resource_policy.clone(),
-            my_relay: HomeRelayWatch::default(),
+            my_relay: relay_watch.clone(),
             secret_key: secret_key.clone(),
             #[cfg(not(wasm_browser))]
             dns_resolver: dns_resolver.clone(),
@@ -1127,6 +1149,7 @@ impl EndpointInner {
             metrics: metrics.clone(),
             local_addrs_watch: transports.local_addrs_watch(),
             home_relay_watch,
+            relay_watch,
             #[cfg(not(wasm_browser))]
             ip_bind_addrs: transports.ip_bind_addrs(),
             #[cfg(not(wasm_browser))]
@@ -1428,6 +1451,35 @@ impl EndpointInner {
 
         self.sock.shutdown.closed.cancel();
         trace!("socket closed");
+    }
+
+    pub(crate) async fn insert_relay_checked(
+        &self,
+        relay: RelayUrl,
+        endpoint: Arc<RelayConfig>,
+    ) -> Option<Arc<RelayConfig>> {
+        let policy = &self.static_config.relay_resource_policy;
+        let data_allowed =
+            policy.allows(&endpoint.url, crate::endpoint::RelayResourceUse::DataRelay);
+        let signaling_allowed =
+            policy.allows(&endpoint.url, crate::endpoint::RelayResourceUse::Signaling);
+        if data_allowed || !signaling_allowed || relay != endpoint.url {
+            return self.insert_relay(relay, endpoint).await;
+        }
+        if !self.explicit_qad_servers {
+            if policy.allows(
+                &endpoint.url,
+                crate::endpoint::RelayResourceUse::Observation,
+            ) {
+                self.observation_servers
+                    .insert(relay.clone(), endpoint.clone());
+            } else {
+                self.observation_servers.remove(&relay);
+            }
+        }
+        let res = self.relay_map.insert(relay, endpoint);
+        let _ = self.actor_sender.send(ActorMessage::RelayMapChange).await;
+        res
     }
 
     pub(crate) async fn remove_relay(&self, relay: &RelayUrl) -> Option<Arc<RelayConfig>> {
@@ -1864,6 +1916,7 @@ impl Actor {
     }
 
     fn handle_relay_map_change(&mut self) {
+        self.sock.relay_watch.notify_relay_map_change();
         self.re_stun(UpdateReason::RelayMapChange);
     }
 
@@ -2948,7 +3001,9 @@ mod tests {
             use crate::endpoint::RelayResourceUse;
             match use_kind {
                 RelayResourceUse::Observation => *url != denied_for_policy,
-                RelayResourceUse::DataRelay => *url != observation_only_for_policy,
+                RelayResourceUse::DataRelay | RelayResourceUse::Signaling => {
+                    *url != observation_only_for_policy
+                }
                 _ => true,
             }
         });

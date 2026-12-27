@@ -680,14 +680,46 @@ pub(super) enum GetRelayAddrError {
     MissingPort,
 }
 
+/// Maximum number of distinct Anycast IPs resolved per observer hostname and address family.
+#[cfg(not(wasm_browser))]
+pub(super) const MAX_ANYCAST_IPS_PER_FAMILY: usize = 2;
+
+/// Returns up to [`MAX_ANYCAST_IPS_PER_FAMILY`] distinct IPv4 addresses to communicate with this relay for QUIC.
+#[cfg(not(wasm_browser))]
+pub(super) async fn get_relay_addrs_ipv4(
+    dns_resolver: &DnsResolver,
+    relay: &RelayConfig,
+) -> Result<Vec<SocketAddrV4>, GetRelayAddrError> {
+    let port = get_quic_port(relay).ok_or_else(|| e!(GetRelayAddrError::MissingPort))?;
+    relay_lookup_ipv4_staggered_many(dns_resolver, relay, port, MAX_ANYCAST_IPS_PER_FAMILY).await
+}
+
+/// Returns up to [`MAX_ANYCAST_IPS_PER_FAMILY`] distinct IPv6 addresses to communicate with this relay for QUIC.
+#[cfg(not(wasm_browser))]
+pub(super) async fn get_relay_addrs_ipv6(
+    dns_resolver: &DnsResolver,
+    relay: &RelayConfig,
+) -> Result<Vec<SocketAddrV6>, GetRelayAddrError> {
+    let port = get_quic_port(relay).ok_or_else(|| e!(GetRelayAddrError::MissingPort))?;
+    relay_lookup_ipv6_staggered_many(dns_resolver, relay, port, MAX_ANYCAST_IPS_PER_FAMILY).await
+}
+
 /// Returns the IP address to use to communicate to this relay for quic.
 #[cfg(not(wasm_browser))]
 pub(super) async fn get_relay_addr_ipv4(
     dns_resolver: &DnsResolver,
     relay: &RelayConfig,
 ) -> Result<SocketAddrV4, GetRelayAddrError> {
-    let port = get_quic_port(relay).ok_or_else(|| e!(GetRelayAddrError::MissingPort))?;
-    relay_lookup_ipv4_staggered(dns_resolver, relay, port).await
+    get_relay_addrs_ipv4(dns_resolver, relay)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            e!(GetRelayAddrError::NoAddrFound {
+                url: relay.url.clone(),
+                addr_type: "A",
+            })
+        })
 }
 
 #[cfg(not(wasm_browser))]
@@ -695,25 +727,33 @@ pub(super) async fn get_relay_addr_ipv6(
     dns_resolver: &DnsResolver,
     relay: &RelayConfig,
 ) -> Result<SocketAddrV6, GetRelayAddrError> {
-    let port = get_quic_port(relay).ok_or_else(|| e!(GetRelayAddrError::MissingPort))?;
-    relay_lookup_ipv6_staggered(dns_resolver, relay, port).await
+    get_relay_addrs_ipv6(dns_resolver, relay)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            e!(GetRelayAddrError::NoAddrFound {
+                url: relay.url.clone(),
+                addr_type: "AAAA",
+            })
+        })
 }
 
-/// Do a staggared ipv4 DNS lookup based on [`RelayConfig`]
-///
-/// `port` is combined with the resolved [`std::net::Ipv4Addr`] to return a [`SocketAddr`]
+/// Do a staggered IPv4 DNS lookup based on [`RelayConfig`], collecting up to `limit`
+/// distinct canonical IPv4 addresses (e.g. dual Anycast A records for a single domain).
 #[cfg(not(wasm_browser))]
-async fn relay_lookup_ipv4_staggered(
+async fn relay_lookup_ipv4_staggered_many(
     dns_resolver: &DnsResolver,
     relay: &RelayConfig,
     port: u16,
-) -> Result<SocketAddrV4, GetRelayAddrError> {
+    limit: usize,
+) -> Result<Vec<SocketAddrV4>, GetRelayAddrError> {
     if let Some(ip) = relay
         .quic
         .as_ref()
         .and_then(|quic| quic.dial_addresses.ipv4)
     {
-        return Ok(SocketAddrV4::new(ip, port));
+        return Ok(vec![SocketAddrV4::new(ip, port)]);
     }
     match relay.url.host() {
         Some(url::Host::Domain(hostname)) => {
@@ -722,23 +762,36 @@ async fn relay_lookup_ipv4_staggered(
                 .lookup_ipv4_staggered(hostname, DNS_TIMEOUT, DNS_STAGGERING_MS)
                 .await
             {
-                Ok(mut addrs) => addrs
-                    .next()
-                    .map(|ip| ip.to_canonical())
-                    .map(|addr| match addr {
-                        IpAddr::V4(ip) => SocketAddrV4::new(ip, port),
-                        IpAddr::V6(_) => unreachable!("bad DNS lookup: {:?}", addr),
-                    })
-                    .ok_or_else(|| {
-                        e!(GetRelayAddrError::NoAddrFound {
+                Ok(addrs) => {
+                    let mut resolved = Vec::with_capacity(limit);
+                    for ip in addrs {
+                        let addr = match ip.to_canonical() {
+                            IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast() => {
+                                SocketAddrV4::new(ip, port)
+                            }
+                            IpAddr::V4(_) => continue,
+                            IpAddr::V6(_) => unreachable!("bad DNS lookup: {:?}", ip),
+                        };
+                        if !resolved.iter().any(|existing: &SocketAddrV4| existing.ip() == addr.ip()) {
+                            resolved.push(addr);
+                            if resolved.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                    if resolved.is_empty() {
+                        Err(e!(GetRelayAddrError::NoAddrFound {
                             url: relay.url.clone(),
                             addr_type: "A",
-                        })
-                    }),
+                        }))
+                    } else {
+                        Ok(resolved)
+                    }
+                }
                 Err(err) => Err(e!(GetRelayAddrError::DnsLookup, err)),
             }
         }
-        Some(url::Host::Ipv4(addr)) => Ok(SocketAddrV4::new(addr, port)),
+        Some(url::Host::Ipv4(addr)) => Ok(vec![SocketAddrV4::new(addr, port)]),
         Some(url::Host::Ipv6(_addr)) => Err(e!(GetRelayAddrError::NoAddrFound {
             url: relay.url.clone(),
             addr_type: "A",
@@ -747,21 +800,21 @@ async fn relay_lookup_ipv4_staggered(
     }
 }
 
-/// Do a staggared ipv6 DNS lookup based on [`RelayConfig`]
-///
-/// `port` is combined with the resolved [`std::net::Ipv6Addr`] to return a [`SocketAddr`]
+/// Do a staggered IPv6 DNS lookup based on [`RelayConfig`], collecting up to `limit`
+/// distinct canonical IPv6 addresses (e.g. dual Anycast AAAA records for a single domain).
 #[cfg(not(wasm_browser))]
-async fn relay_lookup_ipv6_staggered(
+async fn relay_lookup_ipv6_staggered_many(
     dns_resolver: &DnsResolver,
     relay: &RelayConfig,
     port: u16,
-) -> Result<SocketAddrV6, GetRelayAddrError> {
+    limit: usize,
+) -> Result<Vec<SocketAddrV6>, GetRelayAddrError> {
     if let Some(ip) = relay
         .quic
         .as_ref()
         .and_then(|quic| quic.dial_addresses.ipv6)
     {
-        return Ok(SocketAddrV6::new(ip, port, 0, 0));
+        return Ok(vec![SocketAddrV6::new(ip, port, 0, 0)]);
     }
     match relay.url.host() {
         Some(url::Host::Domain(hostname)) => {
@@ -770,18 +823,32 @@ async fn relay_lookup_ipv6_staggered(
                 .lookup_ipv6_staggered(hostname, DNS_TIMEOUT, DNS_STAGGERING_MS)
                 .await
             {
-                Ok(mut addrs) => addrs
-                    .next()
-                    .map(|addr| match addr {
-                        IpAddr::V4(_) => unreachable!("bad DNS lookup: {:?}", addr),
-                        IpAddr::V6(ip) => SocketAddrV6::new(ip, port, 0, 0),
-                    })
-                    .ok_or_else(|| {
-                        e!(GetRelayAddrError::NoAddrFound {
+                Ok(addrs) => {
+                    let mut resolved = Vec::with_capacity(limit);
+                    for addr in addrs {
+                        let addr = match addr {
+                            IpAddr::V4(_) => unreachable!("bad DNS lookup: {:?}", addr),
+                            IpAddr::V6(ip) if !ip.is_unspecified() && !ip.is_multicast() => {
+                                SocketAddrV6::new(ip, port, 0, 0)
+                            }
+                            IpAddr::V6(_) => continue,
+                        };
+                        if !resolved.iter().any(|existing: &SocketAddrV6| existing.ip() == addr.ip()) {
+                            resolved.push(addr);
+                            if resolved.len() >= limit {
+                                break;
+                            }
+                        }
+                    }
+                    if resolved.is_empty() {
+                        Err(e!(GetRelayAddrError::NoAddrFound {
                             url: relay.url.clone(),
                             addr_type: "AAAA",
-                        })
-                    }),
+                        }))
+                    } else {
+                        Ok(resolved)
+                    }
+                }
                 Err(err) => Err(e!(GetRelayAddrError::DnsLookup, err)),
             }
         }
@@ -789,7 +856,7 @@ async fn relay_lookup_ipv6_staggered(
             url: relay.url.clone(),
             addr_type: "AAAA",
         })),
-        Some(url::Host::Ipv6(addr)) => Ok(SocketAddrV6::new(addr, port, 0, 0)),
+        Some(url::Host::Ipv6(addr)) => Ok(vec![SocketAddrV6::new(addr, port, 0, 0)]),
         None => Err(e!(GetRelayAddrError::InvalidHostname)),
     }
 }

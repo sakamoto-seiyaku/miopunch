@@ -100,7 +100,10 @@ pub(crate) struct MappedAddrs {
 
 impl MappedAddrs {
     pub(super) fn intern_custom(&self, address: &CustomAddr) -> CustomMappedAddr {
-        let (mapped, created) = self.custom_addrs.intern(address);
+        let transport_id = address.id();
+        let (mapped, created) = self.custom_addrs.intern_with(address, || {
+            CustomMappedAddr::generate_for_transport_id(transport_id)
+        });
         if created && let Some(senders) = &self.custom_route_senders {
             // Call out only after releasing the map lock. Non-owning senders
             // discard the callback without affecting the mapping.

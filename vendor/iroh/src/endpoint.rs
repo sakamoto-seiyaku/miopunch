@@ -11,7 +11,12 @@
 //!
 //! [module docs]: crate
 
-use std::{collections::BTreeSet, net::SocketAddr, pin::Pin, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+};
 
 #[cfg(not(wasm_browser))]
 use ipnet::{Ipv4Net, Ipv6Net};
@@ -1149,7 +1154,7 @@ impl Endpoint {
         if self.is_closed() {
             return None;
         }
-        self.inner.insert_relay(relay, config).await
+        self.inner.insert_relay_checked(relay, config).await
     }
 
     /// Removes the configuration from the [`RelayMap`] for the provided [`RelayUrl`].
@@ -1590,6 +1595,16 @@ impl Endpoint {
     /// [`Self::closed`].
     pub fn home_relay_status(&self) -> impl Watcher<Value = Vec<RelayStatus>> + use<> {
         self.inner.home_relay_status()
+    }
+
+    /// Returns a [`Watcher`] over the connection status of every active relay
+    /// (both home and non-home), keyed by [`RelayUrl`].
+    ///
+    /// Unlike [`Self::home_relay_status`], this includes non-home relays so auth
+    /// denials ([`RelayStatus::auth_denied_reason`]) and transient errors on any
+    /// relay are observable without requiring it to be the active home relay.
+    pub fn relay_statuses(&self) -> impl Watcher<Value = BTreeMap<RelayUrl, RelayStatus>> + use<> {
+        self.inner.relay_statuses()
     }
 
     /// Returns a [`Watcher`] for any net report runs from this [`Endpoint`].

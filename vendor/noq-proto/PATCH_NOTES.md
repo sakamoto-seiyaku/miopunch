@@ -26,6 +26,10 @@ The fork's earlier changes and their contracts are recorded in [UPSTREAM.md](UPS
   use upstream's `math::round`, which delegates to `f64::round`.
 - Validated but unqualified paths can send fresh PINGs and immediate ACKs;
   ordinary frames remain gated until the application permits the path.
+- Paths over WebRTC DataChannel custom transport (`TRANSPORT_ID = 0x6d696f727463`,
+  `"miortc"`) automatically pin `MtuDiscovery::set_initial_cap(1160, 1100, true)`
+  so inner QUIC datagrams stay below outer `dcSCTP` `1191B` fragmentation limits,
+  leaving native UDP/TCP paths at `1452B`.
 
 ## Upstream protocol fixes
 
