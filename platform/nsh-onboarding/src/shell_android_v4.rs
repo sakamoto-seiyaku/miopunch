@@ -482,7 +482,7 @@ fn extended_add_device_fab(ui: Ui, p: UiPalette) -> View {
                 .shadow([BoxShadow {
                     offset_y: px(6.0),
                     blur: px(16.0),
-                    color: Color::rgba(0, 0, 0, 48),
+                    color: crate::theme_v4::fab_shadow_color(),
                     ..BoxShadow::default()
                 }])
                 .on_press(move || {

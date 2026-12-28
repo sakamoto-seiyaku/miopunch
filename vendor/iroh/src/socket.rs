@@ -1020,15 +1020,18 @@ impl EndpointInner {
             .relay_resource_policy
             .independent_uses
             .then(|| {
-                let urls = relay_map.urls::<Vec<_>>();
-                urls.iter()
-                    .find(|url| {
-                        static_config
-                            .relay_resource_policy
-                            .allows(url, crate::endpoint::RelayResourceUse::DataRelay)
-                    })
-                    .or_else(|| urls.first())
-                    .cloned()
+                let mut urls = relay_map.urls::<Vec<_>>();
+                urls.sort_by_key(|url| {
+                    let group = static_config
+                        .relay_resource_policy
+                        .signaling_priority(url)
+                        .unwrap_or(usize::MAX);
+                    let not_data = !static_config
+                        .relay_resource_policy
+                        .allows(url, crate::endpoint::RelayResourceUse::DataRelay);
+                    (group, not_data)
+                });
+                urls.into_iter().next()
             })
             .flatten();
         let relay_actor_config = RelayActorConfig {
@@ -1217,10 +1220,13 @@ impl EndpointInner {
                 .quic_config(qad_config)
                 .proxy_url(proxy_url.clone())
                 .net_report_config(net_report_config)
+                .relay_resource_policy(static_config.relay_resource_policy.clone())
         };
 
         #[cfg(wasm_browser)]
-        let net_report_config = net_report::Options::default().net_report_config(net_report_config);
+        let net_report_config = net_report::Options::default()
+            .net_report_config(net_report_config)
+            .relay_resource_policy(static_config.relay_resource_policy.clone());
 
         let net_reporter = net_report::Client::new(
             #[cfg(not(wasm_browser))]

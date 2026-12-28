@@ -87,6 +87,7 @@ pub struct RelayResourcePolicy {
     custom_filter: Arc<dyn Fn(&iroh_base::CustomAddr) -> bool + Send + Sync>,
     pub(crate) independent_uses: bool,
     observation_addresses: Arc<dyn Fn(&RelayUrl) -> ObservationDialAddresses + Send + Sync>,
+    signaling_priority: Arc<dyn Fn(&RelayUrl) -> Option<usize> + Send + Sync>,
 }
 
 impl std::fmt::Debug for RelayResourcePolicy {
@@ -102,6 +103,7 @@ impl Default for RelayResourcePolicy {
             custom_filter: Arc::new(|_| true),
             independent_uses: false,
             observation_addresses: Arc::new(|_| Default::default()),
+            signaling_priority: Arc::new(|_| None),
         }
     }
 }
@@ -116,7 +118,27 @@ impl RelayResourcePolicy {
             custom_filter: Arc::new(|_| true),
             independent_uses: true,
             observation_addresses: Arc::new(|_| Default::default()),
+            signaling_priority: Arc::new(|_| None),
         }
+    }
+
+    /// Optional signaling priority group rank for Home Relay selection.
+    ///
+    /// Lower group numbers take strict precedence over higher groups; relays
+    /// sharing the same group (e.g. a multi-region official pool) compete by
+    /// RTT with standard hysteresis. Returning `None` ranks after all explicit
+    /// groups while preserving pure-RTT behavior when every relay returns `None`.
+    pub fn with_signaling_priority(
+        mut self,
+        priority: impl Fn(&RelayUrl) -> Option<usize> + Send + Sync + 'static,
+    ) -> Self {
+        self.signaling_priority = Arc::new(priority);
+        self
+    }
+
+    /// Configured signaling priority group rank for this relay URL, if any.
+    pub(crate) fn signaling_priority(&self, url: &RelayUrl) -> Option<usize> {
+        (self.signaling_priority)(url)
     }
 
     /// Per-family dial destinations for observations only. Empty values use DNS.

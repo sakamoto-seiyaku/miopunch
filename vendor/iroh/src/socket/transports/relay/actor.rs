@@ -1272,6 +1272,11 @@ impl RelaySendItem {
     }
 }
 
+/// Cooldown window before a failed higher-priority Home Relay may be promoted
+/// back over an active fallback relay (cleared immediately on config/token
+/// hot-reload).
+const HOME_FAILOVER_COOLDOWN: Duration = Duration::from_secs(30);
+
 pub(super) struct RelayActor {
     config: Config,
     /// Queue on which to put received datagrams.
@@ -1287,6 +1292,8 @@ pub(super) struct RelayActor {
     /// Last seen auth tokens for configured relays, used to detect hot token
     /// updates even after an `ActiveRelayActor` has already exited on `AuthDenied`.
     known_relay_tokens: BTreeMap<RelayUrl, Option<RelayAuthToken>>,
+    /// Failed home relay timestamps for bounded failover cooldown hysteresis.
+    failed_homes: BTreeMap<RelayUrl, Instant>,
     /// The tasks for the [`ActiveRelayActor`]s in `active_relays` above.
     active_relay_tasks: JoinSet<()>,
     cancel_token: CancellationToken,
@@ -1570,6 +1577,7 @@ impl RelayActor {
             active_relays: Default::default(),
             known_relay_urls,
             known_relay_tokens,
+            failed_homes: BTreeMap::new(),
             active_relay_tasks: JoinSet::new(),
             cancel_token,
         }
@@ -1585,28 +1593,66 @@ impl RelayActor {
                 .allows(url, crate::endpoint::RelayResourceUse::Signaling)
     }
 
-    /// Select the next allowed relay from `relay_map`, preferring `DataRelay`
-    /// over signaling-only relays when both are configured.
-    fn pick_allowed_relay(&self, skip: &BTreeSet<RelayUrl>) -> Option<RelayUrl> {
-        let urls = self.config.relay_map.urls::<Vec<_>>();
-        urls.iter()
-            .find(|url| {
-                !skip.contains(*url)
-                    && self
-                        .config
-                        .resource_policy
-                        .allows(url, crate::endpoint::RelayResourceUse::DataRelay)
+    fn signaling_rank(&self, url: &RelayUrl) -> usize {
+        self.config
+            .resource_policy
+            .signaling_priority(url)
+            .unwrap_or(usize::MAX)
+    }
+
+    fn is_in_failover_cooldown(&self, url: &RelayUrl, now: Instant) -> bool {
+        self.failed_homes
+            .get(url)
+            .is_some_and(|failed_at| now.saturating_duration_since(*failed_at) < HOME_FAILOVER_COOLDOWN)
+    }
+
+    fn prune_expired_failed_homes(&mut self, now: Instant) {
+        self.failed_homes
+            .retain(|_, failed_at| now.saturating_duration_since(*failed_at) < HOME_FAILOVER_COOLDOWN);
+    }
+
+    /// Returns the shortest remaining cooldown among failed relays whose
+    /// signaling priority group strictly outranks `current_url`.
+    fn next_higher_priority_cooldown(&self, current_url: &RelayUrl, now: Instant) -> Option<Duration> {
+        let cur_rank = self.signaling_rank(current_url);
+        self.failed_homes
+            .iter()
+            .filter(|(url, _)| {
+                *url != current_url
+                    && self.config.relay_map.contains(url)
+                    && self.relay_transport_allowed(url)
+                    && self.signaling_rank(url) < cur_rank
             })
-            .or_else(|| {
-                urls.iter().find(|url| {
-                    !skip.contains(*url)
-                        && self
-                            .config
-                            .resource_policy
-                            .allows(url, crate::endpoint::RelayResourceUse::Signaling)
-                })
+            .filter_map(|(_, failed_at)| {
+                HOME_FAILOVER_COOLDOWN.checked_sub(now.saturating_duration_since(*failed_at))
             })
-            .cloned()
+            .min()
+    }
+
+    /// Select the next allowed relay from `relay_map`, strictly respecting
+    /// `signaling` priority groups first and preferring `DataRelay` over
+    /// signaling-only relays within the same group.
+    fn pick_allowed_relay(&self, now: Instant) -> Option<RelayUrl> {
+        let mut candidates: Vec<(usize, bool, usize, RelayUrl)> = self
+            .config
+            .relay_map
+            .urls::<Vec<_>>()
+            .into_iter()
+            .enumerate()
+            .filter(|(_, url)| {
+                !self.is_in_failover_cooldown(url, now) && self.relay_transport_allowed(url)
+            })
+            .map(|(idx, url)| {
+                let rank = self.signaling_rank(&url);
+                let not_data = !self
+                    .config
+                    .resource_policy
+                    .allows(&url, crate::endpoint::RelayResourceUse::DataRelay);
+                (rank, not_data, idx, url)
+            })
+            .collect();
+        candidates.sort_by_key(|(rank, not_data, idx, _)| (*rank, *not_data, *idx));
+        candidates.into_iter().next().map(|(_, _, _, url)| url)
     }
 
     fn build_home_failover_backoff() -> impl Backoff {
@@ -1621,7 +1667,6 @@ impl RelayActor {
     pub(super) async fn run(mut self, mut receiver: mpsc::Receiver<RelayActorMessage>) {
         let mut home_retry = std::pin::pin!(MaybeFuture::None);
         let mut home_backoff = Self::build_home_failover_backoff();
-        let mut failed_homes = BTreeSet::new();
         let mut home_status = self.config.my_relay.watch();
         let mut relay_map_updates = self.config.my_relay.subscribe_relay_map_change();
 
@@ -1642,16 +1687,18 @@ impl RelayActor {
                     break;
                 }
                 Ok(()) = relay_map_updates.changed() => {
+                    let now = Instant::now();
                     let sync = self.on_relay_map_change().await;
                     for url in sync.removed.iter().chain(&sync.updated_urls) {
-                        failed_homes.remove(url);
+                        self.failed_homes.remove(url);
                     }
+                    self.prune_expired_failed_homes(now);
                     if sync.home_removed || !sync.updated_urls.is_empty() {
                         home_retry.as_mut().set_none();
                         home_backoff = Self::build_home_failover_backoff();
                     }
                     if sync.home_removed {
-                        if let Some(next) = self.pick_allowed_relay(&failed_homes) {
+                        if let Some(next) = self.pick_allowed_relay(now) {
                             self.config
                                 .my_relay
                                 .set(next.clone(), RelayConnectionState::Connecting);
@@ -1661,7 +1708,21 @@ impl RelayActor {
                             self.set_home_relay(None).await;
                         }
                     } else if let Some(status) = self.config.my_relay.get() {
-                        if status.last_error().is_some() {
+                        let best_allowed = self.pick_allowed_relay(now);
+                        let higher_priority_available = best_allowed
+                            .as_ref()
+                            .filter(|candidate| {
+                                *candidate != status.url()
+                                    && self.signaling_rank(candidate)
+                                        < self.signaling_rank(status.url())
+                            })
+                            .cloned();
+                        if let Some(promoted) = higher_priority_available {
+                            self.config
+                                .my_relay
+                                .set(promoted.clone(), RelayConnectionState::Connecting);
+                            self.set_home_relay(Some(promoted)).await;
+                        } else if status.last_error().is_some() {
                             if sync
                                 .updated_urls
                                 .iter()
@@ -1684,7 +1745,7 @@ impl RelayActor {
                             }
                         }
                     } else if self.config.resource_policy.independent_uses
-                        && let Some(next) = self.pick_allowed_relay(&failed_homes)
+                        && let Some(next) = self.pick_allowed_relay(now)
                     {
                         self.config
                             .my_relay
@@ -1693,13 +1754,24 @@ impl RelayActor {
                     }
                 }
                 _ = home_status.updated(), if self.config.initial_home.is_some() || self.config.my_relay.get().is_some() => {
+                    let now = Instant::now();
+                    self.prune_expired_failed_homes(now);
                     if let Some(status) = home_status.get() {
                         if status.is_connected() {
-                            failed_homes.clear();
+                            self.failed_homes.remove(status.url());
                             home_backoff = Self::build_home_failover_backoff();
-                            home_retry.as_mut().set_none();
-                        } else if status.last_error().is_some() && failed_homes.insert(status.url().clone()) {
-                            let next = self.pick_allowed_relay(&failed_homes);
+                            if let Some(cooldown_left) = self.next_higher_priority_cooldown(status.url(), now) {
+                                // Schedule a single promotion probe once the
+                                // higher-priority relay's failover cooldown ends.
+                                home_retry.as_mut().set_future(time::sleep(cooldown_left));
+                            } else {
+                                home_retry.as_mut().set_none();
+                            }
+                        } else if status.last_error().is_some()
+                            && !self.is_in_failover_cooldown(status.url(), now)
+                        {
+                            self.failed_homes.insert(status.url().clone(), now);
+                            let next = self.pick_allowed_relay(now);
                             if let Some(url) = next {
                                 self.config.my_relay.set(url.clone(), RelayConnectionState::Connecting);
                                 self.set_home_relay(Some(url)).await;
@@ -1714,10 +1786,31 @@ impl RelayActor {
                 }
                 _ = &mut home_retry, if home_retry.is_some() => {
                     home_retry.as_mut().set_none();
-                    failed_homes.clear();
-                    if let Some(url) = self.pick_allowed_relay(&failed_homes) {
-                        self.config.my_relay.set(url.clone(), RelayConnectionState::Connecting);
-                        self.set_home_relay(Some(url)).await;
+                    let now = Instant::now();
+                    self.prune_expired_failed_homes(now);
+                    let cur_url = self.config.my_relay.get().map(|s| s.url().clone());
+                    let cur_connected = self
+                        .config
+                        .my_relay
+                        .get()
+                        .is_some_and(|s| s.is_connected());
+                    if cur_connected {
+                        // Promotion check after a higher-priority relay exited cooldown.
+                        if let Some(cur) = cur_url
+                            && let Some(candidate) = self.pick_allowed_relay(now)
+                            && candidate != cur
+                            && self.signaling_rank(&candidate) < self.signaling_rank(&cur)
+                        {
+                            self.config.my_relay.set(candidate.clone(), RelayConnectionState::Connecting);
+                            self.set_home_relay(Some(candidate)).await;
+                        }
+                    } else {
+                        // All relays previously failed; clear cooldowns to retry from top priority.
+                        self.failed_homes.clear();
+                        if let Some(url) = self.pick_allowed_relay(now) {
+                            self.config.my_relay.set(url.clone(), RelayConnectionState::Connecting);
+                            self.set_home_relay(Some(url)).await;
+                        }
                     }
                 }
                 Some(res) = self.active_relay_tasks.join_next() => {
@@ -1896,28 +1989,64 @@ impl RelayActor {
     }
 
     async fn on_network_change(&mut self, report: Report) {
+        let now = Instant::now();
+        self.prune_expired_failed_homes(now);
         let prev = self.config.my_relay.get();
         let prev_url = prev.as_ref().map(RelayStatus::url);
-        let preferred = report
+
+        // Pick the best eligible non-cooling candidate from the report,
+        // respecting signaling priority groups first and latency within a group.
+        let report_candidate = report
             .preferred_relay
-            .filter(|url| self.relay_transport_allowed(url))
-            .or_else(|| {
-                self.config
-                    .initial_home
-                    .as_ref()
-                    .and_then(|_| prev.as_ref())
-                    .filter(|status| {
-                        status.is_connected()
-                            && self.config.relay_map.contains(status.url())
-                            && self.relay_transport_allowed(status.url())
-                    })
-                    .map(|status| status.url().clone())
+            .filter(|url| {
+                self.relay_transport_allowed(url) && !self.is_in_failover_cooldown(url, now)
             })
             .or_else(|| {
-                self.config.initial_home.clone().filter(|url| {
-                    self.config.relay_map.contains(url) && self.relay_transport_allowed(url)
-                })
+                let mut best: Option<(usize, Duration, RelayUrl)> = None;
+                for (_, url, latency) in report.relay_latency.iter() {
+                    if !self.relay_transport_allowed(url)
+                        || self.is_in_failover_cooldown(url, now)
+                    {
+                        continue;
+                    }
+                    let rank = self.signaling_rank(url);
+                    let replace = match &best {
+                        None => true,
+                        Some((best_rank, best_lat, _)) => {
+                            rank < *best_rank || (rank == *best_rank && latency < *best_lat)
+                        }
+                    };
+                    if replace {
+                        best = Some((rank, latency, url.clone()));
+                    }
+                }
+                best.map(|(_, _, url)| url)
             });
+
+        let prev_healthy = prev.as_ref().filter(|status| {
+            status.is_connected()
+                && self.config.relay_map.contains(status.url())
+                && self.relay_transport_allowed(status.url())
+                && !self.is_in_failover_cooldown(status.url(), now)
+        });
+
+        let preferred = match (report_candidate, prev_healthy) {
+            // Never demote an already-connected, higher-priority Home Relay just
+            // because a lower-priority relay happened to answer QAD/HTTPS probes
+            // while the higher-priority relay was excluded from observation.
+            (Some(candidate), Some(healthy))
+                if self.signaling_rank(healthy.url()) < self.signaling_rank(&candidate) =>
+            {
+                Some(healthy.url().clone())
+            }
+            (Some(candidate), _) => Some(candidate),
+            (None, Some(healthy)) if self.config.initial_home.is_some() => {
+                Some(healthy.url().clone())
+            }
+            (None, _) => self.config.initial_home.clone().and_then(|_| {
+                self.pick_allowed_relay(now)
+            }),
+        };
         if preferred.as_ref() == prev_url {
             // No change.
             return;
@@ -3251,6 +3380,123 @@ mod tests {
     #[tokio::test]
     async fn resolve_send_route_does_not_substitute_other_active_relay_for_multipath_url() {
         super::verify_relay_send_route_does_not_substitute_other_active_relay().await;
+    }
+
+    #[tokio::test]
+    async fn signaling_priority_cooldown_prevents_flapping_and_protects_connected_home() {
+        use std::collections::BTreeMap;
+
+        use n0_future::time::Instant;
+
+        use crate::socket::transports::RelayConnectionState;
+
+        let custom_high: RelayUrl = "https://custom-high.example.com".parse().unwrap();
+        let official_low: RelayUrl = "https://official-low.example.com".parse().unwrap();
+        let relay_map = RelayMap::from_iter([custom_high.clone(), official_low.clone()]);
+        let ch = custom_high.clone();
+        let ol = official_low.clone();
+        let policy = crate::endpoint::RelayResourcePolicy::new(|_, _| true).with_signaling_priority(
+            move |url| {
+                if url == &ch {
+                    Some(0)
+                } else if url == &ol {
+                    Some(1)
+                } else {
+                    None
+                }
+            },
+        );
+        let (relay_datagram_recv_queue, _recv_rx) = mpsc::channel(4);
+        let config = Config {
+            initial_home: Some(custom_high.clone()),
+            resource_policy: policy,
+            my_relay: Default::default(),
+            secret_key: SecretKey::from_bytes(&[7u8; 32]),
+            dns_resolver: DnsResolver::new(),
+            proxy_url: None,
+            ipv6_reported: Arc::new(AtomicBool::new(false)),
+            tls_config: CaTlsConfig::insecure_skip_verify()
+                .client_config(default_provider())
+                .expect("infallible"),
+            metrics: Default::default(),
+            relay_map,
+            min_protocol_version: crate::RelayProtocolVersion::OLDEST,
+        };
+        let mut actor =
+            RelayActor::new(config, relay_datagram_recv_queue, CancellationToken::new());
+
+        // Pre-populate both active relay handles so set_home_relay delivers SetHomeRelay
+        // without trying to open real network connections.
+        let mut rxs = BTreeMap::new();
+        for url in [custom_high.clone(), official_low.clone()] {
+            let (prio_inbox_addr, _prio_rx) = mpsc::channel(4);
+            let (inbox_addr, inbox_rx) = mpsc::channel(4);
+            let (datagrams_send_queue, _dg_rx) = mpsc::channel(4);
+            actor.active_relays.insert(
+                url.clone(),
+                ActiveRelayHandle {
+                    prio_inbox_addr,
+                    inbox_addr,
+                    datagrams_send_queue,
+                    unavailable: tokio::sync::watch::channel(false).1,
+                    auth_token: None,
+                    stop_token: CancellationToken::new(),
+                },
+            );
+            rxs.insert(url, inbox_rx);
+        }
+
+        // 1. Connected higher-priority home must NOT be demoted by a report containing only official_low.
+        actor
+            .config
+            .my_relay
+            .set(custom_high.clone(), RelayConnectionState::Connected);
+        let report_only_low = Report {
+            preferred_relay: Some(official_low.clone()),
+            ..Default::default()
+        };
+        actor.on_network_change(report_only_low).await;
+        assert_eq!(
+            actor.config.my_relay.get().map(|s| s.url().clone()),
+            Some(custom_high.clone())
+        );
+
+        // 2. When custom_high is in 30s failover cooldown and we failed over to official_low,
+        // a report recommending custom_high must NOT flap back until cooldown expires.
+        actor.failed_homes.insert(custom_high.clone(), Instant::now());
+        actor
+            .config
+            .my_relay
+            .set(official_low.clone(), RelayConnectionState::Connected);
+        let mut report_both = Report {
+            preferred_relay: Some(custom_high.clone()),
+            ..Default::default()
+        };
+        report_both.relay_latency.update_relay(
+            custom_high.clone(),
+            Duration::from_millis(10),
+            crate::net_report::Probe::Https,
+        );
+        report_both.relay_latency.update_relay(
+            official_low.clone(),
+            Duration::from_millis(40),
+            crate::net_report::Probe::Https,
+        );
+        actor.on_network_change(report_both.clone()).await;
+        assert_eq!(
+            actor.config.my_relay.get().map(|s| s.url().clone()),
+            Some(official_low.clone())
+        );
+
+        // 3. Once cooldown is cleared (e.g., config/token hot-reload or 30s expiry),
+        // custom_high promotes immediately.
+        actor.failed_homes.remove(&custom_high);
+        actor.on_network_change(report_both).await;
+        let promoted = rxs.get_mut(&custom_high).unwrap().try_recv();
+        assert!(
+            matches!(promoted, Ok(ActiveRelayMessage::SetHomeRelay(true))),
+            "expected promotion to custom_high, got {promoted:?}"
+        );
     }
 }
 

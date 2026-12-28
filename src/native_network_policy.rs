@@ -618,6 +618,8 @@ pub(crate) fn project_network_config(
     // 2. Signaling table in strict priority order
     let mut bootstrap_signaling = Vec::new();
     let mut any_member_signaling = false;
+    let mut signaling_relay_groups: BTreeMap<String, usize> = BTreeMap::new();
+    let mut next_signaling_group = 0usize;
     for rule in &policy.signaling {
         if !rule.enabled {
             continue;
@@ -632,8 +634,19 @@ pub(crate) fn project_network_config(
                 let resolved = resolve_custom(raw);
                 let target = resolved.map_or(raw, |n| n.url.as_str());
                 let matching_tok = resolved.and_then(|n| n.auth_token.as_ref().map(|s| s.as_str()));
+                let group_idx = next_signaling_group;
+                let mut assigned_any = false;
                 for expanded in expand_policy_relay_targets(target) {
-                    upsert_resource(&expanded, ResourceUse::Signaling, matching_tok);
+                    if let Some(canonical) =
+                        upsert_resource(&expanded, ResourceUse::Signaling, matching_tok)
+                        && let Some(origin) = crate::resources::resource_origin(&canonical)
+                    {
+                        signaling_relay_groups.entry(origin).or_insert(group_idx);
+                        assigned_any = true;
+                    }
+                }
+                if assigned_any {
+                    next_signaling_group = next_signaling_group.saturating_add(1);
                 }
             }
             SignalingTransportKind::MemberRelay => {
@@ -725,6 +738,7 @@ pub(crate) fn project_network_config(
     }
     cfg.bootstrap_signaling = bootstrap_signaling;
     cfg.relay_priority = RelayPriorityPolicy::from_ordered_relays(relay_priority_entries);
+    cfg.signaling_relay_groups = signaling_relay_groups;
     // Signaling-only member relay must never silently enable member DataRelay.
     let _ = any_member_signaling;
     cfg.member_data_relay_disabled = !any_preferred_peer_or_member_relay;
@@ -747,6 +761,51 @@ fn config_uses_official_bundled_relay(config: &ResourceConfig) -> bool {
 }
 
 impl NetworkPolicyRuntime {
+    /// Day-0 atomic seeding: validates `initial_policy`, seals revision 1 with
+    /// the newly created Genesis credential and `AdmissionSecret`, and persists
+    /// the encrypted `SignedNetworkPolicy` row into SQLite BEFORE the endpoint
+    /// binds any network socket.
+    pub(crate) async fn seed_initial_policy(
+        node: &NativeNetwork,
+        mut initial_policy: NetworkAccessPolicy,
+    ) -> Result<(), ClientError> {
+        initial_policy
+            .validate()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+        let genesis = node.saved_genesis_credential().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "仅网络创建者（持有创始恢复凭证）可设置初始网络接入策略",
+            )
+        })?;
+        let genesis_key = genesis.into_signing_key();
+        let (generation, secret) = node.current_admission_secret().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "新节点尚未初始化有效准入密钥",
+            )
+        })?;
+        let network_id = network_id_for_node(node);
+        initial_policy.revision = 1;
+        if initial_policy.updated_at_ms == 0 {
+            initial_policy.updated_at_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(1);
+        }
+        let sealed = SignedNetworkPolicy::seal(
+            network_id,
+            &genesis_key,
+            1,
+            generation,
+            &secret,
+            &initial_policy,
+        )
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+        save_signed_policy_to_db(node.management_pool(), &sealed).await?;
+        Ok(())
+    }
+
     /// Loads encrypted [`SignedNetworkPolicy`] (if any) from SQLite, verifies
     /// Genesis signature + `AdmissionSecret` decryption when admission material
     /// is present, and loads device-local network & daily sub-preferences.

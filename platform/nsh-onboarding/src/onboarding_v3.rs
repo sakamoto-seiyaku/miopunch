@@ -124,7 +124,7 @@ pub(super) fn onboarding_view(
                             .shadow([BoxShadow {
                                 offset_y: px(12.0),
                                 blur: px(36.0),
-                                color: Color::rgba(15, 23, 42, 20),
+                                color: crate::theme_v4::onboarding_card_shadow_color(),
                                 ..BoxShadow::default()
                             }])
                             .child(dynamic(move || {
@@ -334,7 +334,7 @@ fn join_screen(
                                                 .p(px(8.0))
                                                 .rounded(px(12.0))
                                                 // Keep white quiet-zone for QR scannability in dark mode.
-                                                .bg(Color::rgba(255, 255, 255, 255))
+                                                .bg(crate::theme_v4::qr_quiet_zone_bg())
                                                 .border_1()
                                                 .border_color(p.border)
                                                 .child(

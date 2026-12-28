@@ -969,6 +969,60 @@ pub fn sync_native_window_theme(dark: bool) {
     }
 }
 
+/// Semantic shadow and thumbnail-chrome tokens kept centralized in `theme_v4`.
+pub fn card_shadow_color(dark: bool) -> Color {
+    if dark {
+        Color::rgba(0, 0, 0, 72)
+    } else {
+        Color::rgba(15, 23, 42, 14)
+    }
+}
+
+pub fn thumb_shadow_color(dark: bool) -> Color {
+    if dark {
+        Color::rgba(0, 0, 0, 96)
+    } else {
+        Color::rgba(15, 23, 42, 38)
+    }
+}
+
+pub fn elevated_pill_shadow_color() -> Color {
+    Color::rgba(0, 0, 0, 56)
+}
+
+pub fn fab_shadow_color() -> Color {
+    Color::rgba(0, 0, 0, 48)
+}
+
+pub fn onboarding_card_shadow_color() -> Color {
+    Color::rgba(15, 23, 42, 20)
+}
+
+pub fn thumb_chrome_bg() -> Color {
+    Color::rgba(255, 255, 255, 42)
+}
+
+pub fn thumb_chrome_border() -> Color {
+    Color::rgba(255, 255, 255, 48)
+}
+
+pub fn thumb_chrome_bar_strong() -> Color {
+    Color::rgba(255, 255, 255, 130)
+}
+
+pub fn thumb_chrome_bar_soft() -> Color {
+    Color::rgba(255, 255, 255, 72)
+}
+
+pub fn thumb_label_scrim() -> Color {
+    Color::rgba(15, 23, 42, 180)
+}
+
+/// Pure white quiet-zone required for reliable QR scanning in both light and dark modes.
+pub fn qr_quiet_zone_bg() -> Color {
+    Color::rgba(255, 255, 255, 255)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -56,11 +56,7 @@ fn card_shadow(dark: bool) -> BoxShadow {
     BoxShadow {
         offset_y: px(2.0),
         blur: px(10.0),
-        color: if dark {
-            Color::rgba(0, 0, 0, 72)
-        } else {
-            Color::rgba(15, 23, 42, 14)
-        },
+        color: crate::theme_v4::card_shadow_color(dark),
         ..BoxShadow::default()
     }
 }
@@ -2080,10 +2076,8 @@ fn screen_thumb_view(
             blur: px(16.0),
             color: if show_hover {
                 p.accent_border
-            } else if dark {
-                Color::rgba(0, 0, 0, 96)
             } else {
-                Color::rgba(15, 23, 42, 38)
+                crate::theme_v4::thumb_shadow_color(dark)
             },
             ..BoxShadow::default()
         }]);
@@ -2101,29 +2095,29 @@ fn screen_thumb_view(
                 .p(px(4.0))
                 .gap(px(3.0))
                 .rounded(px(4.0))
-                .bg(Color::rgba(255, 255, 255, 42))
+                .bg(crate::theme_v4::thumb_chrome_bg())
                 .border_1()
-                .border_color(Color::rgba(255, 255, 255, 48))
+                .border_color(crate::theme_v4::thumb_chrome_border())
                 .child(
                     view()
                         .w(relative(0.45))
                         .h(px(3.0))
                         .rounded(px(2.0))
-                        .bg(Color::rgba(255, 255, 255, 130)),
+                        .bg(crate::theme_v4::thumb_chrome_bar_strong()),
                 )
                 .child(
                     view()
                         .w(relative(0.82))
                         .h(px(2.5))
                         .rounded(px(2.0))
-                        .bg(Color::rgba(255, 255, 255, 72)),
+                        .bg(crate::theme_v4::thumb_chrome_bar_soft()),
                 )
                 .child(
                     view()
                         .w(relative(0.58))
                         .h(px(2.5))
                         .rounded(px(2.0))
-                        .bg(Color::rgba(255, 255, 255, 72)),
+                        .bg(crate::theme_v4::thumb_chrome_bar_soft()),
                 ),
         )
         // Screen label pill + Android touch affordance corner badge
@@ -2139,7 +2133,7 @@ fn screen_thumb_view(
                         .px(px(6.0))
                         .py(px(2.0))
                         .rounded(px(5.0))
-                        .bg(Color::rgba(15, 23, 42, 180))
+                        .bg(crate::theme_v4::thumb_label_scrim())
                         .child(
                             text(label)
                                 .text_size(px(10.0))
@@ -2182,7 +2176,7 @@ fn screen_thumb_view(
                             .shadow([BoxShadow {
                                 offset_y: px(4.0),
                                 blur: px(12.0),
-                                color: Color::rgba(0, 0, 0, 56),
+                                color: crate::theme_v4::elevated_pill_shadow_color(),
                                 ..BoxShadow::default()
                             }])
                             .child(

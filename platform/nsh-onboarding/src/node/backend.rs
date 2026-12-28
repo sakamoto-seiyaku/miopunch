@@ -3775,7 +3775,7 @@ impl Controller {
                 self.service_join_cancelled = false;
                 match &self.backend {
                     ClientBackend::Standalone => {
-                        self.create_standalone(alias.as_ref()).await?;
+                        self.create_standalone(alias.as_ref(), None).await?;
                     }
                     ClientBackend::ServiceAttached { .. } => {
                         let control = self.backend.require_control()?;
@@ -3804,18 +3804,8 @@ impl Controller {
                 self.service_join_cancelled = false;
                 match &self.backend {
                     ClientBackend::Standalone => {
-                        self.create_standalone(alias.as_ref()).await?;
-                        if let Some(initial_policy) = policy.clone()
-                            && let Some(client) = &self.client
-                        {
-                            let snap = client.save_network_policy(initial_policy).await?;
-                            self.change(|state| {
-                                state
-                                    .host_features
-                                    .get_or_insert_with(Default::default)
-                                    .network_policy = Some(snap);
-                            });
-                        }
+                        self.create_standalone(alias.as_ref(), policy.clone())
+                            .await?;
                     }
                     ClientBackend::ServiceAttached { .. } => {
                         let control = self.backend.require_control()?;
@@ -5169,7 +5159,11 @@ impl Controller {
         }
     }
 
-    async fn create_standalone(&mut self, alias: Option<&DeviceAlias>) -> Result<(), ClientError> {
+    async fn create_standalone(
+        &mut self,
+        alias: Option<&DeviceAlias>,
+        policy: Option<miocube_types::network_policy::NetworkAccessPolicy>,
+    ) -> Result<(), ClientError> {
         self.require_new().await?;
         if self.pairing.is_some() {
             return Err("请先完成或取消配对".into());
@@ -5177,7 +5171,9 @@ impl Controller {
         #[cfg(target_os = "android")]
         let _lease = HostLease::acquire(&self.path)?;
         self.change(|state| state.stage = Stage::Starting);
-        let result = NativeClient::create_named(&self.path, Ipv4Addr::UNSPECIFIED, alias).await;
+        let result =
+            NativeClient::create_named_with_policy(&self.path, Ipv4Addr::UNSPECIFIED, alias, policy)
+                .await;
         if let Ok(client) = &result {
             let done = try_auto_enable_standalone_files(client, &self.path).await;
             self.pending_default_files_init = !done;
@@ -6706,7 +6702,7 @@ mod tests {
         assert_eq!(node.state.lock().unwrap().stage, Stage::New);
         assert!(node.lease.is_none());
 
-        node.create_standalone(None).await.unwrap();
+        node.create_standalone(None, None).await.unwrap();
         assert!(node.client.is_none());
         assert!(node.path.join("node.key").is_file());
         let lease = HostLease::acquire(&node.path).unwrap();

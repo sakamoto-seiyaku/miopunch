@@ -153,6 +153,8 @@ pub(crate) struct Client {
     tls_config: rustls::ClientConfig,
     /// Whether to check for captive portals.
     captive_portal_check: bool,
+    /// Policy controlling permitted relay uses and signaling priority groups.
+    relay_resource_policy: crate::endpoint::RelayResourcePolicy,
     /// A collection of previously generated reports.
     ///
     /// Sometimes it is useful to look at past reports to decide what to do.
@@ -297,6 +299,7 @@ impl Client {
             #[cfg(not(wasm_browser))]
             tls_config: opts.tls_config,
             captive_portal_check: opts.user_config.captive_portal_check,
+            relay_resource_policy: opts.relay_resource_policy,
         }
     }
 
@@ -384,6 +387,7 @@ impl Client {
         #[cfg(not(wasm_browser))]
         let reports = {
             let reports_state = &self.reports;
+            let relay_policy = &self.relay_resource_policy;
             qad_round::run(
                 &mut self.qad_conns,
                 &self.socket_state,
@@ -397,7 +401,7 @@ impl Client {
                     for r in partial_probes {
                         preview.update(r);
                     }
-                    preview_preferred_relay(reports_state, &mut preview);
+                    preview_preferred_relay(reports_state, relay_policy, &mut preview);
                     on_partial(preview);
                 },
             )
@@ -633,44 +637,85 @@ impl Client {
             self.reports.prev.remove(&t);
         }
 
-        // Then, pick which currently-alive relay server from the
-        // current report has the best latency over the past MAX_AGE.
-        let mut best_any = Duration::default();
-        let mut old_relay_cur_latency = Duration::default();
-        {
-            for (_, url, duration) in r.relay_latency.iter() {
-                if Some(url) == prev_relay.as_ref() {
-                    old_relay_cur_latency = duration;
-                }
-                if let Some(best) = best_recent.get(url)
-                    && (r.preferred_relay.is_none() || best < best_any)
-                {
-                    best_any = best;
-                    r.preferred_relay.replace(url.clone());
-                }
-            }
-
-            // If we're changing our preferred relay but the old one's still
-            // accessible and the new one's not much better, just stick with
-            // where we are.
-            if prev_relay.is_some()
-                && r.preferred_relay != prev_relay
-                && !old_relay_cur_latency.is_zero()
-                && best_any > old_relay_cur_latency / 3 * 2
-            {
-                r.preferred_relay = prev_relay;
-            }
-        }
+        // Pick the currently-alive relay with the highest signaling priority
+        // group first, breaking ties within the same group by best recent RTT
+        // (with 2/3 latency hysteresis when staying inside the same group).
+        select_preferred_relay(
+            &self.relay_resource_policy,
+            prev_relay.as_ref(),
+            &best_recent,
+            r,
+        );
 
         self.reports.prev.insert(now, r.clone());
         self.reports.last = Some(r.clone());
     }
 }
 
+fn relay_allowed_for_home(
+    policy: &crate::endpoint::RelayResourcePolicy,
+    url: &RelayUrl,
+) -> bool {
+    policy.allows(url, crate::endpoint::RelayResourceUse::DataRelay)
+        || policy.allows(url, crate::endpoint::RelayResourceUse::Signaling)
+}
+
+fn select_preferred_relay(
+    policy: &crate::endpoint::RelayResourcePolicy,
+    prev_relay: Option<&RelayUrl>,
+    best_recent: &RelayLatencies,
+    r: &mut Report,
+) {
+    let mut best_group = usize::MAX;
+    let mut best_any = Duration::default();
+    let mut old_relay_cur_latency = Duration::default();
+    let mut old_relay_group = usize::MAX;
+    let mut old_relay_eligible = false;
+
+    for (_, url, duration) in r.relay_latency.iter() {
+        if !relay_allowed_for_home(policy, url) {
+            continue;
+        }
+        let group = policy.signaling_priority(url).unwrap_or(usize::MAX);
+        if prev_relay == Some(url) {
+            old_relay_cur_latency = duration;
+            old_relay_group = group;
+            old_relay_eligible = true;
+        }
+        if let Some(best) = best_recent.get(url)
+            && (r.preferred_relay.is_none()
+                || group < best_group
+                || (group == best_group && best < best_any))
+        {
+            best_group = group;
+            best_any = best;
+            r.preferred_relay.replace(url.clone());
+        }
+    }
+
+    // Within the same priority group, keep the previous home relay if it is
+    // still accessible and the newcomer is not meaningfully faster (> 33%).
+    // Across distinct signaling groups, the higher-priority group always wins
+    // (failover flapping is bounded by RelayActor's cooldown).
+    if let Some(prev) = prev_relay
+        && old_relay_eligible
+        && r.preferred_relay.as_ref() != Some(prev)
+        && best_group == old_relay_group
+        && !old_relay_cur_latency.is_zero()
+        && best_any > old_relay_cur_latency / 3 * 2
+    {
+        r.preferred_relay = Some(prev.clone());
+    }
+}
+
 /// Computes `preferred_relay` for a progressive partial report without mutating
 /// [`Reports`] history.
 #[cfg(not(wasm_browser))]
-fn preview_preferred_relay(reports: &Reports, r: &mut Report) {
+fn preview_preferred_relay(
+    reports: &Reports,
+    policy: &crate::endpoint::RelayResourcePolicy,
+    r: &mut Report,
+) {
     let prev_relay = reports.last.as_ref().and_then(|last| last.preferred_relay.clone());
     let now = Instant::now();
     const MAX_AGE: Duration = Duration::from_secs(5 * 60);
@@ -683,26 +728,7 @@ fn preview_preferred_relay(reports: &Reports, r: &mut Report) {
     }
     best_recent.merge(&r.relay_latency);
 
-    let mut best_any = Duration::default();
-    let mut old_relay_cur_latency = Duration::default();
-    for (_, url, duration) in r.relay_latency.iter() {
-        if Some(url) == prev_relay.as_ref() {
-            old_relay_cur_latency = duration;
-        }
-        if let Some(best) = best_recent.get(url)
-            && (r.preferred_relay.is_none() || best < best_any)
-        {
-            best_any = best;
-            r.preferred_relay.replace(url.clone());
-        }
-    }
-    if prev_relay.is_some()
-        && r.preferred_relay != prev_relay
-        && !old_relay_cur_latency.is_zero()
-        && best_any > old_relay_cur_latency / 3 * 2
-    {
-        r.preferred_relay = prev_relay;
-    }
+    select_preferred_relay(policy, prev_relay.as_ref(), &best_recent, r);
 }
 
 /// Deduplication key for remote observation targets.
@@ -750,7 +776,10 @@ impl ObservationDestinations {
     }
 
     pub(crate) fn admit(&self, destination: SocketAddr) -> bool {
-        let mut destinations = self.destinations.lock().expect("observation destinations");
+        let mut destinations = self
+            .destinations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let key = ObservationDestKey::from_addr(destination);
         destinations.len() < self.limit && destinations.insert(key)
     }
@@ -1567,5 +1596,101 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preferred_relay_respects_signaling_priority_groups_and_same_group_rtt() {
+        let custom_high: RelayUrl = "https://custom-high.example.com".parse().unwrap();
+        let official_a: RelayUrl = "https://aps1-1.relay.n0.iroh.link".parse().unwrap();
+        let official_b: RelayUrl = "https://euc1-1.relay.n0.iroh.link".parse().unwrap();
+        let disallowed: RelayUrl = "https://blocked.example.com".parse().unwrap();
+
+        let ch = custom_high.clone();
+        let oa = official_a.clone();
+        let ob = official_b.clone();
+        let policy = crate::endpoint::RelayResourcePolicy::new(move |url, usage| {
+            matches!(
+                usage,
+                crate::endpoint::RelayResourceUse::Signaling
+                    | crate::endpoint::RelayResourceUse::DataRelay
+            ) && (url == &ch || url == &oa || url == &ob)
+        })
+        .with_signaling_priority({
+            let ch = custom_high.clone();
+            let oa = official_a.clone();
+            let ob = official_b.clone();
+            move |url| {
+                if url == &ch {
+                    Some(0)
+                } else if url == &oa || url == &ob {
+                    // Multi-region official pool shares one priority group.
+                    Some(1)
+                } else {
+                    None
+                }
+            }
+        });
+
+        let resolver = DnsResolver::new();
+        let tls_config = CaTlsConfig::insecure_skip_verify()
+            .client_config(default_provider())
+            .expect("infallible");
+        let opts = Options::new(tls_config).relay_resource_policy(policy);
+        let mut client = Client::new(resolver, RelayMap::empty(), opts, Default::default());
+
+        // Step 1: slower higher-priority custom relay (120ms) strictly beats
+        // faster lower-priority official pool (5ms) and disallowed relay (1ms).
+        let mut r1 = Report::default();
+        r1.relay_latency
+            .update_relay(custom_high.clone(), Duration::from_millis(120), Probe::Https);
+        r1.relay_latency
+            .update_relay(official_a.clone(), Duration::from_millis(5), Probe::Https);
+        r1.relay_latency
+            .update_relay(official_b.clone(), Duration::from_millis(20), Probe::Https);
+        r1.relay_latency
+            .update_relay(disallowed.clone(), Duration::from_millis(1), Probe::Https);
+        client.add_report_history_and_set_preferred_relay(&mut r1);
+        assert_eq!(r1.preferred_relay, Some(custom_high.clone()));
+
+        // Step 2: when custom_high disappears, official pool falls back and picks fastest RTT.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let mut r2 = Report::default();
+        r2.relay_latency
+            .update_relay(official_a.clone(), Duration::from_millis(30), Probe::Https);
+        r2.relay_latency
+            .update_relay(official_b.clone(), Duration::from_millis(25), Probe::Https);
+        client.add_report_history_and_set_preferred_relay(&mut r2);
+        // best_recent still remembers official_a at 5ms.
+        assert_eq!(r2.preferred_relay, Some(official_a.clone()));
+
+        // Step 3: within the same official group, marginal improvement stays sticky (2/3 hysteresis).
+        tokio::time::advance(Duration::from_secs(6 * 60)).await;
+        let mut r3 = Report::default();
+        r3.relay_latency
+            .update_relay(official_a.clone(), Duration::from_millis(30), Probe::Https);
+        r3.relay_latency
+            .update_relay(official_b.clone(), Duration::from_millis(25), Probe::Https);
+        client.add_report_history_and_set_preferred_relay(&mut r3);
+        assert_eq!(r3.preferred_relay, Some(official_a.clone()));
+
+        // Step 4: significantly faster peer in the same group switches.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let mut r4 = Report::default();
+        r4.relay_latency
+            .update_relay(official_a.clone(), Duration::from_millis(30), Probe::Https);
+        r4.relay_latency
+            .update_relay(official_b.clone(), Duration::from_millis(10), Probe::Https);
+        client.add_report_history_and_set_preferred_relay(&mut r4);
+        assert_eq!(r4.preferred_relay, Some(official_b.clone()));
+
+        // Step 5: higher-priority group returns -> immediately promotes regardless of RTT.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let mut r5 = Report::default();
+        r5.relay_latency
+            .update_relay(custom_high.clone(), Duration::from_millis(150), Probe::Https);
+        r5.relay_latency
+            .update_relay(official_b.clone(), Duration::from_millis(10), Probe::Https);
+        client.add_report_history_and_set_preferred_relay(&mut r5);
+        assert_eq!(r5.preferred_relay, Some(custom_high));
     }
 }

@@ -377,7 +377,10 @@ where
     }
 
     pub(super) fn intern_with(&self, key: &K, generate: impl Fn() -> V) -> (V, bool) {
-        let mut inner = self.inner.lock().expect("poisoned");
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         match inner.addrs.get(key) {
             Some(addr) => (*addr, false),
             None => {
@@ -400,7 +403,7 @@ where
         let weak = Arc::downgrade(&self.inner);
         move || {
             if let Some(inner) = weak.upgrade() {
-                let mut inner = inner.lock().expect("poisoned");
+                let mut inner = inner.lock().unwrap_or_else(|e| e.into_inner());
                 if inner.addrs.get(&key) == Some(&addr) {
                     inner.addrs.remove(&key);
                     inner.lookup.remove(&addr);
@@ -411,7 +414,7 @@ where
 
     /// Performs the reverse lookup.
     pub(super) fn lookup(&self, addr: &V) -> Option<K> {
-        let inner = self.inner.lock().expect("poisoned");
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.lookup.get(addr).cloned()
     }
 }

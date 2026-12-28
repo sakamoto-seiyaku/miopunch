@@ -329,7 +329,37 @@ impl NativeHostCapabilities {
         config: crate::resources::ResourceConfig,
         alias: Option<&DeviceAlias>,
     ) -> Result<NativeClient, ClientError> {
+        self.create_with_policy(path, bind, config, alias, None)
+            .await
+    }
+
+    /// Atomically creates a new network and, when `initial_policy` is supplied,
+    /// seals & persists revision 1 to SQLite BEFORE binding any socket so Day-0
+    /// traffic strictly obeys the initial policy from the very first packet.
+    pub async fn create_with_policy(
+        self,
+        path: impl AsRef<Path>,
+        bind: Ipv4Addr,
+        config: crate::resources::ResourceConfig,
+        alias: Option<&DeviceAlias>,
+        initial_policy: Option<miocube_types::network_policy::NetworkAccessPolicy>,
+    ) -> Result<NativeClient, ClientError> {
+        if let Some(policy) = &initial_policy {
+            policy
+                .validate()
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string()))?;
+        }
         let node = NativeNetwork::create_configured(path.as_ref(), alias, config).await?;
+        if let Some(policy) = initial_policy
+            && let Err(err) =
+                crate::native_network_policy::NetworkPolicyRuntime::seed_initial_policy(
+                    &node, policy,
+                )
+                .await
+        {
+            node.close().await;
+            return Err(err);
+        }
         NativeClient::start_with_host(node, bind, self).await
     }
 
@@ -412,6 +442,17 @@ impl NativeClient {
     ) -> Result<Self, ClientError> {
         NativeHostCapabilities::default()
             .create(path, bind, Default::default(), alias)
+            .await
+    }
+
+    pub async fn create_named_with_policy(
+        path: impl AsRef<Path>,
+        bind: Ipv4Addr,
+        alias: Option<&DeviceAlias>,
+        initial_policy: Option<miocube_types::network_policy::NetworkAccessPolicy>,
+    ) -> Result<Self, ClientError> {
+        NativeHostCapabilities::default()
+            .create_with_policy(path, bind, Default::default(), alias, initial_policy)
             .await
     }
 

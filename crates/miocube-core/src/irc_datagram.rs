@@ -319,7 +319,13 @@ impl EncryptedContactReassembly {
         }
 
         if !self.pending.contains_key(&msg_id) && self.pending.len() >= MAX_PENDING_MESSAGES {
-            return None;
+            if let Some((&oldest_id, _)) = self
+                .pending
+                .iter()
+                .min_by_key(|(_, pending)| pending.created_ms)
+            {
+                self.pending.remove(&oldest_id);
+            }
         }
         let entry = self
             .pending
@@ -944,5 +950,43 @@ mod tests {
         // Duplicate retired fragment dropped.
         assert!(reassembly.receive(&parts[0], dst, 20).is_none());
         assert_eq!(reassembly.snapshot().duplicate_dropped, 1);
+    }
+
+    #[test]
+    fn encrypted_contact_reassembly_evicts_oldest_when_full() {
+        let key = SideChannelKey::derive(&[0xAB; 32], &[0xCD; 32], 1);
+        let channel = blinded_channel(&key);
+        let mut reassembly = EncryptedContactReassembly::new(60_000);
+
+        for i in 0..MAX_PENDING_MESSAGES {
+            let msg_id = (i as u64).to_be_bytes();
+            let body = vec![b'x'; 260];
+            let parts =
+                encode_encrypted_contact_fragments(&key, &channel, msg_id, &body, 140).unwrap();
+            assert!(parts.len() >= 2);
+            assert!(
+                reassembly
+                    .receive(&key, &channel, &parts[0], 1_000 + i as u64)
+                    .is_none()
+            );
+        }
+        assert_eq!(reassembly.pending.len(), MAX_PENDING_MESSAGES);
+
+        let fresh_id = [0xFF; 8];
+        let fresh_plain = b"{\"sender\":\"fresh-peer\",\"addrs\":[\"198.51.100.7:4433\"]}";
+        let fresh_parts =
+            encode_encrypted_contact_fragments(&key, &channel, fresh_id, fresh_plain, 96).unwrap();
+        assert!(fresh_parts.len() >= 2);
+        let mut recovered = None;
+        for (idx, part) in fresh_parts.iter().enumerate() {
+            if let Some(plain) = reassembly.receive(&key, &channel, part, 5_000 + idx as u64) {
+                recovered = Some(plain);
+            }
+        }
+        assert_eq!(recovered.as_deref(), Some(fresh_plain.as_slice()));
+        assert!(
+            !reassembly.pending.contains_key(&0u64.to_be_bytes()),
+            "oldest pending entry should have been evicted"
+        );
     }
 }

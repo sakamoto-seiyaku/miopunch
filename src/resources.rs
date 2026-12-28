@@ -243,6 +243,11 @@ pub struct ResourceConfig {
     /// Ordered external + preferred-member `DataRelay` priority rankings.
     #[serde(skip)]
     pub relay_priority: crate::path_selection::RelayPriorityPolicy,
+    /// Ordered `Signaling` priority group index per canonical relay origin.
+    /// Lower group indices take precedence for Home Relay selection; relays
+    /// expanded from the same rule (e.g. official 4-region pool) share a group.
+    #[serde(skip)]
+    pub signaling_relay_groups: BTreeMap<String, usize>,
     /// Overrides the endpoint's QUIC congestion control at startup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub congestion_control: Option<iroh::endpoint::CongestionControl>,
@@ -453,6 +458,7 @@ impl ResourceConfig {
             disabled_tcp_addresses: BTreeSet::new(),
             path_selection: Default::default(),
             relay_priority: Default::default(),
+            signaling_relay_groups: BTreeMap::new(),
             congestion_control: None,
             maintenance: Default::default(),
             business_channel: Default::default(),
@@ -560,6 +566,14 @@ impl ResourceConfig {
             allowed,
             config: Box::new(next),
         });
+    }
+
+    pub(crate) fn signaling_relay_group(&self, url: &str) -> Option<usize> {
+        let origin = resource_origin(url)?;
+        if let Some(snapshot) = self.live_override.read_snapshot().as_ref() {
+            return snapshot.config.signaling_relay_groups.get(&origin).copied();
+        }
+        self.signaling_relay_groups.get(&origin).copied()
     }
 
     pub(crate) fn observation_dial_addresses(
@@ -933,6 +947,7 @@ impl ResourceConfig {
         let builder = builder.portmapper_config(self.port_mapping.to_iroh());
         let observation_config = self.clone();
         let custom_config = self.clone();
+        let signaling_config = self.clone();
         Ok((
             builder.relay_resource_policy(
                 iroh::endpoint::RelayResourcePolicy::new(move |url, usage| {
@@ -961,6 +976,9 @@ impl ResourceConfig {
                 })
                 .with_observation_addresses(move |url| {
                     observation_config.observation_dial_addresses(url)
+                })
+                .with_signaling_priority(move |url| {
+                    signaling_config.signaling_relay_group(url.as_str())
                 }),
             ),
             tcp,
@@ -2190,6 +2208,9 @@ impl ResourceEndpoint {
                     .iter()
                     .any(|status| status.is_connected() && status.url() == url),
                 self.config.relay_priority_rank(url),
+                self.config
+                    .signaling_relay_group(url.as_str())
+                    .unwrap_or(usize::MAX),
             )
         });
         use crate::connection_coordinator::{AttemptRole, connection_diagnostic::AttemptLog};
@@ -2279,113 +2300,74 @@ impl ResourceEndpoint {
         } else {
             routes
         };
-        let cancellation = tokio_util::sync::CancellationToken::new();
-        let side_channel = self.config.live_override.side_channel_dialer();
-        let now = tokio::time::Instant::now();
-        let remaining = deadline.saturating_duration_since(now);
-        let primary_deadline = if side_channel.is_some() && remaining >= Duration::from_millis(1500)
+        let routes = if let Some(dial_side_channel) = self.config.live_override.side_channel_dialer()
         {
-            now + (remaining * 2 / 3)
+            let lookup_config = self.config.clone();
+            let lookup_contacts = self.contacts.clone();
+            routes.with_contact_lookup(move |lookup_peer, lookup_deadline| async move {
+                let remaining =
+                    lookup_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining < Duration::from_millis(250) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "insufficient dial budget for backup signaling",
+                    ));
+                }
+                let max_lookup = Duration::from_millis(
+                    lookup_config.maintenance.contact_timeout_ms.clamp(600, 3500),
+                );
+                let sc_budget = (remaining * 2 / 3)
+                    .max(Duration::from_millis(350))
+                    .min(max_lookup)
+                    .min(remaining);
+                let (direct_addrs, home_relay) = dial_side_channel(lookup_peer, sc_budget).await?;
+                let mut learned = Vec::new();
+                for addr in direct_addrs {
+                    if !lookup_config.udp_direct_disabled
+                        && lookup_config.allows_direct_socket_addr(&addr)
+                    {
+                        learned.push(iroh::TransportAddr::Ip(addr));
+                    }
+                    if !lookup_config.tcp_direct_disabled
+                        && lookup_config.allows_direct_socket_addr(&addr)
+                    {
+                        learned.push(iroh::TransportAddr::Custom(
+                            crate::tcp_transport::TcpTransport::address(addr),
+                        ));
+                    }
+                }
+                if let Some(relay_url) = home_relay
+                    && lookup_config.allows_relay_transport(relay_url.as_str())
+                {
+                    learned.push(iroh::TransportAddr::Relay(relay_url));
+                }
+                if !learned.is_empty() {
+                    lookup_contacts.add_endpoint_info(iroh::address_lookup::EndpointInfo::from(
+                        iroh::EndpointAddr::new(lookup_peer).with_addrs(learned.iter().cloned()),
+                    ));
+                }
+                Ok(learned)
+            })
         } else {
-            deadline
+            routes
         };
-        let primary_result = match &mut observe {
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let connection = match observe {
             Some(observe) => {
                 owner
                     .connect_with_routes_observed_until(
                         target,
                         routes,
-                        primary_deadline,
+                        deadline,
                         &cancellation,
-                        *observe,
+                        observe,
                     )
-                    .await
+                    .await?
             }
             None => {
                 owner
-                    .connect_with_routes_until(target, routes, primary_deadline, &cancellation)
-                    .await
-            }
-        };
-        let connection = match primary_result {
-            Ok(conn) => conn,
-            Err(primary_err) => {
-                let Some(dial_side_channel) = side_channel else {
-                    return Err(primary_err);
-                };
-                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if left < Duration::from_millis(400) {
-                    return Err(primary_err);
-                }
-                let sc_budget = (left * 2 / 3).max(Duration::from_millis(350));
-                let Ok((direct_addrs, home_relay)) = dial_side_channel(peer, sc_budget).await
-                else {
-                    return Err(primary_err);
-                };
-                let mut sc_candidates = Vec::new();
-                for addr in direct_addrs {
-                    if !self.config.udp_direct_disabled
-                        && self.config.allows_direct_socket_addr(&addr)
-                    {
-                        sc_candidates
-                            .push((iroh::TransportAddr::Ip(addr), MemberDialSource::Hint));
-                    }
-                    if !self.config.tcp_direct_disabled
-                        && self.config.allows_direct_socket_addr(&addr)
-                    {
-                        sc_candidates.push((
-                            iroh::TransportAddr::Custom(
-                                crate::tcp_transport::TcpTransport::address(addr),
-                            ),
-                            MemberDialSource::Hint,
-                        ));
-                    }
-                }
-                if let Some(relay_url) = home_relay
-                    && self.config.allows_relay_transport(relay_url.as_str())
-                {
-                    sc_candidates
-                        .push((iroh::TransportAddr::Relay(relay_url), MemberDialSource::Hint));
-                }
-                if sc_candidates.is_empty() {
-                    return Err(primary_err);
-                }
-                self.contacts
-                    .add_endpoint_info(iroh::address_lookup::EndpointInfo::from(
-                        iroh::EndpointAddr::new(peer)
-                            .with_addrs(sc_candidates.iter().map(|(a, _)| a.clone())),
-                    ));
-                let (retry_target, retry_routes) =
-                    iroh::endpoint::MemberDialOptions::from_candidates(peer, sc_candidates, Vec::new());
-                let retry_routes = if self.config.udp_direct_disabled {
-                    retry_routes
-                } else {
-                    retry_routes.with_ip_discovery()
-                };
-                let retry_cancel = tokio_util::sync::CancellationToken::new();
-                match observe {
-                    Some(observe) => {
-                        owner
-                            .connect_with_routes_observed_until(
-                                retry_target,
-                                retry_routes,
-                                deadline,
-                                &retry_cancel,
-                                observe,
-                            )
-                            .await?
-                    }
-                    None => {
-                        owner
-                            .connect_with_routes_until(
-                                retry_target,
-                                retry_routes,
-                                deadline,
-                                &retry_cancel,
-                            )
-                            .await?
-                    }
-                }
+                    .connect_with_routes_until(target, routes, deadline, &cancellation)
+                    .await?
             }
         };
         if !restricted.is_empty() {
@@ -2432,60 +2414,6 @@ impl ResourceEndpoint {
             .collect();
         if let Some(contacts) = &self.member_contacts {
             candidates.extend(contacts.candidates(target.id).await?);
-        }
-        let has_allowed_relay = candidates.iter().any(|(address, _)| match address {
-            iroh::TransportAddr::Relay(url) => self.config.allows_relay_transport(url.as_str()),
-            _ => false,
-        }) || self
-            .config
-            .relay_map_for_transport()
-            .map(|map| !map.is_empty())
-            .unwrap_or(false);
-        let has_allowed_direct = candidates.iter().any(|(address, _)| match address {
-            iroh::TransportAddr::Ip(addr) => {
-                !self.config.udp_direct_disabled && self.config.allows_direct_socket_addr(addr)
-            }
-            iroh::TransportAddr::Custom(addr) => self.config.allows_custom(addr),
-            _ => false,
-        });
-        if !has_allowed_relay
-            && !has_allowed_direct
-            && let Some(dial_side_channel) = self.config.live_override.side_channel_dialer()
-            && let Ok((direct_addrs, home_relay)) = dial_side_channel(
-                target.id,
-                Duration::from_millis(self.config.maintenance.contact_timeout_ms.clamp(600, 2500)),
-            )
-            .await
-        {
-            let mut learned = Vec::new();
-            for addr in direct_addrs {
-                if !self.config.udp_direct_disabled && self.config.allows_direct_socket_addr(&addr)
-                {
-                    learned.push(iroh::TransportAddr::Ip(addr));
-                }
-                if !self.config.tcp_direct_disabled && self.config.allows_direct_socket_addr(&addr)
-                {
-                    learned.push(iroh::TransportAddr::Custom(
-                        crate::tcp_transport::TcpTransport::address(addr),
-                    ));
-                }
-            }
-            if let Some(relay_url) = home_relay
-                && self.config.allows_relay_transport(relay_url.as_str())
-            {
-                learned.push(iroh::TransportAddr::Relay(relay_url));
-            }
-            if !learned.is_empty() {
-                self.contacts
-                    .add_endpoint_info(iroh::address_lookup::EndpointInfo::from(
-                        iroh::EndpointAddr::new(target.id).with_addrs(learned.iter().cloned()),
-                    ));
-                candidates.extend(
-                    learned
-                        .into_iter()
-                        .map(|addr| (addr, iroh::endpoint::MemberDialSource::Hint)),
-                );
-            }
         }
         Ok(candidates)
     }

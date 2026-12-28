@@ -465,7 +465,7 @@ impl Controller {
             Request::Down => self.standalone_down().await,
             Request::Init { alias } => {
                 self.require_idle().await?;
-                Box::pin(self.create_standalone(parse_alias(alias.as_deref())?.as_ref()))
+                Box::pin(self.create_standalone(parse_alias(alias.as_deref())?.as_ref(), None))
                     .await
                     .map_err(failed("could not initialize the node"))?;
                 Ok(Response::Ok)
@@ -1064,7 +1064,7 @@ mod tests {
     async fn ui_pause_netcheck_and_resume_do_not_require_the_cli_listener() {
         let (base, mut node) = fixture("ui-cycle");
         node.open().await.unwrap();
-        node.create_standalone(None).await.unwrap();
+        node.create_standalone(None, None).await.unwrap();
         let identity = node.client().unwrap().address().id;
 
         node.perform(Action::PauseNetwork).await.unwrap();

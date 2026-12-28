@@ -8,7 +8,10 @@ mod imp {
 
     use url::Url;
 
-    use crate::net_report::{NetReportConfig, QuicConfig, probes::Probe};
+    use crate::{
+        endpoint::RelayResourcePolicy,
+        net_report::{NetReportConfig, QuicConfig, probes::Probe},
+    };
 
     /// Options for running probes
     ///
@@ -29,6 +32,8 @@ mod imp {
         pub(crate) proxy_url: Option<Url>,
         /// User-facing configuration.
         pub(crate) user_config: NetReportConfig,
+        /// Relay permission and signaling priority policy for Home Relay selection.
+        pub(crate) relay_resource_policy: RelayResourcePolicy,
     }
 
     impl Options {
@@ -38,6 +43,7 @@ mod imp {
                 tls_config,
                 proxy_url: None,
                 user_config: NetReportConfig::default(),
+                relay_resource_policy: RelayResourcePolicy::default(),
             }
         }
         /// Enable quic probes
@@ -55,6 +61,12 @@ mod imp {
         /// Set the net report configuration.
         pub(crate) fn net_report_config(mut self, config: NetReportConfig) -> Self {
             self.user_config = config;
+            self
+        }
+
+        /// Sets the relay resource policy used for signaling priority ranking.
+        pub(crate) fn relay_resource_policy(mut self, policy: RelayResourcePolicy) -> Self {
+            self.relay_resource_policy = policy;
             self
         }
 
@@ -81,7 +93,10 @@ mod imp {
 mod imp {
     use std::collections::BTreeSet;
 
-    use crate::net_report::{NetReportConfig, Probe};
+    use crate::{
+        endpoint::RelayResourcePolicy,
+        net_report::{NetReportConfig, Probe},
+    };
 
     /// Options for running probes (in browsers).
     ///
@@ -91,12 +106,15 @@ mod imp {
     pub(crate) struct Options {
         /// User-facing configuration.
         pub(crate) user_config: NetReportConfig,
+        /// Relay permission and signaling priority policy for Home Relay selection.
+        pub(crate) relay_resource_policy: RelayResourcePolicy,
     }
 
     impl Default for Options {
         fn default() -> Self {
             Self {
                 user_config: NetReportConfig::default(),
+                relay_resource_policy: RelayResourcePolicy::default(),
             }
         }
     }
@@ -105,6 +123,12 @@ mod imp {
         /// Set the net report configuration.
         pub(crate) fn net_report_config(mut self, config: NetReportConfig) -> Self {
             self.user_config = config;
+            self
+        }
+
+        /// Sets the relay resource policy used for signaling priority ranking.
+        pub(crate) fn relay_resource_policy(mut self, policy: RelayResourcePolicy) -> Self {
+            self.relay_resource_policy = policy;
             self
         }
 

@@ -655,7 +655,7 @@ impl MemberRelay {
         maintenance: bool,
     ) -> Option<impl Stream<Item = CustomAddr> + use<>> {
         let (mut ranked_outers, mut fallback_outers) = {
-            let state = self.0.state.lock().unwrap();
+            let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
             state.enabled.as_ref()?;
             let changed = if let Some(last) = retry {
                 // Recheck one outer at a time even when its remote topology
@@ -674,7 +674,9 @@ impl MemberRelay {
             let mut ranked = Vec::new();
             let mut fallback = Vec::new();
             for via in changed {
-                let item = &state.outers[&via];
+                let Some(item) = state.outers.get(&via) else {
+                    continue;
+                };
                 let entry = (item.outer.connection.clone(), item.generation.clone());
                 if state.preferred_peer_rank(via).is_some() {
                     ranked.push(entry);

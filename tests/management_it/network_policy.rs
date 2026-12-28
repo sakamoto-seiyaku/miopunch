@@ -920,3 +920,101 @@ async fn guest_invitation_strips_private_relay_tokens_and_daily_subprefs_default
 
     host.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn day0_create_named_with_policy_seeds_revision_one_before_bind() {
+    use miocube_native::native_client::NativeClient;
+    use miocube_types::{
+        host_ipc::LocalApiSecret,
+        network_policy::{
+            CustomNodeCapability, CustomNodeSpec, NetworkAccessPolicy, ObservationRule,
+            ObservationTransportKind, SignalingRule, SignalingTransportKind,
+        },
+    };
+
+    let root = tempfile::tempdir().unwrap();
+
+    // 1. Invalid Day-0 policy must fail cleanly BEFORE creating any node files on disk.
+    let invalid_dir = root.path().join("invalid-day0");
+    let mut bad_policy = NetworkAccessPolicy::default_official();
+    bad_policy.signaling.clear(); // violates >= 1 enabled signaling rule
+    let err = NativeClient::create_named_with_policy(
+        &invalid_dir,
+        Ipv4Addr::LOCALHOST,
+        None,
+        Some(bad_policy),
+    )
+    .await
+    .err()
+    .expect("invalid Day-0 policy must fail");
+    assert!(
+        !err.to_string().is_empty(),
+        "expected non-empty validation error"
+    );
+    assert!(
+        !invalid_dir.exists(),
+        "invalid Day-0 policy must not leave half-created node directory behind"
+    );
+
+    // 2. Valid private-only Day-0 policy (official relay disabled) must be seeded at
+    // revision 1 BEFORE socket bind so no official iroh.link relay is ever loaded.
+    let private_dir = root.path().join("private-day0");
+    let custom_url = "https://private-day0.example.invalid";
+    let private_policy = NetworkAccessPolicy {
+        revision: 0,
+        updated_at_ms: 1_700_000_000_000,
+        custom_nodes: vec![CustomNodeSpec {
+            id: "priv-1".into(),
+            label: Some("Private Day0 Relay".into()),
+            url: custom_url.into(),
+            auth_token: Some(LocalApiSecret::from("day0-secret-token")),
+            capabilities: BTreeSet::from([
+                CustomNodeCapability::Signaling,
+                CustomNodeCapability::DataRelay,
+            ]),
+        }],
+        observation: vec![ObservationRule {
+            kind: ObservationTransportKind::IrohQad,
+            url: custom_url.into(),
+            enabled: false,
+        }],
+        signaling: vec![SignalingRule {
+            kind: SignalingTransportKind::IrohRelay,
+            url: Some(custom_url.into()),
+            enabled: true,
+        }],
+        data_relays: vec![],
+    };
+    let host = NativeClient::create_named_with_policy(
+        &private_dir,
+        Ipv4Addr::LOCALHOST,
+        None,
+        Some(private_policy),
+    )
+    .await
+    .expect("create host with Day-0 private policy");
+
+    let snap = host
+        .network_policy_snapshot()
+        .await
+        .expect("network policy snapshot");
+    assert_eq!(snap.revision, 1, "Day-0 policy must start at revision 1");
+    assert!(snap.editable_by_local);
+    assert_eq!(snap.custom_nodes.len(), 1);
+    assert!(snap.custom_nodes[0].has_auth_token);
+    assert!(
+        snap.signaling
+            .iter()
+            .all(|r| r.url.as_deref() != Some(OFFICIAL_IROH_RELAY_URL)),
+        "Day-0 private policy must not include official iroh relay"
+    );
+
+    let addr = host.address();
+    assert!(
+        addr.relay_urls().all(|u| !u.as_str().contains("iroh.link")),
+        "Day-0 private-only policy must never bind official iroh.link relays: {:?}",
+        addr.relay_urls().collect::<Vec<_>>()
+    );
+
+    host.close().await.unwrap();
+}

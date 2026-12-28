@@ -912,7 +912,10 @@ enum OnboardingKind {
 }
 
 enum ServiceInitialization {
-    Create(Option<DeviceAlias>),
+    Create(
+        Option<DeviceAlias>,
+        Option<miocube_types::network_policy::NetworkAccessPolicy>,
+    ),
     Join(ClientInvitation, Option<DeviceAlias>),
     Guest(GuestInvitation),
 }
@@ -932,8 +935,8 @@ impl ServiceInitialization {
     ) -> Result<NativeClient, ClientError> {
         let bind = Ipv4Addr::UNSPECIFIED;
         match self {
-            Self::Create(alias) => {
-                host.create(dir, bind, Default::default(), alias.as_ref())
+            Self::Create(alias, policy) => {
+                host.create_with_policy(dir, bind, Default::default(), alias.as_ref(), policy)
                     .await
             }
             Self::Join(invitation, alias) => {
@@ -2978,7 +2981,7 @@ impl ServiceNodeHost {
                             },
                         )?,
                     ),
-                    _ => ServiceInitialization::Create(alias),
+                    _ => ServiceInitialization::Create(alias, None),
                 };
                 let operation = if matches!(request, ApiRequest::Init { .. }) {
                     "init"
@@ -3532,7 +3535,7 @@ impl UserControlBackend for ServiceNodeHost {
                     match self
                         .initialize_client(
                             &conn_cancel,
-                            ServiceInitialization::Create(alias),
+                            ServiceInitialization::Create(alias, None),
                             false,
                         )
                         .await
@@ -3556,21 +3559,12 @@ impl UserControlBackend for ServiceNodeHost {
                     match self
                         .initialize_client(
                             &conn_cancel,
-                            ServiceInitialization::Create(alias),
+                            ServiceInitialization::Create(alias, Some(policy)),
                             false,
                         )
                         .await
                     {
-                        Ok(_) => {
-                            if let Some(client) = self.active_client()
-                                && let Err(err) = client.save_network_policy(policy).await
-                            {
-                                return UserControlResponse::Error {
-                                    message: err.to_string(),
-                                };
-                            }
-                            UserControlResponse::Ok
-                        }
+                        Ok(_) => UserControlResponse::Ok,
                         Err(failure) => UserControlResponse::Error {
                             message: failure.into_message(),
                         },
@@ -9196,7 +9190,7 @@ mod node_directory_tests {
     #[tokio::test]
     async fn host_init_and_join_reopen_the_same_nested_identity() {
         for initialize in [
-            ServiceInitialization::Create(None),
+            ServiceInitialization::Create(None, None),
             ServiceInitialization::Join(join_invitation().await, None),
         ] {
             let tmp = tempfile::tempdir().unwrap();
@@ -9275,7 +9269,7 @@ mod node_directory_tests {
             fs::write(&path, b"corrupt").unwrap();
             let host = node_host(&data);
             for initialize in [
-                ServiceInitialization::Create(None),
+                ServiceInitialization::Create(None, None),
                 ServiceInitialization::Join(invitation.clone(), None),
             ] {
                 assert!(

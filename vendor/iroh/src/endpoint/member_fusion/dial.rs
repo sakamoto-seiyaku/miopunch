@@ -33,6 +33,9 @@ type IdentityConfirmed = dyn Fn((usize, usize), EndpointId, usize) + Send + Sync
 type ContactFinished = Box<dyn FnOnce(&io::Result<()>) + Send>;
 type ContactBudget =
     dyn Fn(crate::EndpointId, Instant) -> io::Result<ContactFinished> + Send + Sync;
+type ContactLookupFuture =
+    std::pin::Pin<Box<dyn Future<Output = io::Result<Vec<TransportAddr>>> + Send>>;
+type ContactLookup = dyn FnOnce(EndpointId, Instant) -> ContactLookupFuture + Send;
 
 /// Why this address is available to the member's first dial.
 #[derive(Debug, Clone, Copy)]
@@ -56,6 +59,7 @@ pub struct MemberDialOptions {
     identity_confirmed: Option<Box<IdentityConfirmed>>,
     restricted: Vec<iroh_base::CustomAddr>,
     contact_budget: Option<Box<ContactBudget>>,
+    contact_lookup: Option<Box<ContactLookup>>,
     pub(super) local_attempt_id: Option<usize>,
 }
 
@@ -181,6 +185,20 @@ impl MemberDialOptions {
         authenticated: impl Fn((usize, usize), EndpointId, usize) + Send + Sync + 'static,
     ) -> Self {
         self.identity_confirmed = Some(Box::new(authenticated));
+        self
+    }
+
+    /// Supply an out-of-band backup signaling contact lookup (such as ordered
+    /// MQTT/IRC) that activates under the same [`RelayPacing`] contact window
+    /// and shares this dial's single absolute deadline.
+    pub fn with_contact_lookup<F, Fut>(mut self, lookup: F) -> Self
+    where
+        F: FnOnce(EndpointId, Instant) -> Fut + Send + 'static,
+        Fut: Future<Output = io::Result<Vec<TransportAddr>>> + Send + 'static,
+    {
+        self.contact_lookup = Some(Box::new(move |peer, deadline| {
+            Box::pin(lookup(peer, deadline))
+        }));
         self
     }
 
@@ -374,7 +392,9 @@ impl Dial<'_> {
                 restricted.push(route);
             }
         }
-        let combined = !restricted.is_empty() && !relays.is_empty();
+        let contact_lookup = options.contact_lookup;
+        let has_contact = !restricted.is_empty() || contact_lookup.is_some();
+        let combined = has_contact && !relays.is_empty();
         let contact_budget = options.contact_budget.as_deref();
         let cold = target.addrs.into_iter().collect::<Vec<_>>();
         let progress = RouteProgress {
@@ -391,8 +411,7 @@ impl Dial<'_> {
         });
         let routes = async {
             let mut first = None;
-            let has_race =
-                !recent_direct.is_empty() || !relays.is_empty() || !restricted.is_empty();
+            let has_race = !recent_direct.is_empty() || !relays.is_empty() || has_contact;
             let has_cold = !cold.is_empty();
             if !active.is_empty() {
                 let stages = 1
@@ -407,7 +426,7 @@ impl Dial<'_> {
             }
             let next_stage = split_deadline(self.deadline, 1 + u32::from(has_cold));
             let end = if combined { self.deadline } else { next_stage };
-            let direct_only = relays.is_empty() && restricted.is_empty();
+            let direct_only = relays.is_empty() && !has_contact;
             let pacing = RelayPacing::default();
             let relay_race = schedule_relays(
                 relays,
@@ -424,7 +443,7 @@ impl Dial<'_> {
                             pacing.static_drained.cancelled().await;
                             Err(io::ErrorKind::NotConnected.into())
                         };
-                        if restricted.is_empty() {
+                        if !has_contact {
                             return static_drained.await;
                         }
                         race(static_drained, async {
@@ -434,8 +453,42 @@ impl Dial<'_> {
                                     return Err(io::ErrorKind::NotConnected.into());
                                 }
                             }
-                            self.contact(id, restricted, end, &progress, contact_budget)
-                                .await
+                            let has_lookup = contact_lookup.is_some();
+                            let mut contact_failure = None;
+                            if !restricted.is_empty() {
+                                match self
+                                    .contact(
+                                        id,
+                                        restricted,
+                                        end,
+                                        &progress,
+                                        contact_budget,
+                                        has_lookup,
+                                    )
+                                    .await
+                                {
+                                    Err(error) if !stops_dial(&error) => {
+                                        contact_failure = Some(error);
+                                    }
+                                    result => return result,
+                                }
+                            }
+                            if let Some(lookup) = contact_lookup {
+                                if progress.authenticated.load(Ordering::Acquire) {
+                                    return Err(io::ErrorKind::NotConnected.into());
+                                }
+                                match self
+                                    .contact_lookup_and_dial(id, lookup, self.deadline, &progress)
+                                    .await
+                                {
+                                    Err(error) if !stops_dial(&error) => {
+                                        return Err(prefer_error(contact_failure, error));
+                                    }
+                                    result => return result,
+                                }
+                            }
+                            Err(contact_failure
+                                .unwrap_or_else(|| io::ErrorKind::NotConnected.into()))
                         })
                         .await
                     };
@@ -551,6 +604,7 @@ impl Dial<'_> {
         end: Instant,
         progress: &RouteProgress<'_>,
         budget: Option<&ContactBudget>,
+        reserve_followup_share: bool,
     ) -> io::Result<()> {
         let ready = |route: &TransportAddr| match route {
             TransportAddr::Custom(custom) => {
@@ -583,7 +637,10 @@ impl Dial<'_> {
         let mut failure = None;
         let result = loop {
             let route = routes.remove(next);
-            let share = split_deadline(end, (routes.len() + 1) as u32);
+            let share = split_deadline(
+                end,
+                (routes.len() + 1 + usize::from(reserve_followup_share)) as u32,
+            );
             let error = match self
                 .route(id, route, end, progress, None, Some(share))
                 .await
@@ -601,6 +658,59 @@ impl Dial<'_> {
             finish(&result);
         }
         result
+    }
+
+    async fn contact_lookup_and_dial(
+        &self,
+        id: EndpointId,
+        lookup: Box<ContactLookup>,
+        end: Instant,
+        progress: &RouteProgress<'_>,
+    ) -> io::Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if Instant::now() >= end {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let discovered = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),
+            _ = time::sleep_until(end) => return Err(io::ErrorKind::TimedOut.into()),
+            res = lookup(id, end) => res?,
+        };
+        if self.cancel.is_cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if progress.authenticated.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let policy = &self
+            .endpoint
+            .inner
+            .inner
+            .static_config
+            .relay_resource_policy;
+        let mut seen = BTreeSet::new();
+        let mut routes = Vec::new();
+        for addr in discovered {
+            let permitted = match &addr {
+                TransportAddr::Ip(_) => true,
+                TransportAddr::Relay(url) => {
+                    policy.allows(url, RelayResourceUse::DataRelay)
+                        || policy.allows(url, RelayResourceUse::Signaling)
+                }
+                TransportAddr::Custom(custom) => policy.allows_custom(custom),
+                _ => false,
+            };
+            if permitted && seen.insert(addr.clone()) {
+                routes.push(addr);
+            }
+        }
+        if routes.is_empty() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        self.parallel(id, routes, end, progress).await
     }
 
     async fn discover(
@@ -1147,5 +1257,39 @@ mod tests {
                 "winner or deadline must drop the losing lanes"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn contact_ready_waits_for_stagger_or_relay_idle() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(4);
+        let pacing = RelayPacing::default();
+        pacing.candidates.store(1, Ordering::Relaxed);
+
+        // Before first relay starts, contact_ready remains pending.
+        let ready = pacing.contact_ready();
+        tokio::pin!(ready);
+        assert!(futures_util::poll!(ready.as_mut()).is_pending());
+
+        // With 1 relay candidate and 250ms stagger, contact_ready stays silent for
+        // stagger * (candidates + 1) = 500ms so fast direct/primary dials emit 0 backup packets.
+        pacing.started(now, deadline);
+        time::advance(Duration::from_millis(499)).await;
+        assert!(futures_util::poll!(ready.as_mut()).is_pending());
+
+        // Past the stagger window, contact_ready wakes to trigger backup signaling.
+        time::advance(Duration::from_millis(2)).await;
+        assert!(futures_util::poll!(ready.as_mut()).is_ready());
+
+        // Alternatively, if all relays are exhausted (idle), contact_ready wakes
+        // immediately without waiting for the stagger window.
+        let pacing2 = RelayPacing::default();
+        pacing2.candidates.store(2, Ordering::Relaxed);
+        let ready2 = pacing2.contact_ready();
+        tokio::pin!(ready2);
+        pacing2.started(Instant::now(), Instant::now() + Duration::from_secs(4));
+        assert!(futures_util::poll!(ready2.as_mut()).is_pending());
+        pacing2.idle.cancel();
+        assert!(futures_util::poll!(ready2.as_mut()).is_ready());
     }
 }

@@ -143,7 +143,7 @@ pub struct RelayLatencies {
 
 impl RelayLatencies {
     /// Updates a relay's latency, if it is faster than before.
-    pub(super) fn update_relay(&mut self, url: RelayUrl, latency: Duration, probe: Probe) {
+    pub(crate) fn update_relay(&mut self, url: RelayUrl, latency: Duration, probe: Probe) {
         let list = match probe {
             Probe::Https => &mut self.https,
             #[cfg(not(wasm_browser))]
