@@ -2158,6 +2158,11 @@ impl RelayStatus {
         self.state.is_connected()
     }
 
+    /// Returns `true` if the endpoint is actively dialing or handshaking with the relay.
+    pub(crate) fn is_connecting(&self) -> bool {
+        matches!(self.state, RelayConnectionState::Connecting)
+    }
+
     /// Returns the most recent connection error.
     ///
     /// Returns `None` when the relay is connected, or when the endpoint has
