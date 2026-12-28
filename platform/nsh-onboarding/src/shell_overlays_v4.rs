@@ -2449,6 +2449,28 @@ fn remaining_label(until: u64, now: u64) -> String {
 // 4. Floating Live Activity Pill (`render_live_pill`)
 // ===========================================================================
 
+/// Whether the bottom-center floating live-activity capsule is currently
+/// occupying the lower edge of the window (minimized stream keepalive or
+/// active/pending/failed file transfers).
+pub(crate) fn live_pill_active(ui: Ui) -> bool {
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    let viewing = ui.route.get() != crate::Route::Stream
+        && ui.state.with(|s| s.desktop_stream.viewing_peer().is_some());
+    #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+    let viewing = false;
+
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+    let files_visible = ui.state.with(|s| {
+        s.files.inbound_offer().is_some()
+            || s.files.active_transfer_count() > 0
+            || s.files.diagnostic().error.is_some()
+    });
+    #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
+    let files_visible = false;
+
+    viewing || files_visible
+}
+
 /// Bottom-center floating dark-charcoal activity capsule:
 /// - Minimized desktop stream keepalive (`[回到画面]` `[断开]`)
 /// - Inbound file offer in-place `[拒收]` `[接收]`

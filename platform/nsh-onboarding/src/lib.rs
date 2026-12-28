@@ -1259,14 +1259,19 @@ impl Ui {
             }
             None
         });
-        when(
-            move || active_text.with(Option::is_some),
-            move || {
+        let lift_above_live_pill = computed(move || crate::shell_overlays_v4::live_pill_active(self));
+        dynamic(move || {
+            active_text.with(Option::is_some).then(|| {
+                let bottom_offset = if lift_above_live_pill.get() {
+                    px(82.0)
+                } else {
+                    px(18.0)
+                };
                 view()
                     .absolute()
                     .left_0()
                     .right_0()
-                    .bottom(px(18.0))
+                    .bottom(bottom_offset)
                     .items_center()
                     .child(
                         view()
@@ -1329,8 +1334,8 @@ impl Ui {
                                     .child(text("×").text_size(px(13.0)).text_color(p.terminal_muted)),
                             ),
                     )
-            },
-        )
+            })
+        })
         .into_element()
     }
 
@@ -2250,9 +2255,20 @@ impl Ui {
     }
 
     pub(crate) fn show_toast(self, message: String) {
-        self.toast_gen.update(|g| *g = g.wrapping_add(1));
+        let mut toast_seq = 0u64;
+        self.toast_gen.update(|g| {
+            *g = g.wrapping_add(1);
+            toast_seq = *g;
+        });
         self.toast_undo.set(None);
         self.toast_message.set(Some(message));
+        self.owner.run(|| {
+            let _ = element::set_timeout(std::time::Duration::from_secs(5), move || {
+                if self.toast_gen.get_untracked() == toast_seq {
+                    self.clear_toast();
+                }
+            });
+        });
     }
 
     fn show_undo_toast(self, message: String, service: node::AclService, prev_enabled: bool) {
