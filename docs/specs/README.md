@@ -51,4 +51,4 @@
 
 ---
 
-跨模块用户故事与阶段验收由 Plane 史诗工单 `MIOPUNCH-14`（网络基础）、`MIOPUNCH-107`（客户端）、`MIOPUNCH-207`（设备协作）与 `MIOPUNCH-240`（成员联网）追踪。性能门槛沿用 [237 冻结门槛](../evidence/member-relay-performance-thresholds-237.json)，并发判定与实测结论见[分级数据中继验收](network/relay.md#并发容量与证据)。
+活跃需求、排期与阶段验收由 Cartographer 团队 **`MIO`**（当前主线项目 `v0.1 初版发布`）追踪；早期 Plane 史诗工单 `MIOPUNCH-14/107/207/240` 等全部 305 条历史记录已离线归档至 [archive/plane-miopunch-export/](../../archive/plane-miopunch-export/README.md)。性能门槛沿用 [237 冻结门槛](../evidence/member-relay-performance-thresholds-237.json)，并发判定与实测结论见[分级数据中继验收](network/relay.md#并发容量与证据)。

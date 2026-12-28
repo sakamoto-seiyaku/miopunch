@@ -1,13 +1,14 @@
 ---
 name: miocube-dev-ops
 description: >-
-  Operational runbook for MioCube repository builds, cache maintenance, Plane
-  tracker commands, Antigravity sandbox boundaries, and multi-agent /swarm
-  execution. Activate when coordinating /swarm workers, operating Plane tickets,
-  building cross-platform artifacts, or resolving sandbox/cache issues.
+  Operational runbook for MioCube repository builds, cache maintenance,
+  Cartographer tracker commands, Antigravity sandbox boundaries, and
+  multi-agent /swarm execution. Activate when coordinating /swarm workers,
+  operating Cartographer MIO issues, building cross-platform artifacts, or
+  resolving sandbox/cache issues.
 ---
 
-# MioCube Build, Sandbox, Plane & Swarm Runbook
+# MioCube Build, Sandbox, Cartographer & Swarm Runbook
 
 ## 1. Prefix-Matchable Repository Entry Points
 
@@ -35,9 +36,10 @@ Antigravity's prefix-based **Always Allow** approvals remain valid across calls:
 - **Cache inspection & pruning (`BypassSandbox: false`)**:
   - `rtk proxy python3 scripts/cargo_cache.py inspect`
   - `rtk proxy python3 scripts/cargo_cache.py prune`
-- **Plane issue tracker (`BypassSandbox: true`)**:
-  - `rtk proxy python3 scripts/plane.py work-item get MIOPUNCH-264`
-  - `rtk proxy python3 scripts/plane.py work-item move <uuid> --state "In Progress"`
+- **Cartographer issue tracker (`BypassSandbox: true`, team `MIO`)**:
+  - `rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh issue get MIO-33`
+  - `rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh issue timeline MIO-33`
+  - See `docs/agents/issue-tracker.md` and global `cartographer-ops` skill (`archive/plane-miopunch-export/` holds read-only historical Plane `MIOPUNCH-*` tickets).
 - **Windows dual-machine ops (`BypassSandbox: true`)**:
   - See the `windows-nsh-ops` skill (`rtk proxy python3 scripts/nsh_windows_ops.py ...`).
 - **Linux netns / NAT / portmap topology labs**:
@@ -59,7 +61,7 @@ Antigravity's prefix-based **Always Allow** approvals remain valid across calls:
     `target/` lock. Harvest and `swarm(action="kill")` each worker upon completion, then
     run one unified `cargo_cache.py` / `verify.py` build-and-test pass from the coordinator.
   - The **Coordinator (main thread)** exclusively executes `BypassSandbox: true`
-    steps: `rtk git add` / `rtk git commit`, `scripts/plane.py` state transitions,
+    steps: `rtk git add` / `rtk git commit`, `cartographer-ops.sh` issue/comment updates,
     `scripts/verify.py l1|l2|l3`, and `scripts/nsh_windows_ops.py` real-machine verification.
 
 ## 3. Anti-Loop & Two-Axis Review Cadence

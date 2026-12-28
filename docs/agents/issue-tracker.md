@@ -1,50 +1,45 @@
-# Work with MioCube issues in Plane
+# Work with MioCube issues in Cartographer
 
-Use the `plane-ops` REST CLI wrapper (`scripts/plane.py`) for the `MIOPUNCH` project in workspace `work`, not Plane MCP. Run from the repository root so `docs/agents/plane-defaults.json` is applied; the global defaults may point to another project.
+Use the global **`cartographer-ops`** skill (`cartographer-ops.sh`) for team **`MIO`** (`MioCube`) in the configured Cartographer vault (`main`), not Plane MCP or legacy `scripts/plane.py`.
 
-- PRs as a request surface: no. All incoming requests, bugs, enhancements, stories, and decision tickets live in Plane (`MIOPUNCH-*`), not pull requests.
-- **No hardcoded LAN URLs in repo Markdown:** Never commit hardcoded LAN IP URLs (such as `http://192.168.x.x:...`) in repository documentation. Refer to Plane issues by their stable key (`MIOPUNCH-123`) and query details via `scripts/plane.py`.
+- **PRs as a request surface:** no. All active requests, bugs, enhancements, stories, and decision tickets live in Cartographer (`MIO-*`), not pull requests.
+- **No hardcoded LAN URLs in repo Markdown:** Never commit hardcoded LAN IP URLs (such as `http://192.168.x.x:...`) in repository documentation. Refer to active issues by their stable key (`MIO-33`) and archived historical Plane items as `MIOPUNCH-NNN` (read-only offline export in [archive/plane-miopunch-export/](../../archive/plane-miopunch-export/README.md)).
+- **Recording protocol:** Follow the `cartographer-ops` skill's `references/recording-protocol.md` for concise human-readable progress comments, `--embed-daily`, and status boundaries.
 
-The defaults file stores project settings only. The CLI reads its API key from the OS keyring. Always resolve state, label, and member UUIDs within `MIOPUNCH`.
-
-## Common `scripts/plane.py` commands
+## Common `cartographer-ops` commands
 
 ```sh
-# Inspect metadata (states, labels, members)
-rtk proxy python3 scripts/plane.py state list --json
-rtk proxy python3 scripts/plane.py label list --json
-rtk proxy python3 scripts/plane.py member list --json
+# Check connection & workspace metadata
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh status
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh team list
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh state list
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh label list
 
-# Read work items
-rtk proxy python3 scripts/plane.py work-item list --fields id,sequence_id,name,parent,assignees,state,labels,sort_order --json
-rtk proxy python3 scripts/plane.py work-item get MIOPUNCH-14
+# Read issues and full unified timeline (comments + daily mentions)
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh issue list
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh issue get MIO-33
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh issue timeline MIO-33
 
-# Create or update a work item
-rtk proxy python3 scripts/plane.py work-item create --name "<title>" --description-html "<p>...</p>" --json
-rtk proxy python3 scripts/plane.py work-item update <item-uuid> --raw-json '{"state":"<state-uuid>","labels":["<label-uuid>"]}'
+# Create / update issues and post progress comments (with daily timeline embed)
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh issue create --json-file /tmp/issue.json
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh issue update MIO-33 --json-file /tmp/patch.json
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh comment create --embed-daily --json-file /tmp/comment.json
 
-# Comments
-rtk proxy python3 scripts/plane.py work-item comment list <item-uuid> --json
-rtk proxy python3 scripts/plane.py work-item comment create <item-uuid> --comment-html "<p>...</p>"
-
-# Native blocking dependencies (dependent is blocked by blocker)
-rtk proxy python3 scripts/plane.py work-item relations list <item-uuid> --json
-rtk proxy python3 scripts/plane.py work-item relations create <dependent-uuid> <blocker-uuid> --relation-type blocked_by
+# Projects & Milestones
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh project list
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh milestone list
 ```
 
-## Stories and acceptance
+## Projects, stories, and acceptance
 
-Plane owns user stories, delivery scope, decision tickets, native dependencies, and work state. Use the [module specifications](../specs/README.md) for current behavior and link the owning spec when updating a story. Top-level epic stories in `MIOPUNCH`:
+Cartographer owns active user stories, release scope (`Project` + `Milestone`), decision tickets, native dependencies, and live work state for team `MIO`:
 
-- `MIOPUNCH-14` — identity, admission, recovery, and migration
-- `MIOPUNCH-107` — client and platform host experience
-- `MIOPUNCH-207` — device collaboration and application services
-- `MIOPUNCH-240` — member networking, control plane, and relay
+- Active release Project: **`v0.1 初版发布`** (`Projects/MioCube v0.1 初版发布.md`) — UI v4 refinement (Daily & Dev lenses), ADR-0040 network policy & relay isolation, ADR-0029 virtual network (Mesh), and release cut to `master`.
+- Standalone long-term Backlog issues live directly under team `MIO` without forcing a Project wrapper.
+- Historical Plane `MIOPUNCH-1..306` records (frozen 2026-12-11) are preserved read-only in `archive/plane-miopunch-export/work-items.json` with migration mappings in `archive/plane-miopunch-export/migration-map.json`.
 
-When splitting work, give each ticket a minimal real entry-point check and an early failure check. Read current states and native `blocked_by` edges in Plane before choosing work; a related validation ticket is not a prerequisite unless wired with a blocking edge.
-
-Use [triage labels](triage-labels.md) when triaging standalone Backlog issues.
+Use the [module specifications](../specs/README.md) for current behavior and link the owning spec when updating a story. When splitting work, give each ticket a minimal real entry-point check and an early failure check. Use [triage labels](triage-labels.md) when triaging standalone Backlog issues.
 
 ## Wayfinding operations
 
-To chart a decision map (`wayfinder:map`), find a claimable frontier child, or record a resolution, use the [wayfinding guide](wayfinding.md). Keep open work in Plane, not in a second Markdown backlog.
+To chart a decision map (`wayfinder:map`), find a claimable frontier child, or record a resolution, use the [wayfinding guide](wayfinding.md). Keep open work in Cartographer, not in a second Markdown backlog.

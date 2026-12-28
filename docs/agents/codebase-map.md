@@ -17,7 +17,7 @@ High-signal navigation map of the repository for agents and reviewers. For behav
 | `packaging/` | Distribution packaging | `packaging/windows/` (NSIS installer & Windows service wrapper), `packaging/linux/` (`.deb` / `.tar.gz`), `packaging/systemd/` (system & user units). |
 | `vendor/` | `[patch.crates-io]` forks (11 crates) | 10 workspace vendored transport/sync crates + frozen `js-sys`. See [vendor/PATCH_LEDGER.md](../../vendor/PATCH_LEDGER.md). |
 | `assets/icons/` | Single-source brand icons | 14 filter-free SVGs (`F2` light / `D3` dark / `M2` mono) + `tokens.json`. See [assets/icons/README.md](../../assets/icons/README.md). |
-| `scripts/` | Build, cache, ops & verification drivers | Unified Cargo cache, cross-platform builds, Windows/Linux/Android ops, icon pipeline, Plane CLI wrapper, and docs checks. |
+| `scripts/` | Build, cache, ops & verification drivers | Unified Cargo cache, cross-platform builds, Windows/Linux/Android ops, icon pipeline, legacy Plane wrapper, and docs checks. |
 | `docs/` & `archive/` | Living docs vs. historical archive | Active specs, ADRs, research, evidence summaries, and agent guides under `docs/`; superseded/historical records under [archive/README.md](../../archive/README.md). |
 
 ## 2. Main Workspace Crates (`crates/*`)
@@ -89,7 +89,7 @@ Entry point: `lib.rs` (APP_ID `org.miocube.onboarding`) and `main.rs` (`host-run
 | `scripts/prepare_windows_media_ffmpeg.py` & `scripts/build_windows_media_backend.py` | Cross-builds pinned LGPLv3 FFmpeg 8.1 SDK and `miocube_ffmpeg_bridge.dll`. |
 | `scripts/nsh_windows_ops.py` & `scripts/nsh_windows_e2e.py` | Interactive Console Session 1 deployment, inspection, and E2E verification on Windows hosts. |
 | `scripts/generate_app_icons.py` & `scripts/test_app_icons.py` | Single-source icon rasterization (`assets/icons/` → `miocube.ico`) and regression verification. |
-| `scripts/plane.py` | Prefix-matchable wrapper for `plane-ops` using `docs/agents/plane-defaults.json`. |
+| `scripts/plane.py` | Historical read-only Plane CLI wrapper (superseded by global `cartographer-ops` skill for team `MIO`; see `docs/agents/issue-tracker.md`). |
 | `scripts/verify.py` | Layered L1/L2/L3 verification driver. |
 | `scripts/check_docs_integrity.py` | Read-only documentation link, anchor, forbidden-path, and ADR index integrity gate (when present). |
 

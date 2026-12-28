@@ -399,7 +399,7 @@ _Avoid_: 日常管理员（Daily Administrator）、创世凭证持有人
 
 **MioCube / `miocube`**:
 产品名称在所有界面与文档中统一写作 **MioCube**；包名、命令、协议、目录与服务前缀等技术标识符统一使用 `miocube`。归属：[AGENTS.md](AGENTS.md)、[dependencies.md](docs/specs/architecture/dependencies.md)。
-_Avoid_: MioPunch（仅保留在历史仓库路径与 Plane 票号 MIOPUNCH-* 中）
+_Avoid_: MioPunch（仅保留在历史仓库路径与已归档 Plane 票号 MIOPUNCH-* 中）
 
 **减法服务访问控制（Subtractive Service ACL）**:
 MioCube 对正式成员采用的服务授权模型：开启某项服务总开关时默认写入 `members: true`（对同网正式成员自动放行），单设备例外仅通过 `denied` 做减法屏蔽且显式拒绝始终优先；访客严守默认拒绝（Default Deny），必须凭受限签名邀请显式授权。归属：[access.md](docs/specs/identity/access.md)。

@@ -1,0 +1,64 @@
+{
+  "migrated_at": "2026-12-27T21:27:00+08:00",
+  "source": {
+    "tool": "Plane Plus",
+    "workspace": "work",
+    "project": "MIOPUNCH",
+    "total_exported": 305
+  },
+  "target": {
+    "tool": "Cartographer",
+    "vault": "main",
+    "team": "MIO",
+    "project_v0_1_id": "9290852c-8a8d-4569-ae14-4c651f3d771b"
+  },
+  "created_issues": [
+    {
+      "identifier": "MIO-33",
+      "id": "a8eaddf7-0f59-4fd8-868c-971ff3222975",
+      "title": "Windows 端 Daily（普通用户）与 Dev（开发）透镜体验细调"
+    },
+    {
+      "identifier": "MIO-34",
+      "id": "44b05cb4-8e06-4a41-b291-26e1361c0267",
+      "title": "Android M3 v4 与多端设置/网络策略界面同步"
+    },
+    {
+      "identifier": "MIO-35",
+      "id": "6634c093-d5ca-4d93-a38d-756949ac929a",
+      "title": "网络策略运行时加固、签名治理与中继隔离收口（ADR-0040）"
+    },
+    {
+      "identifier": "MIO-36",
+      "id": "2d2a3da3-7736-4d8e-8136-69538cfb925d",
+      "title": "私网虚拟组网（L1 VIP / L3 路由 / Mesh 透镜）体验细调与真机验收"
+    },
+    {
+      "identifier": "MIO-37",
+      "id": "da038f46-8ee8-41b8-8e86-09121237d78a",
+      "title": "feat/ui-continuity-full 合入 master、全仓门禁与初版安装包真机封板"
+    },
+    {
+      "identifier": "MIO-38",
+      "id": "694797f4-f154-4c7f-85ab-6f10cc2d486b",
+      "title": "拆分根 crate 巨石（src/ Phase 2）并评估统一 Workspace 边界"
+    },
+    {
+      "identifier": "MIO-39",
+      "id": "91cd065e-79bf-4989-b579-fd7291333024",
+      "title": "[讨论待拍板] 个人自部署地址观察（Obs）与中继（Relay）及 auth_token 装配"
+    },
+    {
+      "identifier": "MIO-40",
+      "id": "a214f135-9272-4569-a6e9-76ee0a820fae",
+      "title": "透明代理网络下默认 QAD/STUN 探测持续超时兼容性排查"
+    }
+  ],
+  "legacy_mapping": {
+    "MIOPUNCH-302..306": "MIO-36",
+    "MIOPUNCH-274": "MIO-38",
+    "MIOPUNCH-299": "MIO-39",
+    "MIOPUNCH-122": "MIO-40"
+  },
+  "archived_only_note": "Plane MIOPUNCH stopped updating on 2026-12-11. Historical Oct–Dec-02 specs/stories (59 open) and 239 completed/cancelled tickets are preserved read-only in work-items.json; active Dec-11..Dec-27 work and remaining backlog are tracked in Cartographer MIO."
+}

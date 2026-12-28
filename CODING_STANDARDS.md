@@ -4,7 +4,7 @@ This document defines MioCube's repository-specific engineering standards. Durin
 
 ## 1. Naming & Domain Terminology
 
-- **Product vs. technical identifiers:** Use **MioCube** in user-facing interfaces and documentation. Use `miocube` for crate names, binaries, CLI commands, protocols, and code identifiers. Retain the legacy name only in Plane issue keys (`MIOPUNCH-*`) and historical paths such as `/home/js/Git/miopunch`.
+- **Product vs. technical identifiers:** Use **MioCube** in user-facing interfaces and documentation. Use `miocube` for crate names, binaries, CLI commands, protocols, and code identifiers. Retain the legacy name only in archived Plane issue keys (`MIOPUNCH-*`) and historical paths such as `/home/js/Git/miopunch`.
 - **Canonical glossary language:** Use the exact terms defined in [GLOSSARY.md](GLOSSARY.md) across code symbols, user-visible copy, error messages, tests, and docs. Never introduce synonyms listed under `_Avoid_` in the glossary (for example, do not conflate `Operator` with `Admin`, `Node identity` with `Display name` / IP, or `Desktop stream session` with `Business channel` / `Cross-screen input`).
 - **No leaked internal jargon in daily UI:** End-user text in the Daily lens must stay in plain product terms (see Section 4).
 
@@ -50,4 +50,4 @@ Align module design and testing with deep-module and behavior-first discipline:
 
 - Never invoke raw `cargo` or `rtk test`, never write ad-hoc build/deploy scripts under `/tmp`, and never alternate `cargo` builds across multiple worktrees sharing `target/`.
 - Route all inner-loop checks, parallel tests, Windows/Android/Linux/WASM builds, and pre-commit gates through `scripts/cargo_cache.py` and the repository build scripts documented in [Build and Cache Rules](docs/agents/build-cache.md) and [AGENTS.md](AGENTS.md).
-- Keep repository Markdown free of broken relative links, `.artifacts/` or `/tmp/` links, and hardcoded LAN tracker URLs (reference Plane items as `MIOPUNCH-NNN`).
+- Keep repository Markdown free of broken relative links, `.artifacts/` or `/tmp/` links, and hardcoded LAN tracker URLs (reference Cartographer items as `MIO-NNN` and archived historical Plane items as `MIOPUNCH-NNN`).

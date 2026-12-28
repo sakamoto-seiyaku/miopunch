@@ -2,7 +2,7 @@
 
 Use **MioCube** in product interfaces and documentation. Use `miocube` for
 package names, commands, protocols and other technical identifiers. Keep the
-old name only in Plane issue keys (`MIOPUNCH-*`) and historical repository
+old name only in archived Plane issue keys (`MIOPUNCH-*`) and historical repository
 paths such as `/home/js/Git/miopunch`.
 
 ## Agent skills
@@ -27,12 +27,14 @@ follow the [domain guide](docs/agents/domain.md).
 
 ### Issue tracker, triage labels & wayfinding
 
-- **Issue tracker:** Use the [Plane guide](docs/agents/issue-tracker.md) to find
-  stories, acceptance criteria, dependencies, and `scripts/plane.py` commands.
+- **Issue tracker:** Use the [Cartographer guide](docs/agents/issue-tracker.md)
+  to find stories, acceptance criteria, dependencies, and `cartographer-ops`
+  commands for team `MIO` (historical `MIOPUNCH-*` Plane records are archived
+  read-only in [archive/plane-miopunch-export/](archive/plane-miopunch-export/README.md)).
 - **Triage labels:** Use the [triage labels guide](docs/agents/triage-labels.md)
-  for backlog `bug` / `enhancement` and state roles plus `.out-of-scope/` conventions.
+  for backlog `bug` / `enhancement` / `maintenance` and state roles plus `.out-of-scope/` conventions.
 - **Wayfinding:** Use the [wayfinding guide](docs/agents/wayfinding.md) to chart
-  and work `wayfinder:map` decision trees in Plane (never apply triage labels to
+  and work `wayfinder:map` decision trees in Cartographer (never apply triage labels to
   decision maps or their children).
 
 ### Research, builds & operational runbooks
@@ -43,7 +45,7 @@ follow the [domain guide](docs/agents/domain.md).
   before changing build scripts or artifact pinning. Routine checks, builds and
   cache pruning MUST go through the repository scripts below.
 - **Operational runbooks:** Use workspace skills under `.agents/skills/`
-  (`miocube-dev-ops`, `windows-nsh-ops`) for Plane CLI, sandbox/swarm boundaries,
+  (`miocube-dev-ops`, `windows-nsh-ops`) for Cartographer CLI, sandbox/swarm boundaries,
   and Windows dual-machine Session-1 deployment/verification.
 
 The Go/Android code, OpenSpec material and former local skills under

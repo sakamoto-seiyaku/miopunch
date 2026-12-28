@@ -20,7 +20,7 @@ transport/sync forks.
 - [ADR index](docs/adr/README.md) — irreversible architectural trade-offs, including the [switch to NSH](docs/adr/0022-native-shell-ux.md).
 - [Coding standards](CODING_STANDARDS.md) — repository-specific Rust, UI v4, security, and testing standards.
 - [Codebase map](docs/agents/codebase-map.md) — directory layout of workspace crates, `vendor/*`, NSH UI v4 modules, and scripts.
-- [Plane guide](docs/agents/issue-tracker.md) — user stories, dependencies, and acceptance work.
+- [Issue tracker guide](docs/agents/issue-tracker.md) — Cartographer team `MIO` user stories, dependencies, and acceptance work (historical Plane archive in `archive/plane-miopunch-export/`).
 
 ## Repository layout
 
