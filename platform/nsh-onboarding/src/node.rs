@@ -10,7 +10,8 @@ pub use miocube_types::host_ipc::{
     AclService, AclServiceSummary, ForwardProtocol, ForwardRuleSummary, GuestSummary,
     HostFeaturesSnapshot, LocalAclSnapshot, NetcheckReport, PrecodeState, PrecodeSummary,
     RemoteAclServiceSummary, RemoteAclSnapshot, RemotePolicyTarget, ServeRuleProtocol,
-    ServeRuleSummary, VerifyRecoveryOutcome,
+    ServeRuleSummary, TerminalEnvironmentsDto, TerminalProviderConfigDto, VerifyRecoveryOutcome,
+    WebProxySessionDto,
 };
 pub use miocube_types::network_policy::{
     CustomNodeCapability, CustomNodeProbeResult, CustomNodeSpec, DailyServiceSubprefsDto,
@@ -357,6 +358,11 @@ pub struct Snapshot {
     pub netcheck: NetcheckState,
     pub host_features: Option<HostFeaturesSnapshot>,
     pub terminal_workspaces: std::collections::BTreeMap<String, TerminalPeerWorkspaces>,
+    pub web_origins: Vec<String>,
+    pub terminal_provider: Option<TerminalProviderConfigDto>,
+    pub terminal_environments: Option<TerminalEnvironmentsDto>,
+    pub last_web_proxy: Option<WebProxySessionDto>,
+    pub last_created_terminal: Option<(u64, String, String)>,
     pub precodes: Option<Arc<Vec<PrecodeSummary>>>,
     pub device_operations: Option<Arc<serde_json::Value>>,
     pub exit_pending: bool,
@@ -810,6 +816,27 @@ pub enum Action {
         peer: String,
         workspace: String,
     },
+    CreateTerminalWorkspace {
+        peer: String,
+        workspace: Option<String>,
+    },
+    LoadTerminalEnvironments,
+    ConfigureTerminalProvider {
+        directory: String,
+        distribution: Option<String>,
+        enabled: bool,
+    },
+    ConfigureWebOrigins {
+        origins: Vec<String>,
+        trust_roots_pem: Vec<String>,
+    },
+    OpenWebProxy {
+        peer: String,
+        url: String,
+    },
+    CloseWebProxy {
+        id: String,
+    },
     VerifyRecoveryCard {
         source: RecoveryCardSource,
         /// None explicitly selects paper-card verification.
@@ -1005,6 +1032,7 @@ pub(super) enum ObjectKey {
     Forward(String),
     Bind(String),
     Terminal(String),
+    WebProxy,
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     MemberRelay,
     #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
@@ -1108,7 +1136,13 @@ impl Command for Action {
             Self::StartForward { bind_addr, .. } => Bind(bind_addr.clone()),
             Self::StopForward { id } => Forward(id.clone()),
             Self::ListTerminalWorkspaces { peer }
-            | Self::EndTerminalWorkspace { peer, .. } => Terminal(peer.clone()),
+            | Self::EndTerminalWorkspace { peer, .. }
+            | Self::CreateTerminalWorkspace { peer, .. } => Terminal(peer.clone()),
+            Self::LoadTerminalEnvironments | Self::ConfigureTerminalProvider { .. } => {
+                Local(AclService::Terminal)
+            }
+            Self::ConfigureWebOrigins { .. } => Local(AclService::Web),
+            Self::OpenWebProxy { .. } | Self::CloseWebProxy { .. } => WebProxy,
             Self::RefreshVirtualNetworkAcl { provider }
             | Self::SetVirtualIpRule { provider, .. }
             | Self::SetSubnetRule { provider, .. } => VirtualAcl(*provider),
@@ -1864,6 +1898,15 @@ pub(super) mod linux {
             });
             next.provider_acl = snapshot.provider_acl;
             next.conflict_page = snapshot.conflict_page;
+            if next.web_origins.is_empty() {
+                next.web_origins = snapshot.web_origins;
+            }
+            if next.terminal_provider.is_none() {
+                next.terminal_provider = snapshot.terminal_provider;
+            }
+            next.terminal_environments = snapshot.terminal_environments;
+            next.last_web_proxy = snapshot.last_web_proxy;
+            next.last_created_terminal = snapshot.last_created_terminal;
             if next.acl_view().selected().is_none() {
                 next.provider_acl = Default::default();
             }
@@ -1876,6 +1919,27 @@ pub(super) mod linux {
                 next.code = invitation_text.as_str().into()
             }
             Some(Ok(Response::Netcheck { report })) => next.netcheck = NetcheckState::Ready(report),
+            Some(Ok(Response::TerminalEnvironments { environments })) => {
+                next.terminal_environments = Some(environments);
+            }
+            Some(Ok(Response::TerminalProviderConfigured { config })) => {
+                next.terminal_provider = Some(config.clone());
+                next.host_features
+                    .get_or_insert_with(Default::default)
+                    .terminal_provider = Some(config);
+            }
+            Some(Ok(Response::WebOriginsConfigured { origins, .. })) => {
+                next.web_origins = origins.clone();
+                next.host_features
+                    .get_or_insert_with(Default::default)
+                    .web_origins = origins;
+            }
+            Some(Ok(Response::WebProxyOpened { session })) => {
+                next.last_web_proxy = Some(session);
+            }
+            Some(Ok(Response::WebProxyClosed { .. })) => {
+                next.last_web_proxy = None;
+            }
             Some(Ok(Response::Error { message, .. })) | Some(Err(message)) => {
                 next.message = crate::sanitize_diagnostic_text(&message)
             }
@@ -2206,6 +2270,28 @@ pub(super) mod linux {
                 protocol: protocol.as_str().into(),
             },
             StopForward { id } => Request::ForwardRemove { id },
+            CreateTerminalWorkspace { peer, workspace } => {
+                Request::CreateTerminalWorkspace { peer, workspace }
+            }
+            LoadTerminalEnvironments => Request::TerminalEnvironments,
+            ConfigureTerminalProvider {
+                directory,
+                distribution,
+                enabled,
+            } => Request::ConfigureTerminalProvider {
+                directory,
+                distribution,
+                enabled,
+            },
+            ConfigureWebOrigins {
+                origins,
+                trust_roots_pem,
+            } => Request::ConfigureWebOrigins {
+                origins,
+                trust_roots_pem,
+            },
+            OpenWebProxy { peer, url } => Request::OpenWebProxy { peer, url },
+            CloseWebProxy { id } => Request::CloseWebProxy { id },
             SetVirtualNetworkEnabled(enabled) => Request::SetVirtualNetworkEnabled { enabled },
             SetVirtualNetworkPool {
                 ipv4_cidr,
@@ -2369,7 +2455,8 @@ pub(super) mod linux {
                 Request::Status
                 | Request::Netcheck
                 | Request::SubnetConflicts { .. }
-                | Request::VirtualNetworkAcl { .. },
+                | Request::VirtualNetworkAcl { .. }
+                | Request::TerminalEnvironments,
                 _,
             ) => {}
             (_, Tier::ReadOnly) => return Err("仅可查看诊断信息，需要本机操作员权限。".into()),

@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.util.Log
 import android.view.Gravity
 import android.view.View
+import android.view.WindowInsetsController
 import android.widget.FrameLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -38,6 +39,8 @@ class MioCubeAppActivity : Activity() {
     private var nshView: NshView? = null
     private var backHost: BackHost? = null
     private var workbenchResumed = false
+    private var preferredDarkBars: Boolean? = null
+    private var lastUiModeNight: Int = Configuration.UI_MODE_NIGHT_UNDEFINED
     private var clipboardListenerGeneration = 0L
     private var pendingPick: Long? = null
     private var pendingConsent = false
@@ -46,6 +49,7 @@ class MioCubeAppActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        lastUiModeNight = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
         pendingConsent = state?.getBoolean(CONSENT_PENDING) == true
         if (state?.containsKey(PICK_ID) == true) pendingPick = state.getLong(PICK_ID)
         val queued = if (Build.VERSION.SDK_INT >= 33) {
@@ -142,6 +146,14 @@ class MioCubeAppActivity : Activity() {
         workbenchResumed = true
         backHost?.sync()
         updateClipboardListener()
+        val currentNight = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        if (lastUiModeNight != Configuration.UI_MODE_NIGHT_UNDEFINED && currentNight != lastUiModeNight) {
+            lastUiModeNight = currentNight
+            preferredDarkBars = null
+            NshShell.systemBars(this)
+        } else {
+            (preferredDarkBars ?: NativeAndroidBridge.latestDarkBars)?.let(::applySystemBarAppearance)
+        }
     }
 
     private fun detachClipboardListener() {
@@ -198,8 +210,41 @@ class MioCubeAppActivity : Activity() {
 
     override fun onConfigurationChanged(config: Configuration) {
         super.onConfigurationChanged(config)
+        val currentNight = config.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val nightChanged =
+            lastUiModeNight != Configuration.UI_MODE_NIGHT_UNDEFINED && currentNight != lastUiModeNight
+        lastUiModeNight = currentNight
+        if (nightChanged) {
+            // Do not re-apply stale startup bar appearance after night-mode changed;
+            // let NshShell apply initial bars and Rust's reactive effect push the authoritative state.
+            preferredDarkBars = null
+        }
         NshShell.systemBars(this)
         nshView?.let(NshShell::applyAppBars)
+        if (!nightChanged) {
+            preferredDarkBars?.let(::applySystemBarAppearance)
+        }
+    }
+
+    internal fun applySystemBarAppearance(dark: Boolean) {
+        preferredDarkBars = dark
+        lastUiModeNight = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        if (isFinishing || isDestroyed) return
+        if (Build.VERSION.SDK_INT >= 30) {
+            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            val appearance = if (dark) 0 else mask
+            window.insetsController?.setSystemBarsAppearance(appearance, mask)
+        } else {
+            val decor = window.decorView
+            val lightFlags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or
+                View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            decor.systemUiVisibility = if (dark) {
+                decor.systemUiVisibility and lightFlags.inv()
+            } else {
+                decor.systemUiVisibility or lightFlags
+            }
+        }
     }
 
     internal fun updateBackRegistration(viewId: Int, canConsumeBack: Boolean) {

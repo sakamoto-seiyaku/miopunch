@@ -1,16 +1,17 @@
 //! Android 16 Material 3 Expressive full-page Settings Tab (`Route::SettingsPage(page)`):
-//! M3 TopAppBar (22px root title; 48x48 `←` touch circle on subpages),
-//! 2dp-gapped Expressive segmented rounded card groups (22dp outer / 4dp inner radii, zero `›`),
-//! M3 52x32 switches with `✓`, morphing pill theme mode selector, Material You dynamic color
-//! toggle, two-tone split color discs, real daily subprefs, and full M3 Access Policy editor.
+//! M3 TopAppBar (22px root title; 48x48 `←` touch circle on subpages; Edge-to-Edge `pt_safe_area`),
+//! 2dp-gapped Expressive segmented rounded card groups (24dp outer / 6dp inner radii, zero list chevrons),
+//! M3 52x32 switches with `✓` (`>= 48dp` touch target), morphing pill theme mode selector, Material You
+//! dynamic color toggle, two-tone split color discs, real daily subprefs, and full M3 Access Policy editor
+//! with bottom Sticky Commit Bar, `ui.net_policy_dirty` leave guard, and `m3_bottom_sheet` node probe dialog.
 
 use std::{collections::BTreeSet, rc::Rc};
 
 use miocube_types::{NodeId, VerifyingKeyId, host_ipc::LocalApiSecret};
-use nsh_base::{button, dialog, input};
+use nsh_base::{button, input};
 use nsh_core::{
     Color,
-    element::{AnyElement, dynamic, each, when},
+    element::{AnyElement, cleanup, dynamic, each, when},
     prelude::*,
 };
 
@@ -40,23 +41,45 @@ use crate::{
         vn_summary_memo,
     },
     shell_android_v4::m3_switch,
-    terminal_launch::TERMINAL_APP_OPTIONS,
     theme_v4::{AccentPreset, AppearanceMode},
     ui_icons::{UiIcon, icon_view},
     ui_kit::{
         ButtonVariant, Tone, UiPalette, action_button, action_button_sm, badge, grouped_node_id,
-        inline_note,
+        inline_note, m3_bottom_sheet,
     },
 };
 
 /// Render the Android 16 Material 3 Expressive full-page Settings route.
 pub(crate) fn render_page(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyElement {
-    let body = match page {
-        SettingsSheetPage::Root => root_page(ui, p),
-        SettingsSheetPage::Advanced => advanced_page(ui, p),
-        SettingsSheetPage::Backup => backup_page(ui, p),
+    let content = match page {
         SettingsSheetPage::Relay | SettingsSheetPage::RelayFromDiag => relay_page(ui, p),
-        SettingsSheetPage::LocalServices => local_services_page(ui, p),
+        _ => {
+            let body = match page {
+                SettingsSheetPage::Root => root_page(ui, p),
+                SettingsSheetPage::Advanced => advanced_page(ui, p),
+                SettingsSheetPage::Backup => backup_page(ui, p),
+                SettingsSheetPage::LocalServices => local_services_page(ui, p),
+                SettingsSheetPage::Relay | SettingsSheetPage::RelayFromDiag => unreachable!(),
+            };
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(
+                    view().w_full().items_center().child(
+                        view()
+                            .w_full()
+                            .max_w(px(640.0))
+                            .px(px(16.0))
+                            .pt(px(4.0))
+                            .pb(px(28.0))
+                            .flex_col()
+                            .gap(px(16.0))
+                            .child(body),
+                    ),
+                )
+                .into_element()
+        }
     };
 
     view()
@@ -66,28 +89,7 @@ pub(crate) fn render_page(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyE
         .w_full()
         .bg(p.bg_canvas)
         .child(m3_top_app_bar(ui, page, p))
-        .child(
-            scroll()
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .child(
-                    view()
-                        .w_full()
-                        .items_center()
-                        .child(
-                            view()
-                                .w_full()
-                                .max_w(px(640.0))
-                                .px(px(16.0))
-                                .pt(px(4.0))
-                                .pb(px(28.0))
-                                .flex_col()
-                                .gap(px(16.0))
-                                .child(body),
-                        ),
-                ),
-        )
+        .child(content)
         .into_element()
 }
 
@@ -122,19 +124,25 @@ fn m3_top_app_bar(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> View {
     };
     if page == SettingsSheetPage::Root {
         return view()
+            .flex_col()
             .flex_shrink_0()
             .w_full()
-            .min_h(px(64.0))
-            .px(px(20.0))
-            .py(px(14.0))
+            .pt_safe_area()
             .bg(p.bg_canvas)
-            .flex_row()
-            .items_center()
             .child(
-                text(title)
-                    .text_size(px(22.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.text_1),
+                view()
+                    .w_full()
+                    .min_h(px(64.0))
+                    .px(px(20.0))
+                    .py(px(14.0))
+                    .flex_row()
+                    .items_center()
+                    .child(
+                        text(title)
+                            .text_size(px(22.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_1),
+                    ),
             );
     }
 
@@ -143,8 +151,11 @@ fn m3_top_app_bar(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> View {
             Rc::new(move || ui.navigate(Route::SettingsPage(SettingsSheetPage::Advanced)))
         }
         SettingsSheetPage::RelayFromDiag => Rc::new(move || {
+            let is_dirty = ui.net_policy_dirty.get_untracked();
             ui.navigate(Route::SettingsPage(SettingsSheetPage::Root));
-            ui.open_diag(None);
+            if !is_dirty {
+                ui.open_diag(None);
+            }
         }),
         SettingsSheetPage::Backup | SettingsSheetPage::Advanced | SettingsSheetPage::Root => {
             Rc::new(move || ui.navigate(Route::SettingsPage(SettingsSheetPage::Root)))
@@ -152,38 +163,44 @@ fn m3_top_app_bar(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> View {
     };
 
     view()
+        .flex_col()
         .flex_shrink_0()
         .w_full()
-        .min_h(px(64.0))
-        .px(px(8.0))
-        .py(px(8.0))
+        .pt_safe_area()
         .bg(p.bg_canvas)
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
         .child(
-            button()
-                .accessibility_label(Some(SharedString::from("返回")))
-                .size(px(48.0))
-                .rounded_full()
-                .bg(Color::TRANSPARENT)
-                .hover(|s| s.bg(p.bg_hover))
-                .active(|s| s.bg(p.bg_subtle))
+            view()
+                .w_full()
+                .min_h(px(64.0))
+                .px(px(8.0))
+                .py(px(8.0))
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .on_press(move || on_back())
+                .gap(px(8.0))
                 .child(
-                    text("←")
-                        .text_size(px(21.0))
+                    button()
+                        .accessibility_label(Some(SharedString::from("返回")))
+                        .size(px(48.0))
+                        .rounded_full()
+                        .bg(Color::TRANSPARENT)
+                        .hover(|s| s.bg(p.bg_hover))
+                        .active(|s| s.bg(p.bg_subtle))
+                        .items_center()
+                        .justify_center()
+                        .on_press(move || on_back())
+                        .child(
+                            text("←")
+                                .text_size(px(21.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_1),
+                        ),
+                )
+                .child(
+                    text(title)
+                        .text_size(px(20.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_1),
                 ),
-        )
-        .child(
-            text(title)
-                .text_size(px(20.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text_1),
         )
 }
 
@@ -202,10 +219,10 @@ fn m3_group() -> View {
 
 fn apply_expressive_radii(v: View, pos: ExpressivePos) -> View {
     match pos {
-        ExpressivePos::Only => v.rounded(px(22.0)),
-        ExpressivePos::First => v.rounded_t(px(22.0)).rounded_b(px(4.0)),
-        ExpressivePos::Middle => v.rounded(px(4.0)),
-        ExpressivePos::Last => v.rounded_t(px(4.0)).rounded_b(px(22.0)),
+        ExpressivePos::Only => v.rounded(px(24.0)),
+        ExpressivePos::First => v.rounded_t(px(24.0)).rounded_b(px(6.0)),
+        ExpressivePos::Middle => v.rounded(px(6.0)),
+        ExpressivePos::Last => v.rounded_t(px(6.0)).rounded_b(px(24.0)),
     }
 }
 
@@ -316,8 +333,9 @@ fn m3_filled_pill_btn(
         .disabled(disabled)
         .disabled_style(|s| s.opacity(0.42))
         .flex_shrink_0()
-        .h(px(36.0))
-        .px(px(15.0))
+        .min_h(px(48.0))
+        .min_w(px(48.0))
+        .px(px(18.0))
         .rounded_full()
         .bg(p.accent)
         .hover(move |s| s.bg(p.accent_hover))
@@ -327,7 +345,8 @@ fn m3_filled_pill_btn(
         .on_press(on_press)
         .child(
             text(label)
-                .text_size(px(12.5))
+                .tabular_nums()
+                .text_size(px(13.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.on_accent),
         )
@@ -347,8 +366,9 @@ fn m3_tonal_pill_btn(
         .disabled(disabled)
         .disabled_style(|s| s.opacity(0.42))
         .flex_shrink_0()
-        .h(px(34.0))
-        .px(px(13.0))
+        .min_h(px(48.0))
+        .min_w(px(48.0))
+        .px(px(16.0))
         .rounded_full()
         .bg(p.bg_subtle)
         .hover(move |s| s.bg(p.bg_hover))
@@ -358,9 +378,43 @@ fn m3_tonal_pill_btn(
         .on_press(on_press)
         .child(
             text(label)
-                .text_size(px(12.0))
+                .tabular_nums()
+                .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if accent_text { p.accent_ink } else { p.text_1 }),
+        )
+        .into_element()
+}
+
+fn m3_danger_pill_btn(
+    label: impl Into<SharedString>,
+    disabled: bool,
+    on_press: impl Fn() + 'static,
+    p: UiPalette,
+) -> AnyElement {
+    let label: SharedString = label.into();
+    button()
+        .accessibility_label(Some(label.clone()))
+        .disabled(disabled)
+        .disabled_style(|s| s.opacity(0.42))
+        .flex_shrink_0()
+        .min_h(px(48.0))
+        .min_w(px(48.0))
+        .px(px(16.0))
+        .rounded_full()
+        .bg(p.red_soft)
+        .border_1()
+        .border_color(p.red_border)
+        .hover(move |s| s.bg(p.red_hover))
+        .active(|s| s.opacity(0.84))
+        .items_center()
+        .justify_center()
+        .on_press(on_press)
+        .child(
+            text(label)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.red_ink),
         )
         .into_element()
 }
@@ -428,12 +482,18 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
                         action_button_sm("收起", ButtonVariant::Ghost, p, move || {
                             editing_name.set(false);
                         })
+                        .min_h(px(48.0))
+                        .min_w(px(48.0))
+                        .rounded_full()
                         .into_element()
                     } else {
                         action_button_sm("编辑", ButtonVariant::Soft, p, move || {
                             name_draft.set(display_name.get_untracked());
                             editing_name.set(true);
                         })
+                        .min_h(px(48.0))
+                        .min_w(px(48.0))
+                        .rounded_full()
                         .into_element()
                     }
                 })),
@@ -444,7 +504,7 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
                 m3_expanded_drawer(p)
                     .child(
                         style_input(input(), p)
-                            .h(px(46.0))
+                            .h(px(48.0))
                             .rounded(px(14.0))
                             .label("本机名称")
                             .placeholder("输入新名称")
@@ -472,6 +532,8 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
                                     },
                                     p,
                                 )
+                                .min_h(px(48.0))
+                                .min_w(px(48.0))
                                 .rounded_full()
                             }))
                             .child(when(
@@ -486,6 +548,8 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
                                             editing_name.set(false);
                                         },
                                     )
+                                    .min_h(px(48.0))
+                                    .min_w(px(48.0))
                                     .rounded_full()
                                 },
                             ))
@@ -493,6 +557,8 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
                                 action_button_sm("取消", ButtonVariant::Ghost, p, move || {
                                     editing_name.set(false);
                                 })
+                                .min_h(px(48.0))
+                                .min_w(px(48.0))
                                 .rounded_full(),
                             ),
                     )
@@ -689,7 +755,7 @@ fn m3_appearance_section(ui: Ui, p: UiPalette) -> View {
                                 .justify_center()
                                 .when(selected, |b| {
                                     b.rounded_full()
-                                        .bg(p.accent_soft)
+                                        .bg(p.primary_container)
                                         .border_1()
                                         .border_color(p.accent)
                                 })
@@ -709,7 +775,11 @@ fn m3_appearance_section(ui: Ui, p: UiPalette) -> View {
                                         } else {
                                             FontWeight::MEDIUM
                                         })
-                                        .text_color(if selected { p.accent_ink } else { p.text_2 }),
+                                        .text_color(if selected {
+                                            p.on_primary_container
+                                        } else {
+                                            p.text_2
+                                        }),
                                 ),
                         )
                     },
@@ -737,7 +807,13 @@ fn m3_appearance_section(ui: Ui, p: UiPalette) -> View {
                 Some(SharedString::from("动态配色 (Material You)")),
                 move || ui.theme_config.get().use_dynamic_system_accent,
                 false,
-                move |next| toggle_dynamic_accent(ui, next),
+                move |next| {
+                    if next {
+                        ui.system_accent_rgb
+                            .set(crate::theme_v4::detect_system_accent_rgb());
+                    }
+                    toggle_dynamic_accent(ui, next);
+                },
                 p,
             )),
     );
@@ -940,6 +1016,7 @@ fn m3_boot_or_tray_card(ui: Ui, pos: ExpressivePos, p: UiPalette) -> View {
 
     #[cfg(not(any(windows, target_os = "android")))]
     {
+        let _ = ui;
         m3_card(pos, p).child(
             m3_row_shell()
                 .child(
@@ -1042,9 +1119,13 @@ fn m3_desktop_quit_section(ui: Ui, p: UiPalette) -> Option<AnyElement> {
                     };
                     let btn = if blocker.is_some() {
                         crate::ui_kit::action_button_sm_disabled(label, ButtonVariant::Danger, p)
+                            .min_h(px(48.0))
+                            .min_w(px(48.0))
                             .rounded_full()
                     } else {
                         action_button_sm(label, ButtonVariant::Danger, p, move || ui.quit())
+                            .min_h(px(48.0))
+                            .min_w(px(48.0))
                             .rounded_full()
                     };
                     m3_row_shell()
@@ -1195,82 +1276,6 @@ fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
                         )),
                 ),
         )
-        .child(when(
-            move || ui.dev_lens_enabled.get(),
-            move || {
-                view()
-                    .flex_col()
-                    .w_full()
-                    .child(m3_section_label("终端偏好", p))
-                    .child(m3_card(ExpressivePos::Only, p).child(
-                        view()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .px(px(16.0))
-                            .py(px(14.0))
-                            .child(m3_item_title("首选终端应用", p))
-                            .child(
-                                text("点击设备或工作区时唤起或复制命令的终端偏好。")
-                                    .text_size(px(12.5))
-                                    .text_color(p.text_2),
-                            )
-                            .child(dynamic(move || {
-                                let cur = ui.preferred_terminal.get();
-                                TERMINAL_APP_OPTIONS.iter().fold(
-                                    view().flex_row().flex_wrap().gap(px(8.0)),
-                                    |row, (id, label)| {
-                                        let active = cur == *id;
-                                        let next_id = (*id).to_owned();
-                                        let pill_text = if active {
-                                            format!("✓ {label}")
-                                        } else {
-                                            (*label).to_owned()
-                                        };
-                                        row.child(
-                                            button()
-                                                .accessibility_label(Some(SharedString::from(
-                                                    *label,
-                                                )))
-                                                .min_h(px(40.0))
-                                                .px(px(14.0))
-                                                .items_center()
-                                                .justify_center()
-                                                .when(active, |b| {
-                                                    b.rounded_full()
-                                                        .bg(p.accent_soft)
-                                                        .border_1()
-                                                        .border_color(p.accent)
-                                                })
-                                                .when(!active, |b| {
-                                                    b.rounded(px(10.0))
-                                                        .bg(p.bg_subtle)
-                                                        .border_1()
-                                                        .border_color(p.border)
-                                                })
-                                                .on_press(move || {
-                                                    ui.set_preferred_terminal(next_id.clone())
-                                                })
-                                                .child(
-                                                    text(pill_text)
-                                                        .text_size(px(12.5))
-                                                        .font_weight(if active {
-                                                            FontWeight::SEMIBOLD
-                                                        } else {
-                                                            FontWeight::MEDIUM
-                                                        })
-                                                        .text_color(if active {
-                                                            p.accent_ink
-                                                        } else {
-                                                            p.text_2
-                                                        }),
-                                                ),
-                                        )
-                                    },
-                                )
-                            })),
-                    ))
-            },
-        ))
         .child(
             view()
                 .flex_col()
@@ -1372,6 +1377,8 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                         p,
                         move || backup_open.set(!backup_open.get_untracked()),
                     )
+                    .min_h(px(48.0))
+                    .min_w(px(48.0))
                     .rounded_full()
                     .disabled(running)
                 })),
@@ -1445,6 +1452,8 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                                 recovery_export_open.set(!recovery_export_open.get_untracked())
                             },
                         )
+                        .min_h(px(48.0))
+                        .min_w(px(48.0))
                         .rounded_full()
                     })
                 })),
@@ -1500,6 +1509,8 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                         p,
                         move || verify_open.set(!verify_open.get_untracked()),
                     )
+                    .min_h(px(48.0))
+                    .min_w(px(48.0))
                     .rounded_full()
                     .disabled(running)
                 })),
@@ -1613,6 +1624,8 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                                             p,
                                             move || leave_confirm_open.set(false),
                                         )
+                                        .min_h(px(48.0))
+                                        .min_w(px(48.0))
                                         .rounded_full(),
                                     )
                                     .child(
@@ -1629,6 +1642,8 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                                                 dispatch_leave_local_network(ui, false);
                                             },
                                         )
+                                        .min_h(px(48.0))
+                                        .min_w(px(48.0))
                                         .rounded_full(),
                                     ),
                             )
@@ -1956,27 +1971,35 @@ fn m3_reorder_controls(
     p: UiPalette,
 ) -> View {
     view()
-        .flex_col()
+        .flex_row()
         .flex_shrink_0()
-        .gap(px(3.0))
+        .items_center()
+        .gap(px(2.0))
         .child(
             button()
                 .accessibility_label(Some(SharedString::from("上移优先级")))
                 .disabled(!can_up)
                 .disabled_style(|s| s.opacity(0.30))
-                .size(px(26.0))
+                .size(px(48.0))
                 .rounded_full()
-                .bg(p.bg_subtle)
-                .hover(move |s| s.bg(p.bg_hover))
+                .bg(Color::TRANSPARENT)
                 .active(|s| s.opacity(0.8))
                 .items_center()
                 .justify_center()
                 .on_press(on_up)
                 .child(
-                    text("↑")
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.text_1),
+                    view()
+                        .size(px(34.0))
+                        .rounded_full()
+                        .bg(p.bg_subtle)
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text("↑")
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text_1),
+                        ),
                 ),
         )
         .child(
@@ -1984,19 +2007,26 @@ fn m3_reorder_controls(
                 .accessibility_label(Some(SharedString::from("下移优先级")))
                 .disabled(!can_down)
                 .disabled_style(|s| s.opacity(0.30))
-                .size(px(26.0))
+                .size(px(48.0))
                 .rounded_full()
-                .bg(p.bg_subtle)
-                .hover(move |s| s.bg(p.bg_hover))
+                .bg(Color::TRANSPARENT)
                 .active(|s| s.opacity(0.8))
                 .items_center()
                 .justify_center()
                 .on_press(on_down)
                 .child(
-                    text("↓")
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(p.text_1),
+                    view()
+                        .size(px(34.0))
+                        .rounded_full()
+                        .bg(p.bg_subtle)
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text("↓")
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text_1),
+                        ),
                 ),
         )
 }
@@ -2019,6 +2049,16 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
     let save_error: Signal<Option<String>> = signal(None);
     let peer_picker_open = signal(false);
 
+    // Sync local dirty state with global `ui.net_policy_dirty` leave-protection guard.
+    ui.net_policy_dirty.set(false);
+    cleanup(move || {
+        ui.net_policy_dirty.set(false);
+    });
+    let set_dirty = move |next: bool| {
+        dirty.set(next);
+        ui.net_policy_dirty.set(next);
+    };
+
     // Custom node Add/Edit BottomSheet state
     let editor_open = signal(false);
     let editor_node_id: Signal<Option<String>> = signal(None);
@@ -2026,10 +2066,6 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
     let editor_token = signal(String::new());
     let editor_label = signal(String::new());
     let editor_has_existing_token = signal(false);
-    let editor_caps: Signal<BTreeSet<CustomNodeCapability>> = signal(BTreeSet::from([
-        CustomNodeCapability::DataRelay,
-        CustomNodeCapability::Signaling,
-    ]));
     let editor_error: Signal<Option<String>> = signal(None);
     let editor_split_notice: Signal<Option<String>> = signal(None);
 
@@ -2062,24 +2098,28 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
     let all_obs_disabled =
         computed(move || draft.with(|pol| !pol.observation.iter().any(|r| r.enabled)));
 
-    // 1. Genesis Authority Banner
+    // 1. Slim Genesis Authority Header (Save / Revert live in bottom Sticky Commit Bar)
     let authority_banner = dynamic(move || {
         let can_edit = editable.get();
         let rev = committed_dto.with(|d| d.revision);
         if can_edit {
-            let blocked = signaling_blocked.get();
-            let is_dirty = dirty.get();
             m3_card(ExpressivePos::Only, p)
                 .child(
                     view()
-                        .flex_col()
-                        .gap(px(12.0))
-                        .p(px(16.0))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .px(px(16.0))
+                        .py(px(12.0))
                         .child(
                             view()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(12.0))
+                                .gap(px(10.0))
+                                .flex_1()
+                                .min_w(px(180.0))
                                 .child(m3_icon_badge(UiIcon::Shield, p))
                                 .child(
                                     view()
@@ -2097,88 +2137,29 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                                 .child(badge("创世可编辑", Tone::Blue, p))
                                                 .child((rev > 0).then(|| {
                                                     badge(format!("v{rev}"), Tone::Neutral, p)
+                                                        .tabular_nums()
                                                 })),
                                         )
                                         .child(
-                                            text("修改并保存后将自动同步至网内所有成员设备。")
-                                                .text_size(px(12.5))
+                                            text("编辑后点击底部保存栏同步至所有成员设备。")
+                                                .text_size(px(12.0))
                                                 .text_color(p.text_2),
                                         ),
                                 ),
                         )
-                        .child(
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(m3_filled_pill_btn(
-                                    "保存策略",
-                                    blocked,
-                                    move || {
-                                        let pol = draft.get_untracked();
-                                        match pol.validate() {
-                                            Ok(()) => {
-                                                save_error.set(None);
-                                                dirty.set(false);
-                                                ui.send(Action::SaveNetworkPolicy {
-                                                    policy: pol,
-                                                    confirmation: None,
-                                                });
-                                            }
-                                            Err(NetworkPolicyValidationError::AllSignalingDisabled) => {
-                                                save_error.set(Some(
-                                                    "至少需保留一条启用的信令通道".to_owned(),
-                                                ));
-                                            }
-                                            Err(err) => {
-                                                save_error.set(Some(format!("策略校验失败：{err}")));
-                                            }
-                                        }
-                                    },
-                                    p,
-                                ))
-                                .child(m3_tonal_pill_btn(
-                                    "恢复官方默认",
-                                    false,
-                                    false,
-                                    move || {
-                                        // Decision 3A: reset draft only; commit on "保存策略".
-                                        let official = NetworkAccessPolicy::default_official();
-                                        draft.set(official);
-                                        known_token_node_ids.set(BTreeSet::new());
-                                        dirty.set(true);
-                                        save_error.set(None);
-                                    },
-                                    p,
-                                ))
-                                .child(is_dirty.then(|| {
-                                    m3_tonal_pill_btn(
-                                        "还原更改",
-                                        false,
-                                        false,
-                                        move || {
-                                            let fresh = ui
-                                                .state
-                                                .with_untracked(|s| s.editable_network_policy());
-                                            let dto = ui
-                                                .state
-                                                .with_untracked(|s| s.effective_network_policy());
-                                            let tokens: BTreeSet<String> = dto
-                                                .custom_nodes
-                                                .iter()
-                                                .filter(|n| n.has_auth_token)
-                                                .map(|n| n.id.clone())
-                                                .collect();
-                                            known_token_node_ids.set(tokens);
-                                            draft.set(fresh);
-                                            dirty.set(false);
-                                            save_error.set(None);
-                                        },
-                                        p,
-                                    )
-                                })),
-                        ),
+                        .child(m3_tonal_pill_btn(
+                            "恢复默认策略",
+                            false,
+                            false,
+                            move || {
+                                let official = NetworkAccessPolicy::default_official();
+                                draft.set(official);
+                                known_token_node_ids.set(BTreeSet::new());
+                                set_dirty(true);
+                                save_error.set(None);
+                            },
+                            p,
+                        )),
                 )
                 .into_element()
         } else {
@@ -2289,10 +2270,6 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                 editor_token.set(String::new());
                                 editor_label.set(String::new());
                                 editor_has_existing_token.set(false);
-                                editor_caps.set(BTreeSet::from([
-                                    CustomNodeCapability::DataRelay,
-                                    CustomNodeCapability::Signaling,
-                                ]));
                                 editor_error.set(None);
                                 editor_split_notice.set(None);
                                 ui.send(Action::ClearCustomNodeProbe);
@@ -2416,7 +2393,6 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                 editor_token.set(String::new());
                                 editor_label.set(edit_node.label.clone().unwrap_or_default());
                                 editor_has_existing_token.set(edit_has_tok);
-                                editor_caps.set(edit_node.capabilities.clone());
                                 editor_error.set(None);
                                 editor_split_notice.set(None);
                                 ui.send(Action::ClearCustomNodeProbe);
@@ -2618,7 +2594,7 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                                     });
                                                 }
                                             });
-                                            dirty.set(true);
+                                            set_dirty(true);
                                         },
                                         p,
                                     )),
@@ -2667,39 +2643,13 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                     ),
                 };
 
-                let row = view()
+                let top_row = view()
                     .flex_row()
                     .w_full()
-                    .min_h(px(62.0))
+                    .min_h(px(56.0))
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
-                    .px(px(14.0))
-                    .py(px(11.0))
-                    .opacity(if enabled { 1.0_f32 } else { 0.62_f32 })
-                    .child((can_edit && len >= 2).then(|| {
-                        m3_reorder_controls(
-                            idx > 0,
-                            idx + 1 < len,
-                            move || {
-                                draft.update(|pol| {
-                                    if idx > 0 && idx < pol.data_relays.len() {
-                                        pol.data_relays.swap(idx, idx - 1);
-                                    }
-                                });
-                                dirty.set(true);
-                            },
-                            move || {
-                                draft.update(|pol| {
-                                    if idx + 1 < pol.data_relays.len() {
-                                        pol.data_relays.swap(idx, idx + 1);
-                                    }
-                                });
-                                dirty.set(true);
-                            },
-                            p,
-                        )
-                    }))
                     .child(m3_policy_icon_box(icon, enabled, p))
                     .child(
                         view()
@@ -2738,7 +2688,7 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                         }
                                     }
                                 });
-                                dirty.set(true);
+                                set_dirty(true);
                             },
                             p,
                         )
@@ -2748,6 +2698,42 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                             .text_color(p.text_3)
                             .into_element()
                     });
+                let row = view()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(2.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .opacity(if enabled { 1.0_f32 } else { 0.62_f32 })
+                    .child(top_row)
+                    .child((can_edit && len >= 2).then(|| {
+                        view()
+                            .flex_row()
+                            .w_full()
+                            .items_center()
+                            .justify_end()
+                            .child(m3_reorder_controls(
+                                idx > 0,
+                                idx + 1 < len,
+                                move || {
+                                    draft.update(|pol| {
+                                        if idx > 0 && idx < pol.data_relays.len() {
+                                            pol.data_relays.swap(idx, idx - 1);
+                                        }
+                                    });
+                                    set_dirty(true);
+                                },
+                                move || {
+                                    draft.update(|pol| {
+                                        if idx + 1 < pol.data_relays.len() {
+                                            pol.data_relays.swap(idx, idx + 1);
+                                        }
+                                    });
+                                    set_dirty(true);
+                                },
+                                p,
+                            ))
+                    }));
                 grp = grp.child(m3_card(pos, p).child(row));
             }
             grp
@@ -2857,39 +2843,13 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                     }
                 };
 
-                let row = view()
+                let top_row = view()
                     .flex_row()
                     .w_full()
-                    .min_h(px(62.0))
+                    .min_h(px(56.0))
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
-                    .px(px(14.0))
-                    .py(px(11.0))
-                    .opacity(if enabled { 1.0_f32 } else { 0.62_f32 })
-                    .child((can_edit && len >= 2).then(|| {
-                        m3_reorder_controls(
-                            idx > 0,
-                            idx + 1 < len,
-                            move || {
-                                draft.update(|pol| {
-                                    if idx > 0 && idx < pol.signaling.len() {
-                                        pol.signaling.swap(idx, idx - 1);
-                                    }
-                                });
-                                dirty.set(true);
-                            },
-                            move || {
-                                draft.update(|pol| {
-                                    if idx + 1 < pol.signaling.len() {
-                                        pol.signaling.swap(idx, idx + 1);
-                                    }
-                                });
-                                dirty.set(true);
-                            },
-                            p,
-                        )
-                    }))
                     .child(m3_policy_icon_box(icon, enabled, p))
                     .child(
                         view()
@@ -2922,7 +2882,7 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                         r.enabled = next;
                                     }
                                 });
-                                dirty.set(true);
+                                set_dirty(true);
                                 if next {
                                     save_error.set(None);
                                 }
@@ -2935,6 +2895,42 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                             .text_color(p.text_3)
                             .into_element()
                     });
+                let row = view()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(2.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .opacity(if enabled { 1.0_f32 } else { 0.62_f32 })
+                    .child(top_row)
+                    .child((can_edit && len >= 2).then(|| {
+                        view()
+                            .flex_row()
+                            .w_full()
+                            .items_center()
+                            .justify_end()
+                            .child(m3_reorder_controls(
+                                idx > 0,
+                                idx + 1 < len,
+                                move || {
+                                    draft.update(|pol| {
+                                        if idx > 0 && idx < pol.signaling.len() {
+                                            pol.signaling.swap(idx, idx - 1);
+                                        }
+                                    });
+                                    set_dirty(true);
+                                },
+                                move || {
+                                    draft.update(|pol| {
+                                        if idx + 1 < pol.signaling.len() {
+                                            pol.signaling.swap(idx, idx + 1);
+                                        }
+                                    });
+                                    set_dirty(true);
+                                },
+                                p,
+                            ))
+                    }));
                 grp = grp.child(m3_card(pos, p).child(row));
             }
             grp
@@ -2993,7 +2989,7 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                             }
                                         }
                                     });
-                                    dirty.set(true);
+                                    set_dirty(true);
                                     save_error.set(None);
                                 },
                                 p,
@@ -3041,7 +3037,7 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                             (
                                 UiIcon::Shield,
                                 "HTTPS 加密观测".to_owned(),
-                                format!("官方主观测 · {}", short_host_from_url(&rule.url)),
+                                format!("内置 HTTPS 观测 · {}", short_host_from_url(&rule.url)),
                             )
                         } else {
                             let label = custom_node_label_for_url(&custom_nodes, &rule.url)
@@ -3089,39 +3085,13 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                     }
                 };
 
-                let row = view()
+                let top_row = view()
                     .flex_row()
                     .w_full()
-                    .min_h(px(62.0))
+                    .min_h(px(56.0))
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
-                    .px(px(14.0))
-                    .py(px(11.0))
-                    .opacity(if enabled { 1.0_f32 } else { 0.62_f32 })
-                    .child((can_edit && len >= 2).then(|| {
-                        m3_reorder_controls(
-                            idx > 0,
-                            idx + 1 < len,
-                            move || {
-                                draft.update(|pol| {
-                                    if idx > 0 && idx < pol.observation.len() {
-                                        pol.observation.swap(idx, idx - 1);
-                                    }
-                                });
-                                dirty.set(true);
-                            },
-                            move || {
-                                draft.update(|pol| {
-                                    if idx + 1 < pol.observation.len() {
-                                        pol.observation.swap(idx, idx + 1);
-                                    }
-                                });
-                                dirty.set(true);
-                            },
-                            p,
-                        )
-                    }))
                     .child(m3_policy_icon_box(icon, enabled, p))
                     .child(
                         view()
@@ -3154,7 +3124,7 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                         r.enabled = next;
                                     }
                                 });
-                                dirty.set(true);
+                                set_dirty(true);
                             },
                             p,
                         )
@@ -3164,6 +3134,42 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                             .text_color(p.text_3)
                             .into_element()
                     });
+                let row = view()
+                    .flex_col()
+                    .w_full()
+                    .gap(px(2.0))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .opacity(if enabled { 1.0_f32 } else { 0.62_f32 })
+                    .child(top_row)
+                    .child((can_edit && len >= 2).then(|| {
+                        view()
+                            .flex_row()
+                            .w_full()
+                            .items_center()
+                            .justify_end()
+                            .child(m3_reorder_controls(
+                                idx > 0,
+                                idx + 1 < len,
+                                move || {
+                                    draft.update(|pol| {
+                                        if idx > 0 && idx < pol.observation.len() {
+                                            pol.observation.swap(idx, idx - 1);
+                                        }
+                                    });
+                                    set_dirty(true);
+                                },
+                                move || {
+                                    draft.update(|pol| {
+                                        if idx + 1 < pol.observation.len() {
+                                            pol.observation.swap(idx, idx + 1);
+                                        }
+                                    });
+                                    set_dirty(true);
+                                },
+                                p,
+                            ))
+                    }));
                 grp = grp.child(m3_card(pos, p).child(row));
             }
             grp
@@ -3221,6 +3227,7 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                                 "当前自动分配 · 有公网 IP 或端口映射时可固定".to_owned()
                                             })
                                     })
+                                    .tabular_nums()
                                     .text_size(px(12.0))
                                     .text_color(p.text_2),
                                 ),
@@ -3262,7 +3269,7 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                 m3_expanded_drawer(p)
                     .child(
                         style_input(input(), p)
-                            .h(px(46.0))
+                            .h(px(48.0))
                             .rounded(px(14.0))
                             .label("固定监听端口")
                             .placeholder("1024–65535（UDP/TCP 共用），留空恢复自动")
@@ -3512,7 +3519,7 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                 .child(status_card),
         );
 
-    // 7. M3 ModalBottomSheet for Add/Edit Custom Node
+    // 7. M3 ModalBottomSheet for Add/Edit Custom Node (`ui_kit::m3_bottom_sheet`, 100% opaque `p.bg_elevated`)
     let node_editor_sheet = when(
         move || editor_open.get(),
         move || {
@@ -3523,78 +3530,23 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
 
             let is_edit = computed(move || editor_node_id.with(Option::is_some));
             let probe_state = computed(move || ui.state.with(|s| s.custom_node_probe.clone()));
-            let last_auto_probe = signal(None::<crate::node::CustomNodeProbeResult>);
-
-            effect(move || {
-                let probe = probe_state.get();
-                if let CustomNodeProbeUiState::Ready(res) = probe
-                    && last_auto_probe.get_untracked().as_ref() != Some(&res)
-                {
-                    last_auto_probe.set(Some(res.clone()));
-                    if !res.detected_capabilities.is_empty() {
-                        editor_caps.set(res.detected_capabilities.into_iter().collect());
-                    }
-                }
-            });
-
-            let caps_chips = dynamic(move || {
-                let current_caps = editor_caps.get();
-                let mut row = view().flex_row().flex_wrap().items_center().gap(px(8.0));
-                for cap in [
-                    CustomNodeCapability::DataRelay,
-                    CustomNodeCapability::Signaling,
-                    CustomNodeCapability::Observation,
-                ] {
-                    let selected = current_caps.contains(&cap);
-                    let label = if selected {
-                        format!("✓ {}", capability_label(cap))
-                    } else {
-                        capability_label(cap).to_owned()
-                    };
-                    row = row.child(
-                        button()
-                            .accessibility_label(Some(SharedString::from(capability_label(cap))))
-                            .selected(selected)
-                            .min_h(px(48.0))
-                            .px(px(14.0))
-                            .items_center()
-                            .justify_center()
-                            .when(selected, |b| {
-                                b.rounded_full().bg(p.accent_soft)
-                            })
-                            .when(!selected, |b| {
-                                b.rounded(px(10.0))
-                                    .bg(p.bg_hover)
-                                    .border_1()
-                                    .border_color(p.border)
-                            })
-                            .active(|s| s.opacity(0.84))
-                            .on_press(move || {
-                                editor_caps.update(|set| {
-                                    if set.contains(&cap) {
-                                        set.remove(&cap);
-                                    } else {
-                                        set.insert(cap);
-                                    }
-                                });
-                            })
-                            .child(
-                                text(label)
-                                    .text_size(px(12.0))
-                                    .font_weight(if selected {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(if selected { p.accent_ink } else { p.text_2 }),
-                            ),
-                    );
-                }
-                row
-            });
 
             let probe_result_box = dynamic(move || match probe_state.get() {
-                CustomNodeProbeUiState::Idle => None,
+                CustomNodeProbeUiState::Idle => Some(
+                    view()
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .rounded(px(14.0))
+                        .bg(p.bg_subtle)
+                        .border_1()
+                        .border_color(p.border)
+                        .child(
+                            text("点击「探测节点能力」自动识别数据中继、信令与观测能力；探测通过后即可保存。")
+                                .text_size(px(12.0))
+                                .text_color(p.text_2),
+                        )
+                        .into_element(),
+                ),
                 CustomNodeProbeUiState::Probing { url } => Some(
                     view()
                         .flex_row()
@@ -3634,15 +3586,14 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                         .into_element(),
                 ),
                 CustomNodeProbeUiState::Ready(res) => {
-                    let detected_caps = res.detected_capabilities.clone();
-                    let has_detected = !detected_caps.is_empty();
                     let mut meta_row = view().flex_row().flex_wrap().items_center().gap(px(6.0));
                     if let Some(auth) = res.relay_auth {
                         let (lbl, tone) = relay_auth_outcome_meta(auth);
                         meta_row = meta_row.child(badge(lbl, tone, p));
                     }
                     if let Some(rtt) = res.rtt_ms {
-                        meta_row = meta_row.child(badge(format!("RTT {rtt} ms"), Tone::Neutral, p));
+                        meta_row = meta_row
+                            .child(badge(format!("RTT {rtt} ms"), Tone::Neutral, p).tabular_nums());
                     }
                     if let Some(addr) = &res.observed_addr {
                         meta_row =
@@ -3675,27 +3626,10 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                             .border_1()
                             .border_color(p.border)
                             .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .child(
-                                        text("节点探测结果")
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_1),
-                                    )
-                                    .child(has_detected.then(|| {
-                                        let adopt_caps = detected_caps.clone();
-                                        m3_tonal_pill_btn(
-                                            "采纳探测能力",
-                                            true,
-                                            false,
-                                            move || editor_caps.set(adopt_caps.clone()),
-                                            p,
-                                        )
-                                    })),
+                                text("自动探测到的节点能力")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_1),
                             )
                             .child(meta_row)
                             .child(detected_row)
@@ -3709,574 +3643,468 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                 }
             });
 
-            dialog()
-                .label(
-                    if is_edit.get_untracked() {
-                        "编辑自定义服务器"
-                    } else {
-                        "添加自定义服务器"
-                    }
-                    .to_owned(),
+            let sheet_title = if is_edit.get_untracked() {
+                "编辑自定义服务器".to_owned()
+            } else {
+                "添加自定义服务器".to_owned()
+            };
+
+            let sheet_body = view()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    text("输入自建服务器地址（支持粘贴含 ?token= 链接，将自动剥离密钥），完成能力探测后即可保存。")
+                        .text_size(px(12.0))
+                        .text_color(p.text_2),
                 )
-                .animation(ModalAnimation::None)
-                .on_cancel(move || close_editor())
                 .child(
                     view()
-                        .size_full()
                         .flex_col()
-                        .items_center()
-                        .justify_end()
+                        .gap(px(6.0))
                         .child(
-                            view()
-                                .absolute()
-                                .inset_0()
-                                .bg(crate::theme_v4::m3_bottom_sheet_scrim_bg())
-                                .focusable(false)
-                                .accessible(false)
-                                .on_press(move || close_editor()),
+                            text("服务器地址")
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_2),
                         )
                         .child(
-                            view()
-                                .w_full()
-                                .max_w(px(560.0))
-                                .max_h(relative(0.88))
-                                .rounded_t(px(28.0))
-                                .bg(p.bg_canvas)
-                                .border_t_1()
-                                .border_t_color(p.border)
-                                .overflow_hidden()
-                                .flex_col()
-                                // Pure M3 32x4dp centered drag handle (NO iOS top-right [×])
-                                .child(
-                                    view()
-                                        .w_full()
-                                        .flex_shrink_0()
-                                        .pt(px(12.0))
-                                        .pb(px(8.0))
-                                        .items_center()
-                                        .child(
-                                            view()
-                                                .w(px(32.0))
-                                                .h(px(4.0))
-                                                .rounded_full()
-                                                .bg(p.border_strong),
-                                        ),
+                            style_input(input(), p)
+                                .h(px(48.0))
+                                .rounded(px(14.0))
+                                .label("服务器地址")
+                                .placeholder("https://、mqtts://、ircs:// 或 stun://")
+                                .value(move || editor_url.get())
+                                .on_change(move |value: &str| {
+                                    if value.contains('?')
+                                        && let Ok((clean, Some(tok))) = split_url_and_token(value)
+                                    {
+                                        editor_url.set(clean);
+                                        editor_token.set(tok.as_str().to_owned());
+                                        editor_split_notice.set(Some(
+                                            "已自动分离 URL 中的访问密钥并填入密钥栏".to_owned(),
+                                        ));
+                                        editor_error.set(None);
+                                        return;
+                                    }
+                                    editor_url.set(value.to_owned());
+                                    editor_error.set(None);
+                                }),
+                        )
+                        .child(dynamic(move || {
+                            editor_split_notice.get().map(|msg| {
+                                text(msg)
+                                    .text_size(px(11.5))
+                                    .text_color(p.accent_ink)
+                            })
+                        })),
+                )
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            text("访问密钥（选填）")
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_2),
+                        )
+                        .child(
+                            style_input(input(), p)
+                                .h(px(48.0))
+                                .rounded(px(14.0))
+                                .label("访问密钥")
+                                .masked(true)
+                                .placeholder(
+                                    if editor_has_existing_token.get_untracked() {
+                                        "已保存，留空将复用已保存密钥"
+                                    } else {
+                                        "选填，仅用于私有中继鉴权"
+                                    },
                                 )
-                                .child(
-                                    scroll()
-                                        .min_h(px(0.0))
-                                        .flex_shrink(1.0)
-                                        .child(
-                                            view()
-                                                .flex_col()
-                                                .gap(px(12.0))
-                                                .px(px(18.0))
-                                                .pt(px(2.0))
-                                                .pb(px(24.0))
-                                                .child(
-                                                    text(move || {
-                                                        if is_edit.get() {
-                                                            "编辑自定义服务器"
-                                                        } else {
-                                                            "添加自定义服务器"
-                                                        }
-                                                    })
-                                                    .text_size(px(18.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(p.text_1),
-                                                )
-                                                .child(
-                                                    text("输入服务器地址（支持粘贴含 ?token= 链接，将自动剥离密钥），并可实时探测节点能力。")
-                                                        .text_size(px(12.0))
-                                                        .text_color(p.text_2),
-                                                )
-                                                .child(
-                                                    view()
-                                                        .flex_col()
-                                                        .gap(px(6.0))
-                                                        .child(
-                                                            text("服务器地址")
-                                                                .text_size(px(12.0))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(p.text_2),
-                                                        )
-                                                        .child(
-                                                            style_input(input(), p)
-                                                                .h(px(46.0))
-                                                                .rounded(px(14.0))
-                                                                .label("服务器地址")
-                                                                .placeholder("https://、mqtts://、ircs:// 或 stun://")
-                                                                .value(move || editor_url.get())
-                                                                .on_change(move |value: &str| {
-                                                                    if value.contains('?')
-                                                                        && let Ok((clean, Some(tok))) =
-                                                                            split_url_and_token(value)
-                                                                    {
-                                                                        editor_url.set(clean);
-                                                                        editor_token.set(
-                                                                            tok.as_str().to_owned(),
-                                                                        );
-                                                                        editor_split_notice.set(Some(
-                                                                            "已自动分离 URL 中的访问密钥并填入密钥栏"
-                                                                                .to_owned(),
-                                                                        ));
-                                                                        editor_error.set(None);
-                                                                        return;
-                                                                    }
-                                                                    editor_url.set(value.to_owned());
-                                                                    editor_error.set(None);
-                                                                }),
-                                                        )
-                                                        .child(dynamic(move || {
-                                                            editor_split_notice.get().map(|msg| {
-                                                                text(msg)
-                                                                    .text_size(px(11.5))
-                                                                    .text_color(p.accent_ink)
-                                                            })
-                                                        })),
-                                                )
-                                                .child(
-                                                    view()
-                                                        .flex_col()
-                                                        .gap(px(6.0))
-                                                        .child(
-                                                            text("访问密钥（选填）")
-                                                                .text_size(px(12.0))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(p.text_2),
-                                                        )
-                                                        .child(
-                                                            style_input(input(), p)
-                                                                .h(px(46.0))
-                                                                .rounded(px(14.0))
-                                                                .label("访问密钥")
-                                                                .masked(true)
-                                                                .placeholder(
-                                                                    if editor_has_existing_token
-                                                                        .get_untracked()
-                                                                    {
-                                                                        "已保存，留空保持不变"
-                                                                    } else {
-                                                                        "选填，仅用于私有中继鉴权"
-                                                                    },
-                                                                )
-                                                                .value(move || editor_token.get())
-                                                                .on_change(move |value: &str| {
-                                                                    editor_token
-                                                                        .set(value.to_owned());
-                                                                    editor_error.set(None);
-                                                                }),
-                                                        ),
-                                                )
-                                                .child(
-                                                    view()
-                                                        .flex_col()
-                                                        .gap(px(6.0))
-                                                        .child(
-                                                            text("显示名称（选填）")
-                                                                .text_size(px(12.0))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(p.text_2),
-                                                        )
-                                                        .child(
-                                                            style_input(input(), p)
-                                                                .h(px(46.0))
-                                                                .rounded(px(14.0))
-                                                                .label("显示名称")
-                                                                .placeholder("默认使用域名")
-                                                                .value(move || editor_label.get())
-                                                                .on_change(move |value: &str| {
-                                                                    editor_label
-                                                                        .set(value.to_owned());
-                                                                }),
-                                                        ),
-                                                )
-                                                .child(
-                                                    view()
-                                                        .flex_col()
-                                                        .gap(px(6.0))
-                                                        .child(
-                                                            view()
-                                                                .flex_row()
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .gap(px(8.0))
-                                                                .child(
-                                                                    text("节点能力")
-                                                                        .text_size(px(12.0))
-                                                                        .font_weight(
-                                                                            FontWeight::MEDIUM,
-                                                                        )
-                                                                        .text_color(p.text_2),
-                                                                )
-                                                                .child(m3_tonal_pill_btn(
-                                                                    "探测节点能力",
-                                                                    true,
-                                                                    false,
-                                                                    move || {
-                                                                        let raw_url = editor_url
-                                                                            .get_untracked();
-                                                                        match split_url_and_token(
-                                                                            &raw_url,
-                                                                        ) {
-                                                                            Ok((
-                                                                                clean_url,
-                                                                                extracted,
-                                                                            )) => {
-                                                                                if let Some(tok) =
-                                                                                    &extracted
-                                                                                {
-                                                                                    editor_url.set(
-                                                                                        clean_url
-                                                                                            .clone(
-                                                                                            ),
-                                                                                    );
-                                                                                    editor_token
-                                                                                        .set(
-                                                                                            tok.as_str()
-                                                                                                .to_owned(),
-                                                                                        );
-                                                                                }
-                                                                                let manual =
-                                                                                    editor_token
-                                                                                        .get_untracked();
-                                                                                let auth_token = if !manual
-                                                                                    .trim()
-                                                                                    .is_empty()
-                                                                                {
-                                                                                    Some(
-                                                                                        manual
-                                                                                            .trim()
-                                                                                            .to_owned(),
-                                                                                    )
-                                                                                } else {
-                                                                                    extracted.map(
-                                                                                        |s| {
-                                                                                            s.as_str()
-                                                                                                .to_owned()
-                                                                                        },
-                                                                                    )
-                                                                                };
-                                                                                editor_error
-                                                                                    .set(None);
-                                                                                ui.send(
-                                                                                    Action::ProbeCustomNode {
-                                                                                        url: clean_url,
-                                                                                        auth_token,
-                                                                                    },
-                                                                                );
-                                                                            }
-                                                                            Err(err) => {
-                                                                                editor_error
-                                                                                    .set(Some(err));
-                                                                            }
-                                                                        }
-                                                                    },
-                                                                    p,
-                                                                )),
-                                                        )
-                                                        .child(caps_chips),
-                                                )
-                                                .child(probe_result_box)
-                                                .child(dynamic(move || {
-                                                    editor_error.get().map(|err| {
-                                                        view()
-                                                            .px(px(12.0))
-                                                            .py(px(8.0))
-                                                            .rounded(px(12.0))
-                                                            .bg(p.red_soft)
-                                                            .border_1()
-                                                            .border_color(p.red_border)
-                                                            .child(
-                                                                text(err)
-                                                                    .text_size(px(12.0))
-                                                                    .text_color(p.red_ink),
-                                                            )
-                                                    })
-                                                }))
-                                                .child(
-                                                    view()
-                                                        .flex_row()
-                                                        .flex_wrap()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap(px(8.0))
-                                                        .pt(px(4.0))
-                                                        .child(when(
-                                                            move || is_edit.get(),
-                                                            move || {
-                                                                action_button_sm(
-                                                                    "移除节点",
-                                                                    ButtonVariant::Danger,
-                                                                    p,
-                                                                    move || {
-                                                                        if let Some(id) =
-                                                                            editor_node_id
-                                                                                .get_untracked()
-                                                                        {
-                                                                            draft.update(|pol| {
-                                                                                remove_custom_node_from_policy(
-                                                                                    pol, &id,
-                                                                                );
-                                                                            });
-                                                                            known_token_node_ids
-                                                                                .update(|set| {
-                                                                                    set.remove(&id);
-                                                                                });
-                                                                            dirty.set(true);
-                                                                        }
-                                                                        close_editor();
-                                                                    },
-                                                                )
-                                                                .rounded_full()
-                                                            },
-                                                        ))
-                                                        .child(
-                                                            view()
-                                                                .flex_row()
-                                                                .items_center()
-                                                                .gap(px(8.0))
-                                                                .child(m3_tonal_pill_btn(
-                                                                    "取消",
-                                                                    false,
-                                                                    false,
-                                                                    move || close_editor(),
-                                                                    p,
-                                                                ))
-                                                                .child(dynamic(move || {
-                                                                    let probe = probe_state.get();
-                                                                    let cur_url = editor_url.get();
-                                                                    let editing = is_edit.get();
-                                                                    let probed_ok = matches!(
-                                                                        &probe,
-                                                                        CustomNodeProbeUiState::Ready(res)
-                                                                            if !res.detected_capabilities.is_empty()
-                                                                                && normalize_url_key(&res.canonical_url)
-                                                                                    == normalize_url_key(&cur_url)
-                                                                    );
-                                                                    let probe_failed = matches!(
-                                                                        &probe,
-                                                                        CustomNodeProbeUiState::Failed(_)
-                                                                    ) || matches!(
-                                                                        &probe,
-                                                                        CustomNodeProbeUiState::Ready(res)
-                                                                            if res.detected_capabilities.is_empty()
-                                                                    );
-                                                                    let btn_label = if editing {
-                                                                        "更新节点"
-                                                                    } else if probed_ok {
-                                                                        "添加节点"
-                                                                    } else if probe_failed {
-                                                                        "仍要添加"
-                                                                    } else {
-                                                                        "探测并添加"
-                                                                    };
-                                                                    m3_filled_pill_btn(
-                                                                        btn_label,
-                                                                        false,
-                                                                        move || {
-                                                                            let raw_url = editor_url
-                                                                                .get_untracked();
-                                                                            let (clean_url, extracted) =
-                                                                                match split_url_and_token(
-                                                                                    &raw_url,
-                                                                                ) {
-                                                                                    Ok(v) => v,
-                                                                                    Err(err) => {
-                                                                                        editor_error
-                                                                                            .set(Some(
-                                                                                                err,
-                                                                                            ));
-                                                                                        return;
-                                                                                    }
-                                                                                };
-                                                                            if !editing && !probed_ok && !probe_failed {
-                                                                                let manual = editor_token.get_untracked();
-                                                                                let auth_token = if !manual.trim().is_empty() {
-                                                                                    Some(manual.trim().to_owned())
-                                                                                } else {
-                                                                                    extracted.map(|s| s.as_str().to_owned())
-                                                                                };
-                                                                                editor_error.set(Some(
-                                                                                    "正在探测节点能力，探测完成后即可添加（若暂未上线可在探测结束后点击「仍要添加」）。"
-                                                                                        .to_owned(),
-                                                                                ));
-                                                                                ui.send(Action::ProbeCustomNode {
-                                                                                    url: clean_url,
-                                                                                    auth_token,
-                                                                                });
-                                                                                return;
-                                                                            }
-                                                                        let caps = editor_caps
-                                                                            .get_untracked();
-                                                                        if caps.is_empty() {
-                                                                            editor_error.set(Some(
-                                                                                "请至少勾选一项节点能力"
-                                                                                    .to_owned(),
-                                                                            ));
-                                                                            return;
-                                                                        }
-                                                                        let label_raw =
-                                                                            editor_label
-                                                                                .get_untracked();
-                                                                        let label = (!label_raw
-                                                                            .trim()
-                                                                            .is_empty())
-                                                                        .then(|| {
-                                                                            label_raw
-                                                                                .trim()
-                                                                                .to_owned()
-                                                                        });
-                                                                        let tok_raw = editor_token
-                                                                            .get_untracked();
-                                                                        let new_secret: Option<
-                                                                            LocalApiSecret,
-                                                                        > = if !tok_raw
-                                                                            .trim()
-                                                                            .is_empty()
-                                                                        {
-                                                                            Some(
-                                                                                LocalApiSecret::from(
-                                                                                    tok_raw
-                                                                                        .trim()
-                                                                                        .to_owned(),
-                                                                                ),
-                                                                            )
-                                                                        } else {
-                                                                            extracted
-                                                                        };
-
-                                                                        let editing_id =
-                                                                            editor_node_id
-                                                                                .get_untracked();
-                                                                        draft.update(|pol| {
-                                                                            if let Some(id) =
-                                                                                editing_id.clone()
-                                                                            {
-                                                                                let prev_url = pol
-                                                                                    .custom_nodes
-                                                                                    .iter()
-                                                                                    .find(|n| {
-                                                                                        n.id == id
-                                                                                    })
-                                                                                    .map(|n| {
-                                                                                        n.url
-                                                                                            .clone()
-                                                                                    });
-                                                                                let updated = if let Some(
-                                                                                    existing,
-                                                                                ) = pol
-                                                                                    .custom_nodes
-                                                                                    .iter_mut()
-                                                                                    .find(|n| {
-                                                                                        n.id == id
-                                                                                    })
-                                                                                {
-                                                                                    existing.url =
-                                                                                        clean_url
-                                                                                            .clone(
-                                                                                            );
-                                                                                    existing.label =
-                                                                                        label;
-                                                                                    if let Some(s) =
-                                                                                        new_secret
-                                                                                            .clone()
-                                                                                    {
-                                                                                        existing
-                                                                                            .auth_token =
-                                                                                            Some(s);
-                                                                                    }
-                                                                                    existing
-                                                                                        .capabilities =
-                                                                                        caps;
-                                                                                    Some(
-                                                                                        existing
-                                                                                            .clone(),
-                                                                                    )
-                                                                                } else {
-                                                                                    None
-                                                                                };
-                                                                                if let Some(node) =
-                                                                                    updated
-                                                                                {
-                                                                                    if new_secret
-                                                                                        .is_some()
-                                                                                    {
-                                                                                        known_token_node_ids
-                                                                                            .update(|set| {
-                                                                                                set.insert(node.id.clone());
-                                                                                            });
-                                                                                    }
-                                                                                    sync_custom_node_into_policy(
-                                                                                        pol,
-                                                                                        prev_url.as_deref(),
-                                                                                        &node,
-                                                                                    );
-                                                                                }
-                                                                            } else {
-                                                                                let id =
-                                                                                    next_custom_node_id(
-                                                                                        &pol.custom_nodes,
-                                                                                        &clean_url,
-                                                                                    );
-                                                                                let node =
-                                                                                    CustomNodeSpec {
-                                                                                        id: id
-                                                                                            .clone(
-                                                                                            ),
-                                                                                        url: clean_url,
-                                                                                        label,
-                                                                                        auth_token:
-                                                                                            new_secret
-                                                                                                .clone(),
-                                                                                        capabilities:
-                                                                                            caps,
-                                                                                    };
-                                                                                if new_secret
-                                                                                    .is_some()
-                                                                                {
-                                                                                    known_token_node_ids
-                                                                                        .update(|set| {
-                                                                                            set.insert(id);
-                                                                                        });
-                                                                                }
-                                                                                sync_custom_node_into_policy(
-                                                                                    pol,
-                                                                                    None,
-                                                                                    &node,
-                                                                                );
-                                                                                pol.custom_nodes
-                                                                                    .push(node);
-                                                                            }
-                                                                        });
-                                                                        dirty.set(true);
-                                                                        save_error.set(None);
-                                                                        close_editor();
-                                                                    },
-                                                                    p,
-                                                                )
-                                                                })),
-                                                        ),
-                                                ),
-                                        ),
-                                ),
+                                .value(move || editor_token.get())
+                                .on_change(move |value: &str| {
+                                    editor_token.set(value.to_owned());
+                                    editor_error.set(None);
+                                }),
                         ),
                 )
-                .into_element()
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            text("显示名称（选填）")
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_2),
+                        )
+                        .child(
+                            style_input(input(), p)
+                                .h(px(48.0))
+                                .rounded(px(14.0))
+                                .label("显示名称")
+                                .placeholder("默认使用域名")
+                                .value(move || editor_label.get())
+                                .on_change(move |value: &str| {
+                                    editor_label.set(value.to_owned());
+                                }),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            text("节点能力验证")
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_2),
+                        )
+                        .child(m3_tonal_pill_btn(
+                            "探测节点能力",
+                            true,
+                            false,
+                            move || {
+                                let raw_url = editor_url.get_untracked();
+                                match split_url_and_token(&raw_url) {
+                                    Ok((clean_url, extracted)) => {
+                                        if let Some(tok) = &extracted {
+                                            editor_url.set(clean_url.clone());
+                                            editor_token.set(tok.as_str().to_owned());
+                                        }
+                                        let manual = editor_token.get_untracked();
+                                        // Blank token on saved server passes `None` so backend backfills saved token.
+                                        let auth_token = if !manual.trim().is_empty() {
+                                            Some(manual.trim().to_owned())
+                                        } else {
+                                            extracted.map(|s| s.as_str().to_owned())
+                                        };
+                                        editor_error.set(None);
+                                        ui.send(Action::ProbeCustomNode {
+                                            url: clean_url,
+                                            auth_token,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        editor_error.set(Some(err));
+                                    }
+                                }
+                            },
+                            p,
+                        )),
+                )
+                .child(probe_result_box)
+                .child(dynamic(move || {
+                    editor_error.get().map(|err| {
+                        view()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .rounded(px(12.0))
+                            .bg(p.red_soft)
+                            .border_1()
+                            .border_color(p.red_border)
+                            .child(
+                                text(err)
+                                    .text_size(px(12.0))
+                                    .text_color(p.red_ink),
+                            )
+                    })
+                }))
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .pt(px(4.0))
+                        .child(when(
+                            move || is_edit.get(),
+                            move || {
+                                m3_danger_pill_btn(
+                                    "移除节点",
+                                    false,
+                                    move || {
+                                        if let Some(id) = editor_node_id.get_untracked() {
+                                            draft.update(|pol| {
+                                                remove_custom_node_from_policy(pol, &id);
+                                            });
+                                            known_token_node_ids.update(|set| {
+                                                set.remove(&id);
+                                            });
+                                            set_dirty(true);
+                                        }
+                                        close_editor();
+                                    },
+                                    p,
+                                )
+                            },
+                        ))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(m3_tonal_pill_btn(
+                                    "取消",
+                                    false,
+                                    false,
+                                    move || close_editor(),
+                                    p,
+                                ))
+                                .child(dynamic(move || {
+                                    let probe = probe_state.get();
+                                    let cur_url = editor_url.get();
+                                    let editing = is_edit.get();
+                                    let detected_caps = match &probe {
+                                        CustomNodeProbeUiState::Ready(res)
+                                            if !res.detected_capabilities.is_empty()
+                                                && normalize_url_key(&res.canonical_url)
+                                                    == normalize_url_key(&cur_url)
+                                                && !matches!(
+                                                    res.relay_auth,
+                                                    Some(
+                                                        RelayAuthProbeOutcome::AuthDenied
+                                                            | RelayAuthProbeOutcome::Unreachable
+                                                    )
+                                                ) =>
+                                        {
+                                            Some(res.detected_capabilities.clone())
+                                        }
+                                        _ => None,
+                                    };
+                                    let probed_ok = detected_caps.is_some();
+                                    let btn_label = if editing { "保存服务器" } else { "添加服务器" };
+                                    m3_filled_pill_btn(
+                                        btn_label,
+                                        !probed_ok,
+                                        move || {
+                                            let Some(caps) = detected_caps.clone() else {
+                                                editor_error.set(Some(
+                                                    "请先点击「探测节点能力」并等待验证通过"
+                                                        .to_owned(),
+                                                ));
+                                                return;
+                                            };
+                                            let raw_url = editor_url.get_untracked();
+                                            let (clean_url, extracted) =
+                                                match split_url_and_token(&raw_url) {
+                                                    Ok(v) => v,
+                                                    Err(err) => {
+                                                        editor_error.set(Some(err));
+                                                        return;
+                                                    }
+                                                };
+                                            let label_raw = editor_label.get_untracked();
+                                            let label = (!label_raw.trim().is_empty())
+                                                .then(|| label_raw.trim().to_owned());
+                                            let tok_raw = editor_token.get_untracked();
+                                            // Blank token on edit leaves `auth_token: None` so backend preserves saved token.
+                                            let new_secret: Option<LocalApiSecret> =
+                                                if !tok_raw.trim().is_empty() {
+                                                    Some(LocalApiSecret::from(
+                                                        tok_raw.trim().to_owned(),
+                                                    ))
+                                                } else {
+                                                    extracted
+                                                };
+
+                                            let editing_id = editor_node_id.get_untracked();
+                                            draft.update(|pol| {
+                                                if let Some(id) = editing_id.clone() {
+                                                    let prev_url = pol
+                                                        .custom_nodes
+                                                        .iter()
+                                                        .find(|n| n.id == id)
+                                                        .map(|n| n.url.clone());
+                                                    let updated = if let Some(existing) = pol
+                                                        .custom_nodes
+                                                        .iter_mut()
+                                                        .find(|n| n.id == id)
+                                                    {
+                                                        existing.url = clean_url.clone();
+                                                        existing.label = label;
+                                                        if let Some(s) = new_secret.clone() {
+                                                            existing.auth_token = Some(s);
+                                                        } else {
+                                                            existing.auth_token = None;
+                                                        }
+                                                        existing.capabilities = caps;
+                                                        Some(existing.clone())
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if let Some(node) = updated {
+                                                        if new_secret.is_some() {
+                                                            known_token_node_ids.update(|set| {
+                                                                set.insert(node.id.clone());
+                                                            });
+                                                        }
+                                                        sync_custom_node_into_policy(
+                                                            pol,
+                                                            prev_url.as_deref(),
+                                                            &node,
+                                                        );
+                                                    }
+                                                } else {
+                                                    let id = next_custom_node_id(
+                                                        &pol.custom_nodes,
+                                                        &clean_url,
+                                                    );
+                                                    let node = CustomNodeSpec {
+                                                        id: id.clone(),
+                                                        url: clean_url,
+                                                        label,
+                                                        auth_token: new_secret.clone(),
+                                                        capabilities: caps,
+                                                    };
+                                                    if new_secret.is_some() {
+                                                        known_token_node_ids.update(|set| {
+                                                            set.insert(id);
+                                                        });
+                                                    }
+                                                    sync_custom_node_into_policy(pol, None, &node);
+                                                    pol.custom_nodes.push(node);
+                                                }
+                                            });
+                                            set_dirty(true);
+                                            save_error.set(None);
+                                            close_editor();
+                                        },
+                                        p,
+                                    )
+                                })),
+                        ),
+                )
+                .into_element();
+
+            m3_bottom_sheet(&p, Some(sheet_title), sheet_body, move || close_editor())
         },
     );
 
+    // 8. Bottom Sticky Commit Bar (shown when genesis has unsaved access-policy changes)
+    let sticky_commit_bar = dynamic(move || {
+        (editable.get() && dirty.get()).then(|| {
+            let blocked = signaling_blocked.get();
+            view()
+                .flex_shrink_0()
+                .w_full()
+                .bg(p.bg_elevated)
+                .border_t_1()
+                .border_t_color(p.border)
+                .px(px(16.0))
+                .py(px(10.0))
+                .items_center()
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(640.0))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            text(if blocked {
+                                "至少需启用一条信令通道"
+                            } else {
+                                "有未保存的接入策略修改"
+                            })
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if blocked { p.red_ink } else { p.text_1 }),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(m3_tonal_pill_btn(
+                                    "还原",
+                                    false,
+                                    false,
+                                    move || {
+                                        let fresh = ui
+                                            .state
+                                            .with_untracked(|s| s.editable_network_policy());
+                                        let dto = ui
+                                            .state
+                                            .with_untracked(|s| s.effective_network_policy());
+                                        let tokens: BTreeSet<String> = dto
+                                            .custom_nodes
+                                            .iter()
+                                            .filter(|n| n.has_auth_token)
+                                            .map(|n| n.id.clone())
+                                            .collect();
+                                        known_token_node_ids.set(tokens);
+                                        draft.set(fresh);
+                                        set_dirty(false);
+                                        save_error.set(None);
+                                    },
+                                    p,
+                                ))
+                                .child(m3_filled_pill_btn(
+                                    "保存策略",
+                                    blocked,
+                                    move || {
+                                        let pol = draft.get_untracked();
+                                        match pol.validate() {
+                                            Ok(()) => {
+                                                save_error.set(None);
+                                                set_dirty(false);
+                                                ui.send(Action::SaveNetworkPolicy {
+                                                    policy: pol,
+                                                    confirmation: None,
+                                                });
+                                            }
+                                            Err(
+                                                NetworkPolicyValidationError::AllSignalingDisabled,
+                                            ) => {
+                                                save_error.set(Some(
+                                                    "至少需保留一条启用的信令通道".to_owned(),
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                save_error.set(Some(format!("策略校验失败：{err}")));
+                                            }
+                                        }
+                                    },
+                                    p,
+                                )),
+                        ),
+                )
+        })
+    });
+
     view()
         .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
         .w_full()
-        .gap(px(16.0))
-        .child(authority_banner)
-        .child(save_error_banner)
-        .child(custom_nodes_section)
-        .child(data_relay_section)
-        .child(signaling_section)
-        .child(observation_section)
-        .child(local_network_section)
+        .child(
+            scroll().flex_1().min_h(px(0.0)).w_full().child(
+                view().w_full().items_center().child(
+                    view()
+                        .w_full()
+                        .max_w(px(640.0))
+                        .px(px(16.0))
+                        .pt(px(4.0))
+                        .pb(px(28.0))
+                        .flex_col()
+                        .gap(px(16.0))
+                        .child(authority_banner)
+                        .child(save_error_banner)
+                        .child(custom_nodes_section)
+                        .child(data_relay_section)
+                        .child(signaling_section)
+                        .child(observation_section)
+                        .child(local_network_section),
+                ),
+            ),
+        )
+        .child(sticky_commit_bar)
         .child(node_editor_sheet)
         .into_element()
 }
@@ -4455,6 +4283,7 @@ fn m3_service_card(
                                             desc.to_owned()
                                         }
                                     })
+                                    .tabular_nums()
                                     .text_size(px(12.5))
                                     .text_color(p.text_2),
                                 ),
@@ -4575,6 +4404,7 @@ fn m3_vn_inbound_section(
                                 badge("严格隔离", Tone::Blue, p)
                             } else {
                                 badge(format!("{} 条入站规则", summary.vip_rule_count), Tone::Green, p)
+                                    .tabular_nums()
                             }
                         })),
                 )

@@ -1756,6 +1756,32 @@ impl JobHost {
                 let result = self.end_terminal_workspace(&peer, workspace).await;
                 return Ok(JobOutcome::TerminalWorkspaces { peer, result });
             }
+            Action::CreateTerminalWorkspace { peer, workspace } => {
+                let result = self.create_terminal_workspace(&peer, workspace).await;
+                return Ok(JobOutcome::TerminalWorkspaceCreated { peer, result });
+            }
+            Action::LoadTerminalEnvironments => UserControlRequest::TerminalEnvironments,
+            Action::ConfigureTerminalProvider {
+                directory,
+                distribution,
+                enabled,
+            } => UserControlRequest::ConfigureTerminalProvider {
+                directory,
+                distribution,
+                enabled,
+            },
+            Action::ConfigureWebOrigins {
+                origins,
+                trust_roots_pem,
+            } => UserControlRequest::ConfigureWebOrigins {
+                origins,
+                trust_roots_pem,
+            },
+            Action::OpenWebProxy { peer, url } => UserControlRequest::OpenWebProxy { peer, url },
+            Action::CloseWebProxy { id } => {
+                let closed = self.close_web_proxy(&id).await?;
+                return Ok(JobOutcome::WebProxyClosed { id, closed });
+            }
             #[cfg(any(windows, test))]
             action @ Action::DesktopStream(_) => {
                 return Ok(JobOutcome::Stream(self.run_service(action).await));
@@ -1914,6 +1940,38 @@ impl JobHost {
                             .set_desktop_stream_member_allowed(peer.to_string().parse()?, allowed)
                             .await?;
                     }
+                    UserControlRequest::TerminalEnvironments => {
+                        let environments = client.terminal_environments_dto().await?;
+                        return Ok(UserControlResponse::TerminalEnvironments { environments });
+                    }
+                    UserControlRequest::ConfigureTerminalProvider {
+                        directory,
+                        distribution,
+                        enabled,
+                    } => {
+                        let config = client
+                            .configure_terminal_provider(directory, distribution, enabled)
+                            .await?;
+                        return Ok(UserControlResponse::TerminalProviderConfigured { config });
+                    }
+                    UserControlRequest::ConfigureWebOrigins {
+                        origins,
+                        trust_roots_pem,
+                    } => {
+                        let (enabled, origins) = client
+                            .configure_web_origins(origins, trust_roots_pem)
+                            .await?;
+                        return Ok(UserControlResponse::WebOriginsConfigured { enabled, origins });
+                    }
+                    UserControlRequest::OpenWebProxy { peer, url } => {
+                        let node_id: miocube_types::NodeId = peer
+                            .parse()
+                            .map_err(|_| ClientError::from("目标设备标识格式无效。"))?;
+                        let target = miocube_native::protocol_types::endpoint_id(node_id)
+                            .map_err(|_| ClientError::from("目标设备标识格式无效。"))?;
+                        let session = client.open_web_proxy(target.into(), &url).await?;
+                        return Ok(UserControlResponse::WebProxyOpened { session });
+                    }
                     request => {
                         let editing_acl =
                             matches!(request, UserControlRequest::SetRemoteProviderPolicy { .. });
@@ -2019,6 +2077,68 @@ impl JobHost {
         }
         self.list_terminal_workspaces(peer).await
     }
+
+    async fn create_terminal_workspace(
+        &self,
+        peer: &str,
+        workspace: Option<String>,
+    ) -> Result<(String, Vec<String>), String> {
+        let created = match self {
+            Self::Service(control) => {
+                match rpc(
+                    control.as_ref(),
+                    UserControlRequest::CreateTerminalWorkspace {
+                        peer: peer.to_owned(),
+                        workspace,
+                    },
+                )
+                .await
+                {
+                    Ok(UserControlResponse::TerminalWorkspaceCreated { workspace }) => workspace,
+                    Ok(_) => return Err("后台服务返回了意外的终端会话响应。".into()),
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            Self::Standalone(client, _) => {
+                let node_id: miocube_types::NodeId = peer
+                    .parse()
+                    .map_err(|_| "目标设备标识格式无效。".to_owned())?;
+                let target = miocube_native::protocol_types::endpoint_id(node_id)
+                    .map_err(|_| "目标设备标识格式无效。".to_owned())?;
+                client
+                    .create_terminal_workspace(target.into(), workspace)
+                    .await
+                    .map_err(|error| error.to_string())?
+            }
+        };
+        match self.list_terminal_workspaces(peer).await {
+            Ok(mut workspaces) => {
+                if !created.is_empty() && !workspaces.contains(&created) {
+                    workspaces.push(created.clone());
+                }
+                Ok((created, workspaces))
+            }
+            Err(_) if !created.is_empty() => Ok((created.clone(), vec![created])),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn close_web_proxy(&self, id: &str) -> Result<bool, ClientError> {
+        match self {
+            Self::Service(control) => {
+                match rpc(
+                    control.as_ref(),
+                    UserControlRequest::CloseWebProxy { id: id.to_owned() },
+                )
+                .await?
+                {
+                    UserControlResponse::WebProxyClosed { closed } => Ok(closed),
+                    _ => Err("后台服务返回了意外的控制响应。".into()),
+                }
+            }
+            Self::Standalone(client, _) => Ok(client.close_web_proxy(id).await),
+        }
+    }
 }
 
 pub(super) enum JobOutcome {
@@ -2028,6 +2148,14 @@ pub(super) enum JobOutcome {
     TerminalWorkspaces {
         peer: String,
         result: Result<Vec<String>, String>,
+    },
+    TerminalWorkspaceCreated {
+        peer: String,
+        result: Result<(String, Vec<String>), String>,
+    },
+    WebProxyClosed {
+        id: String,
+        closed: bool,
     },
     #[cfg(any(windows, test))]
     Stream(Result<(), ClientError>),
@@ -2124,6 +2252,7 @@ pub(super) struct Controller {
     service_join_cancelled: bool,
     /// 独立模式新建/入网保存成功后，待节点正式成为成员后最佳努力开启默认 Files 服务。
     pending_default_files_init: bool,
+    created_terminal_seq: u64,
     #[cfg(any(windows, test))]
     pub(super) shares: FileController,
     #[cfg(target_os = "android")]
@@ -2176,6 +2305,7 @@ impl Controller {
             self_left,
             service_join_cancelled: false,
             pending_default_files_init: false,
+            created_terminal_seq: 0,
             #[cfg(any(windows, test))]
             shares: FileController::new(selection_tx),
             #[cfg(target_os = "android")]
@@ -2720,6 +2850,11 @@ impl Controller {
                 .unwrap_or_default();
             state.last_error = recorded;
             state.host_features = None;
+            state.web_origins.clear();
+            state.terminal_provider = None;
+            state.terminal_environments = None;
+            state.last_web_proxy = None;
+            state.last_created_terminal = None;
             let _ = apply_virtual_network_read(state, None);
             clear_one_shot(state);
             state.service_last_error = None;
@@ -3346,6 +3481,40 @@ impl Controller {
                     ));
                 });
             }
+            UserControlResponse::TerminalWorkspaceCreated { .. } => {}
+            UserControlResponse::TerminalEnvironments { environments } => {
+                self.change(|state| {
+                    state.terminal_environments = Some(environments);
+                });
+            }
+            UserControlResponse::TerminalProviderConfigured { config } => {
+                self.change(|state| {
+                    state.terminal_provider = Some(config.clone());
+                    state
+                        .host_features
+                        .get_or_insert_with(Default::default)
+                        .terminal_provider = Some(config);
+                });
+            }
+            UserControlResponse::WebOriginsConfigured { origins, .. } => {
+                self.change(|state| {
+                    state.web_origins = origins.clone();
+                    state
+                        .host_features
+                        .get_or_insert_with(Default::default)
+                        .web_origins = origins;
+                });
+            }
+            UserControlResponse::WebProxyOpened { session } => {
+                self.change(|state| {
+                    state.last_web_proxy = Some(session);
+                });
+            }
+            UserControlResponse::WebProxyClosed { .. } => {
+                self.change(|state| {
+                    state.last_web_proxy = None;
+                });
+            }
             _ => return Err("后台服务返回了意外的控制响应。".into()),
         }
         Ok(())
@@ -3414,7 +3583,8 @@ impl Controller {
             }
         }
         match action {
-            Action::ListTerminalWorkspaces { ref peer } => {
+            Action::ListTerminalWorkspaces { ref peer }
+            | Action::CreateTerminalWorkspace { ref peer, .. } => {
                 let key = peer.clone();
                 self.change(|state| {
                     let entry = state.terminal_workspaces.entry(key).or_default();
@@ -3492,6 +3662,37 @@ impl Controller {
                     Err(err) => {
                         entry.error = Some(err);
                     }
+                }
+                Ok(())
+            }
+            JobOutcome::TerminalWorkspaceCreated { peer, result } => {
+                let mut state = self.state.lock().unwrap();
+                let entry = state.terminal_workspaces.entry(peer.clone()).or_default();
+                entry.loading = false;
+                match result {
+                    Ok((created, workspaces)) => {
+                        entry.workspaces = workspaces;
+                        entry.error = None;
+                        if !created.is_empty() {
+                            self.created_terminal_seq = self.created_terminal_seq.saturating_add(1);
+                            state.last_created_terminal =
+                                Some((self.created_terminal_seq, peer, created));
+                        }
+                    }
+                    Err(err) => {
+                        entry.error = Some(err);
+                    }
+                }
+                Ok(())
+            }
+            JobOutcome::WebProxyClosed { id, closed: _ } => {
+                let mut state = self.state.lock().unwrap();
+                if state
+                    .last_web_proxy
+                    .as_ref()
+                    .is_some_and(|session| session.id == id)
+                {
+                    state.last_web_proxy = None;
                 }
                 Ok(())
             }
@@ -3920,13 +4121,21 @@ impl Controller {
                     miocube_types::network_policy::CustomNodeProbeResult,
                     ClientError,
                 > = match &self.backend {
-                    ClientBackend::Standalone => miocube_native::node_probe::probe_custom_node(
-                        &clean_url,
-                        effective_tok.as_deref(),
-                        std::time::Duration::from_secs(5),
-                    )
-                    .await
-                    .map_err(|e| e.to_string().into()),
+                    ClientBackend::Standalone => {
+                        if let Some(client) = self.client.as_ref() {
+                            client
+                                .probe_custom_node(&clean_url, effective_tok.as_deref())
+                                .await
+                        } else {
+                            miocube_native::node_probe::probe_custom_node(
+                                &clean_url,
+                                effective_tok.as_deref(),
+                                std::time::Duration::from_secs(5),
+                            )
+                            .await
+                            .map_err(|e| e.to_string().into())
+                        }
+                    }
                     ClientBackend::ServiceAttached { .. } => {
                         let control = self.backend.require_control()?;
                         match rpc(
@@ -5617,12 +5826,32 @@ impl Controller {
             }
             RemovedReason::Unknown
         };
+        let mut host_features = host_features;
+        let web_origins = host_features
+            .as_ref()
+            .filter(|f| !f.web_origins.is_empty())
+            .map(|f| f.web_origins.clone())
+            .unwrap_or_else(|| client.web_origins());
+        let terminal_provider = host_features
+            .as_ref()
+            .and_then(|f| f.terminal_provider.clone())
+            .or_else(|| Some(client.terminal_provider_config()));
+        if let Some(features) = host_features.as_mut() {
+            if features.web_origins.is_empty() {
+                features.web_origins = web_origins.clone();
+            }
+            if features.terminal_provider.is_none() {
+                features.terminal_provider = terminal_provider.clone();
+            }
+        }
         let mut state = self.state.lock().expect("onboarding view state");
         state.scope = self.commands.epoch();
         state.removed_reason = removed_reason;
         state.network_paused = false;
         state.guest_mode = guest_mode;
         state.host_features = host_features;
+        state.web_origins = web_origins;
+        state.terminal_provider = terminal_provider;
         state.notifications = client.notification_status();
         #[cfg(target_os = "android")]
         {
@@ -5890,6 +6119,17 @@ impl Controller {
         state.service_access_tier = snapshot.runtime.caller_access_tier;
         state.network_paused = snapshot.stage == ServiceNodeStage::Paused;
         state.guest_mode = guest_mode;
+        state.web_origins = snapshot
+            .runtime
+            .features
+            .as_ref()
+            .map(|f| f.web_origins.clone())
+            .unwrap_or_default();
+        state.terminal_provider = snapshot
+            .runtime
+            .features
+            .as_ref()
+            .and_then(|f| f.terminal_provider.clone());
         state.host_features = snapshot.runtime.features;
         state.notifications = snapshot.notifications;
         if stage != Stage::Ready {

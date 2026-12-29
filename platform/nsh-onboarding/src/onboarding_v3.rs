@@ -6,7 +6,7 @@ use miocube_types::host_ipc::{LocalApiAccessTier, LocalApiSecret};
 use nsh_base::{button, input};
 use nsh_core::{
     Color,
-    element::{self, ImageSrc, clipboard_string, dynamic, pick_paths, set_clipboard, when},
+    element::{self, ImageSrc, cleanup, clipboard_string, dynamic, pick_paths, set_clipboard, when},
     file_dialog::{FileFilter, OpenDialog},
     prelude::*,
 };
@@ -18,6 +18,7 @@ use crate::{
     node::{Action, RemovedReason, RuntimeMode, Snapshot, Stage},
     onboarding_v4::welcome_screen,
     recovery_v3::{Dispatch, button_row, gallery_icon},
+    theme_v4::PlatformSkin,
     ui_icons::{UiIcon, icon_view},
     ui_kit::{
         ButtonVariant, ProgressTone, Tone, UiPalette, action_button, action_button_sm,
@@ -73,7 +74,11 @@ pub(super) fn onboarding_view(
     let dispatch = ui.dispatch();
     let enter: Rc<dyn Fn()> = Rc::new(on_enter);
     let alias = signal(String::new());
-    let join_open = signal(ui.delivered_join_link.with_untracked(Option::is_some));
+    let join_open = ui.day0_join_open;
+    if ui.delivered_join_link.with_untracked(Option::is_some) {
+        join_open.set(true);
+    }
+    cleanup(move || join_open.set(false));
     let invite_draft = signal(String::new());
 
     effect(move || {
@@ -129,6 +134,7 @@ pub(super) fn onboarding_view(
                             }])
                             .child(dynamic(move || {
                                 let (stage, reconnecting, member) = stage.get();
+                                let skin = ui.skin();
                                 let send = dispatch.clone();
                                 if reconnecting {
                                     return reconnect_card(send, p);
@@ -138,6 +144,7 @@ pub(super) fn onboarding_view(
                                         if join_open.get() {
                                             join_screen(
                                                 state,
+                                                skin,
                                                 false,
                                                 alias,
                                                 invite_draft,
@@ -152,6 +159,7 @@ pub(super) fn onboarding_view(
                                     }
                                     Stage::Pairing => join_screen(
                                         state,
+                                        skin,
                                         true,
                                         alias,
                                         invite_draft,
@@ -160,7 +168,9 @@ pub(super) fn onboarding_view(
                                         qr,
                                         p,
                                     ),
-                                    Stage::Recovery => recovery_required_screen(state, send, p),
+                                    Stage::Recovery => {
+                                        recovery_required_screen(state, skin, send, p)
+                                    }
                                     Stage::RestoringAuthorization => gallery_header(
                                         UiIcon::Shield,
                                         "正在核对换机授权",
@@ -210,6 +220,7 @@ fn service_reconnecting(mode: &RuntimeMode) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn join_screen(
     state: Signal<Snapshot>,
+    skin: PlatformSkin,
     is_pairing_stage: bool,
     alias: Signal<String>,
     invite: Signal<String>,
@@ -244,36 +255,63 @@ fn join_screen(
     let send_retry_pair = send.clone();
     let send_join = send;
 
+    let back_btn = if skin == PlatformSkin::Material3Android {
+        button()
+            .accessibility_label(Some(SharedString::from("返回")))
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .min_h(px(48.0))
+            .px(px(10.0))
+            .rounded_full()
+            .bg(Color::TRANSPARENT)
+            .hover(|s| s.bg(p.bg_hover))
+            .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+            .on_press(move || {
+                join_open.set(false);
+                if is_pairing_stage {
+                    send_back(Action::CancelPair);
+                }
+            })
+            .child(icon_view(UiIcon::ArrowLeft, 20.0, p.text_1))
+            .child(
+                text("返回")
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_1),
+            )
+    } else {
+        button()
+            .accessibility_label(Some(SharedString::from("返回")))
+            .px(px(8.0))
+            .py(px(4.0))
+            .rounded(px(8.0))
+            .bg(Color::TRANSPARENT)
+            .hover(|s| s.bg(p.bg_hover))
+            .on_press(move || {
+                join_open.set(false);
+                if is_pairing_stage {
+                    send_back(Action::CancelPair);
+                }
+            })
+            .child(
+                text("‹ 返回")
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.accent),
+            )
+    };
+
     view()
         .flex_col()
         .gap(px(14.0))
-        // Header: ‹ 返回 + 加入已有网络
+        // Header: Back + 加入已有网络
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(
-                    button()
-                        .accessibility_label(Some(SharedString::from("返回")))
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(8.0))
-                        .bg(Color::TRANSPARENT)
-                        .hover(|s| s.bg(p.bg_hover))
-                        .on_press(move || {
-                            join_open.set(false);
-                            if is_pairing_stage {
-                                send_back(Action::CancelPair);
-                            }
-                        })
-                        .child(
-                            text("‹ 返回")
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.accent),
-                        ),
-                )
+                .child(back_btn)
                 .child(
                     text("加入已有网络")
                         .text_size(px(16.0))
@@ -284,6 +322,9 @@ fn join_screen(
         // Upper section: Direct pairing QR code + Copy pairing link
         .child(
             apple_group_card(p)
+                .when(skin == PlatformSkin::Material3Android, |v| {
+                    v.rounded(px(24.0))
+                })
                 .bg(p.bg_canvas)
                 .child(
                     view()
@@ -389,7 +430,7 @@ fn join_screen(
                 .flex_col()
                 .gap(px(10.0))
                 .child(
-                    style_input(input(), p)
+                    style_input_for_skin(input(), skin, p)
                         .label("邀请链接或入网码")
                         .placeholder("粘贴邀请链接或免审批入网码")
                         .value(move || invite.get())
@@ -591,7 +632,12 @@ fn joined_screen(on_enter: Rc<dyn Fn()>, p: UiPalette) -> AnyElement {
 // 3.4 First-time Recovery Card Save (collapses form on success -> single CTA)
 // ---------------------------------------------------------------------------
 
-fn recovery_required_screen(state: Signal<Snapshot>, send: Dispatch, p: UiPalette) -> AnyElement {
+fn recovery_required_screen(
+    state: Signal<Snapshot>,
+    skin: PlatformSkin,
+    send: Dispatch,
+    p: UiPalette,
+) -> AnyElement {
     let passphrase = signal_with(LocalApiSecret::default(), SignalEquals::Never);
     let confirm = signal_with(LocalApiSecret::default(), SignalEquals::Never);
     let saving = signal(false);
@@ -717,7 +763,7 @@ fn recovery_required_screen(state: Signal<Snapshot>, send: Dispatch, p: UiPalett
                             .text_color(p.text_2),
                     )
                     .child(
-                        style_input(input(), p)
+                        style_input_for_skin(input(), skin, p)
                             .label("设置恢复卡加密口令（至少 8 位）")
                             .masked(true)
                             .value(move || passphrase.with(|v| v.as_str().to_owned()))
@@ -753,7 +799,7 @@ fn recovery_required_screen(state: Signal<Snapshot>, send: Dispatch, p: UiPalett
                             .text_color(p.text_2),
                     )
                     .child(
-                        style_input(input(), p)
+                        style_input_for_skin(input(), skin, p)
                             .label("再次输入口令")
                             .masked(true)
                             .value(move || confirm.with(|v| v.as_str().to_owned()))
@@ -1079,17 +1125,31 @@ fn gallery_header(
         .child(detail.map(|line| text(line).text_size(px(13.0)).text_color(p.text_2)))
 }
 
-pub(crate) fn style_input(input: nsh_base::Input, p: UiPalette) -> nsh_base::Input {
+pub(crate) fn style_input_for_skin(
+    input: nsh_base::Input,
+    skin: PlatformSkin,
+    p: UiPalette,
+) -> nsh_base::Input {
+    let is_android = skin == PlatformSkin::Material3Android;
     input
         .w_full()
-        .h(px(36.0))
-        .px(px(10.0))
-        .rounded(px(8.0))
+        .h(px(if is_android { 48.0 } else { 36.0 }))
+        .px(px(if is_android { 14.0 } else { 10.0 }))
+        .rounded(px(match skin {
+            PlatformSkin::FluentWin11 => 4.0,
+            PlatformSkin::Material3Android => 12.0,
+            PlatformSkin::AppleDesktop => 8.0,
+        }))
         .border_1()
         .border_color(p.border_strong)
         .bg(p.bg_card)
         .text_color(p.text_1)
         .focus(|s| s.border_color(p.accent))
+}
+
+#[allow(dead_code)]
+pub(crate) fn style_input(input: nsh_base::Input, p: UiPalette) -> nsh_base::Input {
+    style_input_for_skin(input, PlatformSkin::current(), p)
 }
 
 fn host_feedback(state: Signal<Snapshot>, p: UiPalette) -> AnyElement {

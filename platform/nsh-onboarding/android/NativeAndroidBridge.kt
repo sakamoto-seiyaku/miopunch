@@ -3,6 +3,8 @@ package org.miocube.onboarding
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.View
@@ -27,6 +29,8 @@ object NativeAndroidBridge {
     private var resumed = WeakReference<Activity>(null)
     private var latestClipboardGeneration = 0L
     internal var clipboardSessionGeneration = 0L
+        private set
+    @Volatile internal var latestDarkBars: Boolean? = null
         private set
 
     internal fun loadLibrary() = synchronized(initLock) {
@@ -57,6 +61,7 @@ object NativeAndroidBridge {
     // Activity tracking and all UI callbacks run on the main looper.
     internal fun registerWorkbench(activity: MioCubeAppActivity) {
         workbenches.add(activity)
+        latestDarkBars?.let { activity.applySystemBarAppearance(it) }
     }
 
     internal fun unregisterWorkbench(activity: MioCubeAppActivity) {
@@ -82,6 +87,50 @@ object NativeAndroidBridge {
     @JvmStatic fun onBackAvailabilityChanged(viewId: Int, canConsumeBack: Boolean) {
         main.post {
             workbenches.forEach { it.updateBackRegistration(viewId, canConsumeBack) }
+        }
+    }
+
+    @JvmStatic fun systemAccentRgb(): Int {
+        if (Build.VERSION.SDK_INT < 31) return -1
+        val context = appContext ?: return -1
+        return runCatching {
+            context.getColor(android.R.color.system_accent1_600) and 0x00FFFFFF
+        }.getOrDefault(-1)
+    }
+
+    @JvmStatic fun setSystemBarAppearance(dark: Boolean) {
+        latestDarkBars = dark
+        main.post {
+            val target = latestDarkBars ?: dark
+            workbenches.forEach { it.applySystemBarAppearance(target) }
+            val resumedApp = resumedActivity() as? MioCubeAppActivity
+            if (resumedApp != null && resumedApp !in workbenches) {
+                resumedApp.applySystemBarAppearance(target)
+            }
+        }
+    }
+
+    @JvmStatic fun openBrowserUrl(url: String?): Boolean {
+        val trimmed = url?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.any { it.isISOControl() }) return false
+        if (!trimmed.startsWith("http://", ignoreCase = true) &&
+            !trimmed.startsWith("https://", ignoreCase = true)
+        ) return false
+        val parsed = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
+        val scheme = parsed.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") return false
+        if (parsed.host.isNullOrBlank()) return false
+        return onMain(false) {
+            val activity = resumedActivity()
+            val starter: Context = activity ?: appContext ?: return@onMain false
+            val intent = Intent(Intent.ACTION_VIEW, parsed).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                if (activity == null) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching {
+                starter.startActivity(intent)
+                true
+            }.getOrDefault(false)
         }
     }
 

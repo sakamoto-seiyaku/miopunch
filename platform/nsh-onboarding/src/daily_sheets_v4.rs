@@ -75,10 +75,37 @@ use crate::{
     theme_v4::PlatformSkin,
     ui_kit::{
         ButtonVariant, Tone, UiPalette, action_button_sm, action_button_xs, apple_group_card,
-        apple_list_row, apple_seg_bar, apple_seg_item, apple_sheet, badge, grouped_node_id,
-        inline_note, ios_switch,
+        apple_list_row, apple_seg_bar, apple_seg_item, apple_sheet, badge,
+        fluent_content_dialog_sized, grouped_node_id, inline_note, ios_switch, m3_bottom_sheet,
     },
 };
+
+fn skin_daily_modal(
+    ui: Ui,
+    title: impl Into<String>,
+    width: f32,
+    close: impl Fn() + Clone + 'static,
+    body: AnyElement,
+    p: UiPalette,
+) -> AnyElement {
+    let title = title.into();
+    match ui.skin() {
+        PlatformSkin::FluentWin11 => {
+            let close_btn = close.clone();
+            let footer = view()
+                .w_full()
+                .flex_row()
+                .justify_end()
+                .child(action_button_sm("关闭", ButtonVariant::Secondary, p, close_btn))
+                .into_element();
+            fluent_content_dialog_sized(&p, title, width, body, footer, close)
+        }
+        PlatformSkin::Material3Android => m3_bottom_sheet(&p, Some(title), body, close),
+        PlatformSkin::AppleDesktop => {
+            apple_sheet(title, width, None, close, p).child(body).into_element()
+        }
+    }
+}
 
 #[cfg(all(
     not(target_os = "android"),
@@ -94,8 +121,119 @@ fn chosen_directory(path: PathBuf) -> FileReceiveFolder {
     FileReceiveFolder::ChosenDirectory { path }
 }
 
+fn skin_group_card(skin: PlatformSkin, idx: usize, total: usize, p: UiPalette) -> View {
+    if skin == PlatformSkin::Material3Android {
+        crate::shell_android_v4::m3_expressive_card(idx, total, p)
+            .flex_col()
+            .border_1()
+            .border_color(p.border)
+    } else {
+        apple_group_card(p)
+    }
+}
+
+fn skin_switch(
+    skin: PlatformSkin,
+    label: Option<SharedString>,
+    checked: impl Fn() -> bool + 'static,
+    disabled: bool,
+    blue: bool,
+    on_toggle: impl Fn(bool) + 'static,
+    p: UiPalette,
+) -> AnyElement {
+    if skin == PlatformSkin::Material3Android {
+        crate::shell_android_v4::m3_switch(label, checked, disabled, on_toggle, p)
+    } else {
+        ios_switch(label, checked, disabled, blue, on_toggle, p)
+    }
+}
+
+fn skin_seg_bar(skin: PlatformSkin, p: UiPalette) -> View {
+    if skin == PlatformSkin::Material3Android {
+        view()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .p(px(4.0))
+            .rounded_full()
+            .bg(p.bg_subtle)
+            .border_1()
+            .border_color(p.border)
+    } else {
+        apple_seg_bar(p)
+    }
+}
+
+fn skin_seg_item(
+    skin: PlatformSkin,
+    label: impl AsRef<str>,
+    active: bool,
+    on_press: impl Fn() + 'static,
+    p: UiPalette,
+) -> AnyElement {
+    if skin == PlatformSkin::Material3Android {
+        let label = label.as_ref().to_owned();
+        return button()
+            .accessibility_label(Some(SharedString::from(label.clone())))
+            .flex_1()
+            .min_h(px(48.0))
+            .px(px(12.0))
+            .rounded_full()
+            .items_center()
+            .justify_center()
+            .bg(if active {
+                p.accent_soft
+            } else {
+                Color::TRANSPARENT
+            })
+            .when(active, |b| b.border_1().border_color(p.accent_border))
+            .when(!active, |b| b.hover(move |s| s.bg(p.bg_hover)))
+            .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+            .on_press(on_press)
+            .child(
+                text(label)
+                    .text_size(px(12.5))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active { p.accent } else { p.text_2 }),
+            )
+            .into_element();
+    }
+    apple_seg_item(label, active, on_press, p)
+}
+
 fn hide_daily_card_footer(ui: Ui, service: AclService, p: UiPalette) -> View {
     let label = crate::daily_card_label(service);
+    let is_android = ui.skin() == PlatformSkin::Material3Android;
+    let hide_btn = button()
+        .accessibility_label(Some(SharedString::from(format!(
+            "停用并从首页隐藏{label}"
+        ))))
+        .flex_shrink_0()
+        .when(is_android, |b| {
+            b.min_h(px(48.0))
+                .px(px(14.0))
+                .rounded_full()
+                .items_center()
+                .justify_center()
+        })
+        .when(!is_android, |b| {
+            b.px(px(10.0)).py(px(6.0)).rounded(px(8.0))
+        })
+        .bg(p.bg_subtle)
+        .border_1()
+        .border_color(p.border)
+        .hover(|s| s.bg(p.red_soft).border_color(p.red_border))
+        .on_press(move || ui.request_hide_daily_card(service))
+        .child(
+            text("停用并从首页隐藏")
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.red_ink),
+        );
     view()
         .flex_row()
         .items_center()
@@ -110,27 +248,7 @@ fn hide_daily_card_footer(ui: Ui, service: AclService, p: UiPalette) -> View {
                 .text_color(p.text_3)
                 .flex_1(),
         )
-        .child(
-            button()
-                .accessibility_label(Some(SharedString::from(format!(
-                    "停用并从首页隐藏{label}"
-                ))))
-                .flex_shrink_0()
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .bg(p.bg_subtle)
-                .border_1()
-                .border_color(p.border)
-                .hover(|s| s.bg(p.red_soft).border_color(p.red_border))
-                .on_press(move || ui.request_hide_daily_card(service))
-                .child(
-                    text("停用并从首页隐藏")
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.red_ink),
-                ),
-        )
+        .child(hide_btn)
 }
 
 fn section_label(label: impl Into<String>, p: UiPalette) -> Text {
@@ -423,7 +541,8 @@ pub(crate) fn render_desk_mat_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                             )
                             .child(dynamic(move || {
                                 let (capable, enabled, _, _) = kvm_state.get();
-                                ios_switch(
+                                skin_switch(
+                                    ui.skin(),
                                     Some(SharedString::from("开关共享键鼠")),
                                     move || enabled,
                                     !capable,
@@ -1118,7 +1237,9 @@ pub(crate) fn render_desk_mat_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                     ),
             );
 
-        apple_sheet("共享键鼠 · 多屏刚体桌垫", 860.0, None, close, p)
+        let body = view()
+            .flex_col()
+            .gap(px(12.0))
             .child(top_bar)
             .child(dynamic(move || {
                 notice.get().map(|msg| inline_note(msg, Tone::Amber, p))
@@ -1127,14 +1248,18 @@ pub(crate) fn render_desk_mat_sheet(ui: Ui, p: UiPalette) -> AnyElement {
             .child(undocked_tray)
             .child(footer)
             .child(hide_daily_card_footer(ui, AclService::DesktopInput, p))
-            .into_element()
+            .into_element();
+        skin_daily_modal(ui, "共享键鼠 · 多屏刚体桌垫", 860.0, close, body, p)
     }
 
     #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
     {
-        apple_sheet("共享键鼠 · 多屏刚体桌垫", 860.0, None, close, p)
+        let skin = ui.skin();
+        let body = view()
+            .flex_col()
+            .gap(px(12.0))
             .child(
-                apple_group_card(p).child(
+                skin_group_card(skin, 0, 1, p).child(
                     apple_list_row(p, false).child(row_title_desc(
                         "当前平台暂不支持跨屏键鼠",
                         "多屏刚体桌垫布局与键鼠穿越能力目前仅在 Windows 桌面宿主可用。",
@@ -1143,7 +1268,8 @@ pub(crate) fn render_desk_mat_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                 ),
             )
             .child(hide_daily_card_footer(ui, AclService::DesktopInput, p))
-            .into_element()
+            .into_element();
+        skin_daily_modal(ui, "共享键鼠 · 多屏刚体桌垫", 860.0, close, body, p)
     }
 }
 
@@ -1153,6 +1279,7 @@ pub(crate) fn render_desk_mat_sheet(ui: Ui, p: UiPalette) -> AnyElement {
 
 pub(crate) fn render_remote_desktop_sheet(ui: Ui, p: UiPalette) -> AnyElement {
     let close = move || ui.close_overlay();
+    let skin = ui.skin();
     let stream_supported = computed(move || {
         ui.state.with(|s| {
             let acl_row = s
@@ -1200,7 +1327,7 @@ pub(crate) fn render_remote_desktop_sheet(ui: Ui, p: UiPalette) -> AnyElement {
     });
 
     #[allow(unused_mut)]
-    let mut main_card = apple_group_card(p).child(
+    let mut main_card = skin_group_card(skin, 0, 1, p).child(
         apple_list_row(p, false)
             .child(row_title_desc(
                 "启用远程桌面",
@@ -1209,7 +1336,8 @@ pub(crate) fn render_remote_desktop_sheet(ui: Ui, p: UiPalette) -> AnyElement {
             ))
             .child(dynamic(move || {
                 let (supported, live) = stream_supported.get();
-                ios_switch(
+                skin_switch(
+                    skin,
                     Some(SharedString::from("启用远程桌面")),
                     move || stream_enabled.get(),
                     !supported || !live,
@@ -1234,7 +1362,8 @@ pub(crate) fn render_remote_desktop_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                 ))
                 .child(dynamic(move || {
                     let (supported, live) = stream_supported.get();
-                    ios_switch(
+                    skin_switch(
+                        skin,
                         Some(SharedString::from("别人看我桌面时自动静音本机扬声器")),
                         move || mute_enabled.get(),
                         !supported || !live,
@@ -1254,7 +1383,9 @@ pub(crate) fn render_remote_desktop_sheet(ui: Ui, p: UiPalette) -> AnyElement {
         );
     }
 
-    apple_sheet("远程桌面选项", 480.0, None, close, p)
+    let body = view()
+        .flex_col()
+        .gap(px(12.0))
         .child(main_card)
         .child(
             view()
@@ -1262,7 +1393,7 @@ pub(crate) fn render_remote_desktop_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                 .gap(px(6.0))
                 .child(section_label("按设备放行 / 禁止", p))
                 .child(
-                    apple_group_card(p)
+                    skin_group_card(skin, 0, 1, p)
                         .child(when(
                             move || remote_peers.with(Vec::is_empty),
                             move || {
@@ -1347,7 +1478,8 @@ pub(crate) fn render_remote_desktop_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                                 .child(dynamic(move || {
                                     let disabled = peer_disabled.get();
                                     let a11y = SharedString::from(format!("切换 {} 远程桌面放行", name.get()));
-                                    ios_switch(
+                                    skin_switch(
+                                        skin,
                                         Some(a11y),
                                         move || allowed.get(),
                                         disabled,
@@ -1368,7 +1500,8 @@ pub(crate) fn render_remote_desktop_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                 ),
         )
         .child(hide_daily_card_footer(ui, AclService::DesktopStream, p))
-        .into_element()
+        .into_element();
+    skin_daily_modal(ui, "远程桌面选项", 480.0, close, body, p)
 }
 
 // ============================================================================
@@ -1377,6 +1510,7 @@ pub(crate) fn render_remote_desktop_sheet(ui: Ui, p: UiPalette) -> AnyElement {
 
 pub(crate) fn render_clip_sheet(ui: Ui, p: UiPalette) -> AnyElement {
     let close = move || ui.close_overlay();
+    let skin = ui.skin();
     let clip_info = computed(move || {
         ui.state.with(|s| {
             s.clipboard
@@ -1403,9 +1537,11 @@ pub(crate) fn render_clip_sheet(ui: Ui, p: UiPalette) -> AnyElement {
         })
     });
 
-    apple_sheet("通用剪贴板选项", 480.0, None, close, p)
+    let body = view()
+        .flex_col()
+        .gap(px(12.0))
         .child(
-            apple_group_card(p).child(
+            skin_group_card(skin, 0, 1, p).child(
                 apple_list_row(p, false)
                     .child(row_title_desc(
                         "启用通用剪贴板",
@@ -1414,7 +1550,8 @@ pub(crate) fn render_clip_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                     ))
                     .child(dynamic(move || {
                         let (present, enabled, _) = clip_info.get();
-                        ios_switch(
+                        skin_switch(
+                            skin,
                             Some(SharedString::from("启用通用剪贴板")),
                             move || enabled,
                             !present,
@@ -1434,7 +1571,7 @@ pub(crate) fn render_clip_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                 .child(section_label("按设备放行 / 禁止", p))
                 .child(
                     when(has_local_acl, move || {
-                        apple_group_card(p)
+                        skin_group_card(skin, 0, 1, p)
                             .child(when(
                                 move || remote_peers.with(Vec::is_empty),
                                 move || {
@@ -1503,7 +1640,8 @@ pub(crate) fn render_clip_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                                                 .text_color(p.text_3),
                                             ),
                                     )
-                                    .child(ios_switch(
+                                    .child(skin_switch(
+                                        skin,
                                         Some(SharedString::from(format!(
                                             "切换 {} 剪贴板放行",
                                             name.get_untracked()
@@ -1532,7 +1670,8 @@ pub(crate) fn render_clip_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                 .px(px(2.0)),
         )
         .child(hide_daily_card_footer(ui, AclService::Clipboard, p))
-        .into_element()
+        .into_element();
+    skin_daily_modal(ui, "通用剪贴板选项", 480.0, close, body, p)
 }
 
 // ============================================================================
@@ -1541,6 +1680,8 @@ pub(crate) fn render_clip_sheet(ui: Ui, p: UiPalette) -> AnyElement {
 
 pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> AnyElement {
     let close = move || ui.close_overlay();
+    let skin = ui.skin();
+    let is_android = skin == PlatformSkin::Material3Android;
 
     match page {
         NotifSheetPage::Root => {
@@ -1560,9 +1701,10 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
             let allow_dismiss = signal(initial_prefs.notif_allow_dismiss);
             let allow_reply = signal(initial_prefs.notif_allow_reply);
 
-            let recent_entry = apple_group_card(p).child(
+            let recent_entry = skin_group_card(skin, 0, 2, p).child(
                 button()
                     .w_full()
+                    .when(is_android, |b| b.min_h(px(48.0)))
                     .bg(Color::TRANSPARENT)
                     .hover(|s| s.bg(p.bg_subtle))
                     .on_press(move || {
@@ -1611,12 +1753,15 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
                                             badge("就绪", Tone::Green, p)
                                         }
                                     }))
-                                    .child(text("›").text_size(px(15.0)).text_color(p.text_3)),
+                                    .child(
+                                        (!is_android)
+                                            .then(|| text("›").text_size(px(15.0)).text_color(p.text_3)),
+                                    ),
                             ),
                     ),
             );
 
-            let core_opts = apple_group_card(p)
+            let core_opts = skin_group_card(skin, 1, 2, p)
                 .child(
                     apple_list_row(p, false)
                         .child(
@@ -1644,7 +1789,8 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
                                     .text_color(p.text_3),
                                 ),
                         )
-                        .child(ios_switch(
+                        .child(skin_switch(
+                            skin,
                             Some(SharedString::from("静音 30 分钟")),
                             move || mute_state.with(|(muted, _)| *muted),
                             false,
@@ -1668,8 +1814,9 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
                         )
                         .child(dynamic(move || {
                             let cur = ui.notifications.preview.get();
-                            apple_seg_bar(p)
-                                .child(apple_seg_item(
+                            skin_seg_bar(skin, p)
+                                .child(skin_seg_item(
+                                    skin,
                                     "始终显示",
                                     cur == Preview::Always,
                                     move || {
@@ -1683,7 +1830,8 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
                                     },
                                     p,
                                 ))
-                                .child(apple_seg_item(
+                                .child(skin_seg_item(
+                                    skin,
                                     "解锁后预览",
                                     cur == Preview::WhenUnlocked,
                                     move || {
@@ -1697,7 +1845,8 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
                                     },
                                     p,
                                 ))
-                                .child(apple_seg_item(
+                                .child(skin_seg_item(
+                                    skin,
                                     "仅显示来源",
                                     cur == Preview::Never,
                                     move || {
@@ -1720,7 +1869,8 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
                             "一端划掉通知，另一端自动同步消失",
                             p,
                         ))
-                        .child(ios_switch(
+                        .child(skin_switch(
+                            skin,
                             Some(SharedString::from("双向清除")),
                             move || allow_dismiss.get(),
                             false,
@@ -1744,7 +1894,8 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
                             "收到消息提醒时可直接输入回复",
                             p,
                         ))
-                        .child(ios_switch(
+                        .child(skin_switch(
+                            skin,
                             Some(SharedString::from("快捷回复")),
                             move || allow_reply.get(),
                             false,
@@ -1794,7 +1945,7 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
                 .gap(px(6.0))
                 .child(section_label("按设备放行 / 禁止", p))
                 .child(
-                    apple_group_card(p)
+                    skin_group_card(skin, 0, 1, p)
                         .child(when(
                             move || remote_peers.with(Vec::is_empty),
                             move || {
@@ -1878,7 +2029,8 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
                                         "切换 {} 通知同步放行",
                                         name.get()
                                     ));
-                                    ios_switch(
+                                    skin_switch(
+                                        skin,
                                         Some(a11y),
                                         move || allowed.get(),
                                         disabled,
@@ -1898,14 +2050,22 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
                         })),
                 );
 
-            apple_sheet("跨设备通知选项", 480.0, None, close, p)
+            let top_cards = view()
+                .flex_col()
+                .gap(px(if is_android { 2.0 } else { 12.0 }))
                 .child(recent_entry)
-                .child(core_opts)
+                .child(core_opts);
+
+            let body = view()
+                .flex_col()
+                .gap(px(12.0))
+                .child(top_cards)
                 .child(per_device_acl)
                 // Deduplicated host-backed provide switch, app blocklist & receive hidden-app controls
                 .child(ui.notification_app_and_provider_controls(p))
                 .child(hide_daily_card_footer(ui, AclService::Notifications, p))
-                .into_element()
+                .into_element();
+            skin_daily_modal(ui, "跨设备通知选项", 480.0, close, body, p)
         }
         NotifSheetPage::Recent => {
             let back: Rc<dyn Fn()> = Rc::new(move || {
@@ -1914,52 +2074,106 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
             });
             let unread = computed(move || ui.notification_badge_count());
             let feedback = computed(move || ui.notifications.drawer.with(|d| d.feedback));
-
-            apple_sheet(
-                "最近通知 · 远端处理",
-                480.0,
-                Some(("通知选项".to_owned(), back)),
-                close,
-                p,
-            )
-            .child(
-                text("通知默认直接弹出在系统原生通知栏；若错过了系统横幅，可在此补发远端回复或一键同步清除。")
-                    .text_size(px(12.5))
-                    .text_color(p.text_2),
-            )
-            .child(dynamic(move || {
-                feedback.get().map(|msg| inline_note(msg, Tone::Blue, p))
-            }))
-            .child(dynamic(move || {
-                let count = unread.get();
-                if count == 0 {
-                    apple_group_card(p)
-                        .child(apple_list_row(p, false).child(row_title_desc(
-                            "暂无待处理的远端通知",
-                            "新通知会直接推送到你的系统原生通知中心。可在设备「•••」单机选项中勾选接收来源。",
-                            p,
-                        )))
-                        .into_element()
-                } else {
-                    apple_group_card(p)
+            let body = view()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    text("通知默认直接弹出在系统原生通知栏；若错过了系统横幅，可在此补发远端回复或一键同步清除。")
+                        .text_size(px(12.5))
+                        .text_color(p.text_2),
+                )
+                .child(dynamic(move || {
+                    feedback.get().map(|msg| inline_note(msg, Tone::Blue, p))
+                }))
+                .child(dynamic(move || {
+                    let count = unread.get();
+                    if count == 0 {
+                        skin_group_card(skin, 0, 1, p)
+                            .child(apple_list_row(p, false).child(row_title_desc(
+                                "暂无待处理的远端通知",
+                                "新通知会直接推送到你的系统原生通知中心。可在设备「•••」单机选项中勾选接收来源。",
+                                p,
+                            )))
+                            .into_element()
+                    } else {
+                        skin_group_card(skin, 0, 1, p)
+                            .child(
+                                apple_list_row(p, false)
+                                    .child(row_title_desc(
+                                        format!("当前有 {count} 条待处理通知"),
+                                        "进入通知处理视图可直接发送远端快捷回复或同步清除。",
+                                        p,
+                                    ))
+                                    .child(
+                                        action_button_sm(
+                                            if is_android { "处理通知" } else { "处理通知 ›" },
+                                            ButtonVariant::Primary,
+                                            p,
+                                            move || ui.overlay.set(Some(Overlay::Notifications)),
+                                        )
+                                        .when(is_android, |b| b.min_h(px(48.0)).rounded_full()),
+                                    ),
+                            )
+                            .into_element()
+                    }
+                }))
+                .into_element();
+            match skin {
+                PlatformSkin::AppleDesktop => apple_sheet(
+                    "最近通知 · 远端处理",
+                    480.0,
+                    Some(("通知选项".to_owned(), back)),
+                    close,
+                    p,
+                )
+                .child(body)
+                .into_element(),
+                PlatformSkin::Material3Android => {
+                    let back_cancel = back.clone();
+                    let back_btn = button()
+                        .accessibility_label(Some(SharedString::from("返回通知选项")))
+                        .self_start()
+                        .min_h(px(48.0))
+                        .px(px(14.0))
+                        .rounded_full()
+                        .bg(p.bg_subtle)
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .hover(|s| s.bg(p.bg_hover))
+                        .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+                        .on_press(move || back())
+                        .child(icon_view(UiIcon::ArrowLeft, 18.0, p.accent))
                         .child(
-                            apple_list_row(p, false)
-                                .child(row_title_desc(
-                                    format!("当前有 {count} 条待处理通知"),
-                                    "进入通知处理视图可直接发送远端快捷回复或同步清除。",
-                                    p,
-                                ))
-                                .child(action_button_sm(
-                                    "处理通知 ›",
-                                    ButtonVariant::Primary,
-                                    p,
-                                    move || ui.overlay.set(Some(Overlay::Notifications)),
-                                )),
-                        )
-                        .into_element()
+                            text("返回通知选项")
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.accent),
+                        );
+                    let wrapped = view()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(back_btn)
+                        .child(body)
+                        .into_element();
+                    m3_bottom_sheet(
+                        &p,
+                        Some("最近通知 · 远端处理".to_owned()),
+                        wrapped,
+                        move || back_cancel(),
+                    )
                 }
-            }))
-            .into_element()
+                PlatformSkin::FluentWin11 => {
+                    let back_btn = action_button_sm("← 返回通知选项", ButtonVariant::Ghost, p, move || back());
+                    let wrapped = view()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(back_btn.self_start())
+                        .child(body)
+                        .into_element();
+                    skin_daily_modal(ui, "最近通知 · 远端处理", 480.0, close, wrapped, p)
+                }
+            }
         }
     }
 }
@@ -1970,6 +2184,7 @@ pub(crate) fn render_notif_sheet(ui: Ui, page: NotifSheetPage, p: UiPalette) -> 
 
 pub(crate) fn render_files_sheet(ui: Ui, p: UiPalette) -> AnyElement {
     let close = move || ui.close_overlay();
+    let skin = ui.skin();
     let files_supported = computed(move || {
         ui.state.with(|s| {
             let acl_row = s
@@ -2119,7 +2334,7 @@ pub(crate) fn render_files_sheet(ui: Ui, p: UiPalette) -> AnyElement {
         }
     };
 
-    let main_card = apple_group_card(p)
+    let main_card = skin_group_card(skin, 0, 1, p)
         .child(
             apple_list_row(p, false)
                 .child(row_title_desc(
@@ -2129,7 +2344,8 @@ pub(crate) fn render_files_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                 ))
                 .child(dynamic(move || {
                     let (supported, live) = files_supported.get();
-                    ios_switch(
+                    skin_switch(
+                        skin,
                         Some(SharedString::from("允许接收文件")),
                         move || files_enabled.get(),
                         !supported || !live,
@@ -2141,7 +2357,9 @@ pub(crate) fn render_files_sheet(ui: Ui, p: UiPalette) -> AnyElement {
         )
         .child(folder_row);
 
-    apple_sheet("接收文件选项", 480.0, None, close, p)
+    let body = view()
+        .flex_col()
+        .gap(px(12.0))
         .child(main_card)
         .child(
             view()
@@ -2149,7 +2367,7 @@ pub(crate) fn render_files_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                 .gap(px(6.0))
                 .child(section_label("按设备放行 / 禁止", p))
                 .child(
-                    apple_group_card(p)
+                    skin_group_card(skin, 0, 1, p)
                         .child(when(
                             move || remote_peers.with(Vec::is_empty),
                             move || {
@@ -2247,7 +2465,8 @@ pub(crate) fn render_files_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                                         "切换 {} 接收文件放行",
                                         name.get()
                                     ));
-                                    ios_switch(
+                                    skin_switch(
+                                        skin,
                                         Some(a11y),
                                         move || allowed.get(),
                                         disabled,
@@ -2268,7 +2487,8 @@ pub(crate) fn render_files_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                 ),
         )
         .child(hide_daily_card_footer(ui, AclService::Files, p))
-        .into_element()
+        .into_element();
+    skin_daily_modal(ui, "接收文件选项", 480.0, close, body, p)
 }
 
 // ============================================================================
@@ -2288,7 +2508,8 @@ fn daily_card_icon(service: AclService) -> UiIcon {
 
 pub(crate) fn render_daily_cards_customize_sheet(ui: Ui, p: UiPalette) -> AnyElement {
     let close = move || ui.close_overlay();
-    let mut list = apple_group_card(p);
+    let skin = ui.skin();
+    let mut list = skin_group_card(skin, 0, 1, p);
     for (idx, &service) in crate::daily_cards_for_platform().iter().enumerate() {
         let label = crate::daily_card_label(service);
         let icon = daily_card_icon(service);
@@ -2353,7 +2574,8 @@ pub(crate) fn render_daily_cards_customize_sheet(ui: Ui, p: UiPalette) -> AnyEle
                                 ),
                         ),
                 )
-                .child(ios_switch(
+                .child(skin_switch(
+                    skin,
                     Some(SharedString::from(format!("在首页显示{label}"))),
                     move || visible.get(),
                     false,
@@ -2370,14 +2592,17 @@ pub(crate) fn render_daily_cards_customize_sheet(ui: Ui, p: UiPalette) -> AnyEle
         );
     }
 
-    apple_sheet("首页协作卡片", 440.0, None, close, p)
+    let body = view()
+        .flex_col()
+        .gap(px(12.0))
         .child(
             text("隐藏卡片会同步停用对应能力；重新放回首页时默认保持已关闭，由你按需开启。")
                 .text_size(px(12.5))
                 .text_color(p.text_2),
         )
         .child(list)
-        .into_element()
+        .into_element();
+    skin_daily_modal(ui, "首页协作卡片", 440.0, close, body, p)
 }
 
 pub(crate) fn render_confirm_hide_sheet(
@@ -2388,7 +2613,9 @@ pub(crate) fn render_confirm_hide_sheet(
 ) -> AnyElement {
     let close = move || ui.close_overlay();
     let label = crate::daily_card_label(service);
-    apple_sheet(format!("停用并隐藏「{label}」？"), 380.0, None, close, p)
+    let body = view()
+        .flex_col()
+        .gap(px(12.0))
         .child(inline_note(reason, Tone::Amber, p))
         .child(
             view()
@@ -2404,7 +2631,8 @@ pub(crate) fn render_confirm_hide_sheet(
                     move || ui.hide_daily_card(service),
                 )),
         )
-        .into_element()
+        .into_element();
+    skin_daily_modal(ui, format!("停用并隐藏「{label}」？"), 380.0, close, body, p)
 }
 
 // ============================================================================
@@ -4204,21 +4432,24 @@ fn render_device_governance_subpage(
         });
         let first_other = others.first().map(|(nid, _)| *nid);
 
-        let mut seg = apple_seg_bar(p)
-            .child(apple_seg_item(
+        let mut seg = skin_seg_bar(ui.skin(), p)
+            .child(skin_seg_item(
+                ui.skin(),
                 "本机",
                 mode == RemoteTargetMode::LocalHost,
                 move || target_mode.set(RemoteTargetMode::LocalHost),
                 p,
             ))
-            .child(apple_seg_item(
+            .child(skin_seg_item(
+                ui.skin(),
                 "全部其他成员",
                 mode == RemoteTargetMode::AllMembers,
                 move || target_mode.set(RemoteTargetMode::AllMembers),
                 p,
             ));
         if has_others {
-            seg = seg.child(apple_seg_item(
+            seg = seg.child(skin_seg_item(
+                ui.skin(),
                 "指定设备…",
                 mode == RemoteTargetMode::SpecificPeer,
                 move || {
@@ -4887,10 +5118,19 @@ pub(crate) fn render_send_file_sheet(ui: Ui, peer: Option<String>, p: UiPalette)
                         ),
                 )
                 .child(
-                    action_button_sm("查看全部传输记录 ›", ButtonVariant::Ghost, p, move || {
-                        let target = selected_peer.get_untracked();
-                        ui.open_files(target);
-                    })
+                    action_button_sm(
+                        if ui.skin() == PlatformSkin::Material3Android {
+                            "查看全部传输记录"
+                        } else {
+                            "查看全部传输记录 ›"
+                        },
+                        ButtonVariant::Ghost,
+                        p,
+                        move || {
+                            let target = selected_peer.get_untracked();
+                            ui.open_files(target);
+                        },
+                    )
                     .self_end(),
                 )
                 .into_element()
@@ -4925,9 +5165,15 @@ pub(crate) fn render_send_file_sheet(ui: Ui, peer: Option<String>, p: UiPalette)
                         ),
                 )
                 .child(
-                    action_button_sm("查看传输记录 ›", ButtonVariant::Ghost, p, move || {
-                        ui.open_files(selected_peer.get_untracked());
-                    })
+                    action_button_sm(
+                        "查看传输记录",
+                        ButtonVariant::Ghost,
+                        p,
+                        move || {
+                            ui.open_files(selected_peer.get_untracked());
+                        },
+                    )
+                    .min_h(px(48.0))
                     .self_end(),
                 )
                 .into_element()
@@ -5012,9 +5258,18 @@ pub(crate) fn render_send_file_sheet(ui: Ui, peer: Option<String>, p: UiPalette)
                         ),
                 )
                 .child(
-                    action_button_sm("查看全部传输记录 ›", ButtonVariant::Ghost, p, move || {
-                        ui.open_files(selected_peer.get_untracked());
-                    })
+                    action_button_sm(
+                        if ui.skin() == PlatformSkin::Material3Android {
+                            "查看全部传输记录"
+                        } else {
+                            "查看全部传输记录 ›"
+                        },
+                        ButtonVariant::Ghost,
+                        p,
+                        move || {
+                            ui.open_files(selected_peer.get_untracked());
+                        },
+                    )
                     .self_end(),
                 )
                 .into_element()
@@ -5030,7 +5285,7 @@ pub(crate) fn render_send_file_sheet(ui: Ui, peer: Option<String>, p: UiPalette)
         ))]
         {
             let _ = &selected_peer;
-            apple_group_card(p)
+            skin_group_card(ui.skin(), 0, 1, p)
                 .child(apple_list_row(p, false).child(row_title_desc(
                     "当前宿主暂未启用图形文件发送",
                     "请通过 Windows 或 Android 客户端，或使用 miocube 命令行发起文件传输。",
@@ -5040,8 +5295,11 @@ pub(crate) fn render_send_file_sheet(ui: Ui, peer: Option<String>, p: UiPalette)
         }
     };
 
-    apple_sheet(sheet_title, 480.0, None, close, p)
+    let modal_body = view()
+        .flex_col()
+        .gap(px(12.0))
         .child(peer_selector)
         .child(body)
-        .into_element()
+        .into_element();
+    skin_daily_modal(ui, sheet_title, 480.0, close, modal_body, p)
 }

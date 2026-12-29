@@ -1,7 +1,8 @@
 //! Cross-platform appearance mode, accent presets, and platform skin resolution.
 
-use nsh_core::Color;
+use nsh_core::{Color, prelude::Styled};
 
+pub use crate::ui_kit::HostTonePalette;
 use crate::ui_kit::UiPalette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -464,6 +465,81 @@ fn derive_accent_tokens(
     )
 }
 
+fn derive_primary_container(accent_rgb: u32, skin: PlatformSkin, dark: bool) -> (Color, Color) {
+    let (h, s_raw, _) = rgb_to_hsl(accent_rgb);
+    if dark {
+        let s = if s_raw < 0.08 {
+            s_raw.min(0.08)
+        } else {
+            s_raw.clamp(0.35, 0.68)
+        };
+        let container_rgb = hsl_to_rgb(h, s, 0.26);
+        let container = hex_color(container_rgb);
+        let raw_on = hsl_to_rgb(h, s_raw.clamp(0.0, 0.85), 0.90);
+        let on_container = hex_color(ensure_ink_contrast(raw_on, container, true));
+        (container, on_container)
+    } else {
+        let tint_weight = match skin {
+            PlatformSkin::Material3Android => 0.18,
+            PlatformSkin::FluentWin11 | PlatformSkin::AppleDesktop => 0.14,
+        };
+        let container_rgb = mix_rgb(0xffffff, accent_rgb, tint_weight);
+        let container = hex_color(container_rgb);
+        let raw_on = mix_rgb(accent_rgb, 0x000000, 0.48);
+        let on_container = hex_color(ensure_ink_contrast(raw_on, container, false));
+        (container, on_container)
+    }
+}
+
+/// Deterministic 7-tone jewel palette lookup for a host/peer key (FNV-1a 64-bit hash).
+pub fn host_tone_for_key(p: &UiPalette, key: &str) -> HostTonePalette {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    p.host_tones[(hash as usize) % p.host_tones.len()]
+}
+
+/// High-saturation 3-stop desktop screen thumbnail gradient tuned for light and dark themes.
+#[allow(dead_code)]
+pub(crate) fn screen_thumb_gradient(p: &UiPalette, index: usize) -> (Color, Color, Color) {
+    const LIGHT_STOPS: [(u32, u32, u32); 6] = [
+        (0x0052d4, 0x2b7fff, 0x38bdf8), // Bloom Sapphire
+        (0x4338ca, 0x7c3aed, 0xc084fc), // Sequoia Aurora
+        (0x047857, 0x0d9488, 0x22d3ee), // Oceanic Emerald
+        (0xd97706, 0xf43f5e, 0xfb7185), // Sunset Coral
+        (0x1d4ed8, 0x4f46e5, 0x60a5fa), // Cobalt Mist
+        (0x9d174d, 0xdb2777, 0xa855f7), // Berry Prism
+    ];
+    const DARK_STOPS: [(u32, u32, u32); 6] = [
+        (0x0b3a8f, 0x1d63dc, 0x29a3e6),
+        (0x31259c, 0x5f2bc9, 0x9b5de5),
+        (0x065f46, 0x0b7a75, 0x14b8d4),
+        (0xb45309, 0xd6284c, 0xe85d75),
+        (0x163aa3, 0x3b33b8, 0x4b89e6),
+        (0x7c123c, 0xb51d60, 0x863dd1),
+    ];
+    let table = if p.is_dark() { &DARK_STOPS } else { &LIGHT_STOPS };
+    let (c1, c2, c3) = table[index % table.len()];
+    (hex_color(c1), hex_color(c2), hex_color(c3))
+}
+
+/// Applies `font-variant-numeric: tabular-nums` to any `Styled` NSH element so numeric
+/// counters, latencies, ports, and telemetry columns stay aligned without jitter.
+#[allow(dead_code)]
+pub(crate) fn with_tabular_nums<S: nsh_core::prelude::Styled>(element: S) -> S {
+    element.tabular_nums()
+}
+
+/// Builds a `Text` node pre-styled with `tabular-nums` (equal-width digits).
+#[allow(dead_code)]
+pub(crate) fn tabular_text(
+    value: impl nsh_core::prelude::IntoReactive<nsh_core::prelude::SharedString>,
+) -> nsh_core::prelude::Text {
+    nsh_core::prelude::text(value).tabular_nums()
+}
+
 fn build_skin_palette(skin: PlatformSkin, dark: bool, accent_rgb: u32) -> UiPalette {
     let mut p = match (skin, dark) {
         (PlatformSkin::FluentWin11, false) => fluent_light_base(),
@@ -489,6 +565,7 @@ fn build_skin_palette(skin: PlatformSkin, dark: bool, accent_rgb: u32) -> UiPale
         accent_ink,
         on_accent,
     ) = derive_accent_tokens(accent_rgb, accent_ref_card, skin, dark);
+    let (primary_container, on_primary_container) = derive_primary_container(accent_rgb, skin, dark);
 
     p.accent = accent;
     p.accent_hover = accent_hover;
@@ -497,6 +574,8 @@ fn build_skin_palette(skin: PlatformSkin, dark: bool, accent_rgb: u32) -> UiPale
     p.accent_border_strong = accent_border_strong;
     p.accent_ink = accent_ink;
     p.on_accent = on_accent;
+    p.primary_container = primary_container;
+    p.on_primary_container = on_primary_container;
     p.banner_blue_bg = accent_soft;
     p.note_blue_ink = accent_ink;
     p.terminal_prompt = if dark {
@@ -554,10 +633,15 @@ fn fluent_light_base() -> UiPalette {
         bg_rail: hex_color(0xefefef),
         bg_canvas: Color::rgba(255, 255, 255, 133),
         bg_card: Color::rgba(255, 255, 255, 204),
+        bg_elevated: hex_color(0xfbfbfb),
+        bg_dialog_footer: hex_color(0xf3f3f3),
+        bg_well: hex_color(0xf2f2f2),
         bg_subtle: Color::rgba(246, 246, 246, 158),
         bg_hover: Color::rgba(249, 249, 249, 178),
         border: Color::rgba(0, 0, 0, 15),
         border_strong: Color::rgba(0, 0, 0, 28),
+        switch_off_border: Color::rgba(0, 0, 0, 112),
+        ctrl_border_bottom: Color::rgba(0, 0, 0, 41),
         card_hover_border: Color::rgba(0, 0, 0, 36),
         text_1: hex_color(0x1a1a1a),
         text_2: hex_color(0x5c5c5c),
@@ -586,12 +670,17 @@ fn fluent_dark_base() -> UiPalette {
     UiPalette {
         bg_outer: hex_color(0x181818),
         bg_rail: hex_color(0x1c1c1c),
-        bg_canvas: Color::rgba(44, 44, 44, 148),
+        bg_canvas: Color::rgba(44, 44, 44, 77),
         bg_card: Color::rgba(255, 255, 255, 14),
+        bg_elevated: hex_color(0x2b2b2b),
+        bg_dialog_footer: hex_color(0x202020),
+        bg_well: hex_color(0x202020),
         bg_subtle: Color::rgba(0, 0, 0, 46),
         bg_hover: Color::rgba(255, 255, 255, 22),
         border: Color::rgba(255, 255, 255, 20),
         border_strong: Color::rgba(255, 255, 255, 36),
+        switch_off_border: Color::rgba(255, 255, 255, 138),
+        ctrl_border_bottom: Color::rgba(255, 255, 255, 24),
         card_hover_border: Color::rgba(255, 255, 255, 52),
         text_1: hex_color(0xffffff),
         text_2: hex_color(0xcfcfcf),
@@ -625,10 +714,15 @@ fn m3_light_base(accent_rgb: u32) -> UiPalette {
         bg_rail: hex_color(mix_rgb(0xf0f3f8, accent_rgb, 0.05)),
         bg_canvas: hex_color(mix_rgb(0xfaf9fd, accent_rgb, 0.04)),
         bg_card: hex_color(0xffffff),
+        bg_elevated: hex_color(0xeceef4),
+        bg_dialog_footer: hex_color(mix_rgb(0xe3e7f0, accent_rgb, 0.05)),
+        bg_well: hex_color(mix_rgb(0xe8ecf4, accent_rgb, 0.05)),
         bg_subtle: hex_color(mix_rgb(0xe9eef6, accent_rgb, 0.06)),
         bg_hover: hex_color(mix_rgb(0xe0e6f0, accent_rgb, 0.06)),
         border: hex_color(mix_rgb(0xdde2ea, accent_rgb, 0.05)),
         border_strong: hex_color(mix_rgb(0xc2c8d4, accent_rgb, 0.06)),
+        switch_off_border: hex_color(0x74777f),
+        ctrl_border_bottom: hex_color(mix_rgb(0xc2c8d4, accent_rgb, 0.06)),
         card_hover_border: hex_color(mix_rgb(0xb4bcc9, accent_rgb, 0.06)),
         text_1: hex_color(0x1a1c20),
         text_2: hex_color(0x44474f),
@@ -660,10 +754,15 @@ fn m3_dark_base(accent_rgb: u32) -> UiPalette {
         bg_canvas: hex_color(mix_rgb(0x111318, accent_rgb, 0.04)),
         bg_rail: hex_color(mix_rgb(0x1d2024, accent_rgb, 0.05)),
         bg_card: hex_color(mix_rgb(0x1e2025, accent_rgb, 0.05)),
+        bg_elevated: hex_color(0x282a2f),
+        bg_dialog_footer: hex_color(mix_rgb(0x212328, accent_rgb, 0.05)),
+        bg_well: hex_color(mix_rgb(0x282a2f, accent_rgb, 0.05)),
         bg_subtle: hex_color(mix_rgb(0x282a2f, accent_rgb, 0.06)),
         bg_hover: hex_color(mix_rgb(0x32353c, accent_rgb, 0.06)),
         border: hex_color(mix_rgb(0x363940, accent_rgb, 0.05)),
         border_strong: hex_color(mix_rgb(0x4c5059, accent_rgb, 0.06)),
+        switch_off_border: hex_color(0x8e9099),
+        ctrl_border_bottom: hex_color(mix_rgb(0x4c5059, accent_rgb, 0.06)),
         card_hover_border: hex_color(mix_rgb(0x5e636e, accent_rgb, 0.06)),
         text_1: hex_color(0xe2e2e9),
         text_2: hex_color(0xc4c6d0),
@@ -696,10 +795,15 @@ fn apple_light_base() -> UiPalette {
         bg_rail: hex_color(0xefeff4),
         bg_canvas: hex_color(0xf5f5f7),
         bg_card: hex_color(0xffffff),
+        bg_elevated: hex_color(0xffffff),
+        bg_dialog_footer: hex_color(0xf5f5f7),
+        bg_well: hex_color(0xe8e8ed),
         bg_subtle: hex_color(0xebebf0),
         bg_hover: hex_color(0xe3e3e8),
         border: hex_color(0xe5e5ea),
         border_strong: hex_color(0xd1d1d6),
+        switch_off_border: Color::rgba(0, 0, 0, 96),
+        ctrl_border_bottom: Color::rgba(0, 0, 0, 36),
         card_hover_border: hex_color(0xc7c7cc),
         text_1: hex_color(0x1d1d1f),
         text_2: hex_color(0x6e6e73),
@@ -730,10 +834,15 @@ fn apple_dark_base() -> UiPalette {
         bg_rail: hex_color(0x18181a),
         bg_canvas: hex_color(0x1e1e1e),
         bg_card: hex_color(0x2c2c2e),
+        bg_elevated: hex_color(0x242426),
+        bg_dialog_footer: hex_color(0x1c1c1e),
+        bg_well: hex_color(0x262628),
         bg_subtle: hex_color(0x3a3a3c),
         bg_hover: hex_color(0x444446),
         border: Color::rgba(255, 255, 255, 26),
         border_strong: Color::rgba(255, 255, 255, 44),
+        switch_off_border: Color::rgba(255, 255, 255, 120),
+        ctrl_border_bottom: Color::rgba(255, 255, 255, 44),
         card_hover_border: Color::rgba(255, 255, 255, 64),
         text_1: hex_color(0xf5f5f7),
         text_2: hex_color(0xaeaeb2),
@@ -952,7 +1061,11 @@ pub fn detect_system_accent_rgb() -> Option<u32> {
     {
         return win_native::detect_accent_rgb();
     }
-    #[cfg(not(all(windows, feature = "host-runtime")))]
+    #[cfg(target_os = "android")]
+    {
+        return crate::android_bridge::system_accent_rgb().map(|(r, g, b)| pack_rgb(r, g, b));
+    }
+    #[cfg(not(any(all(windows, feature = "host-runtime"), target_os = "android")))]
     {
         None
     }
@@ -1040,10 +1153,14 @@ mod tests {
         assert_eq!(light_p.bg_canvas, Color::rgba(255, 255, 255, 133));
         assert_eq!(light_p.bg_rail, hex_color(0xefefef));
         assert_eq!(light_p.bg_card, Color::rgba(255, 255, 255, 204));
+        assert_eq!(light_p.bg_elevated, hex_color(0xfbfbfb));
+        assert_eq!(light_p.bg_dialog_footer, hex_color(0xf3f3f3));
         assert_eq!(light_p.bg_subtle, Color::rgba(246, 246, 246, 158));
         assert_eq!(light_p.bg_hover, Color::rgba(249, 249, 249, 178));
         assert_eq!(light_p.border, Color::rgba(0, 0, 0, 15));
         assert_eq!(light_p.border_strong, Color::rgba(0, 0, 0, 28));
+        assert_eq!(light_p.switch_off_border, Color::rgba(0, 0, 0, 112));
+        assert_eq!(light_p.ctrl_border_bottom, Color::rgba(0, 0, 0, 41));
         assert_eq!(light_p.accent, hex_color(0x0067c0));
         assert_eq!(light_p.on_accent, hex_color(0xffffff));
 
@@ -1054,13 +1171,17 @@ mod tests {
         let (dark, dark_p) = dark_cfg.resolve_palette(PlatformSkin::FluentWin11, false, None);
         assert!(dark);
         assert!(dark_p.is_dark());
-        assert_eq!(dark_p.bg_canvas, Color::rgba(44, 44, 44, 148));
+        assert_eq!(dark_p.bg_canvas, Color::rgba(44, 44, 44, 77));
         assert_eq!(dark_p.bg_rail, hex_color(0x1c1c1c));
         assert_eq!(dark_p.bg_card, Color::rgba(255, 255, 255, 14));
+        assert_eq!(dark_p.bg_elevated, hex_color(0x2b2b2b));
+        assert_eq!(dark_p.bg_dialog_footer, hex_color(0x202020));
         assert_eq!(dark_p.bg_subtle, Color::rgba(0, 0, 0, 46));
         assert_eq!(dark_p.bg_hover, Color::rgba(255, 255, 255, 22));
         assert_eq!(dark_p.border, Color::rgba(255, 255, 255, 20));
         assert_eq!(dark_p.border_strong, Color::rgba(255, 255, 255, 36));
+        assert_eq!(dark_p.switch_off_border, Color::rgba(255, 255, 255, 138));
+        assert_eq!(dark_p.ctrl_border_bottom, Color::rgba(255, 255, 255, 24));
         assert_eq!(dark_p.accent, hex_color(0x60cdff));
         assert_eq!(dark_p.on_accent, hex_color(0x0e141b));
         assert!(
@@ -1086,6 +1207,9 @@ mod tests {
             blue_dark.bg_canvas,
             blue_dark.bg_rail,
             blue_dark.bg_card,
+            blue_dark.bg_elevated,
+            blue_dark.bg_dialog_footer,
+            blue_dark.bg_well,
             blue_dark.bg_subtle,
         ] {
             assert_ne!(
@@ -1094,6 +1218,7 @@ mod tests {
                 "Material 3 dark surfaces must never be pure #000000"
             );
         }
+        assert_eq!(blue_dark.bg_elevated, hex_color(0x282a2f));
 
         let amber_light = ThemeConfig {
             appearance: AppearanceMode::Light,
@@ -1250,5 +1375,58 @@ mod tests {
 
         // Windows DWM AccentColor is stored as 0xAABBGGRR.
         assert_eq!(parse_windows_dwm_accent_dword(0xffef_ab12), 0x12abef);
+    }
+
+    #[test]
+    fn elevated_surfaces_primary_containers_host_tones_and_thumbs_are_consistent() {
+        let skins = [
+            PlatformSkin::FluentWin11,
+            PlatformSkin::Material3Android,
+            PlatformSkin::AppleDesktop,
+        ];
+        for skin in skins {
+            for mode in [AppearanceMode::Light, AppearanceMode::Dark] {
+                let (_, p) = ThemeConfig {
+                    appearance: mode,
+                    accent: AccentPreset::Blue,
+                    use_dynamic_system_accent: false,
+                }
+                .resolve_palette(skin, false, None);
+
+                // Elevated surfaces & dialog footer must be 100% opaque across every skin.
+                assert_eq!(
+                    p.bg_elevated.0 & 0xff,
+                    0xff,
+                    "{skin:?} {mode:?}: bg_elevated must be 100% opaque"
+                );
+                assert_eq!(
+                    p.bg_dialog_footer.0 & 0xff,
+                    0xff,
+                    "{skin:?} {mode:?}: bg_dialog_footer must be 100% opaque"
+                );
+
+                // M3 Expressive primary container & ink must satisfy WCAG AA >= 4.5:1.
+                let pc_ratio = contrast_ratio(p.primary_container, p.on_primary_container);
+                assert!(
+                    pc_ratio >= 4.5,
+                    "{skin:?} {mode:?}: primary_container contrast {pc_ratio:.2} < 4.5"
+                );
+
+                // Deterministic host tone mapping & distinct 7-tone jewel array.
+                assert_eq!(host_tone_for_key(&p, "peer-alpha"), host_tone_for_key(&p, "peer-alpha"));
+                for i in 0..p.host_tones.len() {
+                    for j in (i + 1)..p.host_tones.len() {
+                        assert_ne!(p.host_tones[i].fg, p.host_tones[j].fg);
+                    }
+                }
+
+                // High-saturation screen thumbnail gradients cycle cleanly across indices.
+                let g0 = screen_thumb_gradient(&p, 0);
+                let g1 = screen_thumb_gradient(&p, 1);
+                let g6 = screen_thumb_gradient(&p, 6);
+                assert_ne!(g0, g1);
+                assert_eq!(g0, g6);
+            }
+        }
     }
 }

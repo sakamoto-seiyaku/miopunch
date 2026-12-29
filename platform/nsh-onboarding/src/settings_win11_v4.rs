@@ -1,15 +1,17 @@
 //! Windows 11 Fluent 2 full-page Settings (`Route::SettingsPage(page)`):
-//! 28px BreadcrumbBar header + unified 980px SettingsCard stack +
-//! shared Fluent ToggleSwitch, WinUI 3 ContentDialog modals, and complete
-//! NetworkAccessPolicy (`接入策略`) editor across all 5 real subpages.
+//! 28px BreadcrumbBar header + unified 820px SettingsCard stack +
+//! shared Fluent ToggleSwitch, opaque `ui_kit::fluent_content_dialog` modals,
+//! Sticky Commit Bar with `ui.net_policy_dirty` leave guard, terminal environment /
+//! WSL & secondary launcher configuration, and complete NetworkAccessPolicy (`接入策略`)
+//! editor across all 5 real subpages.
 
 use std::{collections::BTreeSet, rc::Rc};
 
 use miocube_types::{NodeId, VerifyingKeyId, host_ipc::LocalApiSecret};
-use nsh_base::{button, dialog, input};
+use nsh_base::{button, input};
 use nsh_core::{
     Color,
-    element::{AnyElement, dynamic, each, when},
+    element::{AnyElement, cleanup, dynamic, each, set_clipboard, when},
     prelude::*,
 };
 
@@ -17,12 +19,12 @@ use crate::{
     Route, SettingsSheetPage, Ui,
     devices_v3::{device_name, host_ready},
     node::{
-        AclService, AclServiceSummary, Action, CustomNodeCapability, CustomNodeProbeResult,
-        CustomNodeProbeUiState, CustomNodeSpec, DataRelayRule, LocalNetworkPrefs,
-        NetworkAccessPolicy, NetworkPolicyValidationError, OFFICIAL_CLOUDFLARE_STUN_URL,
-        OFFICIAL_HTTPS_OBSERVER_URL, OFFICIAL_IRC_SIGNALING_URL, OFFICIAL_IROH_RELAY_URL,
-        OFFICIAL_MQTT_SIGNALING_URL, ObservationRule, ObservationTransportKind,
-        RelayAuthProbeOutcome, SignalingRule, SignalingTransportKind, split_url_and_token,
+        AclService, AclServiceSummary, Action, CustomNodeCapability, CustomNodeProbeUiState,
+        CustomNodeSpec, DataRelayRule, LocalNetworkPrefs, NetworkAccessPolicy,
+        NetworkPolicyValidationError, OFFICIAL_CLOUDFLARE_STUN_URL, OFFICIAL_HTTPS_OBSERVER_URL,
+        OFFICIAL_IRC_SIGNALING_URL, OFFICIAL_IROH_RELAY_URL, OFFICIAL_MQTT_SIGNALING_URL,
+        ObservationRule, ObservationTransportKind, RelayAuthProbeOutcome, SignalingRule,
+        SignalingTransportKind, split_url_and_token,
     },
     recovery_v3::{button_row, recovery_save_view},
     settings_sheet_v4::{
@@ -38,79 +40,33 @@ use crate::{
     },
     shell_win11_v4::fluent_toggle_switch,
     terminal_launch::TERMINAL_APP_OPTIONS,
-    theme_v4::{AccentPreset, AppearanceMode},
-    ui_icons::{UiIcon, icon_view},
+    theme_v4::{AccentPreset, AppearanceMode, tabular_text},
+    ui_icons::{FLUENT_ICON_STROKE, UiIcon, icon_view_with_stroke},
     ui_kit::{
         ButtonVariant, Tone, UiPalette, action_button, action_button_sm, action_button_xs, badge,
-        grouped_node_id, inline_note,
+        fluent_content_dialog, grouped_node_id, inline_note,
     },
+    ui_preferences::DevSecondaryLauncher,
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RelayLeaveTarget {
-    SettingsRoot,
-    SettingsAdvanced,
-    Diagnostics,
-}
 
 /// Render the Windows 11 Fluent 2 full-page Settings route.
 pub(crate) fn render_page(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyElement {
-    let relay_dirty = signal(false);
-    let pending_leave = signal(None::<RelayLeaveTarget>);
+    if matches!(
+        page,
+        SettingsSheetPage::Relay | SettingsSheetPage::RelayFromDiag
+    ) {
+        return render_relay_page_shell(ui, page, p);
+    }
+
+    ui.net_policy_dirty.set(false);
 
     let body = match page {
         SettingsSheetPage::Root => root_page(ui, p),
         SettingsSheetPage::Advanced => advanced_page(ui, p),
         SettingsSheetPage::Backup => backup_page(ui, p),
-        SettingsSheetPage::Relay | SettingsSheetPage::RelayFromDiag => {
-            relay_page(ui, p, relay_dirty)
-        }
         SettingsSheetPage::LocalServices => local_services_page(ui, p),
+        SettingsSheetPage::Relay | SettingsSheetPage::RelayFromDiag => unreachable!(),
     };
-
-    let leave_dialog = when(
-        move || pending_leave.get().is_some(),
-        move || {
-            let body = view().child(
-                text("当前「接入策略」草稿尚未保存并生效，离开将放弃本次修改。")
-                    .text_size(px(13.0))
-                    .text_color(p.text_2),
-            );
-            let footer = view()
-                .flex_row()
-                .w_full()
-                .justify_end()
-                .gap(px(8.0))
-                .child(action_button_sm("留在本页", ButtonVariant::Secondary, p, move || {
-                    pending_leave.set(None);
-                }))
-                .child(action_button_sm("放弃修改并离开", ButtonVariant::Danger, p, move || {
-                    let target = pending_leave.get_untracked();
-                    pending_leave.set(None);
-                    relay_dirty.set(false);
-                    match target {
-                        Some(RelayLeaveTarget::SettingsRoot) => {
-                            ui.navigate(Route::SettingsPage(SettingsSheetPage::Root));
-                        }
-                        Some(RelayLeaveTarget::SettingsAdvanced) => {
-                            ui.navigate(Route::SettingsPage(SettingsSheetPage::Advanced));
-                        }
-                        Some(RelayLeaveTarget::Diagnostics) => {
-                            ui.navigate(Route::SettingsPage(SettingsSheetPage::Root));
-                            ui.open_diag(None);
-                        }
-                        None => {}
-                    }
-                }));
-            fluent_content_dialog(
-                "放弃未保存的修改？",
-                move || pending_leave.set(None),
-                body,
-                footer,
-                p,
-            )
-        },
-    );
 
     scroll()
         .flex_1()
@@ -124,23 +80,16 @@ pub(crate) fn render_page(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyE
                 .child(
                     view()
                         .w_full()
-                        .max_w(px(980.0))
-                        .px(px(36.0))
+                        .max_w(px(820.0))
+                        .px(px(32.0))
                         .pt(px(24.0))
                         .pb(px(32.0))
                         .flex_col()
                         .gap(px(16.0))
-                        .child(fluent_breadcrumb_bar(
-                            ui,
-                            page,
-                            relay_dirty,
-                            pending_leave,
-                            p,
-                        ))
+                        .child(fluent_breadcrumb_bar(ui, page, p))
                         .child(body),
                 ),
         )
-        .child(leave_dialog)
         .into_element()
 }
 
@@ -148,13 +97,11 @@ pub(crate) fn render_page(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyE
 // Fluent 2 native primitives
 // ---------------------------------------------------------------------------
 
-fn fluent_breadcrumb_bar(
-    ui: Ui,
-    page: SettingsSheetPage,
-    relay_dirty: Signal<bool>,
-    pending_leave: Signal<Option<RelayLeaveTarget>>,
-    p: UiPalette,
-) -> View {
+fn fluent_icon(icon: UiIcon, size_px: f32, stroke: Color) -> CanvasView {
+    icon_view_with_stroke(icon, size_px, stroke, FLUENT_ICON_STROKE)
+}
+
+fn fluent_breadcrumb_bar(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> View {
     let crumb_link = |label: &'static str, on_press: Rc<dyn Fn()>| {
         button()
             .accessibility_label(Some(SharedString::from(format!("返回 {label}"))))
@@ -163,6 +110,7 @@ fn fluent_breadcrumb_bar(
             .rounded(px(4.0))
             .bg(Color::TRANSPARENT)
             .hover(move |s| s.bg(p.bg_hover))
+            .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
             .on_press(move || on_press())
             .child(
                 text(label)
@@ -173,10 +121,11 @@ fn fluent_breadcrumb_bar(
     };
 
     let sep = || {
-        text("›")
-            .text_size(px(22.0))
-            .font_weight(FontWeight::NORMAL)
-            .text_color(p.text_3)
+        view()
+            .size(px(18.0))
+            .items_center()
+            .justify_center()
+            .child(fluent_icon(UiIcon::ChevronRight, 15.0, p.text_3))
     };
 
     let current = |label: &'static str| {
@@ -190,7 +139,7 @@ fn fluent_breadcrumb_bar(
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(4.0))
         .pb(px(4.0));
 
     match page {
@@ -224,24 +173,12 @@ fn fluent_breadcrumb_bar(
             bar = bar
                 .child(crumb_link(
                     "设置",
-                    Rc::new(move || {
-                        if relay_dirty.get_untracked() {
-                            pending_leave.set(Some(RelayLeaveTarget::SettingsRoot));
-                        } else {
-                            ui.navigate(Route::SettingsPage(SettingsSheetPage::Root));
-                        }
-                    }),
+                    Rc::new(move || ui.navigate(Route::SettingsPage(SettingsSheetPage::Root))),
                 ))
                 .child(sep())
                 .child(crumb_link(
                     "进阶能力与调试",
-                    Rc::new(move || {
-                        if relay_dirty.get_untracked() {
-                            pending_leave.set(Some(RelayLeaveTarget::SettingsAdvanced));
-                        } else {
-                            ui.navigate(Route::SettingsPage(SettingsSheetPage::Advanced));
-                        }
-                    }),
+                    Rc::new(move || ui.navigate(Route::SettingsPage(SettingsSheetPage::Advanced))),
                 ))
                 .child(sep())
                 .child(current("接入策略"));
@@ -251,8 +188,8 @@ fn fluent_breadcrumb_bar(
                 .child(crumb_link(
                     "连接体检",
                     Rc::new(move || {
-                        if relay_dirty.get_untracked() {
-                            pending_leave.set(Some(RelayLeaveTarget::Diagnostics));
+                        if ui.net_policy_dirty.get_untracked() {
+                            ui.navigate(Route::SettingsPage(SettingsSheetPage::Root));
                         } else {
                             ui.navigate(Route::SettingsPage(SettingsSheetPage::Root));
                             ui.open_diag(None);
@@ -285,7 +222,7 @@ fn fluent_section_header(
         .items_center()
         .justify_between()
         .gap(px(10.0))
-        .pt(px(6.0))
+        .pt(px(4.0))
         .child(
             view()
                 .flex_row()
@@ -310,6 +247,7 @@ fn fluent_card(p: UiPalette) -> View {
         .bg(p.bg_card)
         .border_1()
         .border_color(p.border)
+        .border_b_color(p.ctrl_border_bottom)
         .overflow_hidden()
 }
 
@@ -337,7 +275,34 @@ fn fluent_icon_slot(icon: UiIcon, p: UiPalette) -> View {
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .child(icon_view(icon, 17.0, p.text_2))
+        .child(fluent_icon(icon, 17.0, p.text_2))
+}
+
+fn fluent_expander_toggle_button(
+    a11y_label: &'static str,
+    expanded: Signal<bool>,
+    p: UiPalette,
+) -> AnyElement {
+    button()
+        .accessibility_label(Some(SharedString::from(a11y_label)))
+        .size(px(28.0))
+        .flex_shrink_0()
+        .rounded(px(4.0))
+        .bg(Color::TRANSPARENT)
+        .hover(move |s| s.bg(p.bg_hover))
+        .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+        .items_center()
+        .justify_center()
+        .on_press(move || expanded.set(!expanded.get_untracked()))
+        .child(dynamic(move || {
+            let icon = if expanded.get() {
+                UiIcon::ChevronDown
+            } else {
+                UiIcon::ChevronRight
+            };
+            fluent_icon(icon, 14.0, p.text_2)
+        }))
+        .into_element()
 }
 
 fn fluent_nav_card(
@@ -355,7 +320,9 @@ fn fluent_nav_card(
         .bg(p.bg_card)
         .border_1()
         .border_color(p.border)
+        .border_b_color(p.ctrl_border_bottom)
         .hover(move |s| s.bg(p.bg_hover).border_color(p.card_hover_border))
+        .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
         .on_press(on_press)
         .child(
             fluent_card_header_row()
@@ -387,100 +354,8 @@ fn fluent_nav_card(
                         .flex_shrink_0()
                         .items_center()
                         .gap(px(8.0))
-                        .child(text(trailing).text_size(px(12.5)).text_color(p.text_2))
-                        .child(text("›").text_size(px(16.0)).text_color(p.text_3)),
-                ),
-        )
-        .into_element()
-}
-
-/// Authentic WinUI 3 `ContentDialog`: left-aligned 20px SemiBold title, no top-right X,
-/// dedicated recessed footer bar.
-fn fluent_content_dialog(
-    title: impl Into<String>,
-    on_cancel: impl Fn() + 'static,
-    body: View,
-    footer: View,
-    p: UiPalette,
-) -> AnyElement {
-    let title = title.into();
-    let on_cancel = Rc::new(on_cancel);
-    let cancel_esc = on_cancel.clone();
-    let cancel_scrim = on_cancel;
-    let scrim_color = crate::theme_v4::fluent_dialog_scrim_bg(p);
-    let dialog_shadow = crate::theme_v4::fluent_dialog_shadow(p);
-
-    dialog()
-        .label(title.clone())
-        .animation(ModalAnimation::None)
-        .on_cancel(move || cancel_esc())
-        .child(
-            view()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .p(px(20.0))
-                .child(
-                    view()
-                        .absolute()
-                        .inset_0()
-                        .bg(scrim_color)
-                        .focusable(false)
-                        .accessible(false)
-                        .on_press(move || cancel_scrim()),
-                )
-                .child(
-                    view()
-                        .w(px(480.0))
-                        .max_w(relative(0.94))
-                        .max_h(relative(0.88))
-                        .flex_col()
-                        .rounded(px(8.0))
-                        .bg(if p.is_dark() {
-                            Color::rgba(44, 44, 44, 255)
-                        } else {
-                            Color::rgba(255, 255, 255, 255)
-                        })
-                        .border_1()
-                        .border_color(p.border_strong)
-                        .overflow_hidden()
-                        .shadow([BoxShadow {
-                            offset_y: px(28.0),
-                            blur: px(64.0),
-                            color: dialog_shadow,
-                            ..BoxShadow::default()
-                        }])
-                        .child(
-                            scroll().min_h(px(0.0)).flex_shrink(1.0).child(
-                                view()
-                                    .flex_col()
-                                    .gap(px(14.0))
-                                    .px(px(24.0))
-                                    .pt(px(22.0))
-                                    .pb(px(18.0))
-                                    .child(
-                                        text(title)
-                                            .text_size(px(20.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_1),
-                                    )
-                                    .child(body),
-                            ),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .flex_shrink_0()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .px(px(24.0))
-                                .py(px(14.0))
-                                .bg(p.bg_subtle)
-                                .border_t_1()
-                                .border_t_color(p.border)
-                                .child(footer),
-                        ),
+                        .child(tabular_text(trailing).text_size(px(12.5)).text_color(p.text_2))
+                        .child(fluent_icon(UiIcon::ChevronRight, 14.0, p.text_3)),
                 ),
         )
         .into_element()
@@ -497,19 +372,33 @@ fn fluent_expander_body(p: UiPalette) -> View {
         .border_t_color(p.border)
 }
 
+fn fluent_expander_subrow(border_top: bool, p: UiPalette) -> View {
+    view()
+        .flex_row()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .when(border_top, |v| {
+            v.pt(px(10.0)).border_t_1().border_t_color(p.border)
+        })
+}
+
 // ---------------------------------------------------------------------------
-// Subpage 1: Root
+// Subpage 1: Root (strictly 6 cohesive Fluent 2 SettingsCards)
 // ---------------------------------------------------------------------------
 
 fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
     let state = ui.state;
     let editing_name = signal(false);
     let name_draft = signal(String::new());
+    let appearance_expanded = signal(false);
+    let runtime_expanded = signal(false);
     let display_name = display_name_memo(state);
     let has_alias = computed(move || state.with(|s| s.has_device_alias));
     let advanced_summary = advanced_summary_memo(ui);
 
-    // 1. Device identity card (SettingsExpander)
+    // Card 1: 本机名称 (SettingsExpander)
     let card_name = fluent_card(p)
         .child(
             fluent_card_header_row()
@@ -547,6 +436,7 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
                         action_button_sm("收起", ButtonVariant::Ghost, p, move || {
                             editing_name.set(false);
                         })
+                        .rounded(px(4.0))
                         .into_element()
                     } else {
                         view()
@@ -557,11 +447,15 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
                                 action_button_sm("恢复默认", ButtonVariant::Ghost, p, move || {
                                     ui.send(Action::UseSystemName);
                                 })
+                                .rounded(px(4.0))
                             }))
-                            .child(action_button_sm("编辑", ButtonVariant::Secondary, p, move || {
-                                name_draft.set(display_name.get_untracked());
-                                editing_name.set(true);
-                            }))
+                            .child(
+                                action_button_sm("编辑", ButtonVariant::Secondary, p, move || {
+                                    name_draft.set(display_name.get_untracked());
+                                    editing_name.set(true);
+                                })
+                                .rounded(px(4.0)),
+                            )
                             .into_element()
                     }
                 })),
@@ -572,6 +466,7 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
                 fluent_expander_body(p)
                     .child(
                         style_input(input(), p)
+                            .rounded(px(4.0))
                             .label("本机名称")
                             .placeholder("输入新名称")
                             .value(move || name_draft.get())
@@ -598,6 +493,7 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
                                     },
                                     p,
                                 )
+                                .rounded(px(4.0))
                             }))
                             .child(when(
                                 move || has_alias.get(),
@@ -611,22 +507,26 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
                                             editing_name.set(false);
                                         },
                                     )
+                                    .rounded(px(4.0))
                                 },
                             ))
-                            .child(action_button_sm("取消", ButtonVariant::Ghost, p, move || {
-                                editing_name.set(false);
-                            })),
+                            .child(
+                                action_button_sm("取消", ButtonVariant::Ghost, p, move || {
+                                    editing_name.set(false);
+                                })
+                                .rounded(px(4.0)),
+                            ),
                     )
             },
         ));
 
-    // 2. Appearance section (Fluent 2 Personalization)
-    let appearance_group = fluent_appearance_section(ui, p);
+    // Card 2: 外观 (Unified SettingsExpander: mode segmented bar in header; system accent + 6 swatches inside)
+    let card_appearance = fluent_appearance_card(ui, appearance_expanded, p);
 
-    // 3. Runtime & connectivity section
-    let card_autostart = fluent_autostart_card(ui, p);
-    let card_tray = fluent_tray_card(ui, p);
-    let card_sync = fluent_sync_card(ui, p);
+    // Card 3: 启动与常驻 (Unified SettingsExpander: autostart in header; tray + background sync + quit inside)
+    let card_runtime = fluent_runtime_card(ui, runtime_expanded, p);
+
+    // Card 4: 连接体检
     let card_diag = fluent_nav_card(
         UiIcon::Activity,
         "连接体检",
@@ -636,7 +536,7 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
         p,
     );
 
-    // 4. Security & Advanced section
+    // Card 5: 安全、备份与退出网络
     let card_backup = fluent_nav_card(
         UiIcon::Shield,
         "安全、备份与退出网络",
@@ -645,324 +545,279 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
         move || ui.navigate(Route::SettingsPage(SettingsSheetPage::Backup)),
         p,
     );
+
+    // Card 6: 进阶能力与调试
     let card_advanced = fluent_nav_card(
         UiIcon::Settings,
         "进阶能力与调试",
-        "开启远程开发、虚拟私网、实时诊断条与接入策略选项",
+        "远程开发、虚拟私网、实时诊断条与接入策略选项",
         move || advanced_summary.get(),
         move || ui.navigate(Route::SettingsPage(SettingsSheetPage::Advanced)),
         p,
     );
 
-    let card_quit = fluent_desktop_quit_card(ui, p);
-
-    let mut runtime_stack = fluent_card_stack().child(card_autostart);
-    if let Some(tray) = card_tray {
-        runtime_stack = runtime_stack.child(tray);
-    }
-    runtime_stack = runtime_stack.child(card_sync).child(card_diag);
-
-    view()
-        .flex_col()
-        .w_full()
-        .gap(px(18.0))
-        .child(
-            view()
-                .flex_col()
-                .gap(px(8.0))
-                .child(fluent_section_heading("设备", p))
-                .child(fluent_card_stack().child(card_name)),
-        )
-        .child(appearance_group)
-        .child(
-            view()
-                .flex_col()
-                .gap(px(8.0))
-                .child(fluent_section_heading("运行与常驻", p))
-                .child(runtime_stack),
-        )
-        .child(
-            view()
-                .flex_col()
-                .gap(px(8.0))
-                .child(fluent_section_heading("安全与进阶", p))
-                .child(fluent_card_stack().child(card_backup).child(card_advanced)),
-        )
-        .child(card_quit)
+    fluent_card_stack()
+        .child(card_name)
+        .child(card_appearance)
+        .child(card_runtime)
+        .child(card_diag)
+        .child(card_backup)
+        .child(card_advanced)
         .into_element()
 }
 
-fn fluent_appearance_section(ui: Ui, p: UiPalette) -> View {
-    let mode_card = fluent_card(p).child(
-        fluent_card_header_row()
-            .flex_wrap()
-            .child(
-                view()
-                    .flex_row()
-                    .flex_1()
-                    .min_w(px(200.0))
-                    .items_center()
-                    .gap(px(14.0))
-                    .child(fluent_icon_slot(UiIcon::Monitor, p))
-                    .child(
-                        view()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .gap(px(2.0))
-                            .child(fluent_card_title("选择你的模式", p))
-                            .child(
-                                text(move || appearance_summary(ui.theme_config.get()))
-                                    .text_size(px(12.0))
-                                    .text_color(p.text_2),
-                            ),
-                    ),
-            )
-            .child(dynamic(move || {
-                let active_mode = ui.theme_config.get().appearance;
-                AppearanceMode::ALL.into_iter().fold(
-                    view()
-                        .flex_row()
+fn fluent_appearance_card(ui: Ui, expanded: Signal<bool>, p: UiPalette) -> View {
+    let mode_segmented = dynamic(move || {
+        let active_mode = ui.theme_config.get().appearance;
+        AppearanceMode::ALL.into_iter().fold(
+            view()
+                .flex_row()
+                .items_center()
+                .h(px(30.0))
+                .gap(px(2.0))
+                .p(px(2.0))
+                .rounded(px(4.0))
+                .bg(p.bg_subtle)
+                .border_1()
+                .border_color(p.border),
+            |bar, mode| {
+                let active = active_mode == mode;
+                bar.child(
+                    button()
+                        .accessibility_label(Some(SharedString::from(mode.label())))
+                        .px(px(10.0))
+                        .h(px(24.0))
+                        .rounded(px(3.0))
                         .items_center()
-                        .h(px(32.0))
-                        .gap(px(2.0))
-                        .p(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(p.bg_subtle)
+                        .justify_center()
                         .border_1()
-                        .border_color(p.border),
-                    |bar, mode| {
-                        let active = active_mode == mode;
-                        bar.child(
-                            button()
-                                .accessibility_label(Some(SharedString::from(mode.label())))
-                                .px(px(12.0))
-                                .h(px(26.0))
-                                .rounded(px(3.0))
-                                .items_center()
-                                .justify_center()
-                                .border_1()
-                                .bg(if active {
-                                    p.bg_card
-                                } else {
-                                    Color::TRANSPARENT
-                                })
-                                .border_color(if active {
-                                    p.border
-                                } else {
-                                    Color::TRANSPARENT
-                                })
-                                .when(!active, |b| b.hover(move |s| s.bg(p.bg_hover)))
-                                .on_press(move || switch_theme_appearance(ui, mode))
-                                .child(
-                                    text(mode.label())
-                                        .text_size(px(12.0))
-                                        .font_weight(if active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if active { p.text_1 } else { p.text_2 }),
-                                ),
-                        )
-                    },
-                )
-            })),
-    );
-
-    let system_accent_card = fluent_card(p).child(
-        fluent_card_header_row()
-            .child(
-                view()
-                    .flex_row()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .items_center()
-                    .gap(px(14.0))
-                    .child(fluent_icon_slot(UiIcon::Settings, p))
-                    .child(
-                        view()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .gap(px(2.0))
-                            .child(fluent_card_title("跟随 Windows 系统主题色", p))
-                            .child(
-                                text("自动同步系统个性化强调色；关闭或点选下方预设可自定义。")
-                                    .text_size(px(12.0))
-                                    .text_color(p.text_2),
-                            ),
-                    ),
-            )
-            .child(fluent_toggle_switch(
-                Some(SharedString::from("跟随 Windows 系统主题色")),
-                move || ui.theme_config.get().use_dynamic_system_accent,
-                false,
-                true,
-                move |next| toggle_dynamic_accent(ui, next),
-                p,
-            )),
-    );
-
-    let swatch_matrix_card = fluent_card(p)
-        .child(
-            fluent_card_header_row()
-                .child(
-                    view()
-                        .flex_col()
-                        .flex_1()
-                        .gap(px(2.0))
-                        .child(fluent_card_title("强调色预设", p))
+                        .bg(if active {
+                            crate::theme_v4::fluent_segmented_active_bg(p)
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .border_color(if active {
+                            p.border_strong
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .when(!active, |b| b.hover(move |s| s.bg(p.bg_hover)))
+                        .on_press(move || switch_theme_appearance(ui, mode))
                         .child(
-                            text(move || {
-                                let cfg = ui.theme_config.get();
-                                if cfg.use_dynamic_system_accent {
-                                    "当前已跟随系统主题色，点击任意色块将切换为自定义预设。"
-                                        .to_owned()
+                            text(mode.label())
+                                .text_size(px(12.0))
+                                .font_weight(if active {
+                                    FontWeight::MEDIUM
                                 } else {
-                                    format!("当前强调色：{}", cfg.accent.label())
-                                }
-                            })
-                            .text_size(px(12.0))
-                            .text_color(p.text_2),
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if active { p.text_1 } else { p.text_2 }),
                         ),
                 )
-                .child(dynamic(move || {
-                    let cfg = ui.theme_config.get();
-                    AccentPreset::ALL.into_iter().fold(
-                        view().flex_row().flex_wrap().items_center().gap(px(8.0)),
-                        |row, preset| {
-                            let selected =
-                                !cfg.use_dynamic_system_accent && cfg.accent == preset;
-                            let swatch = theme_accent_swatch(preset);
-                            row.child(
-                                button()
-                                    .accessibility_label(Some(SharedString::from(preset.label())))
-                                    .size(px(24.0))
-                                    .rounded(px(4.0))
-                                    .bg(swatch)
-                                    .items_center()
-                                    .justify_center()
-                                    .when(selected, |b| b.border_2().border_color(p.text_1))
-                                    .when(!selected, |b| {
-                                        b.border_1()
-                                            .border_color(p.border)
-                                            .hover(move |s| s.border_color(p.text_2))
-                                    })
-                                    .on_press(move || switch_theme_accent(ui, preset))
-                                    .child(selected.then(|| {
-                                        text("✓")
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(p.on_accent)
-                                    })),
-                            )
-                        },
-                    )
-                })),
-        );
-
-    view()
-        .flex_col()
-        .gap(px(8.0))
-        .child(fluent_section_heading("外观", p))
-        .child(
-            fluent_card_stack()
-                .child(mode_card)
-                .child(system_accent_card)
-                .child(swatch_matrix_card),
+            },
         )
+    });
+
+    fluent_card(p)
+        .child(
+            fluent_card_header_row()
+                .flex_wrap()
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .items_center()
+                        .gap(px(14.0))
+                        .child(fluent_icon_slot(UiIcon::Monitor, p))
+                        .child(
+                            view()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(2.0))
+                                .child(fluent_card_title("外观", p))
+                                .child(
+                                    text(move || appearance_summary(ui.theme_config.get()))
+                                        .text_size(px(12.0))
+                                        .text_color(p.text_2),
+                                ),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(mode_segmented)
+                        .child(fluent_expander_toggle_button(
+                            "展开强调色与主题色设置",
+                            expanded,
+                            p,
+                        )),
+                ),
+        )
+        .child(when(
+            move || expanded.get(),
+            move || {
+                fluent_expander_body(p)
+                    .child(
+                        fluent_expander_subrow(false, p)
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(fluent_card_title("跟随 Windows 系统主题色", p))
+                                    .child(
+                                        text("自动同步系统个性化强调色，点击下方色块可切换为自定义预设。")
+                                            .text_size(px(12.0))
+                                            .text_color(p.text_2),
+                                    ),
+                            )
+                            .child(fluent_toggle_switch(
+                                Some(SharedString::from("跟随 Windows 系统主题色")),
+                                move || ui.theme_config.get().use_dynamic_system_accent,
+                                false,
+                                true,
+                                move |next| toggle_dynamic_accent(ui, next),
+                                p,
+                            )),
+                    )
+                    .child(
+                        fluent_expander_subrow(true, p)
+                            .flex_wrap()
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(160.0))
+                                    .gap(px(2.0))
+                                    .child(fluent_card_title("强调色预设", p))
+                                    .child(
+                                        text(move || {
+                                            let cfg = ui.theme_config.get();
+                                            if cfg.use_dynamic_system_accent {
+                                                "当前已跟随系统主题色".to_owned()
+                                            } else {
+                                                format!("当前预设：{}", cfg.accent.label())
+                                            }
+                                        })
+                                        .text_size(px(12.0))
+                                        .text_color(p.text_2),
+                                    ),
+                            )
+                            .child(dynamic(move || {
+                                let cfg = ui.theme_config.get();
+                                AccentPreset::ALL.into_iter().fold(
+                                    view().flex_row().flex_wrap().items_center().gap(px(8.0)),
+                                    |row, preset| {
+                                        let selected = !cfg.use_dynamic_system_accent
+                                            && cfg.accent == preset;
+                                        let swatch = theme_accent_swatch(preset);
+                                        row.child(
+                                            button()
+                                                .accessibility_label(Some(SharedString::from(
+                                                    preset.label(),
+                                                )))
+                                                .size(px(24.0))
+                                                .rounded(px(4.0))
+                                                .bg(swatch)
+                                                .items_center()
+                                                .justify_center()
+                                                .when(selected, |b| {
+                                                    b.border_2().border_color(p.text_1)
+                                                })
+                                                .when(!selected, |b| {
+                                                    b.border_1()
+                                                        .border_color(p.switch_off_border)
+                                                        .hover(move |s| s.border_color(p.text_1))
+                                                })
+                                                .on_press(move || switch_theme_accent(ui, preset))
+                                                .child(selected.then(|| {
+                                                    fluent_icon(UiIcon::Check, 13.0, p.on_accent)
+                                                })),
+                                        )
+                                    },
+                                )
+                            })),
+                    )
+            },
+        ))
 }
 
-fn fluent_autostart_card(ui: Ui, p: UiPalette) -> View {
+fn fluent_runtime_card(ui: Ui, expanded: Signal<bool>, p: UiPalette) -> View {
+    let paused = computed(move || ui.state.with(|s| s.network_paused));
+
     #[cfg(target_os = "android")]
-    {
+    let autostart_switch = {
         let boot_enabled = computed(move || {
             ui.state
                 .with(|s| matches!(s.auto_start_on_boot, Some(Ok(true))))
         });
-        let boot_ready =
-            computed(move || ui.state.with(|s| matches!(s.auto_start_on_boot, Some(Ok(_)))));
-        fluent_card(p).child(
-            fluent_card_header_row()
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .items_center()
-                        .gap(px(14.0))
-                        .child(fluent_icon_slot(UiIcon::Devices, p))
-                        .child(
-                            view()
-                                .flex_col()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .gap(px(2.0))
-                                .child(fluent_card_title("开机自动启动", p))
-                                .child(
-                                    text("设备重启后自动启动 MioCube 后台服务。")
-                                        .text_size(px(12.0))
-                                        .text_color(p.text_2),
-                                ),
-                        ),
-                )
-                .child(dynamic(move || {
-                    fluent_toggle_switch(
-                        Some(SharedString::from("开机自动启动")),
-                        move || boot_enabled.get(),
-                        !boot_ready.get(),
-                        true,
-                        move |next| ui.send(Action::SetAutoStartOnBoot(next)),
-                        p,
-                    )
-                })),
-        )
-    }
+        let boot_ready = computed(move || {
+            ui.state
+                .with(|s| matches!(s.auto_start_on_boot, Some(Ok(_))))
+        });
+        dynamic(move || {
+            fluent_toggle_switch(
+                Some(SharedString::from("开机自动启动")),
+                move || boot_enabled.get(),
+                !boot_ready.get(),
+                true,
+                move |next| ui.send(Action::SetAutoStartOnBoot(next)),
+                p,
+            )
+        })
+        .into_element()
+    };
 
     #[cfg(not(target_os = "android"))]
-    {
+    let autostart_switch = {
         let autostart_enabled = computed(move || ui.state.with(|s| s.effective_desktop_autostart()));
-        fluent_card(p).child(
-            fluent_card_header_row()
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .items_center()
-                        .gap(px(14.0))
-                        .child(fluent_icon_slot(UiIcon::Desktop, p))
-                        .child(
-                            view()
-                                .flex_col()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .gap(px(2.0))
-                                .child(fluent_card_title("开机自动启动", p))
-                                .child(
-                                    text("系统登录后自动启动 MioCube 并保持后台连接。")
-                                        .text_size(px(12.0))
-                                        .text_color(p.text_2),
-                                ),
-                        ),
-                )
-                .child(fluent_toggle_switch(
-                    Some(SharedString::from("开机自动启动")),
-                    move || autostart_enabled.get(),
-                    false,
-                    true,
-                    move |next| ui.send(Action::SetDesktopAutostart(next)),
-                    p,
-                )),
+        fluent_toggle_switch(
+            Some(SharedString::from("开机自动启动")),
+            move || autostart_enabled.get(),
+            false,
+            true,
+            move |next| ui.send(Action::SetDesktopAutostart(next)),
+            p,
         )
-    }
-}
+    };
 
-fn fluent_tray_card(ui: Ui, p: UiPalette) -> Option<View> {
-    #[cfg(windows)]
-    {
-        Some(fluent_card(p).child(
+    let summary_text = move || {
+        let mut parts: Vec<&'static str> = Vec::new();
+        #[cfg(not(target_os = "android"))]
+        if ui.state.with(|s| s.effective_desktop_autostart()) {
+            parts.push("开机自启");
+        } else {
+            parts.push("手动启动");
+        }
+        #[cfg(target_os = "android")]
+        if ui
+            .state
+            .with(|s| matches!(s.auto_start_on_boot, Some(Ok(true))))
+        {
+            parts.push("开机自启");
+        } else {
+            parts.push("手动启动");
+        }
+        #[cfg(windows)]
+        if ui.close_to_tray.get() {
+            parts.push("收入托盘");
+        }
+        if paused.get() {
+            parts.push("联网已暂停");
+        } else {
+            parts.push("后台在线");
+        }
+        parts.join(" · ")
+    };
+
+    fluent_card(p)
+        .child(
             fluent_card_header_row()
                 .child(
                     view()
@@ -971,137 +826,148 @@ fn fluent_tray_card(ui: Ui, p: UiPalette) -> Option<View> {
                         .min_w(px(0.0))
                         .items_center()
                         .gap(px(14.0))
-                        .child(fluent_icon_slot(UiIcon::Devices, p))
+                        .child(fluent_icon_slot(UiIcon::Power, p))
                         .child(
                             view()
                                 .flex_col()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .gap(px(2.0))
-                                .child(fluent_card_title("关闭窗口时收入托盘常驻", p))
-                                .child(
-                                    text("关闭主窗口时隐藏到系统托盘并保持在线，不退出应用。")
-                                        .text_size(px(12.0))
-                                        .text_color(p.text_2),
-                                ),
+                                .child(fluent_card_title("开机自启与后台常驻", p))
+                                .child(text(summary_text).text_size(px(12.0)).text_color(p.text_2)),
                         ),
                 )
-                .child(fluent_toggle_switch(
-                    Some(SharedString::from("关闭窗口时收入托盘常驻")),
-                    move || ui.close_to_tray.get(),
-                    false,
-                    true,
-                    move |next| ui.set_close_to_tray(next),
-                    p,
-                )),
-        ))
-    }
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(autostart_switch)
+                        .child(fluent_expander_toggle_button(
+                            "展开后台常驻与退出选项",
+                            expanded,
+                            p,
+                        )),
+                ),
+        )
+        .child(when(
+            move || expanded.get(),
+            move || {
+                let mut body = fluent_expander_body(p);
 
-    #[cfg(not(windows))]
-    {
-        let _ = (ui, p);
-        None
-    }
-}
-
-fn fluent_sync_card(ui: Ui, p: UiPalette) -> View {
-    let paused = computed(move || ui.state.with(|s| s.network_paused));
-    fluent_card(p).child(
-        fluent_card_header_row()
-            .child(
-                view()
-                    .flex_row()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .items_center()
-                    .gap(px(14.0))
-                    .child(fluent_icon_slot(UiIcon::Network, p))
-                    .child(
-                        view()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .gap(px(2.0))
-                            .child(fluent_card_title("后台保活与同步", p))
+                #[cfg(windows)]
+                {
+                    body = body.child(
+                        fluent_expander_subrow(false, p)
                             .child(
-                                text(move || {
-                                    if paused.get() {
-                                        "联网协作已暂停，保留本机身份与配置，可随时恢复连接。"
-                                    } else {
-                                        "保持后台在线并自动同步成员设备协作通道。"
-                                    }
-                                })
-                                .text_size(px(12.0))
-                                .text_color(p.text_2),
-                            ),
-                    ),
-            )
-            .child(fluent_toggle_switch(
-                Some(SharedString::from("后台保活与同步")),
-                move || !paused.get(),
-                false,
-                true,
-                move |active| {
-                    ui.send(if active {
-                        Action::ResumeNetwork
-                    } else {
-                        Action::PauseNetwork
-                    });
-                },
-                p,
-            )),
-    )
-}
+                                view()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(fluent_card_title("关闭窗口时收入托盘常驻", p))
+                                    .child(
+                                        text("隐藏到系统托盘并保持在线，不退出应用。")
+                                            .text_size(px(12.0))
+                                            .text_color(p.text_2),
+                                    ),
+                            )
+                            .child(fluent_toggle_switch(
+                                Some(SharedString::from("关闭窗口时收入托盘常驻")),
+                                move || ui.close_to_tray.get(),
+                                false,
+                                true,
+                                move |next| ui.set_close_to_tray(next),
+                                p,
+                            )),
+                    );
+                }
 
-fn fluent_desktop_quit_card(ui: Ui, p: UiPalette) -> Option<AnyElement> {
-    #[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
-    {
-        let mode = computed(move || ui.state.with(|s| s.runtime_mode.clone()));
-        Some(
-            view()
-                .flex_col()
-                .gap(px(8.0))
-                .child(fluent_section_heading("应用生命周期", p))
-                .child(fluent_card(p).child(dynamic(move || {
-                    let blocker = ui.state.with(|s| s.desktop_exit_blocker());
-                    let is_service = mode.get().is_service_attached();
-                    let (detail, label) = if is_service {
-                        (
-                            "关闭桌面界面后，底层服务将继续保持基础连接；重新打开 MioCube 即恢复桌面应用。",
-                            "退出应用",
-                        )
-                    } else {
-                        ("停止本机节点并断开网络连接。", "退出 MioCube")
-                    };
-                    let btn = if blocker.is_some() {
-                        crate::ui_kit::action_button_sm_disabled(label, ButtonVariant::Danger, p)
-                    } else {
-                        action_button_sm(label, ButtonVariant::Danger, p, move || ui.quit())
-                    };
-                    fluent_card_header_row()
+                let has_tray_above = cfg!(windows);
+                body = body.child(
+                    fluent_expander_subrow(has_tray_above, p)
                         .child(
                             view()
                                 .flex_col()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .gap(px(2.0))
-                                .child(fluent_card_title("退出应用", p))
+                                .child(fluent_card_title("后台保活与同步", p))
                                 .child(
-                                    text(blocker.unwrap_or(detail))
-                                        .text_size(px(12.0))
-                                        .text_color(p.text_2),
+                                    text(move || {
+                                        if paused.get() {
+                                            "联网协作已暂停，保留本机身份与配置，可随时恢复。"
+                                        } else {
+                                            "保持后台在线并自动同步成员设备协作通道。"
+                                        }
+                                    })
+                                    .text_size(px(12.0))
+                                    .text_color(p.text_2),
                                 ),
                         )
-                        .child(btn)
-                })))
-                .into_element(),
-        )
-    }
-    #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-gui"))))]
-    {
-        let _ = (ui, p);
-        None
-    }
+                        .child(fluent_toggle_switch(
+                            Some(SharedString::from("后台保活与同步")),
+                            move || !paused.get(),
+                            false,
+                            true,
+                            move |active| {
+                                ui.send(if active {
+                                    Action::ResumeNetwork
+                                } else {
+                                    Action::PauseNetwork
+                                });
+                            },
+                            p,
+                        )),
+                );
+
+                #[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
+                {
+                    let mode = computed(move || ui.state.with(|s| s.runtime_mode.clone()));
+                    body = body.child(dynamic(move || {
+                        let blocker = ui.state.with(|s| s.desktop_exit_blocker());
+                        let is_service = mode.get().is_service_attached();
+                        let (detail, label) = if is_service {
+                            (
+                                "关闭桌面界面，底层服务继续保持基础连接。",
+                                "退出应用",
+                            )
+                        } else {
+                            ("停止本机节点并断开网络连接。", "退出 MioCube")
+                        };
+                        let btn = if blocker.is_some() {
+                            crate::ui_kit::action_button_sm_disabled(
+                                label,
+                                ButtonVariant::Danger,
+                                p,
+                            )
+                            .rounded(px(4.0))
+                        } else {
+                            action_button_sm(label, ButtonVariant::Danger, p, move || ui.quit())
+                                .rounded(px(4.0))
+                        };
+                        fluent_expander_subrow(true, p)
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(fluent_card_title("退出应用", p))
+                                    .child(
+                                        text(blocker.unwrap_or(detail))
+                                            .text_size(px(12.0))
+                                            .text_color(p.text_2),
+                                    ),
+                            )
+                            .child(btn)
+                    }));
+                }
+
+                body
+            },
+        ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1129,16 +995,31 @@ fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
             }
         })
     });
+    let local_services_trailing = computed(move || {
+        ui.state.with(|s| {
+            let prov = s
+                .host_features
+                .as_ref()
+                .and_then(|f| f.terminal_provider.as_ref())
+                .or(s.terminal_provider.as_ref());
+            if let Some(distro) = prov.and_then(|cfg| cfg.distribution.as_deref()) {
+                return format!("WSL · {distro}");
+            }
+            if let Some(ver) = s
+                .terminal_environments
+                .as_ref()
+                .and_then(|env| env.version.as_deref())
+            {
+                return ver.to_owned();
+            }
+            "查看".to_owned()
+        })
+    });
 
     view()
         .flex_col()
         .w_full()
         .gap(px(16.0))
-        .child(
-            text("这些选项面向远程开发与网络排障场景。开启后将在左侧导航栏显示对应工作区，或于窗口底部展示实时诊断状态条。")
-                .text_size(px(13.0))
-                .text_color(p.text_2),
-        )
         .child(
             view()
                 .flex_col()
@@ -1164,7 +1045,7 @@ fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
                                                 .gap(px(2.0))
                                                 .child(fluent_card_title("远程开发", p))
                                                 .child(
-                                                    text("在左侧导航启用「远程开发」，管理远程终端、端口转发与本机开放端口。")
+                                                    text("启用左侧「远程开发」工作区，管理远程终端、端口转发与内网 Web 服务。")
                                                         .text_size(px(12.0))
                                                         .text_color(p.text_2),
                                                 ),
@@ -1188,7 +1069,7 @@ fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
                                         .min_w(px(0.0))
                                         .items_center()
                                         .gap(px(14.0))
-                                        .child(fluent_icon_slot(UiIcon::Server, p))
+                                        .child(fluent_icon_slot(UiIcon::Mesh, p))
                                         .child(
                                             view()
                                                 .flex_col()
@@ -1197,7 +1078,7 @@ fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
                                                 .gap(px(2.0))
                                                 .child(fluent_card_title("虚拟私网", p))
                                                 .child(
-                                                    text("在左侧导航启用「虚拟私网」，管理私网设备、远端局域网与访问规则。")
+                                                    text("启用左侧「虚拟私网」工作区，管理私网设备、子网路由与访问规则。")
                                                         .text_size(px(12.0))
                                                         .text_color(p.text_2),
                                                 ),
@@ -1230,7 +1111,7 @@ fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
                                                 .gap(px(2.0))
                                                 .child(fluent_card_title("开发者实时诊断条", p))
                                                 .child(
-                                                    text("在窗口底部显示单行连接状态条（服务状态、直连设备数、RTT、虚拟私网）。")
+                                                    text("在窗口底部显示单行连接状态条（直连数、延迟与虚拟私网状态）。")
                                                         .text_size(px(12.0))
                                                         .text_color(p.text_2),
                                                 ),
@@ -1249,57 +1130,7 @@ fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
         )
         .child(when(
             move || ui.dev_lens_enabled.get(),
-            move || {
-                view()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(fluent_section_heading("终端偏好", p))
-                    .child(fluent_card(p).child(
-                        fluent_card_header_row()
-                            .flex_wrap()
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .flex_1()
-                                    .min_w(px(200.0))
-                                    .items_center()
-                                    .gap(px(14.0))
-                                    .child(fluent_icon_slot(UiIcon::Terminal, p))
-                                    .child(
-                                        view()
-                                            .flex_col()
-                                            .flex_1()
-                                            .gap(px(2.0))
-                                            .child(fluent_card_title("首选终端应用", p))
-                                            .child(
-                                                text("点击设备或 tmux 工作区时唤起的系统原生终端。")
-                                                    .text_size(px(12.0))
-                                                    .text_color(p.text_2),
-                                            ),
-                                    ),
-                            )
-                            .child(dynamic(move || {
-                                let cur = ui.preferred_terminal.get();
-                                TERMINAL_APP_OPTIONS.iter().fold(
-                                    view().flex_row().flex_wrap().gap(px(6.0)),
-                                    |row, (id, label)| {
-                                        let active = cur == *id;
-                                        let next_id = (*id).to_owned();
-                                        row.child(action_button_xs(
-                                            *label,
-                                            if active {
-                                                ButtonVariant::Primary
-                                            } else {
-                                                ButtonVariant::Secondary
-                                            },
-                                            p,
-                                            move || ui.set_preferred_terminal(next_id.clone()),
-                                        ))
-                                    },
-                                )
-                            })),
-                    ))
-            },
+            move || fluent_dev_launchers_section(ui, p),
         ))
         .child(
             view()
@@ -1311,7 +1142,7 @@ fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
                         .child(fluent_nav_card(
                             UiIcon::Cloud,
                             "接入策略",
-                            "自定义中继与信令服务器、地址观测及本机网络选项",
+                            "自定义中继、信令与地址观测服务器及本机网络选项",
                             move || policy_summary.get(),
                             move || ui.navigate(Route::SettingsPage(SettingsSheetPage::Relay)),
                             p,
@@ -1322,8 +1153,8 @@ fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
                                 fluent_nav_card(
                                     UiIcon::Lock,
                                     "开发与私网本机服务权限",
-                                    "管理远程开发服务白名单与虚拟私网入站规则",
-                                    || "查看".to_owned(),
+                                    "管理远程终端 WSL 环境、开放端口白名单与私网入站规则",
+                                    move || local_services_trailing.get(),
                                     move || {
                                         ui.navigate(Route::SettingsPage(
                                             SettingsSheetPage::LocalServices,
@@ -1338,6 +1169,251 @@ fn advanced_page(ui: Ui, p: UiPalette) -> AnyElement {
         .into_element()
 }
 
+fn fluent_dev_launchers_section(ui: Ui, p: UiPalette) -> View {
+    let custom_open = signal(matches!(
+        ui.dev_secondary_launcher.get_untracked(),
+        DevSecondaryLauncher::Custom { .. }
+    ));
+    let (init_label, init_tpl) = match ui.dev_secondary_launcher.get_untracked() {
+        DevSecondaryLauncher::Custom { label, template } => (label, template),
+        _ => (String::new(), String::new()),
+    };
+    let custom_label = signal(init_label);
+    let custom_template = signal(init_tpl);
+    let custom_err = signal(None::<String>);
+
+    let primary_terminal_card = fluent_card(p).child(
+        fluent_card_header_row()
+            .flex_wrap()
+            .child(
+                view()
+                    .flex_row()
+                    .flex_1()
+                    .min_w(px(200.0))
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(fluent_icon_slot(UiIcon::Terminal, p))
+                    .child(
+                        view()
+                            .flex_col()
+                            .flex_1()
+                            .gap(px(2.0))
+                            .child(fluent_card_title("首选终端应用", p))
+                            .child(
+                                text("点击远端主机或 tmux 会话时唤起的系统原生终端。")
+                                    .text_size(px(12.0))
+                                    .text_color(p.text_2),
+                            ),
+                    ),
+            )
+            .child(dynamic(move || {
+                let cur = ui.preferred_terminal.get();
+                TERMINAL_APP_OPTIONS.iter().fold(
+                    view().flex_row().flex_wrap().gap(px(6.0)),
+                    |row, (id, label)| {
+                        let active = cur == *id;
+                        let next_id = (*id).to_owned();
+                        row.child(
+                            action_button_xs(
+                                *label,
+                                if active {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Secondary
+                                },
+                                p,
+                                move || ui.set_preferred_terminal(next_id.clone()),
+                            )
+                            .rounded(px(4.0)),
+                        )
+                    },
+                )
+            })),
+    );
+
+    let secondary_launcher_card = fluent_card(p)
+        .child(
+            fluent_card_header_row()
+                .flex_wrap()
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_1()
+                        .min_w(px(200.0))
+                        .items_center()
+                        .gap(px(14.0))
+                        .child(fluent_icon_slot(UiIcon::Code, p))
+                        .child(
+                            view()
+                                .flex_col()
+                                .flex_1()
+                                .gap(px(2.0))
+                                .child(fluent_card_title("辅助开发工具启动器", p))
+                                .child(
+                                    text(move || {
+                                        let cur = ui.dev_secondary_launcher.get();
+                                        format!(
+                                            "与「远程开发」顶栏同步 · 当前：{}",
+                                            cur.label()
+                                        )
+                                    })
+                                    .text_size(px(12.0))
+                                    .text_color(p.text_2),
+                                ),
+                        ),
+                )
+                .child(dynamic(move || {
+                    let cur = ui.dev_secondary_launcher.get();
+                    let presets: [(&'static str, DevSecondaryLauncher); 5] = [
+                        ("VS Code", DevSecondaryLauncher::VsCode),
+                        ("Cursor", DevSecondaryLauncher::Cursor),
+                        ("Zed", DevSecondaryLauncher::Zed),
+                        ("Windsurf", DevSecondaryLauncher::Windsurf),
+                        ("不显示", DevSecondaryLauncher::Hidden),
+                    ];
+                    let is_custom = matches!(cur, DevSecondaryLauncher::Custom { .. });
+                    let mut row = view().flex_row().flex_wrap().gap(px(6.0));
+                    for (label, preset) in presets {
+                        let active = cur == preset;
+                        row = row.child(
+                            action_button_xs(
+                                label,
+                                if active {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Secondary
+                                },
+                                p,
+                                move || {
+                                    custom_open.set(false);
+                                    custom_err.set(None);
+                                    ui.set_dev_secondary_launcher(preset.clone());
+                                },
+                            )
+                            .rounded(px(4.0)),
+                        );
+                    }
+                    row.child(
+                        action_button_xs(
+                            "自定义",
+                            if is_custom || custom_open.get() {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            },
+                            p,
+                            move || {
+                                let next = !custom_open.get_untracked();
+                                if next
+                                    && let DevSecondaryLauncher::Custom { label, template } =
+                                        ui.dev_secondary_launcher.get_untracked()
+                                {
+                                    custom_label.set(label);
+                                    custom_template.set(template);
+                                }
+                                custom_err.set(None);
+                                custom_open.set(next);
+                            },
+                        )
+                        .rounded(px(4.0)),
+                    )
+                })),
+        )
+        .child(when(
+            move || custom_open.get(),
+            move || {
+                fluent_expander_body(p)
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                view().w(px(180.0)).child(
+                                    style_input(input(), p)
+                                        .rounded(px(4.0))
+                                        .label("显示名称")
+                                        .placeholder("如：Fleet")
+                                        .value(move || custom_label.get())
+                                        .on_change(move |v: &str| {
+                                            custom_label.set(v.to_owned());
+                                            custom_err.set(None);
+                                        }),
+                                ),
+                            )
+                            .child(
+                                view().flex_1().min_w(px(240.0)).child(
+                                    style_input(input(), p)
+                                        .rounded(px(4.0))
+                                        .label("命令模板")
+                                        .placeholder("支持 {host}、{peer}、{port} 占位符")
+                                        .value(move || custom_template.get())
+                                        .on_change(move |v: &str| {
+                                            custom_template.set(v.to_owned());
+                                            custom_err.set(None);
+                                        }),
+                                ),
+                            ),
+                    )
+                    .child(dynamic(move || {
+                        custom_err.get().map(|err| inline_note(err, Tone::Red, p))
+                    }))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                action_button_sm("取消", ButtonVariant::Ghost, p, move || {
+                                    custom_open.set(false);
+                                    custom_err.set(None);
+                                })
+                                .rounded(px(4.0)),
+                            )
+                            .child(
+                                action_button_sm("保存启动器", ButtonVariant::Primary, p, move || {
+                                    let tpl = custom_template.get_untracked().trim().to_owned();
+                                    if tpl.is_empty() {
+                                        custom_err
+                                            .set(Some("请输入自定义启动命令模板。".to_owned()));
+                                        return;
+                                    }
+                                    if let Err(msg) =
+                                        crate::terminal_launch::validate_custom_secondary_template(
+                                            &tpl,
+                                        )
+                                    {
+                                        custom_err.set(Some(msg.clone()));
+                                        ui.show_toast(msg);
+                                        return;
+                                    }
+                                    let lbl = custom_label.get_untracked().trim().to_owned();
+                                    ui.set_dev_secondary_launcher(DevSecondaryLauncher::Custom {
+                                        label: lbl,
+                                        template: tpl,
+                                    });
+                                    custom_err.set(None);
+                                    custom_open.set(false);
+                                    ui.show_toast("已更新辅助开发工具启动器".into());
+                                })
+                                .rounded(px(4.0)),
+                            ),
+                    )
+            },
+        ));
+
+    view()
+        .flex_col()
+        .gap(px(8.0))
+        .child(fluent_section_heading("终端与开发启动器", p))
+        .child(
+            fluent_card_stack()
+                .child(primary_terminal_card)
+                .child(secondary_launcher_card),
+        )
+}
+
 // ---------------------------------------------------------------------------
 // Subpage 3: Backup
 // ---------------------------------------------------------------------------
@@ -1349,6 +1425,7 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
     let recovery_export_open = signal(false);
     let verify_open = signal(false);
     let leave_confirm_open = signal(false);
+    let copied_node_id = signal(false);
 
     let holds_genesis = computed(move || state.with(|s| s.holds_genesis));
     let backup_state = computed(move || state.with(|s| s.backup_export.clone()));
@@ -1396,6 +1473,7 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                         p,
                         move || backup_open.set(!backup_open.get_untracked()),
                     )
+                    .rounded(px(4.0))
                     .disabled(running)
                 })),
         )
@@ -1444,7 +1522,7 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                                         })),
                                 )
                                 .child(
-                                    text("创世离线恢复卡用于极端故障下找回整个私有网管理权。")
+                                    text("用于极端故障下找回整个私有网管理权。")
                                         .text_size(px(12.0))
                                         .text_color(p.text_2),
                                 ),
@@ -1468,6 +1546,7 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                                 recovery_export_open.set(!recovery_export_open.get_untracked())
                             },
                         )
+                        .rounded(px(4.0))
                     })
                 })),
         )
@@ -1503,7 +1582,7 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                                 .gap(px(3.0))
                                 .child(fluent_card_title("校验离线恢复卡", p))
                                 .child(
-                                    text("支持校验加密恢复文件或纸质恢复卡，仅离线核对不改变当前身份。")
+                                    text("离线核对加密恢复文件或纸质恢复卡，不改变当前身份。")
                                         .text_size(px(12.0))
                                         .text_color(p.text_2),
                                 )
@@ -1522,6 +1601,7 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                         p,
                         move || verify_open.set(!verify_open.get_untracked()),
                     )
+                    .rounded(px(4.0))
                     .disabled(running)
                 })),
         )
@@ -1537,26 +1617,57 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
             },
         ));
 
-    let card_cli = fluent_card(p).child(
-        view()
-            .flex_col()
-            .gap(px(6.0))
-            .px(px(16.0))
-            .py(px(14.0))
-            .child(fluent_card_title("换新设备迁移、备份导入与密钥轮换", p))
-            .child(
-                text("当前桌面界面尚未开放备份导入、换机身份迁移与网络密钥轮换操作。如需执行这些管理操作，请在对应节点使用 miocube 命令行工具（CLI）。")
-                    .text_size(px(12.0))
-                    .text_color(p.text_2),
+    // Compact local Node ID card (no CLI text wall)
+    let card_identity = when(
+        move || local_device.with(Option::is_some),
+        move || {
+            fluent_card(p).child(
+                fluent_card_header_row()
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .items_center()
+                            .gap(px(14.0))
+                            .child(fluent_icon_slot(UiIcon::Devices, p))
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .gap(px(2.0))
+                                    .child(fluent_card_title("本机节点 ID", p))
+                                    .child(dynamic(move || {
+                                        local_device.get().map(|d| {
+                                            tabular_text(grouped_node_id(&d.id))
+                                                .font_family("Consolas, monospace")
+                                                .text_size(px(11.5))
+                                                .text_color(p.text_2)
+                                        })
+                                    })),
+                            ),
+                    )
+                    .child(dynamic(move || {
+                        let id = local_device
+                            .get()
+                            .map(|d| d.id)
+                            .unwrap_or_default();
+                        action_button_sm(
+                            if copied_node_id.get() { "已复制" } else { "复制" },
+                            ButtonVariant::Secondary,
+                            p,
+                            move || {
+                                if !id.is_empty() {
+                                    set_clipboard(id.clone());
+                                    copied_node_id.set(true);
+                                }
+                            },
+                        )
+                        .rounded(px(4.0))
+                    })),
             )
-            .child(dynamic(move || {
-                local_device.get().map(|d| {
-                    text(format!("本机节点 ID：{}", grouped_node_id(&d.id)))
-                        .font_family("Consolas, monospace")
-                        .text_size(px(11.5))
-                        .text_color(p.text_3)
-                })
-            })),
+        },
     );
 
     let card_leave = when(
@@ -1597,7 +1708,7 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                                                             .text_color(p.red),
                                                     )
                                                     .child(
-                                                        text("终止本机在当前私有网的成员资格并断开所有跨设备连接。")
+                                                        text("终止本机在当前私有网的成员资格并断开跨设备连接。")
                                                             .text_size(px(12.0))
                                                             .text_color(p.text_2),
                                                     ),
@@ -1610,6 +1721,7 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                                             p,
                                             move || leave_confirm_open.set(true),
                                         )
+                                        .rounded(px(4.0))
                                         .disabled(!can_leave.get()),
                                     ),
                             )
@@ -1617,7 +1729,7 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                                 move || !can_leave.get(),
                                 move || {
                                     view().px(px(16.0)).pb(px(14.0)).child(inline_note(
-                                        "管理员退出需要创世确认。本机未持有创世凭证，无法直接退出。",
+                                        "管理员退出需要创世确认，当前设备未持有创世凭证。",
                                         Tone::Amber,
                                         p,
                                     ))
@@ -1634,9 +1746,9 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                             .bg(p.red_soft)
                             .child(inline_note(
                                 if requires_genesis {
-                                    "本机是管理员节点，退出将消耗一次创世确认并终止成员资格。若无其他保管设备，请务必先确认恢复卡可用。已保存的文件不受影响。"
+                                    "本机是管理员节点，退出将消耗一次创世确认并终止成员资格。已保存的本地文件不受影响。"
                                 } else {
-                                    "退出后本机将终止当前网络的成员资格并断开连接，本地已保存的文件不会被删除。"
+                                    "退出后本机将终止当前网络的成员资格并断开连接，本地文件不会被删除。"
                                 },
                                 Tone::Red,
                                 p,
@@ -1644,25 +1756,31 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                             .child(
                                 button_row()
                                     .justify_end()
-                                    .child(action_button_sm(
-                                        "取消",
-                                        ButtonVariant::Secondary,
-                                        p,
-                                        move || leave_confirm_open.set(false),
-                                    ))
-                                    .child(action_button_sm(
-                                        if requires_genesis {
-                                            "签名并确认退出"
-                                        } else {
-                                            "确认退出网络"
-                                        },
-                                        ButtonVariant::Danger,
-                                        p,
-                                        move || {
-                                            leave_confirm_open.set(false);
-                                            dispatch_leave_local_network(ui, false);
-                                        },
-                                    )),
+                                    .child(
+                                        action_button_sm(
+                                            "取消",
+                                            ButtonVariant::Secondary,
+                                            p,
+                                            move || leave_confirm_open.set(false),
+                                        )
+                                        .rounded(px(4.0)),
+                                    )
+                                    .child(
+                                        action_button_sm(
+                                            if requires_genesis {
+                                                "签名并确认退出"
+                                            } else {
+                                                "确认退出网络"
+                                            },
+                                            ButtonVariant::Danger,
+                                            p,
+                                            move || {
+                                                leave_confirm_open.set(false);
+                                                dispatch_leave_local_network(ui, false);
+                                            },
+                                        )
+                                        .rounded(px(4.0)),
+                                    ),
                             )
                             .into_element()
                     }
@@ -1690,8 +1808,8 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
             view()
                 .flex_col()
                 .gap(px(8.0))
-                .child(fluent_section_heading("迁移与管理", p))
-                .child(fluent_card_stack().child(card_cli).child(card_leave)),
+                .child(fluent_section_heading("身份与退出", p))
+                .child(fluent_card_stack().child(card_identity).child(card_leave)),
         )
         .into_element()
 }
@@ -1743,23 +1861,6 @@ fn short_host_from_url(url: &str) -> String {
     }
 }
 
-fn infer_default_caps(url: &str) -> (bool, bool, bool) {
-    let low = url.trim().to_ascii_lowercase();
-    if low.starts_with("stun://") {
-        (false, false, true)
-    } else if low.starts_with("mqtt://")
-        || low.starts_with("mqtts://")
-        || low.starts_with("irc://")
-        || low.starts_with("ircs://")
-    {
-        (false, true, false)
-    } else if low.contains("obs") && !low.contains("relay") {
-        (false, false, true)
-    } else {
-        (true, true, false)
-    }
-}
-
 fn infer_signaling_kind(url: &str) -> SignalingTransportKind {
     let low = url.trim().to_ascii_lowercase();
     if low.starts_with("mqtt://") || low.starts_with("mqtts://") {
@@ -1780,13 +1881,13 @@ fn infer_observation_kind(url: &str) -> ObservationTransportKind {
     }
 }
 
-fn is_official_signaling_url(url: &str) -> bool {
+fn is_builtin_signaling_url(url: &str) -> bool {
     url_eq_canonical(url, OFFICIAL_IROH_RELAY_URL)
         || url_eq_canonical(url, OFFICIAL_MQTT_SIGNALING_URL)
         || url_eq_canonical(url, OFFICIAL_IRC_SIGNALING_URL)
 }
 
-fn is_official_observation_url(url: &str) -> bool {
+fn is_builtin_observation_url(url: &str) -> bool {
     url_eq_canonical(url, OFFICIAL_HTTPS_OBSERVER_URL)
         || url_eq_canonical(url, OFFICIAL_IROH_RELAY_URL)
         || url_eq_canonical(url, OFFICIAL_CLOUDFLARE_STUN_URL)
@@ -1831,7 +1932,7 @@ fn custom_node_display_name(nodes: &[CustomNodeSpec], url: &str) -> String {
         .unwrap_or_else(|| short_host_from_url(url))
 }
 
-fn remove_non_official_rules_for_url(policy: &mut NetworkAccessPolicy, target_url: &str) {
+fn remove_non_builtin_rules_for_url(policy: &mut NetworkAccessPolicy, target_url: &str) {
     if !url_eq_canonical(target_url, OFFICIAL_IROH_RELAY_URL) {
         policy.data_relays.retain(|rule| {
             !matches!(
@@ -1840,7 +1941,7 @@ fn remove_non_official_rules_for_url(policy: &mut NetworkAccessPolicy, target_ur
             )
         });
     }
-    if !is_official_signaling_url(target_url) {
+    if !is_builtin_signaling_url(target_url) {
         policy.signaling.retain(|rule| {
             !rule
                 .url
@@ -1848,7 +1949,7 @@ fn remove_non_official_rules_for_url(policy: &mut NetworkAccessPolicy, target_ur
                 .is_some_and(|url| url_eq_canonical(url, target_url))
         });
     }
-    if !is_official_observation_url(target_url) {
+    if !is_builtin_observation_url(target_url) {
         policy
             .observation
             .retain(|rule| !url_eq_canonical(&rule.url, target_url));
@@ -1864,7 +1965,7 @@ fn sync_custom_node_rules(
     if let Some(prev) = old_url
         && !url_eq_canonical(prev, new_url)
     {
-        remove_non_official_rules_for_url(policy, prev);
+        remove_non_builtin_rules_for_url(policy, prev);
     }
 
     if caps.contains(&CustomNodeCapability::DataRelay) {
@@ -1915,7 +2016,7 @@ fn sync_custom_node_rules(
                 },
             );
         }
-    } else if !is_official_signaling_url(new_url) {
+    } else if !is_builtin_signaling_url(new_url) {
         policy.signaling.retain(|rule| {
             !rule
                 .url
@@ -1942,7 +2043,7 @@ fn sync_custom_node_rules(
                 },
             );
         }
-    } else if !is_official_observation_url(new_url) {
+    } else if !is_builtin_observation_url(new_url) {
         policy
             .observation
             .retain(|rule| !url_eq_canonical(&rule.url, new_url));
@@ -1962,7 +2063,7 @@ fn remove_custom_node_from_policy(policy: &mut NetworkAccessPolicy, node_id: &st
             .iter()
             .any(|n| url_eq_canonical(&n.url, &url));
         if !still_referenced {
-            remove_non_official_rules_for_url(policy, &url);
+            remove_non_builtin_rules_for_url(policy, &url);
         }
     }
 }
@@ -2010,9 +2111,11 @@ fn fluent_reorder_controls(
             .bg(p.bg_subtle)
             .border_1()
             .border_color(p.border)
+            .border_b_color(p.ctrl_border_bottom)
             .items_center()
             .justify_center()
             .when(!disabled, |b| b.hover(move |s| s.bg(p.bg_hover)))
+            .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
             .on_press(move || {
                 if !disabled {
                     on_press();
@@ -2036,50 +2139,64 @@ fn fluent_reorder_controls(
     )
 }
 
-fn fluent_cap_toggle_chip(
-    label: &'static str,
-    checked: impl Fn() -> bool + 'static,
-    on_press: impl Fn() + 'static,
-    p: UiPalette,
-) -> AnyElement {
-    let checked = Rc::new(checked);
-    let c_bg = checked.clone();
-    let c_bd = checked.clone();
-    let c_fg = checked.clone();
-    let c_txt = checked;
-    button()
-        .accessibility_label(Some(SharedString::from(label)))
-        .h(px(28.0))
-        .px(px(10.0))
-        .rounded(px(4.0))
-        .border_1()
-        .bg(move || if c_bg() { p.accent_soft } else { p.bg_subtle })
-        .border_color(move || if c_bd() { p.accent_border } else { p.border })
-        .hover(move |s| s.bg(p.bg_hover))
-        .items_center()
-        .justify_center()
-        .on_press(on_press)
-        .child(
-            text(move || {
-                if c_txt() {
-                    format!("✓ {label}")
-                } else {
-                    label.to_owned()
-                }
-            })
-            .text_size(px(12.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(move || if c_fg() { p.accent_ink } else { p.text_2 }),
-        )
-        .into_element()
+fn probe_result_is_accepted<'a>(
+    probe: &'a CustomNodeProbeUiState,
+    current_clean_url: &str,
+) -> Option<&'a miocube_types::network_policy::CustomNodeProbeResult> {
+    let CustomNodeProbeUiState::Ready(res) = probe else {
+        return None;
+    };
+    if res.detected_capabilities.is_empty() {
+        return None;
+    }
+    if matches!(
+        res.relay_auth,
+        Some(RelayAuthProbeOutcome::AuthDenied | RelayAuthProbeOutcome::Unreachable)
+    ) {
+        return None;
+    }
+    if !url_eq_canonical(&res.canonical_url, current_clean_url) {
+        return None;
+    }
+    Some(res)
 }
 
-fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement {
+fn readonly_cap_badges(caps: &BTreeSet<CustomNodeCapability>, p: UiPalette) -> View {
+    let mut row = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0));
+    for (cap, cap_lbl) in [
+        (CustomNodeCapability::DataRelay, "数据中继"),
+        (CustomNodeCapability::Signaling, "信令"),
+        (CustomNodeCapability::Observation, "地址观测"),
+    ] {
+        let supported = caps.contains(&cap);
+        row = row.child(badge(
+            if supported {
+                format!("✓ {cap_lbl}")
+            } else {
+                format!("— {cap_lbl}")
+            },
+            if supported {
+                Tone::Green
+            } else {
+                Tone::Neutral
+            },
+            p,
+        ));
+    }
+    row
+}
+
+fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyElement {
     let state = ui.state;
     let committed_dto = computed(move || state.with(|s| s.effective_network_policy()));
     let editable_by_local = computed(move || committed_dto.with(|d| d.editable_by_local));
     let draft = signal(state.with_untracked(|s| s.editable_network_policy()));
     let last_synced_dto = signal(state.with_untracked(|s| s.effective_network_policy()));
+    let save_in_flight = signal(false);
     let saved_token_ids: Signal<BTreeSet<String>> = signal(state.with_untracked(|s| {
         s.effective_network_policy()
             .custom_nodes
@@ -2094,16 +2211,22 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
         let baseline = state.with(|s| s.editable_network_policy());
         current != baseline
     });
+    let is_default_policy =
+        computed(move || draft.with(|pol| *pol == NetworkAccessPolicy::default_official()));
+
     effect(move || {
-        relay_dirty_out.set(is_dirty.get());
+        let dirty = editable_by_local.get() && is_dirty.get();
+        ui.net_policy_dirty.set(dirty);
     });
+    cleanup(move || ui.net_policy_dirty.set(false));
 
     effect(move || {
         let next = committed_dto.get();
         if next != last_synced_dto.get_untracked() {
             last_synced_dto.set(next.clone());
-            // Never clobber unsaved local edits when background status refreshes.
-            if !is_dirty.get_untracked() {
+            // Sync when clean or right after our explicit save commits (which updates revision/redacts token).
+            if save_in_flight.get_untracked() || !is_dirty.get_untracked() {
+                save_in_flight.set(false);
                 saved_token_ids.set(
                     next.custom_nodes
                         .iter()
@@ -2112,7 +2235,15 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                         .collect(),
                 );
                 draft.set(state.with_untracked(|s| s.editable_network_policy()));
+                ui.net_policy_dirty.set(false);
             }
+        }
+    });
+
+    effect(move || {
+        let has_err = state.with(|s| s.last_error.is_some());
+        if has_err && save_in_flight.get_untracked() {
+            save_in_flight.set(false);
         }
     });
 
@@ -2130,83 +2261,50 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
     // Add / Edit Custom Node ContentDialog state (kept stable so inputs never lose focus)
     let node_modal_open = signal(false);
     let node_editing_id = signal(None::<String>);
+    let node_orig_url = signal(String::new());
+    let node_orig_caps = signal(BTreeSet::<CustomNodeCapability>::new());
     let node_has_existing_token = signal(false);
     let node_url_input = signal(String::new());
     let node_token_input = signal_with(LocalApiSecret::default(), SignalEquals::Never);
     let node_label_input = signal(String::new());
-    let node_cap_relay = signal(true);
-    let node_cap_signal = signal(true);
-    let node_cap_obs = signal(false);
     let node_modal_notice = signal(None::<(Tone, String)>);
-    let last_applied_probe = signal(None::<CustomNodeProbeResult>);
 
     // Preferred Peer ContentDialog state
     let peers_modal_open = signal(false);
 
-    // Auto-apply probe-detected capabilities once per new Ready probe result
-    effect(move || {
-        let probe_state = state.with(|s| s.custom_node_probe.clone());
-        if node_modal_open.get_untracked()
-            && let CustomNodeProbeUiState::Ready(res) = probe_state
-            && last_applied_probe.get_untracked().as_ref() != Some(&res)
-        {
-            last_applied_probe.set(Some(res.clone()));
-            if !res.detected_capabilities.is_empty() {
-                node_cap_relay.set(
-                    res.detected_capabilities
-                        .contains(&CustomNodeCapability::DataRelay),
-                );
-                node_cap_signal.set(
-                    res.detected_capabilities
-                        .contains(&CustomNodeCapability::Signaling),
-                );
-                node_cap_obs.set(
-                    res.detected_capabilities
-                        .contains(&CustomNodeCapability::Observation),
-                );
-            }
-        }
-    });
-
     let close_node_modal = move || {
         node_modal_open.set(false);
         node_editing_id.set(None);
+        node_orig_url.set(String::new());
+        node_orig_caps.set(BTreeSet::new());
         node_has_existing_token.set(false);
         node_token_input.set(LocalApiSecret::default());
         node_modal_notice.set(None);
-        last_applied_probe.set(None);
         ui.send(Action::ClearCustomNodeProbe);
     };
 
     let open_add_node_modal = move || {
         node_editing_id.set(None);
+        node_orig_url.set(String::new());
+        node_orig_caps.set(BTreeSet::new());
         node_has_existing_token.set(false);
         node_url_input.set(String::new());
         node_token_input.set(LocalApiSecret::default());
         node_label_input.set(String::new());
-        node_cap_relay.set(true);
-        node_cap_signal.set(true);
-        node_cap_obs.set(false);
         node_modal_notice.set(None);
-        last_applied_probe.set(None);
         ui.send(Action::ClearCustomNodeProbe);
         node_modal_open.set(true);
     };
 
     let open_edit_node_modal = move |spec: CustomNodeSpec, has_token: bool| {
         node_editing_id.set(Some(spec.id));
+        node_orig_url.set(spec.url.clone());
+        node_orig_caps.set(spec.capabilities);
         node_has_existing_token.set(has_token);
         node_url_input.set(spec.url);
         node_token_input.set(LocalApiSecret::default());
         node_label_input.set(spec.label.unwrap_or_default());
-        node_cap_relay.set(spec.capabilities.contains(&CustomNodeCapability::DataRelay));
-        node_cap_signal.set(spec.capabilities.contains(&CustomNodeCapability::Signaling));
-        node_cap_obs.set(
-            spec.capabilities
-                .contains(&CustomNodeCapability::Observation),
-        );
         node_modal_notice.set(None);
-        last_applied_probe.set(None);
         ui.send(Action::ClearCustomNodeProbe);
         node_modal_open.set(true);
     };
@@ -2264,95 +2362,33 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
         })
     });
 
-    // 1. Genesis Authority Banner
-    let authority_banner = dynamic(move || {
-        let editable = editable_by_local.get();
-        if editable {
-            let dirty = is_dirty.get();
-            let val = validation.get();
-            let can_save = val.is_ok();
+    // 1. Compact status strip (Genesis has no bulky top banner; non-genesis shows concise read-only notice)
+    let policy_header_strip = dynamic(move || {
+        if editable_by_local.get() {
             let rev = committed_dto.with(|d| d.revision);
+            let show_reset = !is_default_policy.get();
             view()
-                .flex_col()
+                .flex_row()
+                .flex_wrap()
                 .w_full()
+                .items_center()
+                .justify_between()
                 .gap(px(8.0))
-                .child(fluent_card(p).child(
-                    fluent_card_header_row()
-                        .flex_wrap()
-                        .child(
-                            view()
-                                .flex_row()
-                                .flex_1()
-                                .min_w(px(220.0))
-                                .items_center()
-                                .gap(px(14.0))
-                                .child(fluent_icon_slot(UiIcon::Shield, p))
-                                .child(
-                                    view()
-                                        .flex_col()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .gap(px(2.0))
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .child(fluent_card_title("团队接入策略", p))
-                                                .child(badge("创始设备可编辑", Tone::Blue, p))
-                                                .child(dirty.then(|| {
-                                                    badge("有未保存更改", Tone::Amber, p)
-                                                })),
-                                        )
-                                        .child(
-                                            text(if dirty {
-                                                "修改完成后点击「保存策略」生效并同步至全网成员。".to_owned()
-                                            } else if rev > 0 {
-                                                format!("当前生效版本 v{rev} · 默认始终优先建立端到端加密 P2P 直连。")
-                                            } else {
-                                                "使用官方默认接入策略 · 默认始终优先建立端到端加密 P2P 直连。".to_owned()
-                                            })
-                                            .text_size(px(12.0))
-                                            .text_color(p.text_2),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(action_button_sm(
-                                    "恢复官方默认",
-                                    ButtonVariant::Secondary,
-                                    p,
-                                    move || {
-                                        // Decision 3A: reset local draft only; commit on "保存策略".
-                                        draft.set(NetworkAccessPolicy::default_official());
-                                        saved_token_ids.set(BTreeSet::new());
-                                    },
-                                ))
-                                .child(action_button(
-                                    "保存策略",
-                                    ButtonVariant::Primary,
-                                    can_save,
-                                    move || {
-                                        let current = draft.get_untracked();
-                                        if current.validate().is_ok() {
-                                            ui.send(Action::SaveNetworkPolicy {
-                                                policy: current,
-                                                confirmation: None,
-                                            });
-                                        }
-                                    },
-                                    p,
-                                )),
-                        ),
-                ))
-                .child(val.err().map(|err| {
-                    inline_note(policy_validation_message(err), Tone::Red, p)
+                .child(
+                    tabular_text(if rev > 0 {
+                        format!("当前生效版本 v{rev} · 默认优先建立端到端加密直连")
+                    } else {
+                        "默认接入策略 · 优先建立端到端加密直连".to_owned()
+                    })
+                    .text_size(px(12.5))
+                    .text_color(p.text_2),
+                )
+                .child(show_reset.then(|| {
+                    action_button_xs("恢复默认策略", ButtonVariant::Ghost, p, move || {
+                        draft.set(NetworkAccessPolicy::default_official());
+                        saved_token_ids.set(BTreeSet::new());
+                    })
+                    .rounded(px(4.0))
                 }))
                 .into_element()
         } else {
@@ -2364,23 +2400,12 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                             .flex_1()
                             .min_w(px(0.0))
                             .items_center()
-                            .gap(px(14.0))
+                            .gap(px(12.0))
                             .child(fluent_icon_slot(UiIcon::Lock, p))
                             .child(
-                                view()
-                                    .flex_col()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .gap(px(2.0))
-                                    .child(fluent_card_title(
-                                        "仅创始设备可修改团队接入策略",
-                                        p,
-                                    ))
-                                    .child(
-                                        text("当前以只读方式展示已同步的团队策略；下方的「本机网络选项」仍可在本机独立调整。")
-                                            .text_size(px(12.0))
-                                            .text_color(p.text_2),
-                                    ),
+                                text("仅创始设备可修改团队接入策略；下方「本机网络选项」可独立调整。")
+                                    .text_size(px(12.5))
+                                    .text_color(p.text_2),
                             ),
                     ),
                 )
@@ -2395,7 +2420,7 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
         .gap(px(8.0))
         .child(fluent_section_header(
             "自定义服务器",
-            "添加自建中继、信令或地址观测节点后，自动加入对应优先级表。",
+            "添加自建中继、信令或观测节点，探测通过后自动加入对应优先级表。",
             None,
             p,
         ))
@@ -2422,12 +2447,11 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                     .gap(px(2.0))
                                     .child(fluent_card_title("自定义节点列表", p))
                                     .child(
-                                        text(if nodes.is_empty() {
-                                            "尚未添加自定义服务器，当前仅使用官方默认基础设施。"
-                                                .to_owned()
+                                        tabular_text(if nodes.is_empty() {
+                                            "尚未添加自定义服务器，当前使用内置默认通道。".to_owned()
                                         } else {
                                             format!(
-                                                "已配置 {} 台自定义服务器（密钥已脱敏保存）。",
+                                                "已配置 {} 台自定义服务器（访问密钥已脱敏保存）。",
                                                 nodes.len()
                                             )
                                         })
@@ -2443,6 +2467,7 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                             p,
                             move || open_add_node_modal(),
                         )
+                        .rounded(px(4.0))
                     })),
             );
 
@@ -2526,26 +2551,32 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                     .flex_shrink_0()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .child(action_button_xs(
-                                        "编辑",
-                                        ButtonVariant::Secondary,
-                                        p,
-                                        move || open_edit_node_modal(edit_spec.clone(), has_token),
-                                    ))
-                                    .child(action_button_xs(
-                                        "移除",
-                                        ButtonVariant::Ghost,
-                                        p,
-                                        move || {
-                                            let id = remove_id.clone();
-                                            draft.update(|pol| {
-                                                remove_custom_node_from_policy(pol, &id);
-                                            });
-                                            saved_token_ids.update(|ids| {
-                                                ids.remove(&id);
-                                            });
-                                        },
-                                    ))
+                                    .child(
+                                        action_button_xs(
+                                            "编辑",
+                                            ButtonVariant::Secondary,
+                                            p,
+                                            move || open_edit_node_modal(edit_spec.clone(), has_token),
+                                        )
+                                        .rounded(px(4.0)),
+                                    )
+                                    .child(
+                                        action_button_xs(
+                                            "移除",
+                                            ButtonVariant::Ghost,
+                                            p,
+                                            move || {
+                                                let id = remove_id.clone();
+                                                draft.update(|pol| {
+                                                    remove_custom_node_from_policy(pol, &id);
+                                                });
+                                                saved_token_ids.update(|ids| {
+                                                    ids.remove(&id);
+                                                });
+                                            },
+                                        )
+                                        .rounded(px(4.0)),
+                                    )
                             })),
                     );
                 }
@@ -2576,6 +2607,7 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                 action_button_sm(label, ButtonVariant::Secondary, p, move || {
                     peers_modal_open.set(true);
                 })
+                .rounded(px(4.0))
                 .into_element()
             });
             fluent_section_header(
@@ -2616,15 +2648,15 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                         UiIcon::Network,
                         "成员协助中继".to_owned(),
                         Some(("内置", Tone::Neutral)),
-                        "通过其他在线正式成员自动中继，不经外部服务器".to_owned(),
+                        "直连受限时由同网在线正式成员加密转发".to_owned(),
                     ),
                     DataRelayRule::ExternalRelay { url, .. } => {
                         if url_eq_canonical(url, OFFICIAL_IROH_RELAY_URL) {
                             (
                                 UiIcon::Cloud,
                                 "relay.n0.iroh.link".to_owned(),
-                                Some(("官方", Tone::Neutral)),
-                                "HTTPS 中继 · Iroh 官方公共节点".to_owned(),
+                                Some(("Iroh 官方节点", Tone::Neutral)),
+                                "HTTPS 加密中继 · n0 / Iroh".to_owned(),
                             )
                         } else {
                             (
@@ -2691,7 +2723,10 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .items_center()
-                                        .gap(px(14.0))
+                                        .gap(px(12.0))
+                                        .child((editable && len > 1).then(|| {
+                                            fluent_icon(UiIcon::Grip, 14.0, p.text_3)
+                                        }))
                                         .child(fluent_icon_slot(icon, p))
                                         .child(
                                             view()
@@ -2739,13 +2774,13 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
             },
         ));
 
-    // 4. Priority Table 2: Signaling (`信令与发现`)
+    // 4. Priority Table 2: Signaling (`信令通道`)
     let signaling_section = view()
         .flex_col()
         .w_full()
         .gap(px(8.0))
         .child(fluent_section_header(
-            "信令与发现",
+            "信令通道",
             "建立直连前按顺序交换加密地址信令，不传输业务数据。",
             None,
             p,
@@ -2763,7 +2798,7 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                         UiIcon::Devices,
                         "成员中继信令".to_owned(),
                         Some(("内置", Tone::Neutral)),
-                        "经由在线正式成员协助交换打洞信令".to_owned(),
+                        "经由同网在线正式成员交换打洞信令".to_owned(),
                     ),
                     SignalingTransportKind::IrohRelay => {
                         let url = rule.url.as_deref().unwrap_or(OFFICIAL_IROH_RELAY_URL);
@@ -2771,8 +2806,8 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                             (
                                 UiIcon::Cloud,
                                 "relay.n0.iroh.link".to_owned(),
-                                Some(("官方", Tone::Neutral)),
-                                "HTTPS 信令 · Iroh 官方节点".to_owned(),
+                                Some(("Iroh 官方节点", Tone::Neutral)),
+                                "HTTPS 加密信令 · n0 / Iroh".to_owned(),
                             )
                         } else {
                             (
@@ -2789,8 +2824,8 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                             (
                                 UiIcon::Network,
                                 "broker.emqx.io".to_owned(),
-                                Some(("官方 MQTT 备份", Tone::Neutral)),
-                                "MQTTS 加密信令备份通道".to_owned(),
+                                Some(("EMQX 节点", Tone::Neutral)),
+                                "MQTTS 加密信令备用通道 · 第三方服务".to_owned(),
                             )
                         } else {
                             (
@@ -2807,8 +2842,8 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                             (
                                 UiIcon::Link,
                                 "irc.ergo.chat".to_owned(),
-                                Some(("官方 IRC 备份", Tone::Neutral)),
-                                "IRCS 加密信令备份通道".to_owned(),
+                                Some(("Ergo 节点", Tone::Neutral)),
+                                "IRCS 加密信令备用通道 · 第三方服务".to_owned(),
                             )
                         } else {
                             (
@@ -2869,7 +2904,10 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .items_center()
-                                        .gap(px(14.0))
+                                        .gap(px(12.0))
+                                        .child((editable && len > 1).then(|| {
+                                            fluent_icon(UiIcon::Grip, 14.0, p.text_3)
+                                        }))
                                         .child(fluent_icon_slot(icon, p))
                                         .child(
                                             view()
@@ -2952,18 +2990,19 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                     });
                                 },
                             )
+                            .rounded(px(4.0))
                         },
                     ))
             },
         ));
 
-    // 5. Priority Table 3: Observation (`地址观测`)
+    // 5. Priority Table 3: Observation (`打洞观测`)
     let observation_section = view()
         .flex_col()
         .w_full()
         .gap(px(8.0))
         .child(fluent_section_header(
-            "地址观测",
+            "打洞观测",
             "检测公网出口地址与 NAT 端口映射，用于建立跨网直连。",
             None,
             p,
@@ -2982,8 +3021,8 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                             (
                                 UiIcon::Shield,
                                 "observe.jasper1024.com".to_owned(),
-                                Some(("官方 #1", Tone::Blue)),
-                                "HTTPS 加密观测 · 优先保护外网地址探测".to_owned(),
+                                Some(("默认首选", Tone::Blue)),
+                                "HTTPS 加密地址观测 · 检测公网出口".to_owned(),
                             )
                         } else {
                             (
@@ -2999,8 +3038,8 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                             (
                                 UiIcon::Activity,
                                 "relay.n0.iroh.link".to_owned(),
-                                Some(("官方 QUIC 观测", Tone::Neutral)),
-                                "QUIC 加密地址观测 · Iroh 官方节点".to_owned(),
+                                Some(("Iroh 官方节点", Tone::Neutral)),
+                                "QUIC 地址观测 · n0 / Iroh".to_owned(),
                             )
                         } else {
                             (
@@ -3016,8 +3055,8 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                             (
                                 UiIcon::Cloud,
                                 "stun.cloudflare.com".to_owned(),
-                                Some(("官方 STUN", Tone::Neutral)),
-                                "Cloudflare STUN 标准地址观测".to_owned(),
+                                Some(("Cloudflare STUN", Tone::Neutral)),
+                                "STUN 地址观测 · 第三方服务".to_owned(),
                             )
                         } else {
                             (
@@ -3030,7 +3069,7 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                     }
                 };
 
-                let a11y = format!("启用地址观测 {title}");
+                let a11y = format!("启用打洞观测 {title}");
                 let mut trailing = view()
                     .flex_row()
                     .flex_shrink_0()
@@ -3082,7 +3121,10 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .items_center()
-                                        .gap(px(14.0))
+                                        .gap(px(12.0))
+                                        .child((editable && len > 1).then(|| {
+                                            fluent_icon(UiIcon::Grip, 14.0, p.text_3)
+                                        }))
                                         .child(fluent_icon_slot(icon, p))
                                         .child(
                                             view()
@@ -3172,7 +3214,7 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                 .gap(px(2.0))
                                 .child(fluent_card_title("固定监听端口（UDP / TCP）", p))
                                 .child(
-                                    text("有公网 IP 或路由器端口映射时可固定端口；留空或填 0 为自动分配端口。")
+                                    text("有公网 IP 或端口映射时可固定端口；留空或填 0 为自动分配。")
                                         .text_size(px(12.0))
                                         .text_color(p.text_2),
                                 ),
@@ -3187,9 +3229,9 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                         .items_center()
                         .gap(px(8.0))
                         .child(
-                            text(match cur_port {
+                            tabular_text(match cur_port {
                                 Some(port) => format!("端口 {port}"),
-                                None => "自动分配端口".to_owned(),
+                                None => "自动分配".to_owned(),
                             })
                             .text_size(px(12.5))
                             .text_color(p.text_2),
@@ -3203,30 +3245,34 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                 port_error.set(None);
                                 ui.send(Action::SaveLocalNetworkPrefs(prefs));
                             })
+                            .rounded(px(4.0))
                         }))
-                        .child(action_button_sm(
-                            if is_editing { "收起" } else { "修改" },
-                            if is_editing {
-                                ButtonVariant::Ghost
-                            } else {
-                                ButtonVariant::Secondary
-                            },
-                            p,
-                            move || {
-                                let next = !editing_port.get_untracked();
-                                if next {
-                                    port_draft.set(
-                                        local_prefs
-                                            .get_untracked()
-                                            .listen_port
-                                            .map(|n| n.to_string())
-                                            .unwrap_or_default(),
-                                    );
-                                    port_error.set(None);
-                                }
-                                editing_port.set(next);
-                            },
-                        ))
+                        .child(
+                            action_button_sm(
+                                if is_editing { "收起" } else { "修改" },
+                                if is_editing {
+                                    ButtonVariant::Ghost
+                                } else {
+                                    ButtonVariant::Secondary
+                                },
+                                p,
+                                move || {
+                                    let next = !editing_port.get_untracked();
+                                    if next {
+                                        port_draft.set(
+                                            local_prefs
+                                                .get_untracked()
+                                                .listen_port
+                                                .map(|n| n.to_string())
+                                                .unwrap_or_default(),
+                                        );
+                                        port_error.set(None);
+                                    }
+                                    editing_port.set(next);
+                                },
+                            )
+                            .rounded(px(4.0)),
+                        )
                 })),
         )
         .child(when(
@@ -3242,8 +3288,9 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                             .child(
                                 view().flex_1().min_w(px(220.0)).max_w(px(340.0)).child(
                                     style_input(input(), p)
+                                        .rounded(px(4.0))
                                         .label("本机固定监听端口")
-                                        .placeholder("1–65535（UDP/TCP 共用），留空或填 0 自动分配")
+                                        .placeholder("1–65535，留空或填 0 自动分配")
                                         .value(move || port_draft.get())
                                         .on_change(move |v: &str| {
                                             port_draft.set(v.to_owned());
@@ -3251,11 +3298,8 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                         }),
                                 ),
                             )
-                            .child(action_button_sm(
-                                "保存端口",
-                                ButtonVariant::Primary,
-                                p,
-                                move || {
+                            .child(
+                                action_button_sm("保存端口", ButtonVariant::Primary, p, move || {
                                     let raw = port_draft.get_untracked();
                                     let trimmed = raw.trim();
                                     let parsed = if trimmed.is_empty() || trimmed == "0" {
@@ -3280,12 +3324,16 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                             ));
                                         }
                                     }
-                                },
-                            ))
-                            .child(action_button_sm("取消", ButtonVariant::Secondary, p, move || {
-                                port_error.set(None);
-                                editing_port.set(false);
-                            })),
+                                })
+                                .rounded(px(4.0)),
+                            )
+                            .child(
+                                action_button_sm("取消", ButtonVariant::Secondary, p, move || {
+                                    port_error.set(None);
+                                    editing_port.set(false);
+                                })
+                                .rounded(px(4.0)),
+                            ),
                     )
                     .child(dynamic(move || {
                         port_error
@@ -3313,7 +3361,7 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                             .gap(px(2.0))
                             .child(fluent_card_title("计量网络暂停成员中继", p))
                             .child(
-                                text("当本机处于移动热点或按流量计费的网络时，暂停为其他成员转发中继流量。")
+                                text("处于移动热点或按流量计费的网络时，暂停为其他成员转发中继流量。")
                                     .text_size(px(12.0))
                                     .text_color(p.text_2),
                             ),
@@ -3379,7 +3427,7 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                 .child(
                                     text(move || match status.get() {
                                         Some(Some(_)) => {
-                                            "当其他成员设备直连受限时，允许借道本机转发加密数据。"
+                                            "其他成员直连受限时，允许借道本机转发加密数据。"
                                         }
                                         Some(None) => "本机资源策略已禁用成员协助转发。",
                                         None => "等待链路模块就绪后读取协助转发状态。",
@@ -3417,7 +3465,7 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                 .border_t_1()
                 .border_t_color(p.border)
                 .child(
-                    text("实时查看就近中继延迟或执行端到端连接体检。")
+                    text("查看就近中继延迟或执行端到端连接体检。")
                         .text_size(px(12.0))
                         .text_color(p.text_2)
                         .flex_1(),
@@ -3427,18 +3475,18 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(action_button_sm(
-                            "刷新探测",
-                            ButtonVariant::Secondary,
-                            p,
-                            move || ui.send(Action::RunNetcheck),
-                        ))
-                        .child(action_button_sm(
-                            "连接体检",
-                            ButtonVariant::Primary,
-                            p,
-                            move || ui.open_diag(None),
-                        )),
+                        .child(
+                            action_button_sm("刷新探测", ButtonVariant::Secondary, p, move || {
+                                ui.send(Action::RunNetcheck);
+                            })
+                            .rounded(px(4.0)),
+                        )
+                        .child(
+                            action_button_sm("连接体检", ButtonVariant::Primary, p, move || {
+                                ui.open_diag(None);
+                            })
+                            .rounded(px(4.0)),
+                        ),
                 ),
         );
 
@@ -3460,7 +3508,7 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                 .child(netcheck_card),
         );
 
-    // 7. Add/Edit Custom Node ContentDialog
+    // 7. Add/Edit Custom Node ContentDialog (100% opaque ui_kit::fluent_content_dialog + strict probe gate)
     let custom_node_dialog = when(
         move || node_modal_open.get(),
         move || {
@@ -3473,92 +3521,128 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
 
             let probe_status_box = dynamic(move || {
                 let probe = state.with(|s| s.custom_node_probe.clone());
+                let raw_url = node_url_input.get();
+                let clean_current = split_url_and_token(&raw_url)
+                    .map(|(u, _)| u)
+                    .unwrap_or_else(|_| raw_url.trim().to_owned());
+                let orig_url = node_orig_url.get();
+                let token_empty = node_token_input.with(|t| t.as_str().trim().is_empty());
+                let orig_caps = node_orig_caps.get();
+                let edit_unchanged = is_edit
+                    && url_eq_canonical(&clean_current, &orig_url)
+                    && token_empty
+                    && !orig_caps.is_empty();
+
                 match probe {
-                    CustomNodeProbeUiState::Idle => None,
-                    CustomNodeProbeUiState::Probing { url } => Some(
+                    CustomNodeProbeUiState::Idle => {
+                        let caps_preview = if edit_unchanged {
+                            readonly_cap_badges(&orig_caps, p)
+                        } else {
+                            readonly_cap_badges(&BTreeSet::new(), p)
+                        };
+                        let hint = if edit_unchanged {
+                            "未变更地址与密钥，可直接保存名称；如需刷新能力请点击「探测节点能力」。"
+                        } else if is_edit {
+                            "地址或密钥已变更，请先点击「探测节点能力」，探测通过后方可保存。"
+                        } else {
+                            "请先点击「探测节点能力」，探测通过后自动识别能力并启用添加。"
+                        };
+                        view()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .p(px(12.0))
+                            .rounded(px(4.0))
+                            .bg(p.bg_subtle)
+                            .border_1()
+                            .border_color(p.border)
+                            .child(caps_preview)
+                            .child(text(hint).text_size(px(12.0)).text_color(p.text_2))
+                            .into_element()
+                    }
+                    CustomNodeProbeUiState::Probing { url } => {
                         inline_note(format!("正在探测 {url} 的节点能力…"), Tone::Blue, p)
-                            .into_element(),
-                    ),
-                    CustomNodeProbeUiState::Failed(err) => Some(
+                            .into_element()
+                    }
+                    CustomNodeProbeUiState::Failed(err) => {
                         inline_note(crate::sanitize_diagnostic_text(&err), Tone::Red, p)
-                            .into_element(),
-                    ),
+                            .into_element()
+                    }
                     CustomNodeProbeUiState::Ready(res) => {
                         let (auth_lbl, auth_tone) = relay_auth_outcome_view(res.relay_auth);
-                        let mut caps_line = view()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(6.0));
-                        for (cap, cap_lbl) in [
-                            (CustomNodeCapability::DataRelay, "数据中继"),
-                            (CustomNodeCapability::Signaling, "信令"),
-                            (CustomNodeCapability::Observation, "地址观测"),
-                        ] {
-                            let supported = res.detected_capabilities.contains(&cap);
-                            caps_line = caps_line.child(badge(
-                                if supported {
-                                    format!("✓ {cap_lbl}")
-                                } else {
-                                    format!("— {cap_lbl}")
-                                },
-                                if supported {
-                                    Tone::Green
-                                } else {
-                                    Tone::Neutral
-                                },
-                                p,
-                            ));
-                        }
+                        let caps_line = readonly_cap_badges(&res.detected_capabilities, p);
+                        let url_stale = !url_eq_canonical(&res.canonical_url, &clean_current);
+                        let gate_hint = if url_stale {
+                            Some(("地址已修改，请重新探测后再保存。", Tone::Amber))
+                        } else if res.relay_auth == Some(RelayAuthProbeOutcome::AuthDenied) {
+                            Some(("密钥鉴权未通过，请核对访问密钥后重新探测。", Tone::Red))
+                        } else if res.relay_auth == Some(RelayAuthProbeOutcome::Unreachable)
+                            || res.detected_capabilities.is_empty()
+                        {
+                            Some(("未识别到可用能力，请检查地址与端口后重新探测。", Tone::Red))
+                        } else {
+                            None
+                        };
 
-                        Some(
-                            view()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .p(px(12.0))
-                                .rounded(px(4.0))
-                                .bg(p.bg_subtle)
-                                .border_1()
-                                .border_color(p.border)
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(8.0))
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(badge(auth_lbl, auth_tone, p))
-                                                .child(res.rtt_ms.map(|rtt| {
-                                                    badge(format!("{rtt} ms"), Tone::Neutral, p)
-                                                })),
-                                        )
-                                        .child(
-                                            text(res.canonical_url.clone())
-                                                .font_family("Consolas, monospace")
-                                                .text_size(px(11.0))
-                                                .text_color(p.text_3),
-                                        ),
-                                )
-                                .child(res.observed_addr.as_deref().map(|addr| {
-                                    text(format!("观测外网地址：{addr}"))
-                                        .font_family("Consolas, monospace")
-                                        .text_size(px(11.5))
-                                        .text_color(p.text_2)
-                                }))
-                                .child(res.detail.as_deref().map(|detail| {
-                                    text(crate::sanitize_diagnostic_text(detail))
-                                        .text_size(px(11.5))
-                                        .text_color(p.text_2)
-                                }))
-                                .child(caps_line)
-                                .into_element(),
-                        )
+                        view()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .p(px(12.0))
+                            .rounded(px(4.0))
+                            .bg(p.bg_subtle)
+                            .border_1()
+                            .border_color(p.border)
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(badge(auth_lbl, auth_tone, p))
+                                            .child(res.rtt_ms.map(|rtt| {
+                                                view()
+                                                    .self_start()
+                                                    .px(px(7.0))
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(p.border)
+                                                    .bg(p.bg_card)
+                                                    .child(
+                                                        tabular_text(format!("{rtt} ms"))
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(p.text_2),
+                                                    )
+                                            })),
+                                    )
+                                    .child(
+                                        text(res.canonical_url.clone())
+                                            .font_family("Consolas, monospace")
+                                            .text_size(px(11.0))
+                                            .text_color(p.text_3),
+                                    ),
+                            )
+                            .child(res.observed_addr.as_deref().map(|addr| {
+                                tabular_text(format!("观测外网地址：{addr}"))
+                                    .font_family("Consolas, monospace")
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_2)
+                            }))
+                            .child(res.detail.as_deref().map(|detail| {
+                                text(crate::sanitize_diagnostic_text(detail))
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_2)
+                            }))
+                            .child(caps_line)
+                            .child(gate_hint.map(|(msg, tone)| inline_note(msg, tone, p)))
+                            .into_element()
                     }
                 }
             });
@@ -3567,7 +3651,7 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                 .flex_col()
                 .gap(px(12.0))
                 .child(
-                    text("输入服务器地址（支持自动拆分 ?token=...），探测节点能力后加入对应优先级表。")
+                    text("输入服务器地址并探测能力，系统将自动识别中继、信令与观测支持。")
                         .text_size(px(12.5))
                         .text_color(p.text_2),
                 )
@@ -3578,24 +3662,20 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                         .child(text("服务器地址").text_size(px(12.5)).text_color(p.text_1))
                         .child(
                             style_input(input(), p)
+                                .rounded(px(4.0))
                                 .label("服务器地址")
-                                .placeholder("https://、mqtts://、ircs:// 或 stun://（可粘贴含 ?token= 地址）")
+                                .placeholder("https://relay.example.com（支持 mqtts://、ircs://、stun://）")
                                 .value(move || node_url_input.get())
                                 .on_change(move |value: &str| {
                                     if value.contains('?')
                                         && let Ok((clean_url, Some(extracted))) =
                                             split_url_and_token(value)
                                     {
-                                        node_url_input.set(clean_url.clone());
+                                        node_url_input.set(clean_url);
                                         node_token_input.set(extracted);
-                                        let (r, s, o) = infer_default_caps(&clean_url);
-                                        node_cap_relay.set(r);
-                                        node_cap_signal.set(s);
-                                        node_cap_obs.set(o);
                                         node_modal_notice.set(Some((
                                             Tone::Blue,
-                                            "已自动将 URL 中的 ?token= 拆分至下方访问密钥栏。"
-                                                .to_owned(),
+                                            "已自动将 ?token= 拆分至访问密钥栏。".to_owned(),
                                         )));
                                     } else {
                                         node_url_input.set(value.to_owned());
@@ -3618,10 +3698,11 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                 .child(text("访问密钥").text_size(px(12.5)).text_color(p.text_1))
                                 .child(
                                     style_input(input(), p)
+                                        .rounded(px(4.0))
                                         .label("访问密钥")
                                         .masked(true)
                                         .placeholder(if node_has_existing_token.get_untracked() {
-                                            "已配置密钥，留空保持不变"
+                                            "已保存密钥，留空自动复用"
                                         } else {
                                             "选填（不回显明文）"
                                         })
@@ -3642,6 +3723,7 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                 .child(text("显示名称").text_size(px(12.5)).text_color(p.text_1))
                                 .child(
                                     style_input(input(), p)
+                                        .rounded(px(4.0))
                                         .label("显示名称")
                                         .placeholder("选填，默认使用域名")
                                         .value(move || node_label_input.get())
@@ -3654,39 +3736,20 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                 .child(
                     view()
                         .flex_row()
-                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
                         .child(
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(fluent_cap_toggle_chip(
-                                    "数据中继",
-                                    move || node_cap_relay.get(),
-                                    move || node_cap_relay.set(!node_cap_relay.get_untracked()),
-                                    p,
-                                ))
-                                .child(fluent_cap_toggle_chip(
-                                    "信令",
-                                    move || node_cap_signal.get(),
-                                    move || node_cap_signal.set(!node_cap_signal.get_untracked()),
-                                    p,
-                                ))
-                                .child(fluent_cap_toggle_chip(
-                                    "地址观测",
-                                    move || node_cap_obs.get(),
-                                    move || node_cap_obs.set(!node_cap_obs.get_untracked()),
-                                    p,
-                                )),
+                            text("探测节点能力（自动识别）")
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_1),
                         )
                         .child(dynamic(move || {
                             let probing = state.with(|s| {
                                 matches!(s.custom_node_probe, CustomNodeProbeUiState::Probing { .. })
                             });
+                            let has_url = !node_url_input.with(|u| u.trim().is_empty());
                             action_button(
                                 if probing {
                                     "正在探测…"
@@ -3694,7 +3757,7 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                     "探测节点能力"
                                 },
                                 ButtonVariant::Secondary,
-                                !probing,
+                                !probing && has_url,
                                 move || {
                                     let raw = node_url_input.get_untracked();
                                     match split_url_and_token(&raw) {
@@ -3703,12 +3766,13 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                                 node_url_input.set(clean_url.clone());
                                                 node_token_input.set(tok);
                                             }
+                                            // Leave auth_token as None when untouched so backend
+                                            // `probe_custom_node` reuses the saved server token.
                                             let token_opt = node_token_input.with_untracked(|t| {
                                                 let trimmed = t.as_str().trim();
                                                 (!trimmed.is_empty()).then(|| trimmed.to_owned())
                                             });
                                             node_modal_notice.set(None);
-                                            last_applied_probe.set(None);
                                             ui.send(Action::ProbeCustomNode {
                                                 url: clean_url,
                                                 auth_token: token_opt,
@@ -3721,6 +3785,7 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                 },
                                 p,
                             )
+                            .rounded(px(4.0))
                         })),
                 )
                 .child(probe_status_box)
@@ -3746,50 +3811,38 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                         }
                         close_node_modal();
                     })
+                    .rounded(px(4.0))
                 }))
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(action_button_sm("取消", ButtonVariant::Secondary, p, move || {
-                            close_node_modal();
-                        }))
+                        .child(
+                            action_button_sm("取消", ButtonVariant::Secondary, p, move || {
+                                close_node_modal();
+                            })
+                            .rounded(px(4.0)),
+                        )
                         .child(dynamic(move || {
                             let probe = state.with(|s| s.custom_node_probe.clone());
-                            let current_url = node_url_input.get();
-                            let probed_ok = matches!(
-                                &probe,
-                                CustomNodeProbeUiState::Ready(res)
-                                    if !res.detected_capabilities.is_empty()
-                                        && url_eq_canonical(&res.canonical_url, &current_url)
-                            );
-                            let probe_failed = matches!(
-                                &probe,
-                                CustomNodeProbeUiState::Failed(_)
-                            ) || matches!(
-                                &probe,
-                                CustomNodeProbeUiState::Ready(res)
-                                    if res.detected_capabilities.is_empty()
-                            );
-                            let primary_label = if is_edit {
-                                "保存"
-                            } else if probed_ok {
-                                "添加"
-                            } else if probe_failed {
-                                "仍要添加"
-                            } else {
-                                "探测并添加"
-                            };
-                            let variant = if probe_failed && !is_edit {
-                                ButtonVariant::Secondary
-                            } else {
-                                ButtonVariant::Primary
-                            };
-                            action_button_sm(
+                            let raw_url = node_url_input.get();
+                            let clean_current = split_url_and_token(&raw_url)
+                                .map(|(u, _)| u)
+                                .unwrap_or_else(|_| raw_url.trim().to_owned());
+                            let accepted_probe =
+                                probe_result_is_accepted(&probe, &clean_current).cloned();
+                            let edit_unchanged = is_edit
+                                && url_eq_canonical(&clean_current, &node_orig_url.get())
+                                && node_token_input.with(|t| t.as_str().trim().is_empty())
+                                && !node_orig_caps.with(BTreeSet::is_empty);
+                            let can_submit = accepted_probe.is_some() || edit_unchanged;
+                            let primary_label = if is_edit { "保存服务器" } else { "添加服务器" };
+
+                            action_button(
                                 primary_label,
-                                variant,
-                                p,
+                                ButtonVariant::Primary,
+                                can_submit,
                                 move || {
                                     let raw_url = node_url_input.get_untracked();
                                     let (clean_url, url_tok) = match split_url_and_token(&raw_url) {
@@ -3799,44 +3852,21 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                             return;
                                         }
                                     };
-                                    // Decision 2A: require probing newly added URL first; allow
-                                    // explicit "仍要添加" override when probe failed/unreachable.
-                                    if !is_edit && !probed_ok && !probe_failed {
-                                        if let Some(tok) = url_tok {
-                                            node_url_input.set(clean_url.clone());
-                                            node_token_input.set(tok);
-                                        }
-                                        let token_opt = node_token_input.with_untracked(|t| {
-                                            let trimmed = t.as_str().trim();
-                                            (!trimmed.is_empty()).then(|| trimmed.to_owned())
-                                        });
+                                    let caps = if let Some(res) = accepted_probe.as_ref() {
+                                        res.detected_capabilities.clone()
+                                    } else if edit_unchanged {
+                                        node_orig_caps.get_untracked()
+                                    } else {
                                         node_modal_notice.set(Some((
-                                            Tone::Blue,
-                                            "正在探测节点能力，探测完成后即可添加（若节点暂未上线可在探测结束后选择「仍要添加」）。"
-                                                .to_owned(),
+                                            Tone::Red,
+                                            "请先探测节点能力并通过验证。".to_owned(),
                                         )));
-                                        last_applied_probe.set(None);
-                                        ui.send(Action::ProbeCustomNode {
-                                            url: clean_url,
-                                            auth_token: token_opt,
-                                        });
                                         return;
-                                    }
-                                    let mut caps = BTreeSet::new();
-                                    if node_cap_relay.get_untracked() {
-                                        caps.insert(CustomNodeCapability::DataRelay);
-                                    }
-                                    if node_cap_signal.get_untracked() {
-                                        caps.insert(CustomNodeCapability::Signaling);
-                                    }
-                                    if node_cap_obs.get_untracked() {
-                                        caps.insert(CustomNodeCapability::Observation);
-                                    }
+                                    };
                                     if caps.is_empty() {
                                         node_modal_notice.set(Some((
                                             Tone::Red,
-                                            "请至少选择一项节点能力（数据中继、信令或地址观测）。"
-                                                .to_owned(),
+                                            "探测结果未包含可用节点能力。".to_owned(),
                                         )));
                                         return;
                                     }
@@ -3869,6 +3899,7 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                             {
                                                 existing.url = clean_url.clone();
                                                 existing.label = label.clone();
+                                                // Preserve saved server token when user leaves input blank.
                                                 if let Some(tok) = auth_token {
                                                     existing.auth_token = Some(tok);
                                                 }
@@ -3890,9 +3921,9 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                                 auth_token,
                                                 capabilities: caps.clone(),
                                             });
-                                        sync_custom_node_rules(pol, None, &clean_url, &caps);
-                                    }
-                                });
+                                            sync_custom_node_rules(pol, None, &clean_url, &caps);
+                                        }
+                                    });
                                     if has_new_token && !saved_id.is_empty() {
                                         saved_token_ids.update(|ids| {
                                             ids.insert(saved_id);
@@ -3900,15 +3931,23 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                                     }
                                     close_node_modal();
                                 },
+                                p,
                             )
+                            .rounded(px(4.0))
                         })),
                 );
 
-            fluent_content_dialog(title, move || close_node_modal(), body, footer, p)
+            fluent_content_dialog(
+                &p,
+                title,
+                body.into_element(),
+                footer.into_element(),
+                close_node_modal,
+            )
         },
     );
 
-    // 8. Preferred Peer Picker ContentDialog
+    // 8. Preferred Peer Picker ContentDialog (100% opaque ui_kit::fluent_content_dialog)
     let preferred_peers_dialog = when(
         move || peers_modal_open.get(),
         move || {
@@ -4026,16 +4065,19 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
                 .flex_row()
                 .w_full()
                 .justify_end()
-                .child(action_button_sm("完成", ButtonVariant::Primary, p, move || {
-                    peers_modal_open.set(false);
-                }));
+                .child(
+                    action_button_sm("完成", ButtonVariant::Primary, p, move || {
+                        peers_modal_open.set(false);
+                    })
+                    .rounded(px(4.0)),
+                );
 
             fluent_content_dialog(
+                &p,
                 "指定优先中继节点",
+                body.into_element(),
+                footer.into_element(),
                 move || peers_modal_open.set(false),
-                body,
-                footer,
-                p,
             )
         },
     );
@@ -4046,17 +4088,145 @@ fn relay_page(ui: Ui, p: UiPalette, relay_dirty_out: Signal<bool>) -> AnyElement
             .map(|msg| inline_note(msg, Tone::Amber, p))
     });
 
+    // Bottom Sticky Commit Bar (only shown on genesis device when draft is dirty or invalid)
+    let sticky_commit_bar = when(
+        move || editable_by_local.get() && (is_dirty.get() || validation.get().is_err()),
+        move || {
+            view()
+                .flex_shrink_0()
+                .w_full()
+                .items_center()
+                .bg(p.bg_elevated)
+                .border_t_1()
+                .border_t_color(p.border_strong)
+                .child(
+                    view()
+                        .w_full()
+                        .max_w(px(820.0))
+                        .px(px(32.0))
+                        .py(px(12.0))
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(dynamic(move || match validation.get() {
+                            Ok(()) => view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(view().size(px(8.0)).rounded_full().bg(p.amber))
+                                .child(
+                                    text("接入策略有未保存更改，保存后将同步至全网成员。")
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_1),
+                                )
+                                .into_element(),
+                            Err(err) => view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(view().size(px(8.0)).rounded_full().bg(p.red))
+                                .child(
+                                    text(policy_validation_message(err))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.red_ink),
+                                )
+                                .into_element(),
+                        }))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    action_button_sm(
+                                        "放弃修改",
+                                        ButtonVariant::Secondary,
+                                        p,
+                                        move || {
+                                            save_in_flight.set(false);
+                                            let base = state.with_untracked(|s| {
+                                                let dto = s.effective_network_policy();
+                                                saved_token_ids.set(
+                                                    dto.custom_nodes
+                                                        .iter()
+                                                        .filter(|n| n.has_auth_token)
+                                                        .map(|n| n.id.clone())
+                                                        .collect(),
+                                                );
+                                                s.editable_network_policy()
+                                            });
+                                            draft.set(base);
+                                            ui.net_policy_dirty.set(false);
+                                        },
+                                    )
+                                    .rounded(px(4.0)),
+                                )
+                                .child(dynamic(move || {
+                                    let can_save = validation.get().is_ok();
+                                    action_button(
+                                        "保存并生效",
+                                        ButtonVariant::Primary,
+                                        can_save,
+                                        move || {
+                                            let current = draft.get_untracked();
+                                            if current.validate().is_ok() {
+                                                save_in_flight.set(true);
+                                                ui.send(Action::SaveNetworkPolicy {
+                                                    policy: current,
+                                                    confirmation: None,
+                                                });
+                                            }
+                                        },
+                                        p,
+                                    )
+                                    .rounded(px(4.0))
+                                })),
+                        ),
+                )
+        },
+    );
+
     view()
         .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
         .w_full()
-        .gap(px(14.0))
-        .child(authority_banner)
-        .child(relay_auth_banner)
-        .child(custom_nodes_section)
-        .child(data_relay_section)
-        .child(signaling_section)
-        .child(observation_section)
-        .child(local_network_section)
+        .bg(Color::TRANSPARENT)
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .bg(Color::TRANSPARENT)
+                .child(
+                    view()
+                        .w_full()
+                        .items_center()
+                        .child(
+                            view()
+                                .w_full()
+                                .max_w(px(820.0))
+                                .px(px(32.0))
+                                .pt(px(24.0))
+                                .pb(px(32.0))
+                                .flex_col()
+                                .gap(px(14.0))
+                                .child(fluent_breadcrumb_bar(ui, page, p))
+                                .child(policy_header_strip)
+                                .child(relay_auth_banner)
+                                .child(custom_nodes_section)
+                                .child(data_relay_section)
+                                .child(signaling_section)
+                                .child(observation_section)
+                                .child(local_network_section),
+                        ),
+                ),
+        )
+        .child(sticky_commit_bar)
         .child(custom_node_dialog)
         .child(preferred_peers_dialog)
         .into_element()
@@ -4081,10 +4251,10 @@ fn local_services_page(ui: Ui, p: UiPalette) -> AnyElement {
         .gap(px(16.0))
         .child(
             text(move || match (ui.dev_lens_enabled.get(), ui.mesh_lens_enabled.get()) {
-                (true, true) => "日常协作能力请在「本机协作」页直接管理；本页用于管理远程开发白名单与虚拟私网入站规则。",
-                (true, false) => "日常协作能力请在「本机协作」页直接管理；本页用于管理远程开发服务的本机白名单放行。",
-                (false, true) => "日常协作能力请在「本机协作」页直接管理；本页用于管理本机的虚拟私网入站规则。",
-                (false, false) => "日常协作能力请在「本机协作」页直接管理。",
+                (true, true) => "日常协作请在「本机协作」页管理；本页管理远程开发白名单、终端环境与虚拟私网入站规则。",
+                (true, false) => "日常协作请在「本机协作」页管理；本页管理远程开发服务的本机白名单与终端环境。",
+                (false, true) => "日常协作请在「本机协作」页管理；本页管理本机的虚拟私网入站规则。",
+                (false, false) => "日常协作请在「本机协作」页管理。",
             })
             .text_size(px(13.0))
             .text_color(p.text_2),
@@ -4100,13 +4270,6 @@ fn local_services_page(ui: Ui, p: UiPalette) -> AnyElement {
             },
         ))
         .child(when(
-            move || {
-                (ui.dev_lens_enabled.get() || ui.mesh_lens_enabled.get())
-                    && services.with(Vec::is_empty)
-            },
-            move || inline_note("正在同步本机服务列表…", Tone::Neutral, p),
-        ))
-        .child(when(
             move || ui.dev_lens_enabled.get(),
             move || {
                 fluent_dev_services_section(ui, services, peers, live, expanded_limit_service, p)
@@ -4117,6 +4280,186 @@ fn local_services_page(ui: Ui, p: UiPalette) -> AnyElement {
             move || fluent_vn_inbound_section(ui, peers, live, p),
         ))
         .into_element()
+}
+
+fn fluent_terminal_env_card(ui: Ui, p: UiPalette) -> View {
+    let state = ui.state;
+    let auto_loaded = signal(false);
+
+    effect(move || {
+        if !auto_loaded.get_untracked()
+            && state.with(|s| s.terminal_environments.is_none() && host_ready(s))
+        {
+            auto_loaded.set(true);
+            ui.send(Action::LoadTerminalEnvironments);
+        }
+    });
+
+    let env_memo = computed(move || state.with(|s| s.terminal_environments.clone()));
+    let provider_memo = computed(move || {
+        state.with(|s| {
+            s.host_features
+                .as_ref()
+                .and_then(|f| f.terminal_provider.clone())
+                .or_else(|| s.terminal_provider.clone())
+        })
+    });
+
+    fluent_card(p)
+        .child(
+            fluent_card_header_row()
+                .flex_wrap()
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_1()
+                        .min_w(px(200.0))
+                        .items_center()
+                        .gap(px(14.0))
+                        .child(fluent_icon_slot(UiIcon::Terminal, p))
+                        .child(
+                            view()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(2.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(fluent_card_title("远程终端环境", p))
+                                        .child(dynamic(move || {
+                                            match env_memo.get() {
+                                                Some(env) if env.tmux_available => Some(badge(
+                                                    env.version
+                                                        .unwrap_or_else(|| "tmux 就绪".to_owned()),
+                                                    Tone::Green,
+                                                    p,
+                                                )),
+                                                Some(_) => {
+                                                    Some(badge("未检测到 tmux", Tone::Amber, p))
+                                                }
+                                                None => None,
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    text("默认复用用户系统 tmux，无需配置私有目录。")
+                                        .text_size(px(12.0))
+                                        .text_color(p.text_2),
+                                ),
+                        ),
+                )
+                .child(
+                    action_button_sm("探测环境", ButtonVariant::Secondary, p, move || {
+                        ui.send(Action::LoadTerminalEnvironments);
+                    })
+                    .rounded(px(4.0)),
+                ),
+        )
+        .child(dynamic(move || {
+            let env = env_memo.get()?;
+            let prov = provider_memo.get();
+            let current_distro = prov.as_ref().and_then(|cfg| cfg.distribution.clone());
+            let current_enabled = prov.as_ref().map_or(true, |cfg| cfg.enabled);
+            let is_windows_wsl =
+                env.platform.eq_ignore_ascii_case("windows") || !env.distributions.is_empty();
+
+            let mut body = fluent_expander_body(p);
+
+            if is_windows_wsl {
+                if !env.active_user_session {
+                    body = body.child(inline_note(
+                        "当前无活跃 Windows 登录用户会话，服务模式暂无法访问用户 WSL。",
+                        Tone::Amber,
+                        p,
+                    ));
+                }
+                if env.distributions.is_empty() {
+                    body = body.child(
+                        text("未检测到已安装的 WSL 发行版，请先安装 WSL 并在其中安装 tmux。")
+                            .text_size(px(12.0))
+                            .text_color(p.text_2),
+                    );
+                } else {
+                    let mut chips = view().flex_row().flex_wrap().items_center().gap(px(6.0));
+                    let is_auto = current_distro.is_none();
+                    chips = chips.child(
+                        action_button_xs(
+                            "默认 WSL",
+                            if is_auto {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            },
+                            p,
+                            move || {
+                                ui.send(Action::ConfigureTerminalProvider {
+                                    directory: String::new(),
+                                    distribution: None,
+                                    enabled: current_enabled,
+                                });
+                            },
+                        )
+                        .rounded(px(4.0)),
+                    );
+                    for distro in env.distributions {
+                        let active = current_distro.as_deref() == Some(distro.as_str());
+                        let next_distro = distro.clone();
+                        chips = chips.child(
+                            action_button_xs(
+                                distro,
+                                if active {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Secondary
+                                },
+                                p,
+                                move || {
+                                    ui.send(Action::ConfigureTerminalProvider {
+                                        directory: String::new(),
+                                        distribution: Some(next_distro.clone()),
+                                        enabled: current_enabled,
+                                    });
+                                },
+                            )
+                            .rounded(px(4.0)),
+                        );
+                    }
+                    body = body.child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                text("默认 WSL 发行版")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_1),
+                            )
+                            .child(chips),
+                    );
+                }
+            } else if env.tmux_available {
+                body = body.child(
+                    text("已检测到用户系统 tmux，远程终端会话将直接复用当前用户配置与默认 shell。")
+                        .text_size(px(12.0))
+                        .text_color(p.text_2),
+                );
+            } else {
+                body = body.child(
+                    text("未检测到可用的 tmux，请先安装 tmux 后点击「探测环境」。")
+                        .text_size(px(12.0))
+                        .text_color(p.text_2),
+                );
+            }
+
+            Some(body)
+        }))
 }
 
 fn fluent_dev_services_section(
@@ -4136,23 +4479,22 @@ fn fluent_dev_services_section(
         })
     });
 
-    when(
-        move || !rows.with(Vec::is_empty),
-        move || {
-            view()
-                .flex_col()
-                .gap(px(8.0))
-                .child(fluent_section_heading("远程开发服务", p))
-                .child(fluent_card_stack().child(each(
+    view()
+        .flex_col()
+        .gap(px(8.0))
+        .child(fluent_section_heading("远程开发服务与终端环境", p))
+        .child(
+            fluent_card_stack()
+                .child(fluent_terminal_env_card(ui, p))
+                .child(each(
                     rows,
                     |row| row.service.as_str(),
                     move |row, _| {
                         fluent_service_card(ui, row, peers, live, expanded_limit_service, p)
                     },
-                )))
-        },
-    )
-    .into_element()
+                )),
+        )
+        .into_element()
 }
 
 fn fluent_service_card(
@@ -4215,7 +4557,7 @@ fn fluent_service_card(
                                 .gap(px(2.0))
                                 .child(fluent_card_title(name, p))
                                 .child(
-                                    text(move || {
+                                    tabular_text(move || {
                                         if !row.with(|r| r.supported)
                                             && service != AclService::Notifications
                                         {
@@ -4228,7 +4570,7 @@ fn fluent_service_card(
                                         ) {
                                             let count = serve_port_count.get();
                                             format!(
-                                                "开启后，仅转发你在「远程开发」页白名单开放的端口（当前开放了 {count} 个本地端口）"
+                                                "仅转发「远程开发」白名单开放的端口（当前开放 {count} 个）"
                                             )
                                         } else {
                                             desc.to_owned()
@@ -4301,7 +4643,7 @@ fn fluent_vn_inbound_section(
                     .min_w(px(0.0))
                     .items_center()
                     .gap(px(14.0))
-                    .child(fluent_icon_slot(UiIcon::Server, p))
+                    .child(fluent_icon_slot(UiIcon::Mesh, p))
                     .child(
                         view()
                             .flex_col()
@@ -4355,7 +4697,20 @@ fn fluent_vn_inbound_section(
                             } else if summary.vip_rule_count == 0 {
                                 badge("严格隔离", Tone::Blue, p)
                             } else {
-                                badge(format!("{} 条入站规则", summary.vip_rule_count), Tone::Green, p)
+                                view()
+                                    .self_start()
+                                    .px(px(7.0))
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(p.green_border)
+                                    .bg(p.green_soft)
+                                    .child(
+                                        tabular_text(format!("{} 条入站规则", summary.vip_rule_count))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.green),
+                                    )
                             }
                         })),
                 )

@@ -22,12 +22,13 @@ use nsh_core::{
 };
 
 use crate::{
-    AddDeviceSheetPage, NotifSheetPage, Overlay, Route, SettingsSheetPage, Ui,
-    diag_slots::{self, CapabilityFault, PeerHealthTone},
+    AddDeviceSheetPage, InspectorSubpage, NotifSheetPage, Overlay, Route, Ui,
+    diag_slots::{self, CapabilityFault, DiagStepTone, PeerHealthTone, evaluate_topbar_health},
     node::{Action, Device, PendingRequest, Snapshot},
+    shell_win11_v4::fluent_toggle_switch,
     terminal_launch::{self, LaunchOutcome},
-    theme_v4::PlatformSkin,
-    ui_icons::{UiIcon, icon_view},
+    theme_v4::{PlatformSkin, screen_thumb_gradient, tabular_text},
+    ui_icons::{FLUENT_ICON_STROKE, UiIcon, icon_view, icon_with_stroke},
     ui_kit::{
         ButtonVariant, UiPalette, action_button_sm, empty_state, grouped_node_id, ios_switch,
     },
@@ -148,31 +149,31 @@ fn peer_exit_route_label(snapshot: &Snapshot, device: &Device) -> Option<String>
     })
 }
 
-fn wallpaper_palette(seed: &str) -> (Color, Color, Color) {
-    let hash = seed
-        .bytes()
-        .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
-    match hash % 4 {
-        0 => (
-            rgb(0x1e3a5f).to_packed(),
-            rgb(0x2c5e9e).to_packed(),
-            rgb(0x5aa0d6).to_packed(),
-        ),
-        1 => (
-            rgb(0x1f2437).to_packed(),
-            rgb(0x374166).to_packed(),
-            rgb(0x6379a8).to_packed(),
-        ),
-        2 => (
-            rgb(0x2b2d42).to_packed(),
-            rgb(0x4a557a).to_packed(),
-            rgb(0x7e8db4).to_packed(),
-        ),
-        _ => (
-            rgb(0x163047).to_packed(),
-            rgb(0x28628a).to_packed(),
-            rgb(0x4ba3b5).to_packed(),
-        ),
+fn screen_thumb_index(seed: &str) -> usize {
+    seed.bytes()
+        .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize))
+}
+
+fn peer_is_relay_or_degraded(badge: &diag_slots::PeerHealthBadge) -> bool {
+    matches!(
+        badge.tone,
+        PeerHealthTone::SlowRelay | PeerHealthTone::DegradedDirect
+    ) || badge.label.contains("中继")
+        || badge.label.contains("中转")
+}
+
+fn trigger_add_device(ui: Ui) {
+    ui.overlay
+        .set(Some(Overlay::AddDevice(AddDeviceSheetPage::Root)));
+    let can_invite = ui.state.with_untracked(|s| {
+        s.administrator
+            && !matches!(
+                s.service_access_tier,
+                Some(miocube_types::host_ipc::LocalApiAccessTier::ReadOnly)
+            )
+    });
+    if can_invite {
+        ui.send(Action::Invite);
     }
 }
 
@@ -448,14 +449,30 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
     });
     let paused = computed(move || ui.state.with(|s| s.network_paused));
 
+    let is_win11 = ui.skin() == PlatformSkin::FluentWin11;
+    let is_android = ui.skin() == PlatformSkin::Material3Android;
+    let insp_open = computed(move || {
+        is_win11 && ui.selected_inspector_peer.with(Option::is_some)
+    });
+
     let device_cols = computed(move || {
-        let w = ui.devices_home.width.get();
-        if w >= 1040.0 {
+        let raw_w = ui.devices_home.width.get();
+        let avail_w = if is_win11 {
+            (raw_w - 48.0 - if insp_open.get() { 344.0 } else { 0.0 }).max(320.0)
+        } else {
+            raw_w
+        };
+        let base_cols = if avail_w >= 1040.0 {
             3u16
-        } else if w >= 620.0 {
+        } else if avail_w >= 620.0 {
             2u16
         } else {
             1u16
+        };
+        if insp_open.get() {
+            base_cols.min(2)
+        } else {
+            base_cols
         }
     });
     let padding_x = move || px(if ui.devices_home.width.get() < 780.0 { 14.0 } else { 20.0 });
@@ -524,32 +541,41 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
     });
 
     let dark = ui.is_dark();
-    let is_win11 = ui.skin() == PlatformSkin::FluentWin11;
     let continuity_bar = dynamic(move || {
         let skin = ui.skin();
-        if skin != PlatformSkin::AppleDesktop {
-            return Some(local_host_status_strip(ui, skin, paused, dark, p));
+        match skin {
+            PlatformSkin::FluentWin11 => Some(win11_mini_tiles_strip(ui, paused, insp_open, p)),
+            PlatformSkin::Material3Android => Some(android_local_pills_strip(ui, paused, p)),
+            PlatformSkin::AppleDesktop => {
+                let (cards, cols, density, single_desktop_cap) = grid_layout.get();
+                if cards.is_empty() {
+                    return None;
+                }
+                let gap = match density {
+                    DailyCardDensity::MobileCompact => 7.0,
+                    DailyCardDensity::DesktopCompact => 10.0,
+                    DailyCardDensity::DesktopSpacious => 12.0,
+                };
+                let mut grid = view()
+                    .grid()
+                    .grid_template_columns(grid_columns_template(cols))
+                    .gap(px(gap));
+                if single_desktop_cap {
+                    grid = grid.max_w(px(360.0));
+                }
+                for svc in cards {
+                    grid = grid.child(render_daily_card(ui, svc, paused, density, p));
+                }
+                Some(grid.into_element())
+            }
         }
-        let (cards, cols, density, single_desktop_cap) = grid_layout.get();
-        if cards.is_empty() {
+    });
+
+    let win11_head = dynamic(move || {
+        if ui.skin() != PlatformSkin::FluentWin11 {
             return None;
         }
-        let gap = match density {
-            DailyCardDensity::MobileCompact => 7.0,
-            DailyCardDensity::DesktopCompact => 10.0,
-            DailyCardDensity::DesktopSpacious => 12.0,
-        };
-        let mut grid = view()
-            .grid()
-            .grid_template_columns(grid_columns_template(cols))
-            .gap(px(gap));
-        if single_desktop_cap {
-            grid = grid.max_w(px(360.0));
-        }
-        for svc in cards {
-            grid = grid.child(render_daily_card(ui, svc, paused, density, p));
-        }
-        Some(grid.into_element())
+        Some(render_win11_daily_header(ui, remote_devices, p))
     });
 
     let mut page_content = view()
@@ -589,6 +615,8 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
             })
         })
         .pb(px(104.0))
+        // 0. Win11 Fluent 2 Page Header (.w-head)
+        .child(win11_head)
         // 1. Conditional Priority Ribbons (Join approvals, Network paused) + Global Diagnostic Slot
         .child(priority_strip(ui, requests, paused, p))
         .child(dynamic(move || {
@@ -599,7 +627,7 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
                 None
             }
         }))
-        // 2. Homogeneous Daily Collaboration Cards (AppleDesktop) or Minimal Local Status Strip (Win11 / Android)
+        // 2. Local Host Quick Controls (Win11 5 mini-tiles / Android M3 pill chips / Apple 5 cards)
         .child(continuity_bar)
         // 3. Hardware Device Gallery + Headless Bars + Collapsed Offline Bar
         .child(
@@ -609,12 +637,19 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
                 .child(when(
                     move || remote_devices.with(Vec::is_empty),
                     move || {
+                        let empty_radius = if is_win11 {
+                            8.0
+                        } else if is_android {
+                            24.0
+                        } else {
+                            22.0
+                        };
                         let mut card = view()
                             .flex_col()
                             .items_center()
                             .gap(px(10.0))
                             .p(px(24.0))
-                            .rounded(px(if is_win11 { 8.0 } else { 22.0 }))
+                            .rounded(px(empty_radius))
                             .bg(p.bg_card)
                             .border_1()
                             .border_color(p.border);
@@ -623,27 +658,14 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
                         }
                         card.child(empty_state(
                             "还没有其他设备",
-                            "点击右上角「+ 添加设备」，把你的电脑或手机接入同一私有网络。",
+                            "点击「+ 添加设备」，把你的电脑或手机接入同一私有网络。",
                             p,
                         ))
                         .child(action_button_sm(
                             "添加第一台设备",
                             ButtonVariant::Primary,
                             p,
-                            move || {
-                                ui.overlay
-                                    .set(Some(Overlay::AddDevice(AddDeviceSheetPage::Root)));
-                                let can_invite = ui.state.with_untracked(|s| {
-                                    s.administrator
-                                        && !matches!(
-                                            s.service_access_tier,
-                                            Some(miocube_types::host_ipc::LocalApiAccessTier::ReadOnly)
-                                        )
-                                });
-                                if can_invite {
-                                    ui.send(Action::Invite);
-                                }
-                            },
+                            move || trigger_add_device(ui),
                         ))
                     },
                 ))
@@ -815,6 +837,13 @@ fn priority_strip(
                     },
                 ))
                 .child(when(paused, move || {
+                    let ribbon_radius = if is_win11 {
+                        8.0
+                    } else if ui.skin() == PlatformSkin::Material3Android {
+                        24.0
+                    } else {
+                        14.0
+                    };
                     view()
                         .flex_row()
                         .flex_wrap()
@@ -823,29 +852,21 @@ fn priority_strip(
                         .gap(px(12.0))
                         .px(px(14.0))
                         .py(px(10.0))
-                        .rounded(px(if is_win11 { 8.0 } else { 14.0 }))
-                        .bg(if is_win11 { p.bg_card } else { p.amber_soft })
+                        .rounded(px(ribbon_radius))
+                        .bg(p.amber_soft)
                         .border_1()
-                        .border_color(if is_win11 {
-                            p.border_strong
-                        } else {
-                            p.amber_border
-                        })
+                        .border_color(p.amber_border)
                         .child(
                             view()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(9.0))
-                                .child(icon_view(
-                                    UiIcon::Pause,
-                                    16.0,
-                                    if is_win11 { p.amber } else { p.amber_ink },
-                                ))
+                                .child(icon_view(UiIcon::Pause, 16.0, p.amber_ink))
                                 .child(
-                                    text("同步已暂停 · 键鼠、剪贴板与通知暂时不会在设备间互通")
+                                    text("同步已暂停 · 键鼠、桌面、剪贴板、通知与文件互通暂时停用")
                                         .text_size(px(13.0))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if is_win11 { p.text_1 } else { p.amber_ink }),
+                                        .text_color(p.amber_ink),
                                 ),
                         )
                         .child(action_button_sm(
@@ -860,215 +881,454 @@ fn priority_strip(
     .into_element()
 }
 
-fn local_host_status_strip(
+fn render_win11_daily_header(
     ui: Ui,
-    skin: PlatformSkin,
-    paused: Memo<bool>,
-    dark: bool,
+    remote_devices: Memo<Vec<RemoteDeviceCard>>,
     p: UiPalette,
 ) -> AnyElement {
-    let summary = computed(move || {
-        let services = crate::daily_cards_for_platform();
-        let total = services.len();
-        let mut enabled_names = Vec::new();
-        let mut first_fault: Option<(AclService, CapabilityFault)> = None;
-        for &svc in services {
-            if ui.daily_service_enabled(svc) {
-                enabled_names.push(crate::daily_card_label(svc));
+    let requests = computed(move || ui.state.with(|s| s.requests.len()));
+    let topbar = computed(move || evaluate_topbar_health(ui));
+
+    let relay_alert = computed(move || {
+        let mut relay_peers = Vec::new();
+        remote_devices.with(|rows| {
+            for r in rows {
+                if !r.connected {
+                    continue;
+                }
+                let b = diag_slots::peer_health_badge(ui, &r.device.id);
+                if peer_is_relay_or_degraded(&b) {
+                    relay_peers.push((r.device.id.clone(), device_label(&r.device)));
+                }
             }
-            if first_fault.is_none()
-                && let Some(fault) = diag_slots::capability_fault_hint(ui, svc)
-            {
-                first_fault = Some((svc, fault));
-            }
-        }
-        (enabled_names.len(), total, enabled_names, first_fault)
+        });
+        relay_peers
     });
 
-    let is_win11 = skin == PlatformSkin::FluentWin11;
-    let mut strip = view()
+    let status_drop = dynamic(move || {
+        let h = topbar.get();
+        let dot = match h.tone {
+            DiagStepTone::Green => p.green,
+            DiagStepTone::BlueInfo => p.accent,
+            DiagStepTone::Amber => p.amber,
+            DiagStepTone::Red => p.red,
+            DiagStepTone::Muted => p.dot_offline,
+        };
+        let is_fault = h.has_blocking_fault;
+        button()
+            .accessibility_label(Some(SharedString::from("网络状态与快捷控制")))
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(6.0))
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(4.0))
+            .bg(p.bg_card)
+            .border_1()
+            .border_color(p.border)
+            .hover(move |s| s.bg(p.bg_hover))
+            .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+            .on_press(move || {
+                if is_fault {
+                    ui.open_diag(None);
+                } else if ui.overlay.get_untracked() == Some(Overlay::StatusPopover) {
+                    ui.overlay.set(None);
+                } else {
+                    ui.overlay.set(Some(Overlay::StatusPopover));
+                }
+            })
+            .child(view().size(px(7.0)).flex_shrink_0().rounded_full().bg(dot))
+            .child(
+                tabular_text(h.pill_label)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_1),
+            )
+            .child(icon_with_stroke(
+                UiIcon::ChevronDown,
+                12.0,
+                p.text_3,
+                FLUENT_ICON_STROKE,
+            ))
+    });
+
+    let relay_badge = dynamic(move || {
+        let peers = relay_alert.get();
+        let (first_id, first_name) = peers.first()?.clone();
+        let count = peers.len();
+        let label = if count == 1 {
+            format!("{first_name} 经中继 · 体检")
+        } else {
+            format!("{count} 台经中继 · 体检")
+        };
+        Some(
+            button()
+                .accessibility_label(Some(SharedString::from(format!("查看中继诊断：{label}"))))
+                .flex_row()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(5.0))
+                .h(px(28.0))
+                .px(px(9.0))
+                .rounded(px(4.0))
+                .bg(p.amber_soft)
+                .border_1()
+                .border_color(p.amber_border)
+                .hover(move |s| s.bg(p.bg_hover))
+                .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+                .on_press(move || {
+                    if count == 1 {
+                        ui.open_diag(Some(first_id.clone()));
+                    } else {
+                        ui.open_diag(None);
+                    }
+                })
+                .child(view().size(px(6.0)).flex_shrink_0().rounded_full().bg(p.amber))
+                .child(
+                    tabular_text(label)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.amber_ink),
+                )
+                .child(icon_with_stroke(
+                    UiIcon::ChevronRight,
+                    11.0,
+                    p.amber_ink,
+                    FLUENT_ICON_STROKE,
+                )),
+        )
+    });
+
+    let add_btn = button()
+        .accessibility_label(Some(SharedString::from("添加设备")))
         .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .h(px(32.0))
+        .px(px(12.0))
+        .rounded(px(4.0))
+        .bg(p.accent)
+        .hover(move |s| s.bg(p.accent_hover))
+        .active(|s| s.opacity(0.85))
+        .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+        .on_press(move || trigger_add_device(ui))
+        .child(icon_with_stroke(
+            UiIcon::Plus,
+            13.5,
+            p.on_accent,
+            FLUENT_ICON_STROKE,
+        ))
+        .child(
+            tabular_text(move || {
+                let n = requests.get();
+                if n > 0 {
+                    format!("添加设备 ({n})")
+                } else {
+                    "添加设备".to_owned()
+                }
+            })
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(p.on_accent),
+        );
+
+    view()
+        .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(10.0))
-        .px(px(14.0))
-        .py(px(10.0))
-        .rounded(px(if is_win11 { 8.0 } else { 14.0 }))
-        .bg(move || {
-            if !is_win11 && summary.with(|(_, _, _, f)| f.is_some()) {
-                p.amber_soft
-            } else {
-                p.bg_card
-            }
-        })
-        .border_1()
-        .border_color(move || {
-            if !is_win11 && summary.with(|(_, _, _, f)| f.is_some()) {
-                p.amber_border
-            } else {
-                p.border
-            }
-        });
-    if !is_win11 {
-        strip = strip.shadow([card_shadow(dark)]);
-    }
-    strip
         .child(
-            button()
-                .accessibility_label(Some(SharedString::from("管理本机协作")))
+            view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
-                .gap(px(9.0))
-                .flex_1()
-                .min_w(px(0.0))
-                .bg(Color::TRANSPARENT)
-                .on_press(move || ui.navigate(Route::LocalHost))
+                .gap(px(10.0))
                 .child(
-                    view()
-                        .size(px(8.0))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(move || {
-                            let (enabled_cnt, _, _, fault) = summary.get();
-                            if fault.is_some() || paused.get() {
-                                p.amber
-                            } else if enabled_cnt > 0 {
-                                p.green
-                            } else {
-                                p.dot_offline
-                            }
-                        }),
-                )
-                .child(
-                    text("本机协作")
-                        .text_size(px(13.0))
+                    text("我的设备")
+                        .text_size(px(28.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_1)
-                        .flex_shrink_0(),
+                        .text_color(p.text_1),
                 )
-                .child(
-                    text(move || {
-                        let (enabled_cnt, total, names, fault) = summary.get();
-                        if paused.get() {
-                            "同步已暂停".to_owned()
-                        } else if let Some((_, f)) = fault {
-                            f.summary
-                        } else if enabled_cnt == 0 {
-                            format!("已开启 0/{total} 项能力")
-                        } else if skin == PlatformSkin::FluentWin11 {
-                            format!("已开启 {enabled_cnt}/{total} 项 · {}", names.join("、"))
-                        } else {
-                            format!("已开启 {enabled_cnt}/{total} 项能力")
-                        }
-                    })
-                    .text_size(px(12.0))
-                    .text_color(move || {
-                        if summary.with(|(_, _, _, f)| f.is_some()) {
-                            p.amber_ink
-                        } else {
-                            p.text_2
-                        }
-                    })
-                    .truncate()
-                    .flex_1()
-                    .min_w(px(0.0)),
-                ),
+                .child(status_drop)
+                .child(relay_badge),
         )
-        .child(dynamic(move || {
-            if let Some((svc, f)) = summary.with(|(_, _, _, f)| f.clone()) {
-                let fix_label = if f.action_label.is_empty() {
-                    "去修复 ›"
-                } else {
-                    f.action_label
-                };
-                let fault_key = f.fault_key;
+        .child(add_btn)
+        .into_element()
+}
+
+fn daily_service_icon(service: AclService) -> UiIcon {
+    match service {
+        AclService::DesktopInput => UiIcon::CrossScreen,
+        AclService::DesktopStream => UiIcon::Monitor,
+        AclService::Clipboard => UiIcon::Clipboard,
+        AclService::Notifications => UiIcon::Bell,
+        AclService::Files => UiIcon::File,
+        _ => UiIcon::HostSliders,
+    }
+}
+
+fn daily_service_short_status(ui: Ui, service: AclService, paused: bool) -> String {
+    if paused {
+        return "已暂停".to_owned();
+    }
+    if let Some(fault) = diag_slots::capability_fault_hint(ui, service) {
+        return fault.summary;
+    }
+    let enabled = ui.daily_service_enabled(service);
+    if !enabled {
+        return "已关闭".to_owned();
+    }
+    match service {
+        AclService::DesktopStream => {
+            if let Some(viewer_id) = ui.snapshot_desktop_stream_active_viewer() {
+                let name = ui
+                    .state
+                    .with_untracked(|s| crate::peer_label(&s.devices, &viewer_id));
+                format!("{name} 观看中")
+            } else {
+                "已开启".to_owned()
+            }
+        }
+        AclService::Files => {
+            let active = ui.snapshot_files_active_count();
+            if active > 0 {
+                format!("{active} 个传输中")
+            } else if let Some(folder) = ui.snapshot_files_receive_folder() {
+                format!("存至 {folder}")
+            } else {
+                "存至 下载".to_owned()
+            }
+        }
+        AclService::Notifications => {
+            let unread = ui.notification_badge_count();
+            if ui.is_muted_now() {
+                format!("静音 {}m", ui.muted_remaining_minutes())
+            } else if unread > 0 {
+                format!("{unread} 条待处理")
+            } else {
+                "已开启".to_owned()
+            }
+        }
+        _ => "已开启".to_owned(),
+    }
+}
+
+fn win11_mini_tiles_strip(
+    ui: Ui,
+    paused: Memo<bool>,
+    insp_open: Memo<bool>,
+    p: UiPalette,
+) -> AnyElement {
+    let services = crate::daily_cards_for_platform();
+    let cols = computed(move || {
+        let raw_w = ui.devices_home.width.get();
+        let avail = (raw_w - 48.0 - if insp_open.get() { 344.0 } else { 0.0 }).max(320.0);
+        if avail >= 760.0 {
+            services.len().min(5) as u16
+        } else if avail >= 520.0 {
+            3u16
+        } else {
+            2u16
+        }
+    });
+
+    dynamic(move || {
+        let compact = insp_open.get();
+        let mut grid = view()
+            .grid()
+            .grid_template_columns(grid_columns_template(cols.get()))
+            .gap(px(if compact { 6.0 } else { 8.0 }));
+
+        for &svc in services {
+            let title = crate::daily_card_label(svc);
+            let icon = daily_service_icon(svc);
+            let svc_on = computed(move || !paused.get() && ui.daily_service_enabled(svc));
+            let svc_fault = computed(move || diag_slots::capability_fault_hint(ui, svc));
+            let svc_supported = computed(move || {
+                ui.state.with(|s| {
+                    s.host_features
+                        .as_ref()
+                        .and_then(|f| f.local_acl.as_ref())
+                        .and_then(|acl| acl.services.iter().find(|r| r.service == svc))
+                        .map(|r| r.supported)
+                        .unwrap_or(true)
+                })
+            });
+
+            grid = grid.child(
                 view()
-                    .flex_row()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(4.0))
+                    .flex_col()
+                    .justify_between()
+                    .gap(px(if compact { 6.0 } else { 8.0 }))
+                    .px(px(if compact { 10.0 } else { 12.0 }))
+                    .py(px(if compact { 8.0 } else { 10.0 }))
+                    .rounded(px(8.0))
+                    .bg(p.bg_card)
+                    .border_1()
+                    .border_color(move || {
+                        if svc_fault.with(Option::is_some) {
+                            p.amber_border
+                        } else {
+                            p.border
+                        }
+                    })
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                button()
+                                    .accessibility_label(Some(SharedString::from(format!(
+                                        "打开本机协作：{title}"
+                                    ))))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .bg(Color::TRANSPARENT)
+                                    .on_press(move || {
+                                        ui.local_host_expanded.set(Some(svc));
+                                        ui.navigate(Route::LocalHost);
+                                    })
+                                    .child(dynamic(move || {
+                                        icon_with_stroke(
+                                            icon,
+                                            15.0,
+                                            if svc_on.get() { p.accent } else { p.text_2 },
+                                            FLUENT_ICON_STROKE,
+                                        )
+                                    }))
+                                    .child(
+                                        text(title)
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_1)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(dynamic(move || {
+                                let disabled = paused.get() || !svc_supported.get();
+                                fluent_toggle_switch(
+                                    Some(SharedString::from(format!("开关{title}"))),
+                                    move || svc_on.get(),
+                                    disabled,
+                                    false,
+                                    move |next| ui.set_daily_service_enabled(svc, next),
+                                    p,
+                                )
+                            })),
+                    )
                     .child(
                         button()
-                            .accessibility_label(Some(SharedString::from(fix_label)))
-                            .flex_shrink_0()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(if is_win11 { 4.0 } else { 8.0 }))
-                            .bg(if is_win11 { p.bg_subtle } else { p.bg_card })
-                            .border_1()
-                            .border_color(if is_win11 { p.border } else { p.amber_border })
-                            .hover(|s| s.bg(p.bg_hover))
-                            .on_press(move || match svc {
-                                AclService::Files => ui.overlay.set(Some(Overlay::FilesOpts)),
-                                AclService::Notifications => ui
-                                    .overlay
-                                    .set(Some(Overlay::NotifOpts(NotifSheetPage::Root))),
-                                _ => ui.open_diag(None),
+                            .accessibility_label(Some(SharedString::from(format!(
+                                "管理{title}详细选项"
+                            ))))
+                            .w_full()
+                            .flex_row()
+                            .items_center()
+                            .bg(Color::TRANSPARENT)
+                            .on_press(move || {
+                                ui.local_host_expanded.set(Some(svc));
+                                ui.navigate(Route::LocalHost);
                             })
                             .child(
-                                text(fix_label)
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.amber_ink),
-                            ),
-                    )
-                    .child(
-                        button()
-                            .accessibility_label(Some(SharedString::from("不再提示此异常")))
-                            .size(px(22.0))
-                            .flex_shrink_0()
-                            .rounded(px(if is_win11 { 4.0 } else { 6.0 }))
-                            .bg(Color::TRANSPARENT)
-                            .hover(|s| {
-                                s.bg(if is_win11 {
-                                    p.bg_hover
-                                } else {
-                                    p.amber_border
+                                tabular_text(move || {
+                                    daily_service_short_status(ui, svc, paused.get())
                                 })
-                            })
-                            .items_center()
-                            .justify_center()
-                            .on_press(move || ui.dismiss_capability_fault(fault_key.clone()))
-                            .child(icon_view(
-                                UiIcon::Close,
-                                11.0,
-                                if is_win11 { p.text_2 } else { p.amber_ink },
-                            )),
-                    )
-                    .into_element()
+                                .text_size(px(11.0))
+                                .text_color(move || {
+                                    if svc_fault.with(Option::is_some) {
+                                        p.amber_ink
+                                    } else {
+                                        p.text_3
+                                    }
+                                })
+                                .truncate(),
+                            ),
+                    ),
+            );
+        }
+
+        grid.into_element()
+    })
+    .into_element()
+}
+
+fn android_local_pills_strip(ui: Ui, paused: Memo<bool>, p: UiPalette) -> AnyElement {
+    let services = crate::daily_cards_for_platform();
+    let mut row = view().flex_row().flex_wrap().items_center().gap(px(8.0));
+
+    for &svc in services {
+        let title = crate::daily_card_label(svc);
+        let icon = daily_service_icon(svc);
+        let svc_on = computed(move || !paused.get() && ui.daily_service_enabled(svc));
+        let svc_fault = computed(move || diag_slots::capability_fault_hint(ui, svc));
+
+        row = row.child(dynamic(move || {
+            let on = svc_on.get();
+            let fault: Option<CapabilityFault> = svc_fault.get();
+            let (bg, border, ink) = if fault.is_some() {
+                (p.amber_soft, p.amber_border, p.amber_ink)
+            } else if on {
+                (p.primary_container, p.accent_border, p.on_primary_container)
             } else {
-                let nav_label = if skin == PlatformSkin::Material3Android {
-                    "本机 ›"
-                } else {
-                    "本机协作 ›"
-                };
-                button()
-                    .accessibility_label(Some(SharedString::from("前往本机协作")))
-                    .flex_shrink_0()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(if is_win11 { 4.0 } else { 8.0 }))
-                    .bg(if is_win11 {
-                        Color::TRANSPARENT
-                    } else {
-                        p.bg_subtle
-                    })
-                    .hover(|s| s.bg(if is_win11 { p.bg_hover } else { p.accent_soft }))
-                    .on_press(move || ui.navigate(Route::LocalHost))
-                    .child(
-                        text(nav_label)
-                            .text_size(px(12.0))
-                            .font_weight(if is_win11 {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::SEMIBOLD
-                            })
-                            .text_color(if is_win11 { p.text_2 } else { p.accent }),
-                    )
-                    .into_element()
-            }
-        }))
-        .into_element()
+                (p.bg_card, p.border, p.text_2)
+            };
+            let status_hint = if fault.is_some() {
+                "异常".to_owned()
+            } else if paused.get() {
+                "暂停".to_owned()
+            } else if on {
+                "开".to_owned()
+            } else {
+                "关".to_owned()
+            };
+            button()
+                .accessibility_label(Some(SharedString::from(format!(
+                    "{title} · {status_hint}"
+                ))))
+                .flex_row()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .min_h(px(48.0))
+                .px(px(14.0))
+                .rounded_full()
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .hover(move |s| s.bg(p.bg_hover))
+                .active(|s| s.opacity(0.84))
+                .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+                .on_press(move || {
+                    ui.local_host_expanded.set(Some(svc));
+                    ui.navigate(Route::LocalHost);
+                })
+                .child(icon_view(icon, 16.0, ink))
+                .child(
+                    text(title)
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ink),
+                )
+                .child(
+                    tabular_text(status_hint)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ink),
+                )
+        }));
+    }
+
+    row.into_element()
 }
 
 fn bento_icon_box(
@@ -1853,93 +2113,77 @@ fn peer_health_pill(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
     let badge_state = computed(move || diag_slots::peer_health_badge(ui, &id_badge));
     dynamic(move || {
         let b = badge_state.get();
-        if ui.skin() == PlatformSkin::FluentWin11 {
+        let skin = ui.skin();
+        if skin == PlatformSkin::FluentWin11 {
             let (calm_label, is_relay) = format_win11_relay_label(&b.label);
-            let needs_reprobe = is_relay
+            let is_warn = is_relay
                 || matches!(
                     b.tone,
                     PeerHealthTone::SlowRelay | PeerHealthTone::DegradedDirect
                 );
-            if needs_reprobe {
+            if is_warn {
                 let pid_nav = peer_id.clone();
-                let pid_reprobe = peer_id.clone();
-                let ink = p.amber_ink;
-                let link_label = format!("{calm_label} ›");
-                return view()
+                return button()
+                    .accessibility_label(Some(SharedString::from(format!(
+                        "查看连接诊断：{calm_label}"
+                    ))))
                     .flex_row()
-                    .flex_wrap()
+                    .flex_shrink_0()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(3.0))
+                    .h(px(22.0))
+                    .px(px(6.0))
+                    .rounded(px(4.0))
+                    .bg(p.amber_soft)
+                    .border_1()
+                    .border_color(p.amber_border)
+                    .hover(move |s| s.bg(p.bg_hover))
+                    .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+                    .on_press(move || {
+                        ui.open_diag(Some(pid_nav.clone()));
+                    })
                     .child(
-                        button()
-                            .accessibility_label(Some(SharedString::from(format!(
-                                "查看中继与连接设置：{calm_label}"
-                            ))))
-                            .flex_row()
-                            .items_center()
-                            .px(px(4.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(Color::TRANSPARENT)
-                            .hover(move |s| s.bg(p.bg_hover))
-                            .on_press(move || {
-                                let _ = is_relay;
-                                ui.open_diag(Some(pid_nav.clone()));
-                            })
-                            .child(
-                                text(link_label)
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(ink),
-                            ),
+                        tabular_text(calm_label)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.amber_ink),
                     )
-                    .child(
-                        button()
-                            .accessibility_label(Some(SharedString::from("重新探测直连")))
-                            .h(px(20.0))
-                            .px(px(6.0))
-                            .rounded(px(4.0))
-                            .bg(Color::TRANSPARENT)
-                            .border_1()
-                            .border_color(p.border)
-                            .hover(move |s| s.bg(p.bg_hover))
-                            .items_center()
-                            .justify_center()
-                            .on_press(move || {
-                                ui.send(Action::ReprobeMemberDirect {
-                                    peer_id: pid_reprobe.clone(),
-                                });
-                                ui.show_toast("正在重新探测直连路径…".into());
-                            })
-                            .child(
-                                text("重新探测直连")
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(p.text_2),
-                            ),
-                    )
+                    .child(icon_with_stroke(
+                        UiIcon::ChevronRight,
+                        11.0,
+                        p.amber_ink,
+                        FLUENT_ICON_STROKE,
+                    ))
                     .into_element();
             }
             let ink = match b.tone {
                 PeerHealthTone::Offline => p.text_3,
                 _ => p.text_2,
             };
-            return text(calm_label)
+            return tabular_text(calm_label)
                 .text_size(px(12.0))
                 .text_color(ink)
                 .into_element();
         }
-        let (bg, border, ink) = match b.tone {
-            PeerHealthTone::Normal => (Color::TRANSPARENT, Color::TRANSPARENT, p.text_2),
-            PeerHealthTone::SlowRelay | PeerHealthTone::DegradedDirect => {
-                (p.amber_soft, p.amber_border, p.amber_ink)
+
+        let is_android = skin == PlatformSkin::Material3Android;
+        let is_warn = peer_is_relay_or_degraded(&b);
+        let (bg, border, ink) = if is_warn {
+            (p.amber_soft, p.amber_border, p.amber_ink)
+        } else {
+            match b.tone {
+                PeerHealthTone::Normal => (Color::TRANSPARENT, Color::TRANSPARENT, p.text_2),
+                PeerHealthTone::SlowRelay | PeerHealthTone::DegradedDirect => {
+                    (p.amber_soft, p.amber_border, p.amber_ink)
+                }
+                PeerHealthTone::Offline => (p.bg_subtle, p.border, p.text_2),
             }
-            PeerHealthTone::Offline => (p.bg_subtle, p.border, p.text_2),
         };
-        if b.clickable_diag {
+
+        if b.clickable_diag || is_warn {
             let pid = peer_id.clone();
             let a11y = format!("查看连接诊断：{}", b.label);
-            if b.dismissible_slow {
+            if b.dismissible_slow && !is_android {
                 let pid_dismiss = peer_id.clone();
                 view()
                     .flex_row()
@@ -1961,19 +2205,15 @@ fn peer_health_pill(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                             .rounded_full()
                             .bg(Color::TRANSPARENT)
                             .hover(|s| s.bg(p.amber_border))
+                            .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
                             .on_press(move || ui.open_diag(Some(pid.clone())))
                             .child(
-                                text(b.label)
+                                tabular_text(b.label)
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(ink),
                             )
-                            .child(
-                                text("›")
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(ink),
-                            ),
+                            .child(icon_view(UiIcon::ChevronRight, 10.5, ink)),
                     )
                     .child(
                         button()
@@ -1995,9 +2235,10 @@ fn peer_health_pill(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                     .accessibility_label(Some(SharedString::from(a11y)))
                     .flex_row()
                     .items_center()
-                    .gap(px(3.0))
-                    .px(px(7.0))
-                    .py(px(1.5))
+                    .justify_center()
+                    .gap(px(4.0))
+                    .px(px(if is_android { 12.0 } else { 7.0 }))
+                    .py(px(if is_android { 0.0 } else { 1.5 }))
                     .rounded_full()
                     .bg(if bg.is_transparent() { p.bg_subtle } else { bg })
                     .border_1()
@@ -2007,28 +2248,23 @@ fn peer_health_pill(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                         border
                     })
                     .hover(|s| s.bg(p.bg_hover))
+                    .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
                     .on_press(move || ui.open_diag(Some(pid.clone())))
                     .child(
-                        text(b.label)
-                            .text_size(px(11.0))
+                        tabular_text(b.label)
+                            .text_size(px(if is_android { 12.0 } else { 11.0 }))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ink),
                     );
-                if matches!(
-                    b.tone,
-                    PeerHealthTone::SlowRelay | PeerHealthTone::DegradedDirect
-                ) {
-                    btn = btn.child(
-                        text("›")
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(ink),
-                    );
+                if is_android {
+                    btn = btn.min_h(px(48.0));
+                } else if is_warn {
+                    btn = btn.child(icon_view(UiIcon::ChevronRight, 10.5, ink));
                 }
                 btn.into_element()
             }
         } else {
-            text(b.label)
+            tabular_text(b.label)
                 .text_size(px(12.0))
                 .text_color(ink)
                 .into_element()
@@ -2135,7 +2371,7 @@ fn screen_thumb_view(
                         .rounded(px(5.0))
                         .bg(crate::theme_v4::thumb_label_scrim())
                         .child(
-                            text(label)
+                            tabular_text(label)
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.stream_text),
@@ -2194,7 +2430,9 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
     let initial = row.get_untracked();
     let id = initial.device.id.clone();
     let dark = ui.is_dark();
-    let is_win11 = ui.skin() == PlatformSkin::FluentWin11;
+    let skin = ui.skin();
+    let is_win11 = skin == PlatformSkin::FluentWin11;
+    let is_android = skin == PlatformSkin::Material3Android;
     let drag_over = signal(false);
     let stage_hovered = signal(false);
     let hovered_display = signal(None::<usize>);
@@ -2202,8 +2440,10 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
     let id_stage = id.clone();
     let id_stream = id.clone();
     let id_health = id.clone();
+    let id_dot = id.clone();
     let id_files = id.clone();
     let id_more = id.clone();
+    let id_inbound = id.clone();
     let id_drop = id.clone();
     let id_sel = id.clone();
     let id_hz = id.clone();
@@ -2211,8 +2451,18 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
     let is_inspected = computed(move || {
         is_win11 && ui.selected_inspector_peer.with(|sel| sel.as_deref() == Some(id_sel.as_str()))
     });
+    let any_inspected = computed(move || {
+        is_win11 && ui.selected_inspector_peer.with(Option::is_some)
+    });
+    let dot_is_relay = computed(move || {
+        let badge = diag_slots::peer_health_badge(ui, &id_dot);
+        peer_is_relay_or_degraded(&badge)
+    });
 
     let peer_hz_tag = computed(move || {
+        if row.with(|r| r.is_headless) {
+            return None::<u16>;
+        }
         #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
         {
             let live_hz = ui.state.with(|s| {
@@ -2247,7 +2497,8 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
         }
     });
 
-    let palette = wallpaper_palette(&id);
+    let thumb_base_idx = screen_thumb_index(&id);
+    let palette = screen_thumb_gradient(&p, thumb_base_idx);
 
     // Determine whether KVM cursor is currently on this peer
     let kvm_here = computed(move || {
@@ -2338,12 +2589,15 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
     let screens: Memo<Vec<(f32, f32, String)>> =
         computed(move || vec![(168.0, 104.0, "主屏".to_owned())]);
 
-    let can_stream_sig = computed(move || row.with(|r| r.can_stream));
+    let can_stream_sig = computed(move || row.with(|r| !r.is_headless && r.can_stream));
 
     // Hardware Stage (1-click direct desktop stream via screen thumbnail; never a separate button)
     let stage = view()
         .w_full()
-        .h(px(if is_win11 { 140.0 } else { 156.0 }))
+        .h(move || {
+            let base = if is_win11 { 140.0 } else { 156.0 };
+            px(if any_inspected.get() { base * 0.88 } else { base })
+        })
         .rounded(px(if is_win11 { 4.0 } else { 14.0 }))
         .bg(p.bg_subtle)
         .border_1()
@@ -2351,6 +2605,10 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
         .relative()
         .overflow_hidden()
         .child(dynamic(move || {
+            if row.with(|r| r.is_headless) {
+                return view().into_element();
+            }
+            let scale = if any_inspected.get() { 0.88_f32 } else { 1.0_f32 };
             let list = screens.get();
             if list.len() <= 1 {
                 let (w, h, label) = list
@@ -2372,6 +2630,7 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
                     .items_center()
                     .justify_center()
                     .disabled(move || !can_stream_sig.get())
+                    .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
                     .on_mouse_enter(move |_: &MouseEvent| stage_hovered.set(true))
                     .on_mouse_leave(move |_: &MouseEvent| stage_hovered.set(false))
                     .on_press(move || {
@@ -2383,8 +2642,8 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
                         let can_stream = can_stream_sig.get();
                         let hovered = stage_hovered.get() && can_stream;
                         screen_thumb_view(
-                            w,
-                            h,
+                            w * scale,
+                            h * scale,
                             label.clone(),
                             palette,
                             hovered,
@@ -2409,6 +2668,7 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
                     let id_disp = id_stream.clone();
                     let a11y_label = label.clone();
                     let thumb_label = label;
+                    let disp_palette = screen_thumb_gradient(&p, thumb_base_idx + idx);
                     thumbs = thumbs.child(
                         button()
                             .accessibility_label(move || {
@@ -2417,12 +2677,13 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
                                     "进入 {n} {a11y_label} 桌面画面"
                                 )))
                             })
-                            .w(px(w))
-                            .h(px(h))
+                            .w(px(w * scale))
+                            .h(px(h * scale))
                             .p(px(0.0))
                             .rounded(px(9.0))
                             .bg(Color::TRANSPARENT)
                             .disabled(move || !can_stream_sig.get())
+                            .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
                             .on_mouse_enter(move |_: &MouseEvent| hovered_display.set(Some(idx)))
                             .on_mouse_leave(move |_: &MouseEvent| {
                                 if hovered_display.get_untracked() == Some(idx) {
@@ -2439,10 +2700,10 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
                                 let hovered =
                                     hovered_display.get() == Some(idx) && can_stream;
                                 screen_thumb_view(
-                                    w,
-                                    h,
+                                    w * scale,
+                                    h * scale,
                                     thumb_label.clone(),
-                                    palette,
+                                    disp_palette,
                                     hovered,
                                     can_stream,
                                     ui.skin(),
@@ -2476,6 +2737,16 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
         }));
 
     // Meta info section (below stage)
+    let denied_count = computed(move || {
+        row.with(|r| {
+            usize::from(r.kvm_denied)
+                + usize::from(r.stream_denied)
+                + usize::from(r.clip_denied)
+                + usize::from(r.files_denied)
+                + usize::from(r.notif_denied)
+        })
+    });
+
     let meta = view()
         .flex_col()
         .gap(px(3.0))
@@ -2494,7 +2765,19 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
                         .gap(px(7.0))
                         .flex_1()
                         .min_w(px(0.0))
-                        .child(view().size(px(7.0)).flex_shrink_0().rounded_full().bg(p.green))
+                        .child(
+                            view()
+                                .size(px(7.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(move || {
+                                    if dot_is_relay.get() {
+                                        p.amber
+                                    } else {
+                                        p.green
+                                    }
+                                }),
+                        )
                         .child(
                             text(move || row.with(|r| device_label(&r.device)))
                                 .text_size(px(15.5))
@@ -2510,7 +2793,7 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
                         .items_center()
                         .gap(px(5.0))
                         .child(dynamic(move || {
-                            if !is_win11 {
+                            if !is_win11 || row.with(|r| r.is_headless) {
                                 return None;
                             }
                             peer_hz_tag.get().map(|hz| {
@@ -2520,7 +2803,7 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
                                     .rounded(px(4.0))
                                     .bg(p.bg_subtle)
                                     .child(
-                                        text(format!("{hz} Hz"))
+                                        tabular_text(format!("{hz} Hz"))
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.text_2),
@@ -2538,40 +2821,74 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
                 .gap(px(6.0))
                 .min_h(px(18.0))
                 .child(peer_health_pill(ui, id_health, p))
+                .child(dynamic(move || {
+                    let n = denied_count.get();
+                    if n == 0 {
+                        return None;
+                    }
+                    let pid_in = id_inbound.clone();
+                    let mut btn = button()
+                        .accessibility_label(Some(SharedString::from(format!(
+                            "已限制 {n} 项本机权限，点击管理"
+                        ))))
+                        .flex_shrink_0()
+                        .px(px(if is_android { 8.0 } else { 4.0 }))
+                        .py(px(1.0))
+                        .rounded(px(if is_win11 { 4.0 } else { 6.0 }))
+                        .bg(Color::TRANSPARENT)
+                        .hover(move |s| s.bg(p.bg_hover))
+                        .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+                        .on_press(move || {
+                            if ui.skin() == PlatformSkin::FluentWin11 {
+                                ui.selected_inspector_peer.set(Some(pid_in.clone()));
+                                ui.inspector_subpage.set(InspectorSubpage::Inbound);
+                            } else {
+                                ui.open_device_options(pid_in.clone(), false);
+                            }
+                        })
+                        .child(
+                            tabular_text(format!("· 限制 {n} 项"))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_3),
+                        );
+                    if is_android {
+                        btn = btn.min_h(px(48.0));
+                    }
+                    Some(btn)
+                }))
                 .child(when(
-                    move || row.with(|r| r.kvm_denied),
-                    move || exception_chip("键鼠已禁止", p),
-                ))
-                .child(when(
-                    move || row.with(|r| r.stream_denied),
-                    move || exception_chip("远程桌面已禁止", p),
-                ))
-                .child(when(
-                    move || row.with(|r| r.clip_denied),
-                    move || exception_chip("剪贴板已禁止", p),
-                ))
-                .child(when(
-                    move || row.with(|r| r.files_denied),
-                    move || exception_chip("收文件已禁止", p),
-                ))
-                .child(when(
-                    move || row.with(|r| r.notif_denied),
-                    move || exception_chip("通知已禁止", p),
-                ))
-                .child(when(
-                    move || row.with(|r| !r.can_stream),
-                    move || exception_chip("桌面未开放", p),
+                    move || row.with(|r| !r.is_headless && !r.can_stream),
+                    move || {
+                        text("· 桌面未开放")
+                            .text_size(px(11.5))
+                            .text_color(p.text_3)
+                    },
                 )),
         );
 
-    // Bottom Actions Row: strictly `[↑ 发文件]` + optional Dev `[终端]` + `[•••]`/`[⋮]`
-    let btn_h = if is_win11 { 32.0 } else { 36.0 };
-    let btn_r = if is_win11 { 4.0 } else { 11.0 };
+    // Bottom Actions Row: strictly `[发文件]` + optional Dev `[终端]` + `[•••]`/`[⋮]`
+    let btn_h = if is_android {
+        48.0
+    } else if is_win11 {
+        32.0
+    } else {
+        36.0
+    };
+    let btn_r = if is_android {
+        24.0
+    } else if is_win11 {
+        4.0
+    } else {
+        11.0
+    };
     let mut send_btn = button()
         .accessibility_label(Some(SharedString::from("发文件")))
+        .flex_row()
         .flex_1()
         .h(px(btn_h))
         .px(px(12.0))
+        .gap(px(6.0))
         .rounded(px(btn_r))
         .bg(if is_win11 { p.bg_card } else { p.bg_subtle })
         .items_center()
@@ -2583,13 +2900,19 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
                 s.bg(p.accent_soft).text_color(p.accent)
             }
         })
+        .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
         .on_press(move || {
             ui.overlay.set(Some(Overlay::SendFile {
                 peer: Some(id_files.clone()),
             }));
         })
+        .child(if is_win11 {
+            icon_with_stroke(UiIcon::Upload, 13.5, p.text_2, FLUENT_ICON_STROKE)
+        } else {
+            icon_view(UiIcon::Upload, 14.5, p.text_2).into_element()
+        })
         .child(
-            text("↑ 发文件")
+            text("发文件")
                 .text_size(px(if is_win11 { 12.5 } else { 13.0 }))
                 .font_weight(if is_win11 {
                     FontWeight::MEDIUM
@@ -2611,21 +2934,19 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
         .items_center()
         .justify_center()
         .hover(|s| s.bg(p.bg_hover))
+        .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
         .on_press(move || {
             ui.open_device_options(id_more.clone(), false);
         })
-        .child(
-            text(move || {
-                if ui.skin() == PlatformSkin::Material3Android {
-                    "⋮"
-                } else {
-                    "•••"
-                }
-            })
-            .text_size(px(13.0))
-            .font_weight(FontWeight::BOLD)
-            .text_color(p.text_2),
-        );
+        .child(dynamic(move || match ui.skin() {
+            PlatformSkin::Material3Android => {
+                icon_view(UiIcon::MoreV, 18.0, p.text_2).into_element()
+            }
+            PlatformSkin::FluentWin11 => {
+                icon_with_stroke(UiIcon::MoreH, 15.0, p.text_2, FLUENT_ICON_STROKE)
+            }
+            PlatformSkin::AppleDesktop => icon_view(UiIcon::MoreH, 15.0, p.text_2).into_element(),
+        }));
     if is_win11 {
         more_btn = more_btn.border_1().border_color(p.border_strong);
     }
@@ -2638,12 +2959,19 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
         .child(dev_terminal_shortcut(ui, row, btn_h, p))
         .child(more_btn);
 
+    let card_radius = if is_win11 {
+        8.0
+    } else if is_android {
+        24.0
+    } else {
+        22.0
+    };
     let mut card_view = view()
         .relative()
         .flex_col()
         .gap(px(if is_win11 { 10.0 } else { 13.0 }))
         .p(px(if is_win11 { 12.0 } else { 14.0 }))
-        .rounded(px(if is_win11 { 8.0 } else { 22.0 }))
+        .rounded(px(card_radius))
         .bg(move || if drag_over.get() { p.green_soft } else { p.bg_card })
         .border_1()
         .border_color(move || {
@@ -2711,25 +3039,124 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
 fn headless_device_bar(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette) -> AnyElement {
     let id = row.with_untracked(|r| r.device.id.clone());
     let dark = ui.is_dark();
-    let is_win11 = ui.skin() == PlatformSkin::FluentWin11;
+    let skin = ui.skin();
+    let is_win11 = skin == PlatformSkin::FluentWin11;
+    let is_android = skin == PlatformSkin::Material3Android;
     let id_health = id.clone();
+    let id_dot = id.clone();
     let id_files = id.clone();
     let id_more = id.clone();
     let id_drop = id.clone();
     let drag_over = signal(false);
+
+    let dot_is_relay = computed(move || {
+        let badge = diag_slots::peer_health_badge(ui, &id_dot);
+        peer_is_relay_or_degraded(&badge)
+    });
+
+    let btn_h = if is_android {
+        48.0
+    } else if is_win11 {
+        32.0
+    } else {
+        34.0
+    };
+    let btn_r = if is_android {
+        24.0
+    } else if is_win11 {
+        4.0
+    } else {
+        11.0
+    };
+    let bar_radius = if is_win11 {
+        8.0
+    } else if is_android {
+        24.0
+    } else {
+        18.0
+    };
 
     let mut bar = view()
         .relative()
         .min_h(px(60.0))
         .px(px(14.0))
         .py(px(10.0))
-        .rounded(px(if is_win11 { 8.0 } else { 18.0 }))
+        .rounded(px(bar_radius))
         .bg(move || if drag_over.get() { p.green_soft } else { p.bg_card })
         .border_1()
         .border_color(move || if drag_over.get() { p.green } else { p.border });
     if !is_win11 {
         bar = bar.shadow([card_shadow(dark)]);
     }
+
+    let mut send_btn = button()
+        .accessibility_label(Some(SharedString::from("发文件")))
+        .flex_row()
+        .h(px(btn_h))
+        .px(px(12.0))
+        .gap(px(5.0))
+        .rounded(px(btn_r))
+        .bg(if is_win11 { p.bg_card } else { p.bg_subtle })
+        .items_center()
+        .justify_center()
+        .hover(move |s| {
+            if is_win11 {
+                s.bg(p.bg_hover)
+            } else {
+                s.bg(p.accent_soft)
+            }
+        })
+        .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+        .on_press(move || {
+            ui.overlay.set(Some(Overlay::SendFile {
+                peer: Some(id_files.clone()),
+            }));
+        })
+        .child(if is_win11 {
+            icon_with_stroke(UiIcon::Upload, 13.5, p.text_2, FLUENT_ICON_STROKE)
+        } else {
+            icon_view(UiIcon::Upload, 14.0, p.text_2).into_element()
+        })
+        .child(
+            text("发文件")
+                .text_size(px(12.5))
+                .font_weight(if is_win11 {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::SEMIBOLD
+                })
+                .text_color(p.text_1),
+        );
+    if is_win11 {
+        send_btn = send_btn.border_1().border_color(p.border_strong);
+    }
+
+    let mut more_btn = button()
+        .accessibility_label(Some(SharedString::from("单机选项")))
+        .size(px(btn_h))
+        .flex_shrink_0()
+        .rounded(px(btn_r))
+        .bg(if is_win11 { p.bg_card } else { p.bg_subtle })
+        .items_center()
+        .justify_center()
+        .hover(|s| s.bg(p.bg_hover))
+        .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+        .on_press(move || {
+            ui.open_device_options(id_more.clone(), false);
+        })
+        .child(dynamic(move || match ui.skin() {
+            PlatformSkin::Material3Android => {
+                icon_view(UiIcon::MoreV, 18.0, p.text_2).into_element()
+            }
+            PlatformSkin::FluentWin11 => {
+                icon_with_stroke(UiIcon::MoreH, 15.0, p.text_2, FLUENT_ICON_STROKE)
+            }
+            PlatformSkin::AppleDesktop => icon_view(UiIcon::MoreH, 15.0, p.text_2).into_element(),
+        }));
+    if is_win11 {
+        more_btn = more_btn.border_1().border_color(p.border_strong);
+    }
+
     let bar = bar
         .flex_row()
         .flex_wrap()
@@ -2747,11 +3174,15 @@ fn headless_device_bar(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette) 
                     view()
                         .size(px(36.0))
                         .flex_shrink_0()
-                        .rounded(px(10.0))
+                        .rounded(px(if is_win11 { 6.0 } else { 10.0 }))
                         .bg(p.bg_subtle)
                         .items_center()
                         .justify_center()
-                        .child(icon_view(UiIcon::Server, 18.0, p.text_2)),
+                        .child(if is_win11 {
+                            icon_with_stroke(UiIcon::Server, 18.0, p.text_2, FLUENT_ICON_STROKE)
+                        } else {
+                            icon_view(UiIcon::Server, 18.0, p.text_2).into_element()
+                        }),
                 )
                 .child(
                     view()
@@ -2770,7 +3201,13 @@ fn headless_device_bar(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette) 
                                         .size(px(7.0))
                                         .flex_shrink_0()
                                         .rounded_full()
-                                        .bg(p.green),
+                                        .bg(move || {
+                                            if dot_is_relay.get() {
+                                                p.amber
+                                            } else {
+                                                p.green
+                                            }
+                                        }),
                                 )
                                 .child(
                                     text(move || row.with(|r| device_label(&r.device)))
@@ -2788,7 +3225,7 @@ fn headless_device_bar(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette) 
                                 .items_center()
                                 .gap(px(6.0))
                                 .child(
-                                    text(move || {
+                                    tabular_text(move || {
                                         let dev_on = ui.dev_lens_enabled.get();
                                         row.with(|r| {
                                             if dev_on && r.can_terminal {
@@ -2833,55 +3270,9 @@ fn headless_device_bar(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette) 
                 .flex_row()
                 .items_center()
                 .gap(px(7.0))
-                .child(
-                    button()
-                        .accessibility_label(Some(SharedString::from("发文件")))
-                        .h(px(34.0))
-                        .px(px(12.0))
-                        .rounded(px(11.0))
-                        .bg(p.bg_subtle)
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(p.accent_soft))
-                        .on_press(move || {
-                            ui.overlay.set(Some(Overlay::SendFile {
-                                peer: Some(id_files.clone()),
-                            }));
-                        })
-                        .child(
-                            text("↑ 发文件")
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_1),
-                        ),
-                )
-                .child(dev_terminal_shortcut(ui, row, 34.0, p))
-                .child(
-                    button()
-                        .accessibility_label(Some(SharedString::from("单机选项")))
-                        .size(px(34.0))
-                        .flex_shrink_0()
-                        .rounded(px(11.0))
-                        .bg(p.bg_subtle)
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(p.bg_hover))
-                        .on_press(move || {
-                            ui.open_device_options(id_more.clone(), false);
-                        })
-                        .child(
-                            text(move || {
-                                if ui.skin() == PlatformSkin::Material3Android {
-                                    "⋮"
-                                } else {
-                                    "•••"
-                                }
-                            })
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.text_2),
-                        ),
-                ),
+                .child(send_btn)
+                .child(dev_terminal_shortcut(ui, row, btn_h, p))
+                .child(more_btn),
         )
         .child(when(drag_over, move || {
             view()
@@ -2929,71 +3320,93 @@ fn offline_section(
     expanded: Signal<bool>,
     p: UiPalette,
 ) -> View {
-    let is_win11 = ui.skin() == PlatformSkin::FluentWin11;
-    view()
-        .flex_col()
-        .gap(px(8.0))
+    let skin = ui.skin();
+    let is_win11 = skin == PlatformSkin::FluentWin11;
+    let is_android = skin == PlatformSkin::Material3Android;
+    let radius = if is_win11 {
+        8.0
+    } else if is_android {
+        24.0
+    } else {
+        14.0
+    };
+
+    let mut header_btn = button()
+        .w_full()
+        .px(px(15.0))
+        .py(px(11.0))
+        .bg(Color::TRANSPARENT)
+        .hover(|s| s.bg(p.bg_hover))
+        .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .on_press(move || expanded.update(|v| *v = !*v))
         .child(
-            button()
-                .w_full()
-                .px(px(15.0))
-                .py(px(11.0))
-                .rounded(px(if is_win11 { 8.0 } else { 14.0 }))
-                .bg(p.bg_card)
-                .border_1()
-                .border_color(p.border)
-                .hover(|s| s.bg(p.bg_hover))
+            view()
                 .flex_row()
                 .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .on_press(move || expanded.update(|v| *v = !*v))
+                .gap(px(8.0))
+                .flex_1()
+                .min_w(px(0.0))
                 .child(
                     view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(
-                            view()
-                                .size(px(7.0))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(p.dot_offline),
-                        )
-                        .child(
-                            text(move || {
-                                offline.with(|rows| {
-                                    let count = rows.len();
-                                    let names = rows
-                                        .iter()
-                                        .take(3)
-                                        .map(|r| device_label(&r.device))
-                                        .collect::<Vec<_>>()
-                                        .join("、");
-                                    if count > 3 {
-                                        format!("当前离线 ({count} 台) · {names} 等")
-                                    } else if !names.is_empty() {
-                                        format!("当前离线 ({count} 台) · {names}")
-                                    } else {
-                                        format!("当前离线 ({count} 台)")
-                                    }
-                                })
-                            })
-                            .text_size(px(12.5))
-                            .text_color(p.text_2)
-                            .truncate(),
-                        ),
+                        .size(px(7.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(p.dot_offline),
                 )
                 .child(
-                    text(move || if expanded.get() { "▴" } else { "▾" })
-                        .text_size(px(12.5))
-                        .text_color(p.text_3),
+                    tabular_text(move || {
+                        offline.with(|rows| {
+                            let count = rows.len();
+                            let names = rows
+                                .iter()
+                                .take(3)
+                                .map(|r| device_label(&r.device))
+                                .collect::<Vec<_>>()
+                                .join("、");
+                            if count > 3 {
+                                format!("当前离线 ({count} 台) · {names} 等")
+                            } else if !names.is_empty() {
+                                format!("当前离线 ({count} 台) · {names}")
+                            } else {
+                                format!("当前离线 ({count} 台)")
+                            }
+                        })
+                    })
+                    .text_size(px(12.5))
+                    .text_color(p.text_2)
+                    .truncate(),
                 ),
         )
+        .child(dynamic(move || {
+            let icon = if expanded.get() {
+                UiIcon::ChevronDown
+            } else {
+                UiIcon::ChevronRight
+            };
+            if is_win11 {
+                icon_with_stroke(icon, 13.0, p.text_3, FLUENT_ICON_STROKE)
+            } else {
+                icon_view(icon, 13.0, p.text_3).into_element()
+            }
+        }));
+    if is_android {
+        header_btn = header_btn.min_h(px(48.0));
+    }
+
+    view()
+        .flex_col()
+        .rounded(px(radius))
+        .bg(p.bg_card)
+        .border_1()
+        .border_color(p.border)
+        .overflow_hidden()
+        .child(header_btn)
         .child(when(expanded, move || {
-            view().flex_col().gap(px(8.0)).child(each(
+            view().flex_col().child(each(
                 offline,
                 |row| row.device.id.clone(),
                 move |row, _| offline_device_row(ui, row, p),
@@ -3003,19 +3416,60 @@ fn offline_section(
 
 fn offline_device_row(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette) -> AnyElement {
     let id = row.with_untracked(|r| r.device.id.clone());
-    let is_win11 = ui.skin() == PlatformSkin::FluentWin11;
+    let skin = ui.skin();
+    let is_win11 = skin == PlatformSkin::FluentWin11;
+    let is_android = skin == PlatformSkin::Material3Android;
     let id_health = id.clone();
+
+    let mut opt_btn = button()
+        .accessibility_label(Some(SharedString::from("单机选项")))
+        .h(px(if is_android { 48.0 } else { 30.0 }))
+        .min_w(px(if is_android { 48.0 } else { 30.0 }))
+        .px(px(if is_android { 14.0 } else { 10.0 }))
+        .rounded(px(if is_android {
+            24.0
+        } else if is_win11 {
+            4.0
+        } else {
+            9.0
+        }))
+        .bg(if is_win11 { p.bg_card } else { p.bg_subtle })
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(4.0))
+        .hover(|s| s.bg(p.bg_hover))
+        .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+        .on_press(move || {
+            ui.open_device_options(id.clone(), false);
+        })
+        .child(
+            text("选项")
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_2),
+        );
+    if is_win11 {
+        opt_btn = opt_btn
+            .border_1()
+            .border_color(p.border_strong)
+            .child(icon_with_stroke(
+                UiIcon::ChevronRight,
+                11.0,
+                p.text_3,
+                FLUENT_ICON_STROKE,
+            ));
+    }
+
     view()
         .flex_row()
         .items_center()
         .justify_between()
         .gap(px(12.0))
         .px(px(15.0))
-        .py(px(11.0))
-        .rounded(px(if is_win11 { 8.0 } else { 14.0 }))
-        .bg(p.bg_card)
-        .border_1()
-        .border_color(p.border)
+        .py(px(10.0))
+        .border_t_1()
+        .border_t_color(p.border)
         .child(
             view()
                 .flex_row()
@@ -3047,26 +3501,7 @@ fn offline_device_row(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette) -
                         ))),
                 ),
         )
-        .child(
-            button()
-                .accessibility_label(Some(SharedString::from("单机选项")))
-                .h(px(30.0))
-                .px(px(10.0))
-                .rounded(px(9.0))
-                .bg(p.bg_subtle)
-                .items_center()
-                .justify_center()
-                .hover(|s| s.bg(p.bg_hover))
-                .on_press(move || {
-                    ui.open_device_options(id.clone(), false);
-                })
-                .child(
-                    text("选项 ›")
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text_2),
-                ),
-        )
+        .child(opt_btn)
         .into_element()
 }
 
@@ -3076,8 +3511,42 @@ fn mesh_ip_pill(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette) -> AnyE
             return None;
         }
         let (conflict, ip) = row.with(|r| (r.mesh_conflict, r.mesh_ip.clone()));
+        let skin = ui.skin();
+        let is_win11 = skin == PlatformSkin::FluentWin11;
+        let is_android = skin == PlatformSkin::Material3Android;
         if conflict {
-            let is_win11 = ui.skin() == PlatformSkin::FluentWin11;
+            if is_android {
+                return Some(
+                    button()
+                        .accessibility_label(Some(SharedString::from(
+                            "虚拟 IP 冲突，点击前往私网修复",
+                        )))
+                        .min_h(px(48.0))
+                        .bg(Color::TRANSPARENT)
+                        .items_center()
+                        .justify_center()
+                        .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+                        .on_press(move || ui.navigate(Route::Mesh))
+                        .child(
+                            view()
+                                .h(px(24.0))
+                                .px(px(10.0))
+                                .rounded_full()
+                                .bg(p.amber_soft)
+                                .border_1()
+                                .border_color(p.amber_border)
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    text("IP 冲突")
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.amber_ink),
+                                ),
+                        )
+                        .into_element(),
+                );
+            }
             return Some(
                 button()
                     .accessibility_label(Some(SharedString::from("虚拟 IP 冲突，点击前往私网修复")))
@@ -3101,6 +3570,40 @@ fn mesh_ip_pill(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette) -> AnyE
         }
         ip.map(|ip_val| {
             let ip_copy = ip_val.clone();
+            if is_android {
+                return button()
+                    .accessibility_label(Some(SharedString::from(format!(
+                        "复制私网地址 {ip_val}"
+                    ))))
+                    .min_h(px(48.0))
+                    .bg(Color::TRANSPARENT)
+                    .items_center()
+                    .justify_center()
+                    .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+                    .on_press(move || {
+                        set_clipboard(ip_copy.clone());
+                        ui.show_toast(format!("已复制私网地址 {}", ip_copy));
+                    })
+                    .child(
+                        view()
+                            .h(px(24.0))
+                            .px(px(10.0))
+                            .rounded_full()
+                            .bg(p.bg_subtle)
+                            .border_1()
+                            .border_color(p.border)
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                text(ip_val)
+                                    .font_family("Consolas, monospace")
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_2),
+                            ),
+                    )
+                    .into_element();
+            }
             button()
                 .accessibility_label(Some(SharedString::from(format!("复制私网地址 {ip_val}"))))
                 .h(px(20.0))
@@ -3138,6 +3641,9 @@ fn dev_terminal_shortcut(
     dynamic(move || {
         let show = ui.dev_lens_enabled.get() && row.with(|r| r.can_terminal);
         show.then(|| {
+            let skin = ui.skin();
+            let is_win11 = skin == PlatformSkin::FluentWin11;
+            let is_android = skin == PlatformSkin::Material3Android;
             let (target, ws_count, top_ws) =
                 row.with(|r| (device_label(&r.device), r.ws_count, r.top_ws.clone()));
             let label = if ws_count > 0 {
@@ -3145,18 +3651,32 @@ fn dev_terminal_shortcut(
             } else {
                 "终端".to_owned()
             };
-            button()
+            let btn_r = if is_android {
+                24.0
+            } else if is_win11 {
+                4.0
+            } else {
+                11.0
+            };
+            let mut btn = button()
                 .accessibility_label(Some(SharedString::from(format!("打开 {target} 终端"))))
                 .h(px(height))
                 .px(px(11.0))
                 .flex_shrink_0()
-                .rounded(px(11.0))
-                .bg(p.bg_subtle)
+                .rounded(px(btn_r))
+                .bg(if is_win11 { p.bg_card } else { p.bg_subtle })
                 .flex_row()
                 .items_center()
                 .justify_center()
                 .gap(px(5.0))
-                .hover(|s| s.bg(p.accent_soft))
+                .hover(move |s| {
+                    if is_win11 {
+                        s.bg(p.bg_hover)
+                    } else {
+                        s.bg(p.accent_soft)
+                    }
+                })
+                .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
                 .on_press(move || {
                     let pref = ui.preferred_terminal.get_untracked();
                     match terminal_launch::launch_or_copy(&target, top_ws.as_deref(), &pref) {
@@ -3165,28 +3685,26 @@ fn dev_terminal_shortcut(
                         LaunchOutcome::Failed(m) => ui.show_toast(m),
                     }
                 })
-                .child(icon_view(UiIcon::Terminal, 13.0, p.text_2))
+                .child(if is_win11 {
+                    icon_with_stroke(UiIcon::Terminal, 13.0, p.text_2, FLUENT_ICON_STROKE)
+                } else {
+                    icon_view(UiIcon::Terminal, 13.0, p.text_2).into_element()
+                })
                 .child(
-                    text(label)
+                    tabular_text(label)
                         .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(if is_win11 {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::SEMIBOLD
+                        })
                         .text_color(p.text_1),
-                )
+                );
+            if is_win11 {
+                btn = btn.border_1().border_color(p.border_strong);
+            }
+            btn
         })
     })
     .into_element()
-}
-
-fn exception_chip(label: &'static str, p: UiPalette) -> View {
-    view()
-        .px(px(7.0))
-        .py(px(1.5))
-        .rounded_full()
-        .bg(p.bg_subtle)
-        .child(
-            text(label)
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_2),
-        )
 }

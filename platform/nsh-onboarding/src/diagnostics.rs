@@ -658,7 +658,74 @@ fn try_redact_inline_pair(token: &str, next: Option<&str>) -> Option<(String, bo
             return Some((format!("{key}{separator}[已隐藏]"), consume_next));
         }
     }
-    None
+    try_redact_url_secrets(token).map(|redacted| (redacted, false))
+}
+
+/// Redacts embedded credentials (`scheme://user:pass@host`) and sensitive query
+/// parameters (`?token=...&api_key=...`) inside URL tokens or `key=url` pairs.
+fn try_redact_url_secrets(token: &str) -> Option<String> {
+    let scheme_pos = token.find("://")?;
+    let after_scheme = scheme_pos + 3;
+    let rest = &token[after_scheme..];
+    let mut changed = false;
+
+    // 1. Redact `userinfo@` inside the authority component (`scheme://user:pass@host`).
+    let authority_end = rest
+        .find(|ch| matches!(ch, '/' | '?' | '#'))
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let tail = &rest[authority_end..];
+
+    let mut out = String::with_capacity(token.len());
+    out.push_str(&token[..after_scheme]);
+    if let Some(at_pos) = authority.rfind('@') {
+        out.push_str("[已隐藏]@");
+        out.push_str(&authority[at_pos + 1..]);
+        changed = true;
+    } else {
+        out.push_str(authority);
+    }
+
+    // 2. Redact sensitive `k=v` parameters in the query string (`?...`) and fragment.
+    if let Some(q_pos) = tail.find('?') {
+        out.push_str(&tail[..=q_pos]);
+        let after_q = &tail[q_pos + 1..];
+        let (query, frag) = match after_q.find('#') {
+            Some(f_pos) => (&after_q[..f_pos], Some(&after_q[f_pos..])),
+            None => (after_q, None),
+        };
+        for (idx, part) in query.split('&').enumerate() {
+            if idx > 0 {
+                out.push('&');
+            }
+            if let Some((k, v)) = part.split_once('=')
+                && !v.is_empty()
+                && is_secret_key(k)
+            {
+                let suffix: String = v
+                    .chars()
+                    .rev()
+                    .take_while(|ch| matches!(ch, ',' | ';' | ')' | ']' | '}' | '"' | '\''))
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                out.push_str(k);
+                out.push_str("=[已隐藏]");
+                out.push_str(&suffix);
+                changed = true;
+            } else {
+                out.push_str(part);
+            }
+        }
+        if let Some(frag) = frag {
+            out.push_str(frag);
+        }
+    } else {
+        out.push_str(tail);
+    }
+
+    changed.then_some(out)
 }
 
 fn is_auth_scheme(token: &str) -> bool {

@@ -21,16 +21,135 @@ const fn color(hex: u32) -> Color {
     rgb(hex).to_packed()
 }
 
+/// Per-host harmonious jewel tone palette (Dev v18 7-tone system:
+/// indigo, teal, blue, violet, amber, rose, cyan).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostTonePalette {
+    pub bg: Color,
+    pub fg: Color,
+    pub border: Color,
+    pub pill_bg: Color,
+}
+
+pub const HOST_TONES_LIGHT: [HostTonePalette; 7] = [
+    // 0: indigo
+    HostTonePalette {
+        bg: Color::rgba(79, 70, 229, 34),
+        fg: color(0x3730a3),
+        border: Color::rgba(79, 70, 229, 51),
+        pill_bg: Color::rgba(79, 70, 229, 23),
+    },
+    // 1: teal
+    HostTonePalette {
+        bg: Color::rgba(13, 148, 136, 34),
+        fg: color(0x0f766e),
+        border: Color::rgba(13, 148, 136, 51),
+        pill_bg: Color::rgba(13, 148, 136, 23),
+    },
+    // 2: blue
+    HostTonePalette {
+        bg: Color::rgba(37, 99, 235, 34),
+        fg: color(0x1d4ed8),
+        border: Color::rgba(37, 99, 235, 51),
+        pill_bg: Color::rgba(37, 99, 235, 23),
+    },
+    // 3: violet
+    HostTonePalette {
+        bg: Color::rgba(124, 58, 237, 34),
+        fg: color(0x6d28d9),
+        border: Color::rgba(124, 58, 237, 51),
+        pill_bg: Color::rgba(124, 58, 237, 23),
+    },
+    // 4: amber
+    HostTonePalette {
+        bg: Color::rgba(217, 119, 6, 36),
+        fg: color(0x9a5200),
+        border: Color::rgba(217, 119, 6, 56),
+        pill_bg: Color::rgba(217, 119, 6, 26),
+    },
+    // 5: rose
+    HostTonePalette {
+        bg: Color::rgba(225, 29, 72, 31),
+        fg: color(0xbe123c),
+        border: Color::rgba(225, 29, 72, 51),
+        pill_bg: Color::rgba(225, 29, 72, 23),
+    },
+    // 6: cyan
+    HostTonePalette {
+        bg: Color::rgba(8, 145, 178, 34),
+        fg: color(0x0e7490),
+        border: Color::rgba(8, 145, 178, 51),
+        pill_bg: Color::rgba(8, 145, 178, 23),
+    },
+];
+
+pub const HOST_TONES_DARK: [HostTonePalette; 7] = [
+    // 0: indigo
+    HostTonePalette {
+        bg: Color::rgba(129, 140, 248, 54),
+        fg: color(0xc7d2fe),
+        border: Color::rgba(165, 180, 252, 61),
+        pill_bg: Color::rgba(129, 140, 248, 38),
+    },
+    // 1: teal
+    HostTonePalette {
+        bg: Color::rgba(45, 212, 191, 51),
+        fg: color(0x99f6e4),
+        border: Color::rgba(94, 234, 212, 56),
+        pill_bg: Color::rgba(45, 212, 191, 36),
+    },
+    // 2: blue
+    HostTonePalette {
+        bg: Color::rgba(96, 165, 250, 54),
+        fg: color(0xbfdbfe),
+        border: Color::rgba(147, 197, 253, 61),
+        pill_bg: Color::rgba(96, 165, 250, 38),
+    },
+    // 3: violet
+    HostTonePalette {
+        bg: Color::rgba(167, 139, 250, 54),
+        fg: color(0xddd6fe),
+        border: Color::rgba(196, 181, 253, 61),
+        pill_bg: Color::rgba(167, 139, 250, 38),
+    },
+    // 4: amber
+    HostTonePalette {
+        bg: Color::rgba(251, 191, 36, 51),
+        fg: color(0xfde68a),
+        border: Color::rgba(252, 211, 77, 61),
+        pill_bg: Color::rgba(251, 191, 36, 38),
+    },
+    // 5: rose
+    HostTonePalette {
+        bg: Color::rgba(251, 113, 133, 51),
+        fg: color(0xfecdd3),
+        border: Color::rgba(253, 164, 175, 61),
+        pill_bg: Color::rgba(251, 113, 133, 38),
+    },
+    // 6: cyan
+    HostTonePalette {
+        bg: Color::rgba(34, 211, 238, 51),
+        fg: color(0xa5f3fc),
+        border: Color::rgba(103, 232, 249, 61),
+        pill_bg: Color::rgba(34, 211, 238, 38),
+    },
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiPalette {
     pub bg_outer: Color,
     pub bg_rail: Color,
     pub bg_canvas: Color,
     pub bg_card: Color,
+    pub bg_elevated: Color,
+    pub bg_dialog_footer: Color,
+    pub bg_well: Color,
     pub bg_subtle: Color,
     pub bg_hover: Color,
     pub border: Color,
     pub border_strong: Color,
+    pub switch_off_border: Color,
+    pub ctrl_border_bottom: Color,
     pub card_hover_border: Color,
     pub text_1: Color,
     pub text_2: Color,
@@ -41,6 +160,9 @@ pub struct UiPalette {
     pub accent_border: Color,
     pub accent_border_strong: Color,
     pub accent_ink: Color,
+    pub primary_container: Color,
+    pub on_primary_container: Color,
+    pub host_tones: [HostTonePalette; 7],
     pub green: Color,
     pub green_soft: Color,
     pub green_border: Color,
@@ -83,10 +205,15 @@ impl UiPalette {
             bg_rail: color(0xf5f5f7),
             bg_canvas: color(0xf5f5f7),
             bg_card: color(0xffffff),
+            bg_elevated: color(0xffffff),
+            bg_dialog_footer: color(0xf3f3f3),
+            bg_well: color(0xededf2),
             bg_subtle: color(0xf0f0f4),
             bg_hover: color(0xe8e8ed),
             border: color(0xe5e5ea),
             border_strong: color(0xd1d1d6),
+            switch_off_border: Color::rgba(0, 0, 0, 112),
+            ctrl_border_bottom: Color::rgba(0, 0, 0, 41),
             card_hover_border: color(0xc7c7cc),
             text_1: color(0x1d1d1f),
             text_2: color(0x6e6e73),
@@ -97,6 +224,9 @@ impl UiPalette {
             accent_border: color(0xc6dfff),
             accent_border_strong: color(0xa5ccff),
             accent_ink: color(0x0055b3),
+            primary_container: color(0xd8e8ff),
+            on_primary_container: color(0x003373),
+            host_tones: HOST_TONES_LIGHT,
             green: color(0x28cd41),
             green_soft: color(0xebfaee),
             green_border: color(0xb7efc2),
@@ -137,10 +267,15 @@ impl UiPalette {
             bg_rail: color(0x111a2b),
             bg_canvas: color(0x0f172a),
             bg_card: color(0x1e293b),
+            bg_elevated: color(0x1e293b),
+            bg_dialog_footer: color(0x161f30),
+            bg_well: color(0x141d2e),
             bg_subtle: color(0x182335),
             bg_hover: color(0x293950),
             border: color(0x334155),
             border_strong: color(0x64748b),
+            switch_off_border: Color::rgba(255, 255, 255, 138),
+            ctrl_border_bottom: Color::rgba(255, 255, 255, 24),
             card_hover_border: color(0x94a3b8),
             text_1: color(0xf8fafc),
             text_2: color(0xcbd5e1),
@@ -151,6 +286,9 @@ impl UiPalette {
             accent_border: color(0x2d4d7f),
             accent_border_strong: color(0x4168a1),
             accent_ink: color(0xbfdbfe),
+            primary_container: color(0x1b3a66),
+            on_primary_container: color(0xd8e8ff),
+            host_tones: HOST_TONES_DARK,
             green: color(0x4ade80),
             green_soft: color(0x102e24),
             green_border: color(0x256249),
@@ -204,7 +342,7 @@ pub fn apply_v3_theme_with_palette(dark: bool, p: UiPalette) {
         ("foreground", p.text_1),
         ("card", p.bg_card),
         ("card-foreground", p.text_1),
-        ("popover", p.bg_card),
+        ("popover", p.bg_elevated),
         ("popover-foreground", p.text_1),
         ("primary", p.accent),
         ("primary-foreground", p.on_accent),
@@ -1121,7 +1259,7 @@ pub fn modal_backdrop_card(
             .flex_col()
             .border_1()
             .border_color(p.border_strong)
-            .bg(p.bg_card)
+            .bg(p.bg_elevated)
             .overflow_hidden()
             .shadow([BoxShadow {
                 offset_y: px(24.0),
@@ -1226,7 +1364,7 @@ pub fn apple_sheet(
             .flex_col()
             .border_1()
             .border_color(p.border_strong)
-            .bg(p.bg_canvas)
+            .bg(p.bg_elevated)
             .overflow_hidden()
             .shadow([BoxShadow {
                 offset_y: px(24.0),
@@ -1243,7 +1381,7 @@ pub fn apple_sheet(
                     .gap(px(10.0))
                     .px(px(18.0))
                     .py(px(13.0))
-                    .bg(p.bg_card)
+                    .bg(p.bg_elevated)
                     .border_b_1()
                     .border_b_color(p.border)
                     .child(head_left)
@@ -1262,6 +1400,200 @@ pub fn apple_sheet(
             ),
         body: view().flex_col().gap(px(12.0)).px(px(18.0)).py(px(16.0)),
     }
+}
+
+/// Windows 11 Fluent 2 native ContentDialog primitive:
+/// 468px wide, 8px radius, 100% opaque `p.bg_elevated`, 1px border, dedicated
+/// `p.bg_dialog_footer` action bar, and Fluent dismiss semantics (Escape / backdrop /
+/// footer actions, without an Apple circular X button).
+#[allow(dead_code)]
+pub(crate) fn fluent_content_dialog(
+    p: &UiPalette,
+    title: impl Into<String>,
+    body: AnyElement,
+    footer: AnyElement,
+    on_close: impl Fn() + 'static,
+) -> AnyElement {
+    fluent_content_dialog_sized(p, title, 468.0, body, footer, on_close)
+}
+
+#[allow(dead_code)]
+pub(crate) fn fluent_content_dialog_sized(
+    p: &UiPalette,
+    title: impl Into<String>,
+    width: f32,
+    body: AnyElement,
+    footer: AnyElement,
+    on_close: impl Fn() + 'static,
+) -> AnyElement {
+    let p = *p;
+    let title = title.into();
+    let on_close = Rc::new(on_close);
+    let cancel = on_close.clone();
+    let backdrop_press = on_close;
+
+    dialog()
+        .label(title.clone())
+        .animation(ModalAnimation::None)
+        .on_cancel(move || cancel())
+        .child(
+            view()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .p(px(16.0))
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .bg(crate::theme_v4::fluent_dialog_scrim_bg(p))
+                        .focusable(false)
+                        .accessible(false)
+                        .on_press(move || backdrop_press()),
+                )
+                .child(
+                    view()
+                        .w(px(width))
+                        .max_w(relative(0.96))
+                        .max_h(relative(0.88))
+                        .flex_col()
+                        .rounded(px(8.0))
+                        .bg(p.bg_elevated)
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .overflow_hidden()
+                        .shadow([BoxShadow {
+                            offset_y: px(24.0),
+                            blur: px(60.0),
+                            color: crate::theme_v4::fluent_dialog_shadow(p),
+                            ..BoxShadow::default()
+                        }])
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_shrink_0()
+                                .px(px(24.0))
+                                .pt(px(20.0))
+                                .pb(px(12.0))
+                                .child(ui_text(title, 18.0, FontWeight::SEMIBOLD, p.text_1)),
+                        )
+                        .child(
+                            scroll().min_h(px(0.0)).flex_shrink(1.0).child(
+                                view()
+                                    .flex_col()
+                                    .gap(px(12.0))
+                                    .px(px(24.0))
+                                    .pb(px(20.0))
+                                    .child(body),
+                            ),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .flex_shrink_0()
+                                .px(px(24.0))
+                                .py(px(16.0))
+                                .bg(p.bg_dialog_footer)
+                                .border_t_1()
+                                .border_t_color(p.border)
+                                .child(footer),
+                        ),
+                ),
+        )
+        .into_element()
+}
+
+/// Android Material 3 native ModalBottomSheet primitive:
+/// 28dp top corners, centered 32x4dp drag handle, 100% opaque `p.bg_elevated` surface,
+/// full-screen dark scrim, and bottom `pb_safe_area` navigation-bar inset clearance.
+#[allow(dead_code)]
+pub(crate) fn m3_bottom_sheet(
+    p: &UiPalette,
+    title: Option<String>,
+    body: AnyElement,
+    on_close: impl Fn() + 'static,
+) -> AnyElement {
+    let p = *p;
+    let on_close = Rc::new(on_close);
+    let cancel = on_close.clone();
+    let backdrop_press = on_close;
+    let header_title = title.filter(|t| !t.trim().is_empty());
+    let a11y_label = header_title
+        .clone()
+        .unwrap_or_else(|| "底部面板".to_owned());
+
+    let mut panel = view()
+        .w_full()
+        .max_w(px(560.0))
+        .max_h(relative(0.88))
+        .rounded_t(px(28.0))
+        .bg(p.bg_elevated)
+        .border_t_1()
+        .border_t_color(p.border)
+        .overflow_hidden()
+        .flex_col()
+        .pb_safe_area()
+        .child(
+            view()
+                .w_full()
+                .flex_shrink_0()
+                .pt(px(12.0))
+                .pb(px(8.0))
+                .items_center()
+                .child(
+                    view()
+                        .w(px(32.0))
+                        .h(px(4.0))
+                        .rounded_full()
+                        .bg(p.border_strong),
+                ),
+        );
+
+    if let Some(title_text) = header_title {
+        panel = panel.child(
+            view()
+                .w_full()
+                .flex_shrink_0()
+                .px(px(20.0))
+                .pt(px(4.0))
+                .pb(px(12.0))
+                .child(ui_text(title_text, 18.0, FontWeight::SEMIBOLD, p.text_1)),
+        );
+    }
+
+    dialog()
+        .label(a11y_label)
+        .animation(ModalAnimation::None)
+        .on_cancel(move || cancel())
+        .child(
+            view()
+                .size_full()
+                .flex_col()
+                .items_center()
+                .justify_end()
+                .child(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .bg(crate::theme_v4::m3_bottom_sheet_scrim_bg())
+                        .focusable(false)
+                        .accessible(false)
+                        .on_press(move || backdrop_press()),
+                )
+                .child(
+                    panel.child(
+                        scroll().min_h(px(0.0)).flex_shrink(1.0).child(
+                            view()
+                                .flex_col()
+                                .gap(px(12.0))
+                                .px(px(20.0))
+                                .pb(px(16.0))
+                                .child(body),
+                        ),
+                    ),
+                ),
+        )
+        .into_element()
 }
 
 /// Standard 40x24 Apple iOS Switch (adaptive light/dark track and knob).
@@ -1352,7 +1684,11 @@ pub fn fluent_toggle_switch(
         .flex_row()
         .items_center()
         .border_1()
-        .border_color(if enabled { p.accent } else { p.border_strong })
+        .border_color(if enabled {
+            p.accent
+        } else {
+            p.switch_off_border
+        })
         .bg(if enabled {
             p.accent
         } else {
@@ -1415,7 +1751,11 @@ pub fn m3_switch(
         .flex_row()
         .items_center()
         .border_1()
-        .border_color(if enabled { p.accent } else { p.border_strong })
+        .border_color(if enabled {
+            p.accent
+        } else {
+            p.switch_off_border
+        })
         .bg(if enabled { p.accent } else { p.bg_subtle })
         .hover(move |s| {
             s.bg(if enabled {

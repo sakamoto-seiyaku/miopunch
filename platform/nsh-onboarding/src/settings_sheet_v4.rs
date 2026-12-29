@@ -4,7 +4,7 @@
 //! Also hosts shared, platform-neutral settings state/action helpers reused by
 //! `settings_win11_v4` (Windows 11 Fluent 2) and `settings_android_v4` (Android 16 M3 Expressive).
 
-use std::{path::PathBuf, rc::Rc};
+use std::{collections::BTreeSet, path::PathBuf, rc::Rc};
 
 use miocube_types::{
     NodeId, VerifyingKeyId,
@@ -18,7 +18,7 @@ use miocube_types::{
 use nsh_base::{button, input};
 use nsh_core::{
     Color,
-    element::{dynamic, each, pick_paths, pick_save_path, when},
+    element::{cleanup, dynamic, each, pick_paths, pick_save_path, when},
     file_dialog::{FileFilter, OpenDialog, SaveDialog},
     prelude::*,
 };
@@ -27,12 +27,17 @@ use crate::{
     Overlay, Route, SettingsSheetPage, Ui,
     devices_v3::{device_name, host_ready},
     node::{
-        AclService, AclServiceSummary, Action, BackupExportState, NetcheckReport, NetcheckState,
-        RecoveryCardSource, Snapshot, VerifyRecoveryOutcome,
+        AclService, AclServiceSummary, Action, BackupExportState, CustomNodeCapability,
+        CustomNodeProbeUiState, CustomNodeSpec, DataRelayRule, LocalNetworkPrefs, NetcheckReport,
+        NetcheckState, NetworkAccessPolicy, NetworkPolicyValidationError,
+        OFFICIAL_CLOUDFLARE_STUN_URL, OFFICIAL_HTTPS_OBSERVER_URL, OFFICIAL_IRC_SIGNALING_URL,
+        OFFICIAL_IROH_RELAY_URL, OFFICIAL_MQTT_SIGNALING_URL, ObservationRule,
+        ObservationTransportKind, RecoveryCardSource, RelayAuthProbeOutcome, SignalingRule,
+        SignalingTransportKind, Snapshot, VerifyRecoveryOutcome, split_url_and_token,
     },
     recovery_v3::{button_row, recovery_save_view},
     terminal_launch::TERMINAL_APP_OPTIONS,
-    theme_v4::{AccentPreset, AppearanceMode, ThemeConfig},
+    theme_v4::{AccentPreset, AppearanceMode, PlatformSkin, ThemeConfig, tabular_text, with_tabular_nums},
     ui_icons::{UiIcon, icon_view},
     ui_kit::{
         ButtonVariant, ProgressTone, Tone, UiPalette, action_button, action_button_sm,
@@ -853,8 +858,18 @@ fn apple_theme_preview_card(
     p: UiPalette,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
-    let light_p = UiPalette::light();
-    let dark_p = UiPalette::dark();
+    let (_, light_p) = ThemeConfig {
+        appearance: AppearanceMode::Light,
+        accent: AccentPreset::Blue,
+        use_dynamic_system_accent: false,
+    }
+    .resolve_palette(PlatformSkin::AppleDesktop, false, None);
+    let (_, dark_p) = ThemeConfig {
+        appearance: AppearanceMode::Dark,
+        accent: AccentPreset::Blue,
+        use_dynamic_system_accent: false,
+    }
+    .resolve_palette(PlatformSkin::AppleDesktop, true, None);
 
     let preview_half = |half_p: UiPalette| {
         view()
@@ -1760,7 +1775,7 @@ pub(crate) fn serve_ports_manage_subrow(
             .border_t_1()
             .border_t_color(p.border)
             .child(
-                text(move || {
+                tabular_text(move || {
                     let count = serve_port_count.get();
                     format!("当前在「开发」页开放了 {count} 个本地端口")
                 })
@@ -1861,7 +1876,11 @@ fn virtual_network_inbound_section(
                         } else if summary.vip_rule_count == 0 {
                             badge("严格隔离", Tone::Blue, p)
                         } else {
-                            badge(format!("{} 条入站规则", summary.vip_rule_count), Tone::Green, p)
+                            with_tabular_nums(badge(
+                                format!("{} 条入站规则", summary.vip_rule_count),
+                                Tone::Green,
+                                p,
+                            ))
                         }
                     })),
             )
@@ -2123,7 +2142,7 @@ pub(crate) fn netcheck_relay_status_view(state: Signal<Snapshot>, p: UiPalette) 
                                 .justify_between()
                                 .gap(px(8.0))
                                 .child(text(label).text_size(px(12.5)).text_color(p.text_1))
-                                .child(badge(metric, tone, p)),
+                                .child(with_tabular_nums(badge(metric, tone, p))),
                         );
                     }
                 }
@@ -2133,38 +2152,1647 @@ pub(crate) fn netcheck_relay_status_view(state: Signal<Snapshot>, p: UiPalette) 
     })
 }
 
+fn policy_url_eq_canonical(a: &str, b: &str) -> bool {
+    a.trim()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(b.trim().trim_end_matches('/'))
+}
+
+fn policy_short_host(url: &str) -> String {
+    let stripped = url
+        .trim()
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| url.trim());
+    let host_port = stripped
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(stripped)
+        .trim();
+    if host_port.is_empty() {
+        "自定义服务器".to_owned()
+    } else {
+        host_port.to_owned()
+    }
+}
+
+fn policy_is_builtin_signaling_url(url: &str) -> bool {
+    policy_url_eq_canonical(url, OFFICIAL_IROH_RELAY_URL)
+        || policy_url_eq_canonical(url, OFFICIAL_MQTT_SIGNALING_URL)
+        || policy_url_eq_canonical(url, OFFICIAL_IRC_SIGNALING_URL)
+}
+
+fn policy_is_builtin_observation_url(url: &str) -> bool {
+    policy_url_eq_canonical(url, OFFICIAL_HTTPS_OBSERVER_URL)
+        || policy_url_eq_canonical(url, OFFICIAL_IROH_RELAY_URL)
+        || policy_url_eq_canonical(url, OFFICIAL_CLOUDFLARE_STUN_URL)
+}
+
+fn policy_infer_signaling_kind(url: &str) -> SignalingTransportKind {
+    let low = url.trim().to_ascii_lowercase();
+    if low.starts_with("mqtt://") || low.starts_with("mqtts://") {
+        SignalingTransportKind::Mqtt
+    } else if low.starts_with("irc://") || low.starts_with("ircs://") {
+        SignalingTransportKind::Irc
+    } else {
+        SignalingTransportKind::IrohRelay
+    }
+}
+
+fn policy_infer_observation_kind(url: &str) -> ObservationTransportKind {
+    let low = url.trim().to_ascii_lowercase();
+    if low.starts_with("stun://") {
+        ObservationTransportKind::Stun
+    } else {
+        ObservationTransportKind::HttpsObserve
+    }
+}
+
+fn policy_custom_node_name(nodes: &[CustomNodeSpec], url: &str) -> String {
+    nodes
+        .iter()
+        .find(|n| policy_url_eq_canonical(&n.url, url))
+        .and_then(|n| {
+            n.label
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| policy_short_host(url))
+}
+
+fn policy_validation_message(err: NetworkPolicyValidationError) -> &'static str {
+    match err {
+        NetworkPolicyValidationError::AllSignalingDisabled => "至少需保留一条启用的信令通道",
+        NetworkPolicyValidationError::TooManyCustomNodes => "自定义服务器数量已超出上限",
+        NetworkPolicyValidationError::TooManyRules => "单张策略表的规则数量已超出上限",
+        NetworkPolicyValidationError::DuplicateOrEmptyNodeId => "自定义服务器标识不能为空或重复",
+        NetworkPolicyValidationError::InvalidNodeUrl => {
+            "自定义服务器地址无效（不可包含查询参数或 # 片段）"
+        }
+        NetworkPolicyValidationError::InvalidRuleUrl => "策略表规则地址无效",
+        NetworkPolicyValidationError::EmptyAuthToken => "访问密钥不可为空白字符",
+    }
+}
+
+fn policy_auth_outcome_view(outcome: Option<RelayAuthProbeOutcome>) -> (&'static str, Tone) {
+    match outcome {
+        Some(RelayAuthProbeOutcome::Authenticated) => ("鉴权通过", Tone::Green),
+        Some(RelayAuthProbeOutcome::OpenNoTokenRequired) => ("开放节点（无需密钥）", Tone::Green),
+        Some(RelayAuthProbeOutcome::AuthDenied) => ("密钥被拒绝（鉴权失败）", Tone::Red),
+        Some(RelayAuthProbeOutcome::Unreachable) => ("节点不可达", Tone::Red),
+        Some(RelayAuthProbeOutcome::NotIrohRelay) => ("非 Iroh 中继节点", Tone::Neutral),
+        None => ("探测完成", Tone::Blue),
+    }
+}
+
+fn policy_remove_rules_for_url(policy: &mut NetworkAccessPolicy, target_url: &str) {
+    if !policy_url_eq_canonical(target_url, OFFICIAL_IROH_RELAY_URL) {
+        policy.data_relays.retain(|rule| {
+            !matches!(
+                rule,
+                DataRelayRule::ExternalRelay { url, .. } if policy_url_eq_canonical(url, target_url)
+            )
+        });
+    }
+    if !policy_is_builtin_signaling_url(target_url) {
+        policy.signaling.retain(|rule| {
+            !rule
+                .url
+                .as_deref()
+                .is_some_and(|url| policy_url_eq_canonical(url, target_url))
+        });
+    }
+    if !policy_is_builtin_observation_url(target_url) {
+        policy
+            .observation
+            .retain(|rule| !policy_url_eq_canonical(&rule.url, target_url));
+    }
+}
+
+fn policy_sync_custom_node_rules(
+    policy: &mut NetworkAccessPolicy,
+    old_url: Option<&str>,
+    new_url: &str,
+    caps: &BTreeSet<CustomNodeCapability>,
+) {
+    if let Some(prev) = old_url
+        && !policy_url_eq_canonical(prev, new_url)
+    {
+        policy_remove_rules_for_url(policy, prev);
+    }
+
+    if caps.contains(&CustomNodeCapability::DataRelay) {
+        let exists = policy.data_relays.iter().any(|rule| {
+            matches!(
+                rule,
+                DataRelayRule::ExternalRelay { url, .. } if policy_url_eq_canonical(url, new_url)
+            )
+        });
+        if !exists {
+            let insert_at = policy
+                .data_relays
+                .iter()
+                .take_while(|rule| matches!(rule, DataRelayRule::PreferredPeer { .. }))
+                .count();
+            policy.data_relays.insert(
+                insert_at,
+                DataRelayRule::ExternalRelay {
+                    url: new_url.to_owned(),
+                    enabled: true,
+                },
+            );
+        }
+    } else if !policy_url_eq_canonical(new_url, OFFICIAL_IROH_RELAY_URL) {
+        policy.data_relays.retain(|rule| {
+            !matches!(
+                rule,
+                DataRelayRule::ExternalRelay { url, .. } if policy_url_eq_canonical(url, new_url)
+            )
+        });
+    }
+
+    if caps.contains(&CustomNodeCapability::Signaling) {
+        let kind = policy_infer_signaling_kind(new_url);
+        if let Some(rule) = policy.signaling.iter_mut().find(|rule| {
+            rule.url
+                .as_deref()
+                .is_some_and(|url| policy_url_eq_canonical(url, new_url))
+        }) {
+            rule.kind = kind;
+        } else {
+            policy.signaling.insert(
+                0,
+                SignalingRule {
+                    kind,
+                    url: Some(new_url.to_owned()),
+                    enabled: true,
+                },
+            );
+        }
+    } else if !policy_is_builtin_signaling_url(new_url) {
+        policy.signaling.retain(|rule| {
+            !rule
+                .url
+                .as_deref()
+                .is_some_and(|url| policy_url_eq_canonical(url, new_url))
+        });
+    }
+
+    if caps.contains(&CustomNodeCapability::Observation) {
+        let kind = policy_infer_observation_kind(new_url);
+        if let Some(rule) = policy
+            .observation
+            .iter_mut()
+            .find(|rule| policy_url_eq_canonical(&rule.url, new_url))
+        {
+            rule.kind = kind;
+        } else {
+            policy.observation.insert(
+                0,
+                ObservationRule {
+                    kind,
+                    url: new_url.to_owned(),
+                    enabled: true,
+                },
+            );
+        }
+    } else if !policy_is_builtin_observation_url(new_url) {
+        policy
+            .observation
+            .retain(|rule| !policy_url_eq_canonical(&rule.url, new_url));
+    }
+}
+
+fn policy_remove_custom_node(policy: &mut NetworkAccessPolicy, node_id: &str) {
+    let removed_url = policy
+        .custom_nodes
+        .iter()
+        .find(|n| n.id == node_id)
+        .map(|n| n.url.clone());
+    policy.custom_nodes.retain(|n| n.id != node_id);
+    if let Some(url) = removed_url {
+        let still_ref = policy
+            .custom_nodes
+            .iter()
+            .any(|n| policy_url_eq_canonical(&n.url, &url));
+        if !still_ref {
+            policy_remove_rules_for_url(policy, &url);
+        }
+    }
+}
+
+fn policy_next_node_id(nodes: &[CustomNodeSpec]) -> String {
+    let mut seq = 1usize;
+    loop {
+        let candidate = format!("node-{seq}");
+        if !nodes.iter().any(|n| n.id == candidate) {
+            return candidate;
+        }
+        seq += 1;
+    }
+}
+
+fn policy_move_item<T>(items: &mut [T], idx: usize, delta: isize) {
+    let target = idx as isize + delta;
+    if target >= 0 && (target as usize) < items.len() {
+        items.swap(idx, target as usize);
+    }
+}
+
+fn policy_reorder_buttons(
+    idx: usize,
+    len: usize,
+    on_up: impl Fn() + 'static,
+    on_down: impl Fn() + 'static,
+    p: UiPalette,
+) -> Option<View> {
+    if len < 2 {
+        return None;
+    }
+    let up_disabled = idx == 0;
+    let down_disabled = idx + 1 >= len;
+    let mk = |glyph: &'static str, a11y: &'static str, disabled: bool, f: Rc<dyn Fn()>| {
+        button()
+            .accessibility_label(Some(SharedString::from(a11y)))
+            .disabled(disabled)
+            .disabled_style(|s| s.opacity(0.35))
+            .size(px(24.0))
+            .rounded(px(6.0))
+            .bg(p.bg_subtle)
+            .border_1()
+            .border_color(p.border)
+            .items_center()
+            .justify_center()
+            .when(!disabled, |b| b.hover(move |s| s.bg(p.bg_hover)))
+            .on_press(move || {
+                if !disabled {
+                    f();
+                }
+            })
+            .child(
+                text(glyph)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_1),
+            )
+    };
+    Some(
+        view()
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(4.0))
+            .child(mk("↑", "上移优先级", up_disabled, Rc::new(on_up)))
+            .child(mk("↓", "下移优先级", down_disabled, Rc::new(on_down))),
+    )
+}
+
+/// High-contrast bordered toggle switch using `p.switch_off_border` for clear off-state edges.
+fn policy_switch(
+    label: impl Into<String>,
+    enabled: bool,
+    disabled: bool,
+    on_toggle: impl Fn(bool) + 'static,
+    p: UiPalette,
+) -> AnyElement {
+    let a11y = SharedString::from(label.into());
+    button()
+        .accessibility_label(Some(a11y))
+        .disabled(disabled)
+        .disabled_style(|s| s.opacity(0.45))
+        .w(px(40.0))
+        .h(px(22.0))
+        .px(px(2.0))
+        .rounded_full()
+        .flex_row()
+        .items_center()
+        .border_1()
+        .border_color(if enabled {
+            p.accent
+        } else {
+            p.switch_off_border
+        })
+        .bg(if enabled { p.accent } else { p.bg_subtle })
+        .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+        .on_press(move || {
+            if !disabled {
+                on_toggle(!enabled);
+            }
+        })
+        .child(
+            view()
+                .size(px(16.0))
+                .rounded_full()
+                .bg(if enabled { p.on_accent } else { p.text_2 })
+                .ml(px(if enabled { 18.0 } else { 0.0 })),
+        )
+        .into_element()
+}
+
 fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
+    let state = ui.state;
+    let committed_dto = computed(move || state.with(|s| s.effective_network_policy()));
+    let editable_by_local = computed(move || committed_dto.with(|d| d.editable_by_local));
+    let draft = signal(state.with_untracked(|s| s.editable_network_policy()));
+    let last_synced_dto = signal(state.with_untracked(|s| s.effective_network_policy()));
+    let saved_token_ids: Signal<BTreeSet<String>> = signal(state.with_untracked(|s| {
+        s.effective_network_policy()
+            .custom_nodes
+            .into_iter()
+            .filter(|n| n.has_auth_token)
+            .map(|n| n.id)
+            .collect()
+    }));
+
+    let is_dirty = computed(move || {
+        let current = draft.get();
+        let baseline = state.with(|s| s.editable_network_policy());
+        current != baseline
+    });
+    effect(move || {
+        ui.net_policy_dirty.set(is_dirty.get());
+    });
+    cleanup(move || ui.net_policy_dirty.set(false));
+
+    effect(move || {
+        let next = committed_dto.get();
+        if next != last_synced_dto.get_untracked() {
+            last_synced_dto.set(next.clone());
+            if !is_dirty.get_untracked() {
+                saved_token_ids.set(
+                    next.custom_nodes
+                        .iter()
+                        .filter(|n| n.has_auth_token)
+                        .map(|n| n.id.clone())
+                        .collect(),
+                );
+                draft.set(state.with_untracked(|s| s.editable_network_policy()));
+            }
+        }
+    });
+
+    let validation = computed(move || draft.with(NetworkAccessPolicy::validate));
+    let all_relays_disabled = computed(move || {
+        draft.with(|pol| !pol.data_relays.iter().any(DataRelayRule::is_enabled))
+    });
+    let all_signaling_disabled = computed(move || {
+        draft.with(|pol| !pol.signaling.iter().any(|rule| rule.enabled))
+    });
+    let all_observation_disabled = computed(move || {
+        draft.with(|pol| !pol.observation.iter().any(|rule| rule.enabled))
+    });
+
+    // Inline Add / Edit Custom Server panel state (no nested modal, strict probe-gated save)
+    let node_form_open = signal(false);
+    let node_editing_id = signal(None::<String>);
+    let node_has_existing_token = signal(false);
+    let node_url_input = signal(String::new());
+    let node_token_input = secret_signal();
+    let node_label_input = signal(String::new());
+    let node_form_notice = signal(None::<(Tone, String)>);
+
+    let close_node_form = move || {
+        node_form_open.set(false);
+        node_editing_id.set(None);
+        node_has_existing_token.set(false);
+        node_token_input.set(LocalApiSecret::default());
+        node_form_notice.set(None);
+        ui.send(Action::ClearCustomNodeProbe);
+    };
+
+    let open_add_node_form = move || {
+        node_editing_id.set(None);
+        node_has_existing_token.set(false);
+        node_url_input.set(String::new());
+        node_token_input.set(LocalApiSecret::default());
+        node_label_input.set(String::new());
+        node_form_notice.set(None);
+        ui.send(Action::ClearCustomNodeProbe);
+        node_form_open.set(true);
+    };
+
+    let open_edit_node_form = move |spec: CustomNodeSpec, has_token: bool| {
+        node_editing_id.set(Some(spec.id));
+        node_has_existing_token.set(has_token);
+        node_url_input.set(spec.url);
+        node_token_input.set(LocalApiSecret::default());
+        node_label_input.set(spec.label.unwrap_or_default());
+        node_form_notice.set(None);
+        ui.send(Action::ClearCustomNodeProbe);
+        node_form_open.set(true);
+    };
+
+    let peers = peers_memo(state);
+
+    // 1. Policy commit bar / read-only authority note
+    let policy_header_card = dynamic(move || {
+        let editable = editable_by_local.get();
+        if editable {
+            let dirty = is_dirty.get();
+            let val = validation.get();
+            let can_save = val.is_ok();
+            let rev = committed_dto.with(|d| d.revision);
+            view()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    apple_group_card(p).child(
+                        view()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .p(px(14.0))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(row_title("团队接入策略", p))
+                                            .child(badge("创始设备可编辑", Tone::Blue, p))
+                                            .child(dirty.then(|| badge("有未保存更改", Tone::Amber, p))),
+                                    )
+                                    .child((rev > 0).then(|| {
+                                        tabular_text(format!("v{rev}"))
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_3)
+                                    })),
+                            )
+                            .child(
+                                text("始终优先建立端到端加密 P2P 直连；受限时按下方三张有序表依次回落。")
+                                    .text_size(px(12.0))
+                                    .text_color(p.text_2),
+                            )
+                            .child(
+                                button_row()
+                                    .justify_end()
+                                    .child(action_button_xs(
+                                        "恢复默认",
+                                        ButtonVariant::Secondary,
+                                        p,
+                                        move || {
+                                            draft.set(NetworkAccessPolicy::default_official());
+                                            saved_token_ids.set(BTreeSet::new());
+                                        },
+                                    ))
+                                    .child(action_button_sm(
+                                        "保存策略",
+                                        ButtonVariant::Primary,
+                                        p,
+                                        move || {
+                                            let current = draft.get_untracked();
+                                            if current.validate().is_ok() {
+                                                ui.send(Action::SaveNetworkPolicy {
+                                                    policy: current,
+                                                    confirmation: None,
+                                                });
+                                            }
+                                        },
+                                    )
+                                    .disabled(!can_save)),
+                            ),
+                    ),
+                )
+                .child(val.err().map(|err| inline_note(policy_validation_message(err), Tone::Red, p)))
+                .into_element()
+        } else {
+            inline_note(
+                "仅创始设备可修改团队接入策略。当前展示已同步的策略，下方本机网络选项仍可独立调整。",
+                Tone::Blue,
+                p,
+            )
+            .into_element()
+        }
+    });
+
+    // 2. Custom Servers (strictly probe-gated add/edit; empty token on edit uses saved secret)
+    let custom_servers_section = view()
+        .flex_col()
+        .gap(px(6.0))
+        .child(section_block_header("自定义服务器", p))
+        .child(dynamic(move || {
+            let editable = editable_by_local.get();
+            let nodes = draft.with(|pol| pol.custom_nodes.clone());
+            let token_ids = saved_token_ids.get();
+            let form_open = node_form_open.get();
+
+            let mut card = apple_group_card(p).child(
+                apple_list_row(p, false)
+                    .child(
+                        view()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(row_title("自建节点列表", p))
+                            .child(
+                                tabular_text(if nodes.is_empty() {
+                                    "尚未添加自定义服务器，探测能力通过后自动加入对应优先级表。".to_owned()
+                                } else {
+                                    format!("已配置 {} 台自定义服务器（密钥已脱敏保存）。", nodes.len())
+                                })
+                                .text_size(px(11.5))
+                                .text_color(p.text_2),
+                            ),
+                    )
+                    .child(editable.then(|| {
+                        action_button_xs(
+                            if form_open { "收起" } else { "+ 添加服务器" },
+                            if form_open {
+                                ButtonVariant::Ghost
+                            } else {
+                                ButtonVariant::Secondary
+                            },
+                            p,
+                            move || {
+                                if form_open {
+                                    close_node_form();
+                                } else {
+                                    open_add_node_form();
+                                }
+                            },
+                        )
+                    })),
+            );
+
+            for node in nodes {
+                let has_token = node.auth_token.is_some() || token_ids.contains(&node.id);
+                let display = node
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| policy_short_host(&node.url));
+                let mut chips = view().flex_row().flex_wrap().items_center().gap(px(4.0));
+                if has_token {
+                    chips = chips.child(badge("已配置密钥", Tone::Blue, p));
+                }
+                if node.capabilities.contains(&CustomNodeCapability::DataRelay) {
+                    chips = chips.child(badge("数据中继", Tone::Neutral, p));
+                }
+                if node.capabilities.contains(&CustomNodeCapability::Signaling) {
+                    chips = chips.child(badge("信令", Tone::Neutral, p));
+                }
+                if node
+                    .capabilities
+                    .contains(&CustomNodeCapability::Observation)
+                {
+                    chips = chips.child(badge("地址观测", Tone::Neutral, p));
+                }
+
+                let edit_spec = node.clone();
+                let remove_id = node.id.clone();
+                card = card.child(
+                    apple_list_row(p, true)
+                        .child(
+                            view()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(3.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            text(display)
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_1),
+                                        )
+                                        .child(chips),
+                                )
+                                .child(
+                                    text(node.url.clone())
+                                        .font_family("Consolas, monospace")
+                                        .text_size(px(11.0))
+                                        .text_color(p.text_3),
+                                ),
+                        )
+                        .child(editable.then(|| {
+                            button_row()
+                                .child(action_button_xs(
+                                    "编辑",
+                                    ButtonVariant::Secondary,
+                                    p,
+                                    move || open_edit_node_form(edit_spec.clone(), has_token),
+                                ))
+                                .child(action_button_xs(
+                                    "移除",
+                                    ButtonVariant::Ghost,
+                                    p,
+                                    move || {
+                                        let id = remove_id.clone();
+                                        draft.update(|pol| policy_remove_custom_node(pol, &id));
+                                        saved_token_ids.update(|ids| {
+                                            ids.remove(&id);
+                                        });
+                                    },
+                                ))
+                        })),
+                );
+            }
+
+            if editable && form_open {
+                let is_edit = node_editing_id.with_untracked(Option::is_some);
+                let has_existing_tok = node_has_existing_token.get_untracked();
+                let probe_box = dynamic(move || {
+                    let probe = state.with(|s| s.custom_node_probe.clone());
+                    match probe {
+                        CustomNodeProbeUiState::Idle => Some(
+                            text("填写地址后请先点击「探测节点能力」，探测通过后即可保存。")
+                                .text_size(px(11.5))
+                                .text_color(p.text_3)
+                                .into_element(),
+                        ),
+                        CustomNodeProbeUiState::Probing { url } => Some(
+                            inline_note(format!("正在探测 {url} 的节点能力…"), Tone::Blue, p)
+                                .into_element(),
+                        ),
+                        CustomNodeProbeUiState::Failed(err) => Some(
+                            inline_note(crate::sanitize_diagnostic_text(&err), Tone::Red, p)
+                                .into_element(),
+                        ),
+                        CustomNodeProbeUiState::Ready(res) => {
+                            let (auth_lbl, auth_tone) = policy_auth_outcome_view(res.relay_auth);
+                            let mut caps_row =
+                                view().flex_row().flex_wrap().items_center().gap(px(6.0));
+                            for (cap, cap_lbl) in [
+                                (CustomNodeCapability::DataRelay, "数据中继"),
+                                (CustomNodeCapability::Signaling, "信令"),
+                                (CustomNodeCapability::Observation, "地址观测"),
+                            ] {
+                                let ok = res.detected_capabilities.contains(&cap);
+                                caps_row = caps_row.child(badge(
+                                    if ok {
+                                        format!("✓ {cap_lbl}")
+                                    } else {
+                                        format!("— {cap_lbl}")
+                                    },
+                                    if ok { Tone::Green } else { Tone::Neutral },
+                                    p,
+                                ));
+                            }
+                            Some(
+                                view()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .p(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(p.bg_elevated)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(badge(auth_lbl, auth_tone, p))
+                                            .child(res.rtt_ms.map(|rtt| {
+                                                with_tabular_nums(badge(
+                                                    format!("{rtt} ms"),
+                                                    Tone::Neutral,
+                                                    p,
+                                                ))
+                                            })),
+                                    )
+                                    .child(caps_row)
+                                    .into_element(),
+                            )
+                        }
+                    }
+                });
+
+                card = card.child(
+                    view()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .p(px(14.0))
+                        .bg(p.bg_well)
+                        .border_t_1()
+                        .border_t_color(p.border)
+                        .child(row_title(
+                            if is_edit {
+                                "编辑自定义服务器"
+                            } else {
+                                "添加自定义服务器"
+                            },
+                            p,
+                        ))
+                        .child(
+                            style_input(input(), p)
+                                .label("服务器地址")
+                                .placeholder("https://、mqtts://、ircs:// 或 stun://（自动拆分 ?token=）")
+                                .value(move || node_url_input.get())
+                                .on_change(move |value: &str| {
+                                    if value.contains('?')
+                                        && let Ok((clean_url, Some(extracted))) =
+                                            split_url_and_token(value)
+                                    {
+                                        node_url_input.set(clean_url);
+                                        node_token_input.set(extracted);
+                                        node_form_notice.set(Some((
+                                            Tone::Blue,
+                                            "已自动将 ?token= 拆分至访问密钥栏。".to_owned(),
+                                        )));
+                                    } else {
+                                        node_url_input.set(value.to_owned());
+                                        node_form_notice.set(None);
+                                    }
+                                }),
+                        )
+                        .child(
+                            style_input(input(), p)
+                                .label("访问密钥")
+                                .masked(true)
+                                .placeholder(if has_existing_tok {
+                                    "已配置密钥，留空自动复用已保存密钥"
+                                } else {
+                                    "访问密钥（选填）"
+                                })
+                                .value(move || node_token_input.with(|v| v.as_str().to_owned()))
+                                .on_change(move |v: &str| {
+                                    node_token_input.set(v.to_owned().into());
+                                }),
+                        )
+                        .child(
+                            style_input(input(), p)
+                                .label("显示名称")
+                                .placeholder("显示名称（选填，默认使用域名）")
+                                .value(move || node_label_input.get())
+                                .on_change(move |v: &str| node_label_input.set(v.to_owned())),
+                        )
+                        .child(probe_box)
+                        .child(dynamic(move || {
+                            node_form_notice
+                                .get()
+                                .map(|(tone, msg)| inline_note(msg, tone, p))
+                        }))
+                        .child(
+                            button_row()
+                                .justify_between()
+                                .child(dynamic(move || {
+                                    let probing = state.with(|s| {
+                                        matches!(
+                                            s.custom_node_probe,
+                                            CustomNodeProbeUiState::Probing { .. }
+                                        )
+                                    });
+                                    action_button_sm(
+                                        if probing { "探测中…" } else { "探测节点能力" },
+                                        ButtonVariant::Secondary,
+                                        p,
+                                        move || {
+                                            let raw = node_url_input.get_untracked();
+                                            match split_url_and_token(&raw) {
+                                                Ok((clean_url, url_tok)) => {
+                                                    if let Some(tok) = url_tok {
+                                                        node_url_input.set(clean_url.clone());
+                                                        node_token_input.set(tok);
+                                                    }
+                                                    // Empty token on saved server passes `None` so backend
+                                                    // backfills the saved secret automatically.
+                                                    let token_opt =
+                                                        node_token_input.with_untracked(|t| {
+                                                            let trimmed = t.as_str().trim();
+                                                            (!trimmed.is_empty())
+                                                                .then(|| trimmed.to_owned())
+                                                        });
+                                                    node_form_notice.set(None);
+                                                    ui.send(Action::ProbeCustomNode {
+                                                        url: clean_url,
+                                                        auth_token: token_opt,
+                                                    });
+                                                }
+                                                Err(err) => {
+                                                    node_form_notice.set(Some((Tone::Red, err)));
+                                                }
+                                            }
+                                        },
+                                    )
+                                    .disabled(probing)
+                                }))
+                                .child(
+                                    button_row()
+                                        .child(action_button_sm(
+                                            "取消",
+                                            ButtonVariant::Ghost,
+                                            p,
+                                            move || close_node_form(),
+                                        ))
+                                        .child(dynamic(move || {
+                                            let probe = state.with(|s| s.custom_node_probe.clone());
+                                            let current_url = node_url_input.get();
+                                            let passed_caps = match &probe {
+                                                CustomNodeProbeUiState::Ready(res)
+                                                    if policy_url_eq_canonical(
+                                                        &res.canonical_url,
+                                                        &current_url,
+                                                    ) && !res.detected_capabilities.is_empty()
+                                                        && !matches!(
+                                                            res.relay_auth,
+                                                            Some(
+                                                                RelayAuthProbeOutcome::AuthDenied
+                                                                    | RelayAuthProbeOutcome::Unreachable
+                                                            )
+                                                        ) =>
+                                                {
+                                                    Some(res.detected_capabilities.clone())
+                                                }
+                                                _ => None,
+                                            };
+                                            let can_commit = passed_caps.is_some();
+                                            action_button_sm(
+                                                if is_edit { "保存服务器" } else { "添加服务器" },
+                                                ButtonVariant::Primary,
+                                                p,
+                                                move || {
+                                                    let Some(caps) = passed_caps.clone() else {
+                                                        return;
+                                                    };
+                                                    let raw_url = node_url_input.get_untracked();
+                                                    let (clean_url, url_tok) =
+                                                        match split_url_and_token(&raw_url) {
+                                                            Ok(pair) => pair,
+                                                            Err(err) => {
+                                                                node_form_notice
+                                                                    .set(Some((Tone::Red, err)));
+                                                                return;
+                                                            }
+                                                        };
+                                                    let auth_token = url_tok.or_else(|| {
+                                                        node_token_input.with_untracked(|t| {
+                                                            let trimmed = t.as_str().trim();
+                                                            (!trimmed.is_empty()).then(|| {
+                                                                LocalApiSecret::from(
+                                                                    trimmed.to_owned(),
+                                                                )
+                                                            })
+                                                        })
+                                                    });
+                                                    let label = {
+                                                        let trimmed = node_label_input
+                                                            .get_untracked()
+                                                            .trim()
+                                                            .to_owned();
+                                                        (!trimmed.is_empty()).then_some(trimmed)
+                                                    };
+                                                    let editing_id =
+                                                        node_editing_id.get_untracked();
+                                                    let has_new_token = auth_token.is_some();
+                                                    let mut saved_id = String::new();
+                                                    draft.update(|pol| {
+                                                        if let Some(id) = editing_id.clone() {
+                                                            saved_id = id.clone();
+                                                            let old_url = pol
+                                                                .custom_nodes
+                                                                .iter()
+                                                                .find(|n| n.id == id)
+                                                                .map(|n| n.url.clone());
+                                                            if let Some(existing) = pol
+                                                                .custom_nodes
+                                                                .iter_mut()
+                                                                .find(|n| n.id == id)
+                                                            {
+                                                                existing.url = clean_url.clone();
+                                                                existing.label = label.clone();
+                                                                if let Some(tok) = auth_token {
+                                                                    existing.auth_token =
+                                                                        Some(tok);
+                                                                }
+                                                                existing.capabilities =
+                                                                    caps.clone();
+                                                            }
+                                                            policy_sync_custom_node_rules(
+                                                                pol,
+                                                                old_url.as_deref(),
+                                                                &clean_url,
+                                                                &caps,
+                                                            );
+                                                        } else {
+                                                            let id = policy_next_node_id(
+                                                                &pol.custom_nodes,
+                                                            );
+                                                            saved_id = id.clone();
+                                                            pol.custom_nodes.push(CustomNodeSpec {
+                                                                id,
+                                                                url: clean_url.clone(),
+                                                                label: label.clone(),
+                                                                auth_token,
+                                                                capabilities: caps.clone(),
+                                                            });
+                                                            policy_sync_custom_node_rules(
+                                                                pol,
+                                                                None,
+                                                                &clean_url,
+                                                                &caps,
+                                                            );
+                                                        }
+                                                    });
+                                                    if has_new_token && !saved_id.is_empty() {
+                                                        saved_token_ids.update(|ids| {
+                                                            ids.insert(saved_id);
+                                                        });
+                                                    }
+                                                    close_node_form();
+                                                },
+                                            )
+                                            .disabled(!can_commit)
+                                        })),
+                                ),
+                        ),
+                );
+            }
+            card.into_element()
+        }));
+
+    // 3. Ordered Priority Table 1: Data Relays (`数据中继`)
+    let data_relays_section = view()
+        .flex_col()
+        .gap(px(6.0))
+        .child(section_block_header("数据中继优先级", p))
+        .child(dynamic(move || {
+            let editable = editable_by_local.get();
+            let pol = draft.get();
+            let all_peers = peers.get();
+            let len = pol.data_relays.len();
+            let mut card = apple_group_card(p);
+            for (idx, rule) in pol.data_relays.iter().enumerate() {
+                let enabled = rule.is_enabled();
+                let (title, tag, subtitle) = match rule {
+                    DataRelayRule::PreferredPeer { peer, .. } => {
+                        let peer_name = all_peers
+                            .iter()
+                            .find(|cand| {
+                                VerifyingKeyId::from_bytes(*cand.id.as_bytes()) == *peer
+                            })
+                            .map(|cand| cand.name.clone())
+                            .unwrap_or_else(|| crate::short_id(&peer.to_string()).to_owned());
+                        (
+                            peer_name,
+                            ("优先中继", Tone::Blue),
+                            "指定正式成员优先协助中继".to_owned(),
+                        )
+                    }
+                    DataRelayRule::MemberOpportunistic { .. } => (
+                        "成员协助中继".to_owned(),
+                        ("内置", Tone::Neutral),
+                        "通过其他在线正式成员自动中继，不经外部服务器".to_owned(),
+                    ),
+                    DataRelayRule::ExternalRelay { url, .. } => {
+                        if policy_url_eq_canonical(url, OFFICIAL_IROH_RELAY_URL) {
+                            (
+                                "relay.n0.iroh.link".to_owned(),
+                                ("Iroh 官方节点", Tone::Neutral),
+                                "HTTPS 端到端加密中继".to_owned(),
+                            )
+                        } else {
+                            (
+                                policy_custom_node_name(&pol.custom_nodes, url),
+                                ("自定义", Tone::Blue),
+                                url.clone(),
+                            )
+                        }
+                    }
+                };
+                let a11y = format!("启用数据中继 {title}");
+                let mut trailing = view()
+                    .flex_row()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.0));
+                if editable {
+                    trailing = trailing
+                        .child(policy_reorder_buttons(
+                            idx,
+                            len,
+                            move || draft.update(|pol| policy_move_item(&mut pol.data_relays, idx, -1)),
+                            move || draft.update(|pol| policy_move_item(&mut pol.data_relays, idx, 1)),
+                            p,
+                        ))
+                        .child(policy_switch(
+                            a11y,
+                            enabled,
+                            false,
+                            move |next| {
+                                draft.update(|pol| {
+                                    if let Some(entry) = pol.data_relays.get_mut(idx) {
+                                        match entry {
+                                            DataRelayRule::PreferredPeer { enabled, .. }
+                                            | DataRelayRule::ExternalRelay { enabled, .. }
+                                            | DataRelayRule::MemberOpportunistic { enabled } => {
+                                                *enabled = next;
+                                            }
+                                        }
+                                    }
+                                });
+                            },
+                            p,
+                        ));
+                } else {
+                    trailing = trailing.child(
+                        text(if enabled { "已启用" } else { "已停用" })
+                            .text_size(px(12.0))
+                            .text_color(p.text_3),
+                    );
+                }
+
+                card = card.child(
+                    apple_list_row(p, idx > 0)
+                        .when(!enabled, |r| r.opacity(0.68))
+                        .child(
+                            view()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(2.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            text(title)
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_1),
+                                        )
+                                        .child(badge(tag.0, tag.1, p)),
+                                )
+                                .child(
+                                    text(subtitle)
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_2),
+                                ),
+                        )
+                        .child(trailing),
+                );
+            }
+            card.into_element()
+        }))
+        .child(when(
+            move || all_relays_disabled.get(),
+            move || {
+                inline_note(
+                    "已关闭所有数据中继（仅直连模式），严格 NAT 网络下可能无法连通。",
+                    Tone::Amber,
+                    p,
+                )
+            },
+        ));
+
+    // 4. Ordered Priority Table 2: Signaling (`信令与发现`)
+    let signaling_section = view()
+        .flex_col()
+        .gap(px(6.0))
+        .child(section_block_header("信令与发现优先级", p))
+        .child(dynamic(move || {
+            let editable = editable_by_local.get();
+            let pol = draft.get();
+            let len = pol.signaling.len();
+            let mut card = apple_group_card(p);
+            for (idx, rule) in pol.signaling.iter().enumerate() {
+                let enabled = rule.enabled;
+                let (title, tag, subtitle) = match rule.kind {
+                    SignalingTransportKind::MemberRelay => (
+                        "成员中继信令".to_owned(),
+                        ("内置", Tone::Neutral),
+                        "经由在线正式成员交换打洞信令".to_owned(),
+                    ),
+                    SignalingTransportKind::IrohRelay => {
+                        let url = rule.url.as_deref().unwrap_or(OFFICIAL_IROH_RELAY_URL);
+                        if policy_url_eq_canonical(url, OFFICIAL_IROH_RELAY_URL) {
+                            (
+                                "relay.n0.iroh.link".to_owned(),
+                                ("Iroh 官方节点", Tone::Neutral),
+                                "HTTPS 加密信令通道".to_owned(),
+                            )
+                        } else {
+                            (
+                                policy_custom_node_name(&pol.custom_nodes, url),
+                                ("自定义", Tone::Blue),
+                                url.to_owned(),
+                            )
+                        }
+                    }
+                    SignalingTransportKind::Mqtt => {
+                        let url = rule.url.as_deref().unwrap_or(OFFICIAL_MQTT_SIGNALING_URL);
+                        if policy_url_eq_canonical(url, OFFICIAL_MQTT_SIGNALING_URL) {
+                            (
+                                "broker.emqx.io".to_owned(),
+                                ("公共 MQTT 备份", Tone::Neutral),
+                                "MQTTS 加密信令备份通道".to_owned(),
+                            )
+                        } else {
+                            (
+                                policy_custom_node_name(&pol.custom_nodes, url),
+                                ("自定义 MQTT", Tone::Blue),
+                                url.to_owned(),
+                            )
+                        }
+                    }
+                    SignalingTransportKind::Irc => {
+                        let url = rule.url.as_deref().unwrap_or(OFFICIAL_IRC_SIGNALING_URL);
+                        if policy_url_eq_canonical(url, OFFICIAL_IRC_SIGNALING_URL) {
+                            (
+                                "irc.ergo.chat".to_owned(),
+                                ("公共 IRC 备份", Tone::Neutral),
+                                "IRCS 加密信令备份通道".to_owned(),
+                            )
+                        } else {
+                            (
+                                policy_custom_node_name(&pol.custom_nodes, url),
+                                ("自定义 IRC", Tone::Blue),
+                                url.to_owned(),
+                            )
+                        }
+                    }
+                };
+                let a11y = format!("启用信令通道 {title}");
+                let mut trailing = view()
+                    .flex_row()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.0));
+                if editable {
+                    trailing = trailing
+                        .child(policy_reorder_buttons(
+                            idx,
+                            len,
+                            move || draft.update(|pol| policy_move_item(&mut pol.signaling, idx, -1)),
+                            move || draft.update(|pol| policy_move_item(&mut pol.signaling, idx, 1)),
+                            p,
+                        ))
+                        .child(policy_switch(
+                            a11y,
+                            enabled,
+                            false,
+                            move |next| {
+                                draft.update(|pol| {
+                                    if let Some(entry) = pol.signaling.get_mut(idx) {
+                                        entry.enabled = next;
+                                    }
+                                });
+                            },
+                            p,
+                        ));
+                } else {
+                    trailing = trailing.child(
+                        text(if enabled { "已启用" } else { "已停用" })
+                            .text_size(px(12.0))
+                            .text_color(p.text_3),
+                    );
+                }
+
+                card = card.child(
+                    apple_list_row(p, idx > 0)
+                        .when(!enabled, |r| r.opacity(0.68))
+                        .child(
+                            view()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(2.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            text(title)
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_1),
+                                        )
+                                        .child(badge(tag.0, tag.1, p)),
+                                )
+                                .child(
+                                    text(subtitle)
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_2),
+                                ),
+                        )
+                        .child(trailing),
+                );
+            }
+            card.into_element()
+        }))
+        .child(when(
+            move || all_signaling_disabled.get(),
+            move || {
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(p.red_soft)
+                    .border_1()
+                    .border_color(p.red_border)
+                    .child(
+                        text("至少需保留一条启用的信令通道")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.red_ink),
+                    )
+                    .child(when(
+                        move || editable_by_local.get(),
+                        move || {
+                            action_button_xs(
+                                "恢复默认信令",
+                                ButtonVariant::Secondary,
+                                p,
+                                move || {
+                                    draft.update(|pol| {
+                                        for rule in &mut pol.signaling {
+                                            if rule.kind == SignalingTransportKind::IrohRelay
+                                                || rule.kind == SignalingTransportKind::Mqtt
+                                            {
+                                                rule.enabled = true;
+                                            }
+                                        }
+                                        if !pol.signaling.iter().any(|r| r.enabled)
+                                            && let Some(first) = pol.signaling.first_mut()
+                                        {
+                                            first.enabled = true;
+                                        }
+                                    });
+                                },
+                            )
+                        },
+                    ))
+            },
+        ));
+
+    // 5. Ordered Priority Table 3: Address Observation (`地址观测`)
+    let observation_section = view()
+        .flex_col()
+        .gap(px(6.0))
+        .child(section_block_header("地址观测优先级", p))
+        .child(dynamic(move || {
+            let editable = editable_by_local.get();
+            let pol = draft.get();
+            let len = pol.observation.len();
+            let mut card = apple_group_card(p);
+            for (idx, rule) in pol.observation.iter().enumerate() {
+                let enabled = rule.enabled;
+                let (title, tag, subtitle) = match rule.kind {
+                    ObservationTransportKind::HttpsObserve => {
+                        if policy_url_eq_canonical(&rule.url, OFFICIAL_HTTPS_OBSERVER_URL) {
+                            (
+                                "observe.jasper1024.com".to_owned(),
+                                ("HTTPS 观测 #1", Tone::Blue),
+                                "HTTPS 加密地址观测".to_owned(),
+                            )
+                        } else {
+                            (
+                                policy_custom_node_name(&pol.custom_nodes, &rule.url),
+                                ("自定义 HTTPS", Tone::Blue),
+                                rule.url.clone(),
+                            )
+                        }
+                    }
+                    ObservationTransportKind::IrohQad => {
+                        if policy_url_eq_canonical(&rule.url, OFFICIAL_IROH_RELAY_URL) {
+                            (
+                                "relay.n0.iroh.link".to_owned(),
+                                ("Iroh 官方节点", Tone::Neutral),
+                                "QUIC 加密地址观测".to_owned(),
+                            )
+                        } else {
+                            (
+                                policy_custom_node_name(&pol.custom_nodes, &rule.url),
+                                ("自定义 QUIC", Tone::Blue),
+                                rule.url.clone(),
+                            )
+                        }
+                    }
+                    ObservationTransportKind::Stun => {
+                        if policy_url_eq_canonical(&rule.url, OFFICIAL_CLOUDFLARE_STUN_URL) {
+                            (
+                                "stun.cloudflare.com".to_owned(),
+                                ("Cloudflare STUN", Tone::Neutral),
+                                "标准 STUN 公网地址观测".to_owned(),
+                            )
+                        } else {
+                            (
+                                policy_custom_node_name(&pol.custom_nodes, &rule.url),
+                                ("自定义 STUN", Tone::Blue),
+                                rule.url.clone(),
+                            )
+                        }
+                    }
+                };
+                let a11y = format!("启用地址观测 {title}");
+                let mut trailing = view()
+                    .flex_row()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.0));
+                if editable {
+                    trailing = trailing
+                        .child(policy_reorder_buttons(
+                            idx,
+                            len,
+                            move || {
+                                draft.update(|pol| policy_move_item(&mut pol.observation, idx, -1))
+                            },
+                            move || {
+                                draft.update(|pol| policy_move_item(&mut pol.observation, idx, 1))
+                            },
+                            p,
+                        ))
+                        .child(policy_switch(
+                            a11y,
+                            enabled,
+                            false,
+                            move |next| {
+                                draft.update(|pol| {
+                                    if let Some(entry) = pol.observation.get_mut(idx) {
+                                        entry.enabled = next;
+                                    }
+                                });
+                            },
+                            p,
+                        ));
+                } else {
+                    trailing = trailing.child(
+                        text(if enabled { "已启用" } else { "已停用" })
+                            .text_size(px(12.0))
+                            .text_color(p.text_3),
+                    );
+                }
+
+                card = card.child(
+                    apple_list_row(p, idx > 0)
+                        .when(!enabled, |r| r.opacity(0.68))
+                        .child(
+                            view()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(2.0))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            text(title)
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_1),
+                                        )
+                                        .child(badge(tag.0, tag.1, p)),
+                                )
+                                .child(
+                                    text(subtitle)
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_2),
+                                ),
+                        )
+                        .child(trailing),
+                );
+            }
+            card.into_element()
+        }))
+        .child(when(
+            move || all_observation_disabled.get(),
+            move || {
+                inline_note(
+                    "已关闭所有地址观测，跨网直连率将下降（局域网直连不受影响）。",
+                    Tone::Amber,
+                    p,
+                )
+            },
+        ));
+
+    // 6. Local Network Options (always editable on local device)
+    let local_prefs = computed(move || state.with(|s| s.effective_local_network_prefs()));
+    let editing_port = signal(false);
+    let port_draft = signal(state.with_untracked(|s| {
+        s.effective_local_network_prefs()
+            .listen_port
+            .map(|n| n.to_string())
+            .unwrap_or_default()
+    }));
+    let port_error = signal(None::<String>);
+
+    let local_network_card = apple_group_card(p)
+        .child(
+            view()
+                .flex_col()
+                .child(
+                    apple_list_row(p, false)
+                        .child(
+                            view()
+                                .flex_col()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap(px(2.0))
+                                .child(row_title("本机固定监听端口", p))
+                                .child(
+                                    tabular_text(move || match local_prefs.get().listen_port {
+                                        Some(port) => format!("当前固定端口 {port}（UDP / TCP）"),
+                                        None => "当前自动分配端口（有公网映射时可固定）".to_owned(),
+                                    })
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_2),
+                                ),
+                        )
+                        .child(dynamic(move || {
+                            let is_open = editing_port.get();
+                            action_button_xs(
+                                if is_open { "收起" } else { "修改" },
+                                if is_open {
+                                    ButtonVariant::Ghost
+                                } else {
+                                    ButtonVariant::Secondary
+                                },
+                                p,
+                                move || {
+                                    let next = !editing_port.get_untracked();
+                                    if next {
+                                        port_draft.set(
+                                            local_prefs
+                                                .get_untracked()
+                                                .listen_port
+                                                .map(|n| n.to_string())
+                                                .unwrap_or_default(),
+                                        );
+                                        port_error.set(None);
+                                    }
+                                    editing_port.set(next);
+                                },
+                            )
+                        })),
+                )
+                .child(when(
+                    move || editing_port.get(),
+                    move || {
+                        view()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .p(px(12.0))
+                            .bg(p.bg_well)
+                            .border_t_1()
+                            .border_t_color(p.border)
+                            .child(
+                                style_input(input(), p)
+                                    .label("本机固定监听端口")
+                                    .placeholder("1–65535，留空或填 0 自动分配")
+                                    .value(move || port_draft.get())
+                                    .on_change(move |v: &str| {
+                                        port_draft.set(v.to_owned());
+                                        port_error.set(None);
+                                    }),
+                            )
+                            .child(dynamic(move || {
+                                port_error.get().map(|err| inline_note(err, Tone::Red, p))
+                            }))
+                            .child(
+                                button_row()
+                                    .child(action_button_xs(
+                                        "保存端口",
+                                        ButtonVariant::Primary,
+                                        p,
+                                        move || {
+                                            let raw = port_draft.get_untracked();
+                                            let trimmed = raw.trim();
+                                            let parsed = if trimmed.is_empty() || trimmed == "0" {
+                                                Ok(None)
+                                            } else {
+                                                trimmed.parse::<u16>().map(Some).map_err(|_| ())
+                                            };
+                                            match parsed {
+                                                Ok(listen_port) => {
+                                                    let mut prefs: LocalNetworkPrefs =
+                                                        state.with_untracked(|s| {
+                                                            s.effective_local_network_prefs()
+                                                        });
+                                                    prefs.listen_port = listen_port;
+                                                    port_error.set(None);
+                                                    editing_port.set(false);
+                                                    ui.send(Action::SaveLocalNetworkPrefs(prefs));
+                                                }
+                                                Err(()) => {
+                                                    port_error.set(Some(
+                                                        "请输入 1–65535 之间的有效端口号，留空或填 0 自动分配。"
+                                                            .to_owned(),
+                                                    ));
+                                                }
+                                            }
+                                        },
+                                    ))
+                                    .child(action_button_xs(
+                                        "取消",
+                                        ButtonVariant::Ghost,
+                                        p,
+                                        move || {
+                                            port_error.set(None);
+                                            editing_port.set(false);
+                                        },
+                                    )),
+                            )
+                    },
+                )),
+        )
+        .child(
+            apple_list_row(p, true)
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(row_title("计量网络暂停成员中继", p))
+                        .child(
+                            text("处于移动热点或计量网络时，暂停为其他成员转发流量。")
+                                .text_size(px(11.5))
+                                .text_color(p.text_2),
+                        ),
+                )
+                .child(dynamic(move || {
+                    let paused_on_metered = local_prefs.get().pause_member_relay_on_metered;
+                    policy_switch(
+                        "计量网络暂停成员中继",
+                        paused_on_metered,
+                        false,
+                        move |next| {
+                            let mut prefs =
+                                state.with_untracked(|s| s.effective_local_network_prefs());
+                            prefs.pause_member_relay_on_metered = next;
+                            ui.send(Action::SaveLocalNetworkPrefs(prefs));
+                        },
+                        p,
+                    )
+                })),
+        );
+
     let netcheck_card = netcheck_relay_status_view(ui.state, p);
     let member_relay_card = member_relay_toggle_card(ui, p);
 
     view()
         .flex_col()
         .gap(px(14.0))
-        .child(inline_note(
-            "MioCube 始终优先建立局域网或公网 P2P 直连；仅当双方 NAT 严格受限时自动回落中继。所有数据全程端到端加密，中继节点无法解密任何内容。",
-            Tone::Blue,
-            p,
-        ))
+        .child(policy_header_card)
+        .child(custom_servers_section)
+        .child(data_relays_section)
+        .child(signaling_section)
+        .child(observation_section)
         .child(
-            apple_group_card(p)
-                .child(view().p(px(14.0)).child(netcheck_card))
+            view()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_block_header("本机网络选项与实时探测", p))
+                .child(local_network_card)
+                .child(member_relay_card)
                 .child(
-                    apple_list_row(p, true)
+                    apple_group_card(p)
+                        .child(view().p(px(14.0)).child(netcheck_card))
                         .child(
-                            text("默认自动就近选择中继节点，无需手动配置。")
-                                .text_size(px(11.5))
-                                .text_color(p.text_3)
-                                .flex_1(),
-                        )
-                        .child(action_button_xs(
-                            "连接体检 ›",
-                            ButtonVariant::Secondary,
-                            p,
-                            move || ui.open_diag(None),
-                        )),
+                            apple_list_row(p, true)
+                                .child(
+                                    text("实时探测就近中继延迟或进入连接体检。")
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_3)
+                                        .flex_1(),
+                                )
+                                .child(
+                                    button_row()
+                                        .child(action_button_xs(
+                                            "刷新探测",
+                                            ButtonVariant::Secondary,
+                                            p,
+                                            move || ui.send(Action::RunNetcheck),
+                                        ))
+                                        .child(action_button_xs(
+                                            "连接体检 ›",
+                                            ButtonVariant::Primary,
+                                            p,
+                                            move || ui.open_diag(None),
+                                        )),
+                                ),
+                        ),
                 ),
         )
-        .child(member_relay_card)
         .into_element()
 }
 
@@ -2571,7 +4199,9 @@ pub(crate) fn encrypted_backup_form(
         .gap(px(10.0))
         .p(px(12.0))
         .rounded(px(10.0))
-        .bg(p.bg_canvas)
+        .bg(p.bg_well)
+        .border_1()
+        .border_color(p.border)
         .child(password_pair_box(passphrase, confirm, p))
         .child(
             view()
@@ -2661,7 +4291,9 @@ pub(crate) fn segmented_verify_form(
         .gap(px(10.0))
         .p(px(12.0))
         .rounded(px(10.0))
-        .bg(p.bg_canvas)
+        .bg(p.bg_well)
+        .border_1()
+        .border_color(p.border)
         .child(dynamic(move || {
             apple_seg_bar(p)
                 .child(apple_seg_item(
@@ -2966,7 +4598,7 @@ pub(crate) fn style_input(input: nsh_base::Input, p: UiPalette) -> nsh_base::Inp
         .rounded(px(8.0))
         .border_1()
         .border_color(p.border_strong)
-        .bg(p.bg_card)
+        .bg(p.bg_elevated)
         .text_color(p.text_1)
         .focus(|s| s.border_color(p.accent))
 }

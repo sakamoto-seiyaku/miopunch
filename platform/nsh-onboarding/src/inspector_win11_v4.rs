@@ -1,24 +1,27 @@
 //! Windows 11 Fluent 2 right-hand Inline SplitView device inspector.
 
 use miocube_types::{
-    NodeId,
+    NodeId, VerifyingKeyId,
     desktop_stream::PeerStreamCapsPatch,
-    host_ipc::AclService,
+    device::DeviceAction,
+    host_ipc::{AclService, LocalApiAccessTier},
+    network_policy::DataRelayRule,
 };
 use nsh_base::button;
 use nsh_core::{
     Color,
-    element::{AnyElement, dynamic},
+    element::{AnyElement, dynamic, set_clipboard, when},
     prelude::*,
 };
 
 use crate::{
-    Overlay, Route, SettingsSheetPage, Ui,
+    InspectorSubpage, Overlay, Ui,
     diag_slots::{PeerHealthTone, peer_health_badge},
     node::{Action, Snapshot},
-    shell_win11_v4::fluent_toggle_switch,
-    ui_icons::{UiIcon, icon_view},
-    ui_kit::UiPalette,
+    shell_win11_v4::{fluent_secondary_button, fluent_toggle_switch},
+    theme_v4::{fluent_inspector_pane_bg, fluent_segmented_active_bg, tabular_text},
+    ui_icons::{FLUENT_ICON_STROKE, UiIcon, icon_with_stroke},
+    ui_kit::{UiPalette, grouped_node_id},
 };
 
 const FPS_OPTIONS: [(&str, Option<u16>); 5] = [
@@ -264,18 +267,12 @@ pub(crate) fn dispatch_peer_acl(
 }
 
 pub(crate) fn render_inspector(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
-    dynamic(move || {
-        if ui.inspector_inbound_subpage.get() {
-            render_inbound_subpage(ui, peer_id.clone(), p)
-        } else {
-            render_main_view(ui, peer_id.clone(), p)
-        }
+    dynamic(move || match ui.inspector_subpage.get() {
+        InspectorSubpage::Main => render_main_view(ui, peer_id.clone(), p),
+        InspectorSubpage::Inbound => render_inbound_subpage(ui, peer_id.clone(), p),
+        InspectorSubpage::Governance => render_governance_subpage(ui, peer_id.clone(), p),
     })
     .into_element()
-}
-
-fn inspector_pane_bg(p: UiPalette) -> Color {
-    crate::theme_v4::fluent_inspector_pane_bg(p)
 }
 
 fn format_win11_path_label(raw: &str) -> (String, bool) {
@@ -293,7 +290,7 @@ fn format_win11_path_label(raw: &str) -> (String, bool) {
 }
 
 fn close_inspector(ui: Ui) {
-    ui.inspector_inbound_subpage.set(false);
+    ui.inspector_subpage.set(InspectorSubpage::Main);
     ui.selected_inspector_peer.set(None);
 }
 
@@ -305,11 +302,59 @@ fn close_icon_button(ui: Ui, p: UiPalette) -> AnyElement {
         .rounded(px(4.0))
         .bg(Color::TRANSPARENT)
         .hover(move |s| s.bg(p.bg_hover))
+        .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
         .items_center()
         .justify_center()
         .on_press(move || close_inspector(ui))
-        .child(icon_view(UiIcon::Close, 12.0, p.text_2))
+        .child(icon_with_stroke(
+            UiIcon::Close,
+            12.0,
+            p.text_2,
+            FLUENT_ICON_STROKE,
+        ))
         .into_element()
+}
+
+fn open_peer_stream(ui: Ui, peer: String) {
+    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    {
+        ui.desktop_stream.select_peer(peer.clone());
+        ui.send(Action::DesktopStream(
+            crate::desktop_stream::Action::Open(peer),
+        ));
+    }
+    #[cfg(all(target_os = "android", feature = "host-runtime", not(test)))]
+    {
+        let label = ui
+            .state
+            .with_untracked(|s| crate::peer_label(&s.devices, &peer));
+        crate::device_services_v3::android_watch_desktop(peer, label, ui.message);
+    }
+    #[cfg(all(
+        not(any(windows, test, not(feature = "host-runtime"))),
+        not(all(target_os = "android", feature = "host-runtime", not(test)))
+    ))]
+    {
+        let _ = peer;
+        ui.show_toast("当前平台暂不支持桌面串流查看。".into());
+    }
+}
+
+fn device_management_available(s: &Snapshot) -> bool {
+    crate::devices_v3::network_available(s)
+        && !s.guest_mode
+        && (!s.runtime_mode.is_service_attached()
+            || (cfg!(windows) && s.service_access_tier == Some(LocalApiAccessTier::Admin)))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PeerMainMeta {
+    name: String,
+    online: bool,
+    is_admin: bool,
+    allowed_count: usize,
+    is_headless: bool,
+    can_stream: bool,
 }
 
 fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
@@ -318,17 +363,15 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
     let id_meta = peer_id.clone();
     let peer_meta = computed(move || {
         ui.state.with(|s| {
+            let dev = s.devices.iter().find(|d| d.id == id_meta);
             let name = crate::peer_label(&s.devices, &id_meta);
-            let online = s
-                .devices
-                .iter()
-                .find(|d| d.id == id_meta)
-                .is_some_and(|d| crate::devices_v3::device_connection(s, d).1);
+            let online = dev.is_some_and(|d| crate::devices_v3::device_connection(s, d).1);
+            let is_admin = dev.is_some_and(|d| d.administrator);
             let allowed_count = INBOUND_SERVICES
                 .iter()
                 .filter(|(svc, _, _)| inbound_service_state(s, &id_meta, peer_node_id, *svc).2)
                 .count();
-            let is_headless = peer_node_id.is_some_and(|nid| {
+            let stream_row = peer_node_id.and_then(|nid| {
                 s.host_features
                     .as_ref()
                     .and_then(|f| f.remote_acl.as_ref())
@@ -337,70 +380,78 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                             .iter()
                             .find(|r| r.provider == nid && r.service == AclService::DesktopStream)
                     })
-                    .is_some_and(|row| row.supported == Some(false))
             });
-            (name, online, allowed_count, is_headless)
+            let is_headless = stream_row.is_some_and(|row| row.supported == Some(false));
+            let can_stream = !is_headless
+                && stream_row.is_none_or(|row| row.enabled != Some(false) && row.allowed);
+            PeerMainMeta {
+                name,
+                online,
+                is_admin,
+                allowed_count,
+                is_headless,
+                can_stream,
+            }
         })
     });
 
     let id_badge = peer_id.clone();
+    let badge_memo = computed(move || peer_health_badge(ui, &id_badge));
+
     let id_diag = peer_id.clone();
-    let health_badge = dynamic(move || {
-        let badge = peer_health_badge(ui, &id_badge);
+    let path_pill = dynamic(move || {
+        let badge = badge_memo.get();
         let (calm_label, is_relay) = format_win11_path_label(&badge.label);
         let is_warn = matches!(
             badge.tone,
             PeerHealthTone::SlowRelay | PeerHealthTone::DegradedDirect
         ) || is_relay;
-        let ink = match badge.tone {
-            PeerHealthTone::SlowRelay | PeerHealthTone::DegradedDirect => p.amber_ink,
-            PeerHealthTone::Normal if is_relay => p.amber_ink,
-            PeerHealthTone::Normal => p.text_2,
-            PeerHealthTone::Offline => p.text_3,
-        };
-        if badge.clickable_diag || is_relay {
-            let diag_peer = id_diag.clone();
-            let display = if is_warn {
-                format!("{calm_label} ›")
-            } else {
-                calm_label
-            };
-            button()
-                .accessibility_label(Some(SharedString::from(format!("查看连接路径：{display}"))))
-                .flex_shrink_0()
-                .h(px(22.0))
-                .px(px(5.0))
-                .rounded(px(4.0))
-                .bg(Color::TRANSPARENT)
-                .hover(move |s| s.bg(p.bg_hover))
-                .items_center()
-                .justify_center()
-                .on_press(move || {
-                    ui.open_diag(Some(diag_peer.clone()));
-                })
-                .child(
-                    text(display)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ink),
-                )
-                .into_element()
+        let (bg, border, ink) = if is_warn {
+            (p.amber_soft, p.amber_border, p.amber_ink)
+        } else if badge.tone == PeerHealthTone::Offline {
+            (p.bg_subtle, p.border, p.text_3)
         } else {
-            text(calm_label)
-                .flex_shrink_0()
-                .text_size(px(11.5))
-                .text_color(ink)
-                .into_element()
-        }
+            (p.bg_subtle, p.border, p.text_2)
+        };
+        let diag_peer = id_diag.clone();
+        button()
+            .accessibility_label(Some(SharedString::from(format!(
+                "查看连接诊断：{calm_label}"
+            ))))
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(4.0))
+            .h(px(22.0))
+            .px(px(7.0))
+            .rounded(px(4.0))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .hover(move |s| s.bg(p.bg_hover))
+            .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+            .on_press(move || {
+                ui.open_diag(Some(diag_peer.clone()));
+            })
+            .child(
+                tabular_text(calm_label)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ink),
+            )
+            .child(when(
+                move || is_warn,
+                move || icon_with_stroke(UiIcon::ChevronRight, 11.0, ink, FLUENT_ICON_STROKE),
+            ))
+            .into_element()
     });
 
-    // 1. Single-line top header (strictly no `看桌面` or view-only buttons)
-    let id_send = peer_id.clone();
+    // 1. Clean 2-line header:
+    //    Line 1: Status dot + device name + close button
+    //    Line 2: Role badge + clickable path/relay health pill -> open_diag(Some(peer_id))
     let top_header = view()
-        .flex_row()
+        .flex_col()
         .flex_shrink_0()
-        .items_center()
-        .justify_between()
         .gap(px(6.0))
         .px(px(14.0))
         .py(px(12.0))
@@ -410,204 +461,255 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
-                .flex_1()
-                .min_w(px(0.0))
+                .justify_between()
+                .gap(px(8.0))
                 .child(
                     view()
-                        .size(px(8.0))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .bg(move || {
-                            if peer_meta.with(|m| m.1) {
-                                p.green
-                            } else {
-                                p.dot_offline
-                            }
-                        }),
-                )
-                .child(
-                    text(move || peer_meta.with(|m| m.0.clone()))
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_1)
-                        .truncate()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .flex_1()
                         .min_w(px(0.0))
-                        .flex_shrink(1.0),
+                        .child(
+                            view()
+                                .size(px(8.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(move || {
+                                    let online = peer_meta.with(|m| m.online);
+                                    if !online {
+                                        p.dot_offline
+                                    } else {
+                                        let b = badge_memo.get();
+                                        let (_, is_relay) = format_win11_path_label(&b.label);
+                                        if is_relay
+                                            || matches!(
+                                                b.tone,
+                                                PeerHealthTone::SlowRelay
+                                                    | PeerHealthTone::DegradedDirect
+                                            )
+                                        {
+                                            p.amber
+                                        } else {
+                                            p.green
+                                        }
+                                    }
+                                }),
+                        )
+                        .child(
+                            text(move || peer_meta.with(|m| m.name.clone()))
+                                .text_size(px(14.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_1)
+                                .truncate()
+                                .min_w(px(0.0))
+                                .flex_shrink(1.0),
+                        ),
                 )
-                .child(health_badge),
+                .child(close_icon_button(ui, p)),
         )
         .child(
             view()
                 .flex_row()
-                .flex_shrink_0()
+                .flex_wrap()
                 .items_center()
-                .gap(px(4.0))
-                .child(
-                    button()
-                        .accessibility_label(Some(SharedString::from("发送文件")))
-                        .flex_shrink_0()
-                        .h(px(26.0))
-                        .px(px(8.0))
-                        .rounded(px(4.0))
-                        .bg(p.bg_card)
-                        .border_1()
-                        .border_color(p.border_strong)
-                        .hover(move |s| s.bg(p.bg_hover))
-                        .items_center()
-                        .justify_center()
-                        .on_press(move || {
-                            ui.overlay.set(Some(Overlay::SendFile {
-                                peer: Some(id_send.clone()),
-                            }));
-                        })
-                        .child(
-                            text("↑ 发文件")
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_1),
-                        ),
-                )
-                .child(close_icon_button(ui, p)),
-        );
-
-    // 1b. Calm link status + direct reprobe card (when online)
-    let id_conn = peer_id.clone();
-    let id_reprobe = peer_id.clone();
-    let connection_card = dynamic(move || {
-        if !peer_meta.with(|m| m.1) {
-            return None;
-        }
-        let badge = peer_health_badge(ui, &id_conn);
-        let (calm_label, is_relay) = format_win11_path_label(&badge.label);
-        let is_warn = matches!(
-            badge.tone,
-            PeerHealthTone::SlowRelay | PeerHealthTone::DegradedDirect
-        ) || is_relay;
-        let reprobe_peer = id_reprobe.clone();
-        let status_peer = id_conn.clone();
-
-        Some(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .px(px(12.0))
-                .py(px(10.0))
-                .rounded(px(8.0))
-                .bg(p.bg_card)
-                .border_1()
-                .border_color(p.border)
+                .gap(px(6.0))
                 .child(
                     view()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(
-                            button()
-                                .accessibility_label(Some(SharedString::from(format!(
-                                    "连接路径：{calm_label}"
-                                ))))
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.0))
-                                .bg(Color::TRANSPARENT)
-                                .rounded(px(4.0))
-                                .on_press(move || {
-                                    ui.open_diag(Some(status_peer.clone()));
-                                })
-                                .child(
-                                    view()
-                                        .size(px(6.0))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(if is_warn { p.amber } else { p.green }),
-                                )
-                                .child(
-                                    text(if is_relay {
-                                        format!("{calm_label} ›")
-                                    } else {
-                                        calm_label
-                                    })
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if is_warn { p.amber_ink } else { p.text_1 })
-                                    .truncate(),
-                                ),
-                        )
-                        .child(
-                            text(if is_relay {
-                                "当前经中继转发 · 点击管理中继策略"
-                            } else {
-                                "直连路径状态正常"
-                            })
-                            .text_size(px(11.0))
-                            .text_color(p.text_3)
-                            .truncate(),
-                        ),
-                )
-                .child(
-                    button()
-                        .accessibility_label(Some(SharedString::from("重新探测直连")))
-                        .flex_shrink_0()
-                        .h(px(26.0))
-                        .px(px(9.0))
+                        .h(px(22.0))
+                        .px(px(7.0))
                         .rounded(px(4.0))
-                        .bg(p.bg_card)
+                        .bg(p.bg_subtle)
                         .border_1()
-                        .border_color(p.border_strong)
-                        .hover(move |s| s.bg(p.bg_hover))
-                        .active(|s| s.opacity(0.85))
+                        .border_color(p.border)
                         .items_center()
                         .justify_center()
-                        .on_press(move || {
-                            ui.send(Action::ReprobeMemberDirect {
-                                peer_id: reprobe_peer.clone(),
-                            });
-                            ui.show_toast("正在重新探测直连路径…".into());
-                        })
                         .child(
-                            text("重新探测直连")
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_1),
+                            text(move || {
+                                if peer_meta.with(|m| m.is_admin) {
+                                    "管理员"
+                                } else {
+                                    "普通成员"
+                                }
+                            })
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_2),
                         ),
-                ),
-        )
+                )
+                .child(path_pill),
+        );
+
+    // 2. Real outbound quick actions (stream strictly hidden on headless peers!)
+    let id_stream = peer_id.clone();
+    let id_send = peer_id.clone();
+    let id_reprobe = peer_id.clone();
+    let quick_actions = dynamic(move || {
+        let meta = peer_meta.get();
+        let peer_stream = id_stream.clone();
+        let peer_send = id_send.clone();
+        let peer_reprobe = id_reprobe.clone();
+
+        let mut row = view().flex_row().flex_wrap().items_center().gap(px(6.0));
+        if !meta.is_headless {
+            row = row.child(
+                button()
+                    .accessibility_label(Some(SharedString::from("观看屏幕")))
+                    .disabled(!meta.online || !meta.can_stream)
+                    .flex_row()
+                    .flex_1()
+                    .min_w(px(92.0))
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .gap(px(6.0))
+                    .rounded(px(4.0))
+                    .bg(p.accent)
+                    .hover(move |s| s.bg(p.accent_hover))
+                    .active(|s| s.opacity(0.85))
+                    .disabled_style(|s| s.opacity(0.45))
+                    .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+                    .items_center()
+                    .justify_center()
+                    .on_press(move || open_peer_stream(ui, peer_stream.clone()))
+                    .child(icon_with_stroke(
+                        UiIcon::Monitor,
+                        13.5,
+                        p.on_accent,
+                        FLUENT_ICON_STROKE,
+                    ))
+                    .child(
+                        text("观看屏幕")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.on_accent),
+                    ),
+            );
+        }
+
+        row = row
+            .child(
+                button()
+                    .accessibility_label(Some(SharedString::from("发送文件")))
+                    .disabled(!meta.online)
+                    .flex_row()
+                    .flex_1()
+                    .min_w(px(86.0))
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .gap(px(5.0))
+                    .rounded(px(4.0))
+                    .bg(p.bg_card)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .hover(move |s| s.bg(p.bg_hover))
+                    .active(|s| s.opacity(0.85))
+                    .disabled_style(|s| s.opacity(0.45))
+                    .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+                    .items_center()
+                    .justify_center()
+                    .on_press(move || {
+                        ui.overlay.set(Some(Overlay::SendFile {
+                            peer: Some(peer_send.clone()),
+                        }));
+                    })
+                    .child(icon_with_stroke(
+                        UiIcon::Upload,
+                        13.0,
+                        p.text_1,
+                        FLUENT_ICON_STROKE,
+                    ))
+                    .child(
+                        text("发文件")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_1),
+                    ),
+            )
+            .child(
+                button()
+                    .accessibility_label(Some(SharedString::from("重新探测直连")))
+                    .disabled(!meta.online)
+                    .flex_row()
+                    .w_full()
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .gap(px(6.0))
+                    .rounded(px(4.0))
+                    .bg(p.bg_card)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .hover(move |s| s.bg(p.bg_hover))
+                    .active(|s| s.opacity(0.85))
+                    .disabled_style(|s| s.opacity(0.45))
+                    .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+                    .items_center()
+                    .justify_center()
+                    .on_press(move || {
+                        ui.send(Action::ReprobeMemberDirect {
+                            peer_id: peer_reprobe.clone(),
+                        });
+                        ui.show_toast("正在重新探测直连路径…".into());
+                    })
+                    .child(icon_with_stroke(
+                        UiIcon::Refresh,
+                        12.5,
+                        p.text_2,
+                        FLUENT_ICON_STROKE,
+                    ))
+                    .child(
+                        text("重新探测直连")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_1),
+                    ),
+            );
+
+        row
     });
 
-    // 2. Outbound Remote Desktop Caps card (strictly no dark orb preview, no reset-default button)
+    // 3. Outbound Remote Desktop Caps (2 full-width stacked segmented rows, hidden on headless)
     let id_caps = peer_id.clone();
     let caps = computed(move || ui.peer_stream_caps(&id_caps));
 
     let id_fps = peer_id.clone();
-    let fps_row = view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .px(px(10.0))
+    let fps_block = view()
+        .flex_col()
+        .gap(px(6.0))
+        .px(px(12.0))
         .py(px(10.0))
         .child(
-            text("最高帧率")
-                .flex_shrink_0()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text_1),
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text("最高帧率")
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_1),
+                )
+                .child(
+                    tabular_text(move || {
+                        caps.get()
+                            .custom_max_fps
+                            .map(|v| format!("{v} fps"))
+                            .unwrap_or_else(|| "默认".to_owned())
+                    })
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_3),
+                ),
         )
         .child(dynamic(move || {
             let cur = caps.get().custom_max_fps;
             let mut seg = view()
-                .flex_1()
-                .min_w(px(0.0))
+                .w_full()
                 .grid()
                 .grid_template_columns(SharedString::from("1fr 1fr 1fr 1fr 1fr"))
                 .gap(px(2.0))
                 .p(px(2.0))
                 .rounded(px(4.0))
-                .bg(p.bg_subtle)
+                .bg(p.bg_well)
                 .border_1()
                 .border_color(p.border);
 
@@ -625,33 +727,46 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
         }));
 
     let id_bit = peer_id.clone();
-    let bitrate_row = view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .px(px(10.0))
+    let bitrate_block = view()
+        .flex_col()
+        .gap(px(6.0))
+        .px(px(12.0))
         .py(px(10.0))
         .border_t_1()
         .border_t_color(p.border)
         .child(
-            text("最高码率")
-                .flex_shrink_0()
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text_1),
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    text("最高码率")
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_1),
+                )
+                .child(
+                    tabular_text(move || {
+                        caps.get()
+                            .custom_max_bitrate_mbps
+                            .map(|v| format!("{v}M"))
+                            .unwrap_or_else(|| "默认".to_owned())
+                    })
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.text_3),
+                ),
         )
         .child(dynamic(move || {
             let cur = caps.get().custom_max_bitrate_mbps;
             let mut seg = view()
-                .flex_1()
-                .min_w(px(0.0))
+                .w_full()
                 .grid()
                 .grid_template_columns(SharedString::from("1fr 1fr 1fr 1fr 1fr"))
                 .gap(px(2.0))
                 .p(px(2.0))
                 .rounded(px(4.0))
-                .bg(p.bg_subtle)
+                .bg(p.bg_well)
                 .border_1()
                 .border_color(p.border);
 
@@ -685,8 +800,8 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                 .border_1()
                 .border_color(p.border)
                 .overflow_hidden()
-                .child(fps_row)
-                .child(bitrate_row),
+                .child(fps_block)
+                .child(bitrate_block),
         )
         .child(
             text("仅对观看此设备生效，高于默认（120fps / 50M）时在浮窗控制条中增加对应档位。")
@@ -694,8 +809,7 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                 .text_color(p.text_3),
         );
 
-    // 3. Bottom two entry cards (Inbound permissions subpage + Governance overlay)
-    let id_gov = peer_id.clone();
+    // 4. Bottom two inline secondary subpage entries (Inbound + Governance — zero Apple Sheet!)
     let entries_card = view()
         .flex_col()
         .rounded(px(8.0))
@@ -705,7 +819,7 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
         .overflow_hidden()
         .child(
             button()
-                .accessibility_label(Some(SharedString::from("管理允许该设备访问本机的权限")))
+                .accessibility_label(Some(SharedString::from("此设备对本机的权限")))
                 .w_full()
                 .flex_row()
                 .items_center()
@@ -715,7 +829,8 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                 .py(px(11.0))
                 .bg(Color::TRANSPARENT)
                 .hover(move |s| s.bg(p.bg_hover))
-                .on_press(move || ui.inspector_inbound_subpage.set(true))
+                .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+                .on_press(move || ui.inspector_subpage.set(InspectorSubpage::Inbound))
                 .child(
                     view()
                         .flex_col()
@@ -725,7 +840,7 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                         .min_w(px(0.0))
                         .child(
                             text(move || {
-                                format!("允许「{}」访问本机", peer_meta.with(|m| m.0.clone()))
+                                format!("允许「{}」访问本机", peer_meta.with(|m| m.name.clone()))
                             })
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
@@ -733,18 +848,32 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                             .truncate(),
                         )
                         .child(
-                            text("共享键鼠、观看屏幕、剪贴板、通知与文件")
+                            text("此设备对本机的权限 · 键鼠、屏幕、剪贴板、通知与文件")
                                 .text_size(px(11.5))
                                 .text_color(p.text_3)
                                 .truncate(),
                         ),
                 )
                 .child(
-                    text(move || format!("已允许 {}/5 ›", peer_meta.with(|m| m.2)))
+                    view()
+                        .flex_row()
                         .flex_shrink_0()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text_2),
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            tabular_text(move || {
+                                format!("已允许 {}/5", peer_meta.with(|m| m.allowed_count))
+                            })
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_2),
+                        )
+                        .child(icon_with_stroke(
+                            UiIcon::ChevronRight,
+                            13.0,
+                            p.text_3,
+                            FLUENT_ICON_STROKE,
+                        )),
                 ),
         )
         .child(
@@ -761,12 +890,8 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                 .border_t_color(p.border)
                 .bg(Color::TRANSPARENT)
                 .hover(move |s| s.bg(p.bg_hover))
-                .on_press(move || {
-                    ui.overlay.set(Some(Overlay::DeviceSheet {
-                        id: id_gov.clone(),
-                        governance: true,
-                    }));
-                })
+                .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+                .on_press(move || ui.inspector_subpage.set(InspectorSubpage::Governance))
                 .child(
                     view()
                         .flex_col()
@@ -782,25 +907,25 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                                 .truncate(),
                         )
                         .child(
-                            text("角色任免、代管访问授权、链路诊断与移除")
+                            text("管理与安全 · 节点指纹、优先中继、角色与移除")
                                 .text_size(px(11.5))
                                 .text_color(p.text_3)
                                 .truncate(),
                         ),
                 )
-                .child(
-                    text("›")
-                        .flex_shrink_0()
-                        .text_size(px(14.0))
-                        .text_color(p.text_3),
-                ),
+                .child(icon_with_stroke(
+                    UiIcon::ChevronRight,
+                    13.0,
+                    p.text_3,
+                    FLUENT_ICON_STROKE,
+                )),
         );
 
     view()
         .flex_col()
         .flex_1()
         .min_h(px(0.0))
-        .bg(inspector_pane_bg(p))
+        .bg(fluent_inspector_pane_bg(p))
         .child(top_header)
         .child(
             scroll().flex_1().min_h(px(0.0)).child(
@@ -809,9 +934,9 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                     .gap(px(14.0))
                     .p(px(14.0))
                     .pb(px(36.0))
-                    .child(connection_card)
+                    .child(quick_actions)
                     .child(when(
-                        move || !peer_meta.with(|m| m.3),
+                        move || !peer_meta.with(|m| m.is_headless),
                         move || stream_section.clone(),
                     ))
                     .child(entries_card),
@@ -826,7 +951,7 @@ fn fluent_seg_item(
     p: UiPalette,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
-    let active_bg = crate::theme_v4::fluent_segmented_active_bg(p);
+    let active_bg = fluent_segmented_active_bg(p);
     button()
         .accessibility_label(Some(SharedString::from(label)))
         .selected(active)
@@ -847,8 +972,8 @@ fn fluent_seg_item(
         .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
         .on_press(on_press)
         .child(
-            text(label)
-                .text_size(px(11.0))
+            tabular_text(label)
+                .text_size(px(11.5))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -859,37 +984,8 @@ fn fluent_seg_item(
         .into_element()
 }
 
-// ============================================================================
-// Secondary Subpage: `允许「{peer_name}」访问本机`
-// ============================================================================
-
-fn render_inbound_subpage(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
-    let peer_node_id = peer_id.parse::<NodeId>().ok();
-
-    let id_name = peer_id.clone();
-    let peer_name = computed(move || ui.state.with(|s| crate::peer_label(&s.devices, &id_name)));
-
-    let id_summary = peer_id.clone();
-    let batch_flags = computed(move || {
-        ui.state.with(|s| {
-            let mut can_deny_any = false;
-            let mut can_allow_any = false;
-            for (svc, _, _) in INBOUND_SERVICES {
-                let (supported, local_enabled, allowed) =
-                    inbound_service_state(s, &id_summary, peer_node_id, svc);
-                if supported && local_enabled {
-                    if allowed {
-                        can_deny_any = true;
-                    } else {
-                        can_allow_any = true;
-                    }
-                }
-            }
-            (can_deny_any, can_allow_any)
-        })
-    });
-
-    let top_bar = view()
+fn subpage_top_bar(ui: Ui, back_label: &'static str, p: UiPalette) -> View {
+    view()
         .flex_row()
         .flex_shrink_0()
         .items_center()
@@ -901,127 +997,51 @@ fn render_inbound_subpage(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
         .border_color(p.border)
         .child(
             button()
-                .accessibility_label(Some(SharedString::from("返回设备选项")))
+                .accessibility_label(Some(SharedString::from(back_label)))
                 .h(px(26.0))
                 .px(px(6.0))
                 .rounded(px(4.0))
                 .bg(Color::TRANSPARENT)
                 .hover(move |s| s.bg(p.bg_hover))
+                .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
                 .items_center()
                 .justify_center()
-                .on_press(move || ui.inspector_inbound_subpage.set(false))
+                .on_press(move || ui.inspector_subpage.set(InspectorSubpage::Main))
                 .child(
-                    text("← 返回设备选项")
+                    text(back_label)
                         .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text_2),
                 ),
         )
-        .child(close_icon_button(ui, p));
+        .child(close_icon_button(ui, p))
+}
 
-    let id_deny_all = peer_id.clone();
-    let id_allow_all = peer_id.clone();
-    let quick_actions = view()
+// ============================================================================
+// Secondary Subpage 1: `允许「{peer_name}」访问本机` (`InspectorSubpage::Inbound`)
+// ============================================================================
+
+fn render_inbound_subpage(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
+    let peer_node_id = peer_id.parse::<NodeId>().ok();
+
+    let id_name = peer_id.clone();
+    let peer_name = computed(move || ui.state.with(|s| crate::peer_label(&s.devices, &id_name)));
+
+    let header = view()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(2.0))
         .child(
-            view()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    text(move || format!("允许「{}」访问本机", peer_name.get()))
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_1)
-                        .truncate(),
-                )
-                .child(
-                    text("与「本机协作」实时双向同步")
-                        .text_size(px(11.5))
-                        .text_color(p.text_3),
-                ),
+            text(move || format!("允许「{}」访问本机", peer_name.get()))
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_1)
+                .truncate(),
         )
-        .child(dynamic(move || {
-            let (can_deny_any, can_allow_any) = batch_flags.get();
-            let deny_peer = id_deny_all.clone();
-            let allow_peer = id_allow_all.clone();
-            view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    button()
-                        .accessibility_label(Some(SharedString::from("全部禁止")))
-                        .disabled(!can_deny_any)
-                        .flex_1()
-                        .h(px(28.0))
-                        .rounded(px(4.0))
-                        .bg(p.bg_card)
-                        .border_1()
-                        .border_color(p.border_strong)
-                        .hover(move |s| s.bg(p.red_soft))
-                        .disabled_style(|s| s.opacity(0.45))
-                        .items_center()
-                        .justify_center()
-                        .on_press(move || {
-                            let targets: Vec<AclService> = ui.state.with_untracked(|s| {
-                                INBOUND_SERVICES
-                                    .iter()
-                                    .filter_map(|(svc, _, _)| {
-                                        let (sup, en, allowed) =
-                                            inbound_service_state(s, &deny_peer, peer_node_id, *svc);
-                                        (sup && en && allowed).then_some(*svc)
-                                    })
-                                    .collect()
-                            });
-                            for svc in targets {
-                                dispatch_peer_acl(ui, &deny_peer, peer_node_id, svc, false);
-                            }
-                        })
-                        .child(
-                            text("全部禁止")
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.red_ink),
-                        ),
-                )
-                .child(
-                    button()
-                        .accessibility_label(Some(SharedString::from("恢复全部允许")))
-                        .disabled(!can_allow_any)
-                        .flex_1()
-                        .h(px(28.0))
-                        .rounded(px(4.0))
-                        .bg(p.bg_card)
-                        .border_1()
-                        .border_color(p.border_strong)
-                        .hover(move |s| s.bg(p.bg_hover))
-                        .disabled_style(|s| s.opacity(0.45))
-                        .items_center()
-                        .justify_center()
-                        .on_press(move || {
-                            let targets: Vec<AclService> = ui.state.with_untracked(|s| {
-                                INBOUND_SERVICES
-                                    .iter()
-                                    .filter_map(|(svc, _, _)| {
-                                        let (sup, en, allowed) =
-                                            inbound_service_state(s, &allow_peer, peer_node_id, *svc);
-                                        (sup && en && !allowed).then_some(*svc)
-                                    })
-                                    .collect()
-                            });
-                            for svc in targets {
-                                dispatch_peer_acl(ui, &allow_peer, peer_node_id, svc, true);
-                            }
-                        })
-                        .child(
-                            text("恢复全部允许")
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_1),
-                        ),
-                )
-        }));
+        .child(
+            text("此设备对本机的权限 · 与「本机协作」实时双向同步")
+                .text_size(px(11.5))
+                .text_color(p.text_3),
+        );
 
     let mut list = view().flex_col().gap(px(4.0));
     for (service, title, desc) in INBOUND_SERVICES {
@@ -1105,8 +1125,8 @@ fn render_inbound_subpage(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
         .flex_col()
         .flex_1()
         .min_h(px(0.0))
-        .bg(inspector_pane_bg(p))
-        .child(top_bar)
+        .bg(fluent_inspector_pane_bg(p))
+        .child(subpage_top_bar(ui, "← 返回设备选项", p))
         .child(
             scroll().flex_1().min_h(px(0.0)).child(
                 view()
@@ -1114,8 +1134,454 @@ fn render_inbound_subpage(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                     .gap(px(12.0))
                     .p(px(14.0))
                     .pb(px(36.0))
-                    .child(quick_actions)
+                    .child(header)
                     .child(list),
+            ),
+        )
+        .into_element()
+}
+
+// ============================================================================
+// Secondary Subpage 2: `管理与安全` (`InspectorSubpage::Governance`)
+// ============================================================================
+
+fn render_governance_subpage(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
+    let peer_node_id = peer_id.parse::<NodeId>().ok();
+    let peer_vk = peer_node_id.map(|nid| VerifyingKeyId::from_bytes(*nid.as_bytes()));
+
+    let confirm_role = signal(false);
+    let confirm_remove = signal(false);
+
+    let id_state = peer_id.clone();
+    let gov_state = computed(move || {
+        ui.state.with(|s| {
+            let target = s.devices.iter().find(|d| d.id == id_state).cloned();
+            let name = crate::peer_label(&s.devices, &id_state);
+            let can_manage = s.administrator && device_management_available(s);
+            let preferred_relay = peer_vk.is_some_and(|vk| {
+                s.effective_network_policy().data_relays.iter().any(|rule| {
+                    matches!(
+                        rule,
+                        DataRelayRule::PreferredPeer {
+                            peer,
+                            enabled: true
+                        } if *peer == vk
+                    )
+                })
+            });
+            (target, name, can_manage, s.holds_genesis, preferred_relay)
+        })
+    });
+
+    let header = view()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            text(move || format!("管理与安全 · {}", gov_state.with(|g| g.1.clone())))
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_1)
+                .truncate(),
+        )
+        .child(
+            text("节点身份指纹、优先中继与成员访问治理")
+                .text_size(px(11.5))
+                .text_color(p.text_3),
+        );
+
+    // 1. Grouped Node ID fingerprint + copy
+    let id_copy = peer_id.clone();
+    let grouped_id = grouped_node_id(&peer_id);
+    let fingerprint_card = view()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(12.0))
+        .rounded(px(8.0))
+        .bg(p.bg_card)
+        .border_1()
+        .border_color(p.border)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text("节点 ID 指纹")
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_1),
+                )
+                .child(fluent_secondary_button("复制", true, true, p, move || {
+                    set_clipboard(id_copy.clone());
+                    ui.show_toast("已复制节点 ID".into());
+                })),
+        )
+        .child(
+            view()
+                .p(px(8.0))
+                .rounded(px(4.0))
+                .bg(p.bg_well)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    tabular_text(grouped_id)
+                        .font_family("Consolas, monospace")
+                        .text_size(px(11.0))
+                        .text_color(p.text_2),
+                ),
+        );
+
+    // 2. Preferred member relay toggle (real `Action::SaveNetworkPolicy`)
+    let relay_card = view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .p(px(12.0))
+        .rounded(px(8.0))
+        .bg(p.bg_card)
+        .border_1()
+        .border_color(p.border)
+        .child(
+            view()
+                .flex_col()
+                .gap(px(2.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    text("设为优先中继")
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_1),
+                )
+                .child(
+                    text(move || {
+                        let (_, _, _, holds_genesis, preferred) = gov_state.get();
+                        if !holds_genesis {
+                            "仅创世设备可修改全网优先中继策略"
+                        } else if preferred {
+                            "已置顶于数据中继优先级表，直连受阻时优先经此节点转发"
+                        } else {
+                            "直连受阻时优先通过该正式成员协助转发数据"
+                        }
+                    })
+                    .text_size(px(11.5))
+                    .text_color(p.text_3),
+                ),
+        )
+        .child(dynamic(move || {
+            let (target, _, _, holds_genesis, preferred) = gov_state.get();
+            let disabled = !holds_genesis || peer_vk.is_none() || target.is_none();
+            fluent_toggle_switch(
+                Some(SharedString::from("设为优先中继")),
+                move || preferred,
+                disabled,
+                false,
+                move |next| {
+                    let Some(vk) = peer_vk else {
+                        return;
+                    };
+                    let mut policy = ui.state.with_untracked(Snapshot::editable_network_policy);
+                    policy.data_relays.retain(|rule| {
+                        !matches!(rule, DataRelayRule::PreferredPeer { peer, .. } if *peer == vk)
+                    });
+                    if next {
+                        policy.data_relays.insert(
+                            0,
+                            DataRelayRule::PreferredPeer {
+                                peer: vk,
+                                enabled: true,
+                            },
+                        );
+                    }
+                    ui.send(Action::SaveNetworkPolicy {
+                        policy,
+                        confirmation: None,
+                    });
+                    ui.show_toast(if next {
+                        "已将该设备设为优先中继".into()
+                    } else {
+                        "已取消该设备的优先中继设置".into()
+                    });
+                },
+                p,
+            )
+        }));
+
+    // 3. Role promote / demote card with inline confirmation (real `Action::Manage`)
+    let id_role = peer_id.clone();
+    let role_card = view()
+        .flex_col()
+        .rounded(px(8.0))
+        .bg(p.bg_card)
+        .border_1()
+        .border_color(p.border)
+        .overflow_hidden()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .p(px(12.0))
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
+                            text("网络角色")
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_1),
+                        )
+                        .child(
+                            text(move || {
+                                let is_admin = gov_state.with(|g| {
+                                    g.0.as_ref().is_some_and(|d| d.administrator)
+                                });
+                                if is_admin {
+                                    "管理员 · 可审批新设备与管理网络"
+                                } else {
+                                    "普通成员 · 仅使用已授权能力"
+                                }
+                            })
+                            .text_size(px(11.5))
+                            .text_color(p.text_3),
+                        ),
+                )
+                .child(dynamic(move || {
+                    let (target, _, can_manage, _, _) = gov_state.get();
+                    let is_admin = target.as_ref().is_some_and(|d| d.administrator);
+                    fluent_secondary_button(
+                        if is_admin {
+                            "降为普通成员"
+                        } else {
+                            "设为管理员"
+                        },
+                        true,
+                        can_manage && target.is_some(),
+                        p,
+                        move || confirm_role.update(|v| *v = !*v),
+                    )
+                })),
+        )
+        .child(when(confirm_role, move || {
+            let id_exec = id_role.clone();
+            dynamic(move || {
+                let (target, _, can_manage, holds_genesis, _) = gov_state.get();
+                let is_admin = target.as_ref().is_some_and(|d| d.administrator);
+                let action = if is_admin {
+                    DeviceAction::DemoteAdministrator
+                } else {
+                    DeviceAction::AppointAdministrator
+                };
+                let note = if holds_genesis {
+                    "本次角色变更需要创世签名，确认后将立即签署并同步。"
+                } else {
+                    "本机未持有创世凭据：将先保存提案，待创世设备确认后生效。"
+                };
+                let id_go = id_exec.clone();
+                view()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .border_t_1()
+                    .border_t_color(p.border)
+                    .bg(p.bg_subtle)
+                    .child(text(note).text_size(px(11.5)).text_color(p.text_2))
+                    .child(
+                        view()
+                            .flex_row()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(fluent_secondary_button(
+                                "取消",
+                                true,
+                                true,
+                                p,
+                                move || confirm_role.set(false),
+                            ))
+                            .child(
+                                button()
+                                    .accessibility_label(Some(SharedString::from("确认角色变更")))
+                                    .disabled(!can_manage)
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .rounded(px(4.0))
+                                    .bg(p.accent)
+                                    .hover(move |s| s.bg(p.accent_hover))
+                                    .disabled_style(|s| s.opacity(0.45))
+                                    .items_center()
+                                    .justify_center()
+                                    .on_press(move || {
+                                        confirm_role.set(false);
+                                        ui.send(Action::Manage(id_go.clone(), action));
+                                    })
+                                    .child(
+                                        text(if holds_genesis {
+                                            "签名并执行"
+                                        } else {
+                                            "保存提案"
+                                        })
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.on_accent),
+                                    ),
+                            ),
+                    )
+            })
+        }));
+
+    // 4. Revoke access & remove member with 2-step confirmation (real `Action::Manage`)
+    let id_remove = peer_id.clone();
+    let remove_section = dynamic(move || {
+        let (target, name, can_manage, holds_genesis, _) = gov_state.get();
+        if !confirm_remove.get() {
+            return view()
+                .flex_col()
+                .rounded(px(8.0))
+                .bg(p.bg_card)
+                .border_1()
+                .border_color(p.border)
+                .overflow_hidden()
+                .child(
+                    button()
+                        .accessibility_label(Some(SharedString::from("撤销访问并移除此设备")))
+                        .disabled(!can_manage || target.is_none())
+                        .w_full()
+                        .h(px(38.0))
+                        .px(px(12.0))
+                        .bg(Color::TRANSPARENT)
+                        .hover(move |s| s.bg(p.red_soft))
+                        .disabled_style(|s| s.opacity(0.45))
+                        .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .on_press(move || confirm_remove.set(true))
+                        .child(icon_with_stroke(
+                            UiIcon::Trash,
+                            13.5,
+                            p.red_ink,
+                            FLUENT_ICON_STROKE,
+                        ))
+                        .child(
+                            text("撤销访问并移除此设备")
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.red_ink),
+                        ),
+                )
+                .into_element();
+        }
+
+        let target_is_admin = target.as_ref().is_some_and(|d| d.administrator);
+        let id_go = id_remove.clone();
+        let grouped_confirm = grouped_node_id(&id_remove);
+        view()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(12.0))
+            .rounded(px(8.0))
+            .bg(p.red_soft)
+            .border_1()
+            .border_color(p.red_border)
+            .child(
+                text(format!("确认移除「{name}」？"))
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.red_ink),
+            )
+            .child(
+                text(if target_is_admin && !holds_genesis {
+                    "该设备为管理员：将先保存移除提案，需在创世设备上确认后吊销凭据。"
+                } else {
+                    "将立即吊销该设备凭据并广播移除记录，对方需重新申请或扫码才可再次加入。"
+                })
+                .text_size(px(11.5))
+                .text_color(p.red_ink),
+            )
+            .child(
+                tabular_text(format!("节点 ID：{grouped_confirm}"))
+                    .font_family("Consolas, monospace")
+                    .text_size(px(10.5))
+                    .text_color(p.text_2),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        button()
+                            .accessibility_label(Some(SharedString::from("取消移除")))
+                            .flex_1()
+                            .h(px(28.0))
+                            .rounded(px(4.0))
+                            .bg(p.bg_card)
+                            .border_1()
+                            .border_color(p.border_strong)
+                            .hover(move |s| s.bg(p.bg_hover))
+                            .items_center()
+                            .justify_center()
+                            .on_press(move || confirm_remove.set(false))
+                            .child(
+                                text("取消")
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_1),
+                            ),
+                    )
+                    .child(
+                        button()
+                            .accessibility_label(Some(SharedString::from("确认撤销并移除")))
+                            .disabled(!can_manage)
+                            .flex_1()
+                            .h(px(28.0))
+                            .rounded(px(4.0))
+                            .bg(p.red)
+                            .hover(move |s| s.bg(p.red_hover))
+                            .disabled_style(|s| s.opacity(0.45))
+                            .items_center()
+                            .justify_center()
+                            .on_press(move || {
+                                confirm_remove.set(false);
+                                ui.send(Action::Manage(id_go.clone(), DeviceAction::RemoveMember));
+                                close_inspector(ui);
+                            })
+                            .child(
+                                text("确认移除")
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.on_red),
+                            ),
+                    ),
+            )
+            .into_element()
+    });
+
+    view()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .bg(fluent_inspector_pane_bg(p))
+        .child(subpage_top_bar(ui, "← 返回设备选项", p))
+        .child(
+            scroll().flex_1().min_h(px(0.0)).child(
+                view()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .p(px(14.0))
+                    .pb(px(36.0))
+                    .child(header)
+                    .child(fingerprint_card)
+                    .child(relay_card)
+                    .child(role_card)
+                    .child(remove_section),
             ),
         )
         .into_element()

@@ -150,8 +150,16 @@ impl local::LocalHost for Browser {
                     policy,
                 } => json!(["create", display_name.unwrap_or_default(), policy]),
                 Action::ClearCustomNodeProbe => return Ok(()),
-                Action::SetNotificationSoundEnabled(enabled) => {
-                    json!(["setNotificationSoundEnabled", enabled])
+                Action::SetDailySubprefs(subprefs) => {
+                    json!(["setNotificationSoundEnabled", subprefs.notification_sound_enabled])
+                }
+                Action::CreateTerminalWorkspace { .. }
+                | Action::LoadTerminalEnvironments
+                | Action::ConfigureTerminalProvider { .. }
+                | Action::ConfigureWebOrigins { .. }
+                | Action::OpenWebProxy { .. }
+                | Action::CloseWebProxy { .. } => {
+                    return Err("浏览器客户端暂不支持管理本机终端环境或内网 Web 代理，请在桌面端或 Android 客户端中操作。".into());
                 }
                 Action::Join {
                     invitation, alias, ..

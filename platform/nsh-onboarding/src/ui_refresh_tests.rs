@@ -31,7 +31,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::*;
 
-pub(super) fn with_local_member(mut snapshot: Snapshot) -> Snapshot {
+pub(crate) fn with_local_member(mut snapshot: Snapshot) -> Snapshot {
     if !snapshot.devices.iter().any(|device| device.own) {
         snapshot.devices.push(node::Device {
             id: "local-fixture".into(),
@@ -126,7 +126,7 @@ fn mount_parents(items: &[MountItem]) -> BTreeMap<u32, u32> {
         .collect()
 }
 
-fn find_all_press_nodes(items: &[MountItem], label: &str) -> Vec<u32> {
+pub(crate) fn find_all_press_nodes(items: &[MountItem], label: &str) -> Vec<u32> {
     let parents = mount_parents(items);
     let mut nodes = Vec::new();
     for item in items {
@@ -150,14 +150,14 @@ fn find_all_press_nodes(items: &[MountItem], label: &str) -> Vec<u32> {
     nodes
 }
 
-pub(super) fn find_press_node(items: &[MountItem], label: &str) -> u32 {
+pub(crate) fn find_press_node(items: &[MountItem], label: &str) -> u32 {
     find_all_press_nodes(items, label)
         .into_iter()
         .next()
         .unwrap_or_else(|| panic!("original press node for {label}"))
 }
 
-fn find_accessible_view(items: &[MountItem], label: &str) -> u32 {
+pub(crate) fn find_accessible_view(items: &[MountItem], label: &str) -> u32 {
     items
         .iter()
         .find_map(|item| match item {
@@ -175,7 +175,7 @@ fn find_accessible_view(items: &[MountItem], label: &str) -> u32 {
         .unwrap_or_else(|| panic!("view labeled {label}"))
 }
 
-fn find_input_config<'a>(items: &'a [MountItem], label: &str) -> (u32, &'a nsh_core::InputConfig) {
+pub(crate) fn find_input_config<'a>(items: &'a [MountItem], label: &str) -> (u32, &'a nsh_core::InputConfig) {
     let node = find_accessible_view(items, label);
     items
         .iter()
@@ -1144,12 +1144,12 @@ fn assert_no_developer_ui(items: &[MountItem]) {
     }
 }
 
-fn press(core: &mut Core<ApproxTextEngine>, node: u32) -> Vec<MountItem> {
+pub(crate) fn press(core: &mut Core<ApproxTextEngine>, node: u32) -> Vec<MountItem> {
     assert!(core.component_event(node, EventKind::Press, &EventPayload::None));
     core.commit().expect("interaction changed the UI").items
 }
 
-fn product_ui() -> Ui {
+pub(crate) fn product_ui() -> Ui {
     use miocube_types::desktop_stream::{ViewerPhase, ViewerStatus};
     use node::AclService::{Clipboard, DesktopInput, DesktopStream, Files};
 
@@ -1652,7 +1652,7 @@ fn devices_detail_round_trip_restores_search_and_scroll() {
     press(&mut core, close_btn);
     let dev_page = press(&mut core, find_press_node(&with_dev, "开发"));
     assert!(dev_page.iter().any(|item| matches!(
-        item, MountItem::Text { text, .. } if text.text == "服务器与开发机"
+        item, MountItem::Text { text, .. } if text.text == "远程开发"
     )));
     let returned = press(&mut core, find_press_node(&with_dev, "日常"));
     assert!(returned.iter().any(|item| matches!(
@@ -1998,11 +1998,15 @@ fn paused_gallery_runs_netcheck_and_displays_the_result_without_resuming() {
     assert!(result.items.iter().any(|item| matches!(
         item, MountItem::Text { text, .. } if text.text.starts_with("未观测到外网连接")
     )));
-    assert!(result.items.iter().any(|item| matches!(
-        item, MountItem::Text { text, .. } if text.text.contains("0 ms · 最佳")
-            && text.text.contains("探测超时") && text.text.contains("不可达")
-            && text.text.ends_with("未探测")
-    )));
+    for expected in ["0 ms · 优选", "探测超时", "不可达", "未探测"] {
+        assert!(
+            result.items.iter().any(|item| matches!(
+                item,
+                MountItem::Text { text, .. } if text.text == expected
+            )),
+            "expected structured netcheck badge `{expected}`"
+        );
+    }
     let copy = find_press_node(&result.items, "复制脱敏详情");
     assert!(
         !result
@@ -2805,7 +2809,7 @@ fn ping_and_throughput_refresh_links_without_remounting_controls() {
     assert!(core.component_event(copy_btn, EventKind::Press, &EventPayload::None));
     let copied = core.commit().expect("copied diagnostic summary");
     assert!(copied.items.iter().any(|item| {
-        matches!(item, MountItem::Text { text, .. } if text.text == "已复制脱敏诊断摘要")
+        matches!(item, MountItem::Text { text, .. } if text.text == "已复制脱敏排障摘要")
     }));
     let clipboard_cmd = copied
         .items
@@ -8335,7 +8339,7 @@ fn continuity_lens_switcher_stays_hidden_by_default_and_grows_on_demand() {
     let dev_page = press(&mut core, dev_btn);
     assert!(dev_page.iter().any(|item| matches!(
         item,
-        MountItem::Text { text, .. } if text.text == "服务器与开发机"
+        MountItem::Text { text, .. } if text.text == "远程开发"
     )));
     let mesh_page = press(&mut core, mesh_btn);
     assert!(mesh_page.iter().any(|item| matches!(

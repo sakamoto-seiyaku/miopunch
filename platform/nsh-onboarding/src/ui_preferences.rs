@@ -66,6 +66,142 @@ impl MeshSiteBookmark {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum DevSecondaryLauncher {
+    #[default]
+    VsCode,
+    Cursor,
+    Zed,
+    Windsurf,
+    Custom { label: String, template: String },
+    Hidden,
+}
+
+impl DevSecondaryLauncher {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::VsCode => "VS Code",
+            Self::Cursor => "Cursor",
+            Self::Zed => "Zed",
+            Self::Windsurf => "Windsurf",
+            Self::Custom { label, .. } => {
+                if label.trim().is_empty() {
+                    "自定义编辑器"
+                } else {
+                    label.as_str()
+                }
+            }
+            Self::Hidden => "不显示",
+        }
+    }
+
+    pub const fn kind_str(&self) -> &'static str {
+        match self {
+            Self::VsCode => "vscode",
+            Self::Cursor => "cursor",
+            Self::Zed => "zed",
+            Self::Windsurf => "windsurf",
+            Self::Custom { .. } => "custom",
+            Self::Hidden => "hidden",
+        }
+    }
+
+    pub const fn is_hidden(&self) -> bool {
+        matches!(self, Self::Hidden)
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::VsCode => serde_json::Value::String("vscode".into()),
+            Self::Cursor => serde_json::Value::String("cursor".into()),
+            Self::Zed => serde_json::Value::String("zed".into()),
+            Self::Windsurf => serde_json::Value::String("windsurf".into()),
+            Self::Hidden => serde_json::Value::String("hidden".into()),
+            Self::Custom { label, template } => serde_json::json!({
+                "kind": "custom",
+                "label": label,
+                "template": template,
+            }),
+        }
+    }
+
+    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        if let Some(raw) = value.as_str() {
+            return match raw {
+                "vscode" => Some(Self::VsCode),
+                "cursor" => Some(Self::Cursor),
+                "zed" => Some(Self::Zed),
+                "windsurf" => Some(Self::Windsurf),
+                "hidden" => Some(Self::Hidden),
+                _ => None,
+            };
+        }
+        let obj = value.as_object()?;
+        match obj.get("kind").and_then(serde_json::Value::as_str)? {
+            "vscode" => Some(Self::VsCode),
+            "cursor" => Some(Self::Cursor),
+            "zed" => Some(Self::Zed),
+            "windsurf" => Some(Self::Windsurf),
+            "hidden" => Some(Self::Hidden),
+            "custom" => {
+                let template = obj.get("template")?.as_str()?;
+                if template.trim().is_empty() {
+                    return None;
+                }
+                let label = obj
+                    .get("label")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                Some(Self::Custom {
+                    label,
+                    template: template.to_owned(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevWebBookmark {
+    pub id: String,
+    pub peer: String,
+    pub title: String,
+    pub url: String,
+}
+
+impl DevWebBookmark {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "peer": self.peer,
+            "title": self.title,
+            "url": self.url,
+        })
+    }
+
+    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        let id = value.get("id")?.as_str()?.to_owned();
+        let peer = value.get("peer")?.as_str()?.to_owned();
+        let url = value.get("url")?.as_str()?.to_owned();
+        let title = value
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if id.trim().is_empty() || peer.trim().is_empty() || url.trim().is_empty() {
+            return None;
+        }
+        Some(Self {
+            id,
+            peer,
+            title,
+            url,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiPreferences {
     pub close_to_tray: bool,
@@ -74,6 +210,8 @@ pub struct UiPreferences {
     pub dev_lens_enabled: bool,
     pub mesh_lens_enabled: bool,
     pub preferred_terminal: String,
+    pub dev_secondary_launcher: DevSecondaryLauncher,
+    pub dev_web_bookmarks: Vec<DevWebBookmark>,
     pub notif_allow_dismiss: bool,
     pub notif_allow_reply: bool,
     pub notif_muted_until_ms: Option<u64>,
@@ -97,6 +235,8 @@ impl Default for UiPreferences {
             dev_lens_enabled: false,
             mesh_lens_enabled: false,
             preferred_terminal: "system".into(),
+            dev_secondary_launcher: DevSecondaryLauncher::default(),
+            dev_web_bookmarks: Vec::new(),
             notif_allow_dismiss: true,
             notif_allow_reply: true,
             notif_muted_until_ms: None,
@@ -139,6 +279,8 @@ impl UiPreferences {
             "dev_lens_enabled": self.dev_lens_enabled,
             "mesh_lens_enabled": self.mesh_lens_enabled,
             "preferred_terminal": self.preferred_terminal,
+            "dev_secondary_launcher": self.dev_secondary_launcher.to_json(),
+            "dev_web_bookmarks": self.dev_web_bookmarks.iter().map(DevWebBookmark::to_json).collect::<Vec<_>>(),
             "notif_allow_dismiss": self.notif_allow_dismiss,
             "notif_allow_reply": self.notif_allow_reply,
             "notif_muted_until_ms": self.notif_muted_until_ms,
@@ -161,6 +303,15 @@ impl UiPreferences {
             .filter(|v| matches!(*v, "system" | "wt" | "ghostty" | "wezterm" | "copy_only"))
             .map(ToOwned::to_owned)
             .unwrap_or(defaults.preferred_terminal);
+        let dev_secondary_launcher = value
+            .get("dev_secondary_launcher")
+            .and_then(DevSecondaryLauncher::from_json)
+            .unwrap_or(defaults.dev_secondary_launcher);
+        let dev_web_bookmarks = value
+            .get("dev_web_bookmarks")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| items.iter().filter_map(DevWebBookmark::from_json).collect())
+            .unwrap_or_default();
         let notif_muted_until_ms = value["notif_muted_until_ms"]
             .as_u64()
             .filter(|&ms| ms > 0);
@@ -223,6 +374,8 @@ impl UiPreferences {
                 .as_bool()
                 .unwrap_or(defaults.mesh_lens_enabled),
             preferred_terminal,
+            dev_secondary_launcher,
+            dev_web_bookmarks,
             notif_allow_dismiss: value["notif_allow_dismiss"]
                 .as_bool()
                 .unwrap_or(defaults.notif_allow_dismiss),
@@ -756,5 +909,92 @@ pub(crate) mod tests {
             wrong_types.use_dynamic_system_accent,
             defaults.use_dynamic_system_accent
         );
+    }
+
+    #[test]
+    fn dev_secondary_launcher_and_web_bookmarks_round_trip_and_handle_dirty_json() {
+        let launchers = [
+            DevSecondaryLauncher::VsCode,
+            DevSecondaryLauncher::Cursor,
+            DevSecondaryLauncher::Zed,
+            DevSecondaryLauncher::Windsurf,
+            DevSecondaryLauncher::Custom {
+                label: "Neovim".into(),
+                template: "nvim {host}".into(),
+            },
+            DevSecondaryLauncher::Hidden,
+        ];
+        for launcher in launchers {
+            let prefs = UiPreferences {
+                dev_secondary_launcher: launcher.clone(),
+                ..Default::default()
+            };
+            let encoded = prefs.to_json();
+            let decoded = UiPreferences::from_json(&encoded);
+            assert_eq!(decoded.dev_secondary_launcher, launcher);
+            assert!(!decoded.dev_secondary_launcher.label().is_empty());
+        }
+
+        // Object form for presets and blank custom label fallback
+        assert_eq!(
+            DevSecondaryLauncher::from_json(&serde_json::json!({"kind": "cursor"})),
+            Some(DevSecondaryLauncher::Cursor)
+        );
+        let blank_label_custom = DevSecondaryLauncher::Custom {
+            label: "  ".into(),
+            template: "code --remote ssh-remote+{host}".into(),
+        };
+        assert_eq!(blank_label_custom.label(), "自定义编辑器");
+
+        // Dirty/corrupt launcher values fall back cleanly to default (VsCode)
+        for bad in [
+            serde_json::json!({"dev_secondary_launcher": "unknown"}),
+            serde_json::json!({"dev_secondary_launcher": 123}),
+            serde_json::json!({"dev_secondary_launcher": {"kind": "custom", "label": "X", "template": "  "}}),
+            serde_json::json!({"dev_secondary_launcher": {"kind": "custom"}}),
+            serde_json::json!({}),
+        ] {
+            let decoded = UiPreferences::from_json(&bad);
+            assert_eq!(decoded.dev_secondary_launcher, DevSecondaryLauncher::VsCode);
+        }
+
+        // DevWebBookmark round-trip and dirty filtering
+        let bookmarks = vec![
+            DevWebBookmark {
+                id: "bm-1".into(),
+                peer: "peer-a".into(),
+                title: "Grafana".into(),
+                url: "http://127.0.0.1:3000".into(),
+            },
+            DevWebBookmark {
+                id: "bm-2".into(),
+                peer: "peer-b".into(),
+                title: String::new(),
+                url: "https://admin.local".into(),
+            },
+        ];
+        let prefs = UiPreferences {
+            dev_web_bookmarks: bookmarks.clone(),
+            ..Default::default()
+        };
+        let decoded = UiPreferences::from_json(&prefs.to_json());
+        assert_eq!(decoded.dev_web_bookmarks, bookmarks);
+
+        let dirty = UiPreferences::from_json(&serde_json::json!({
+            "dev_web_bookmarks": [
+                {"id": " ", "peer": "peer-a", "title": "bad id", "url": "http://localhost:8080"},
+                {"id": "ok-1", "peer": "", "title": "bad peer", "url": "http://localhost:8080"},
+                {"id": "ok-2", "peer": "peer-a", "title": "bad url", "url": "   "},
+                {"id": "ok-3", "peer": "peer-a", "title": "Good", "url": "http://127.0.0.1:8080"}
+            ]
+        }));
+        assert_eq!(dirty.dev_web_bookmarks.len(), 1);
+        assert_eq!(dirty.dev_web_bookmarks[0].id, "ok-3");
+        assert_eq!(dirty.dev_web_bookmarks[0].title, "Good");
+
+        let malformed = UiPreferences::from_json(&serde_json::json!({
+            "dev_web_bookmarks": "not-an-array"
+        }));
+        assert!(malformed.dev_web_bookmarks.is_empty());
     }
 }

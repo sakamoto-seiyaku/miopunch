@@ -995,11 +995,21 @@ impl Ui {
         }) else {
             return;
         };
-        // Keep the device options sheet behind the viewer, including when opening fails.
-        self.overlay.set(Some(Overlay::DeviceSheet {
-            id: device.id.clone(),
-            governance: false,
-        }));
+        // Keep the device options sheet (or Win11 inline inspector) behind the viewer, including when opening fails.
+        if self.skin() == crate::theme_v4::PlatformSkin::FluentWin11 {
+            element::batch(|| {
+                self.close_overlay();
+                self.navigate(crate::Route::Devices);
+                self.inspector_subpage
+                    .set(crate::InspectorSubpage::Main);
+                self.selected_inspector_peer.set(Some(device.id.clone()));
+            });
+        } else {
+            self.overlay.set(Some(Overlay::DeviceSheet {
+                id: device.id.clone(),
+                governance: false,
+            }));
+        }
         if input_intent != Some(ViewerInputIntent::ViewOnly) {
             return;
         }

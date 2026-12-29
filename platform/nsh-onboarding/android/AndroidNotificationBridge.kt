@@ -43,6 +43,7 @@ internal object AndroidNotificationBridge {
     private const val LOCKED = 8
     private const val UNSUPPORTED = 16
     private const val CHANNEL_BLOCKED = 32
+    private const val MIRROR_SOUND_CHANNEL = "${MIRROR_CHANNEL}_sound"
     private const val OPEN = "org.miocube.onboarding.OPEN_MIRROR"
     private const val DELETE = "org.miocube.onboarding.HIDE_MIRROR"
 
@@ -79,7 +80,9 @@ internal object AndroidNotificationBridge {
         if (context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED &&
             manager.areNotificationsEnabled()
         ) flags = flags or POST
-        if (manager.getNotificationChannel(MIRROR_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE) {
+        val silentBlocked = manager.getNotificationChannel(MIRROR_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
+        val soundBlocked = manager.getNotificationChannel(MIRROR_SOUND_CHANNEL)?.importance == NotificationManager.IMPORTANCE_NONE
+        if (silentBlocked || soundBlocked) {
             flags = flags or CHANNEL_BLOCKED
         }
         if (owner?.screenOff == true || context.getSystemService(KeyguardManager::class.java)?.isDeviceLocked != false ||
@@ -361,9 +364,13 @@ internal object AndroidNotificationBridge {
             if (mirror.hidden) return
             mirror.revision = revision
             val soundEnabled = data.optBoolean("sound_enabled", false)
-            val channelId = if (soundEnabled) "${MIRROR_CHANNEL}_sound" else MIRROR_CHANNEL
+            val channelId = if (soundEnabled) MIRROR_SOUND_CHANNEL else MIRROR_CHANNEL
             val channel = if (soundEnabled) {
                 NotificationChannel(channelId, "其他设备的通知（提醒）", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                    setSound(
+                        Settings.System.DEFAULT_NOTIFICATION_URI,
+                        Notification.AUDIO_ATTRIBUTES_DEFAULT,
+                    )
                     enableVibration(true)
                     setShowBadge(false)
                 }
@@ -386,7 +393,7 @@ internal object AndroidNotificationBridge {
                 .setSmallIcon(android.R.drawable.stat_notify_chat)
                 .setContentTitle("MioCube").setContentText("其他设备收到一条通知")
                 .setLocalOnly(true).setOnlyAlertOnce(true)
-                .setGroup(MIRROR_CHANNEL).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
+                .setGroup(MIRROR_CHANNEL).setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN)
                 .setVisibility(Notification.VISIBILITY_SECRET).setTimeoutAfter(remaining)
                 .addExtras(Bundle().apply { putBoolean(MIRROR_MARK, true) })
                 .setContentIntent(PendingIntent.getActivity(app, 0, open, immutable))

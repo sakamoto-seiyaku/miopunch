@@ -12,7 +12,7 @@ use nsh_core::{Color, prelude::*};
 use crate::{
     Ui, devices_v3,
     node::{AclService, Action, NetcheckState, RuntimeMode, Snapshot, Stage},
-    theme_v4::PlatformSkin,
+    theme_v4::{PlatformSkin, tabular_text, with_tabular_nums},
     ui_icons::{UiIcon, icon_view},
     ui_kit::UiPalette,
 };
@@ -52,6 +52,7 @@ pub(crate) enum DiagStepTone {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DiagActionKind {
     RunNetcheck,
+    ReprobeMemberDirect(String),
     PingPeer(String),
     DismissSlowPeer(String),
     CopySummary,
@@ -571,27 +572,28 @@ pub(crate) fn render_global_fault_banner(
             p.amber_soft,
             p.amber_border,
             p.amber_ink,
-            p.bg_card,
+            p.bg_elevated,
             p.amber_ink,
         )
     };
 
-    let (radius, btn_radius) = match skin {
-        PlatformSkin::FluentWin11 => (6.0, 4.0),
-        PlatformSkin::AppleDesktop => (14.0, 8.0),
-        PlatformSkin::Material3Android => (18.0, 999.0),
+    let (radius, btn_radius, btn_h, btn_px, close_size) = match skin {
+        PlatformSkin::FluentWin11 => (6.0, 4.0, 32.0, 12.0, 32.0),
+        PlatformSkin::AppleDesktop => (14.0, 8.0, 28.0, 10.0, 28.0),
+        PlatformSkin::Material3Android => (20.0, 999.0, 48.0, 16.0, 48.0),
     };
 
     let mut action_btn = button()
         .accessibility_label(Some(SharedString::from(primary_label)))
         .flex_shrink_0()
-        .h(px(28.0))
-        .px(px(10.0))
+        .h(px(btn_h))
+        .px(px(btn_px))
         .rounded(px(btn_radius))
         .bg(btn_bg)
         .items_center()
         .justify_center()
         .active(|s| s.opacity(0.84))
+        .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
         .on_press(move || match kind {
             BannerKind::ServiceDown {
                 #[cfg(windows)]
@@ -612,8 +614,8 @@ pub(crate) fn render_global_fault_banner(
             BannerKind::None => {}
         })
         .child(
-            text(primary_label)
-                .text_size(px(12.0))
+            with_tabular_nums(text(primary_label))
+                .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(btn_fg),
         );
@@ -632,15 +634,24 @@ pub(crate) fn render_global_fault_banner(
         controls = controls.child(
             button()
                 .accessibility_label(Some(SharedString::from("关闭此提示")))
-                .size(px(24.0))
+                .size(px(close_size))
                 .flex_shrink_0()
                 .rounded(px(btn_radius))
                 .bg(Color::TRANSPARENT)
                 .hover(move |s| s.bg(if is_red { p.red_border } else { p.amber_border }))
+                .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
                 .items_center()
                 .justify_center()
                 .on_press(move || ui.dismiss_global_banner(key.to_owned()))
-                .child(icon_view(UiIcon::Close, 12.0, ink)),
+                .child(icon_view(
+                    UiIcon::Close,
+                    if skin == PlatformSkin::Material3Android {
+                        16.0
+                    } else {
+                        13.0
+                    },
+                    ink,
+                )),
         );
     }
 
@@ -651,7 +662,11 @@ pub(crate) fn render_global_fault_banner(
         .justify_between()
         .gap(px(10.0))
         .px(px(14.0))
-        .py(px(9.0))
+        .py(px(if skin == PlatformSkin::Material3Android {
+            10.0
+        } else {
+            9.0
+        }))
         .rounded(px(radius))
         .bg(bg)
         .border_1()
@@ -671,14 +686,14 @@ pub(crate) fn render_global_fault_banner(
                         .min_w(px(0.0))
                         .gap(px(1.0))
                         .child(
-                            text(title)
+                            tabular_text(title)
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ink)
                                 .truncate(),
                         )
                         .child(
-                            text(detail)
+                            tabular_text(detail)
                                 .text_size(px(11.5))
                                 .text_color(ink)
                                 .truncate(),
@@ -1615,7 +1630,10 @@ pub(crate) fn evaluate_peer_checkup(ui: Ui, peer_id: &str) -> PeerCheckupReport 
                             title: "连接路径".into(),
                             detail: format!("经中转转发（{rtt}ms）"),
                         },
-                        ("重新检测", DiagActionKind::RunNetcheck),
+                        (
+                            "重新尝试直连",
+                            DiagActionKind::ReprobeMemberDirect(peer_id.to_owned()),
+                        ),
                         (!dismissed).then(|| {
                             ("不再提醒", DiagActionKind::DismissSlowPeer(peer_id.to_owned()))
                         }),
@@ -1630,7 +1648,10 @@ pub(crate) fn evaluate_peer_checkup(ui: Ui, peer_id: &str) -> PeerCheckupReport 
                         title: "连接路径".into(),
                         detail: format!("中转连接顺畅{rtt_paren}"),
                     },
-                    ("重新检测", DiagActionKind::RunNetcheck),
+                    (
+                        "重新尝试直连",
+                        DiagActionKind::ReprobeMemberDirect(peer_id.to_owned()),
+                    ),
                     Some(("复制排障摘要", DiagActionKind::CopySummary)),
                 ),
                 None => (
@@ -1819,4 +1840,50 @@ pub(crate) fn evaluate_peer_checkup(ui: Ui, peer_id: &str) -> PeerCheckupReport 
             tech_lines,
         }
     })
+}
+
+/// Builds a redacted clipboard summary combining the active Causal DAG conclusion,
+/// step breakdown, full `tech_lines`, and the base diagnostic summary text.
+pub(crate) fn format_checkup_clipboard_summary(ui: Ui, base_summary: &str) -> String {
+    let mut lines = Vec::new();
+    if let Some(peer_id) = ui.diag_focus_peer.get_untracked() {
+        let report = evaluate_peer_checkup(ui, &peer_id);
+        lines.push(format!("诊断视角：单设备（{}）", report.peer_name));
+        lines.push(format!("因果结论：{}", report.headline));
+        if !report.body.is_empty() {
+            lines.push(format!("原因说明：{}", report.body));
+        }
+        for step in &report.steps {
+            lines.push(format!("- {}：{}", step.title, step.detail));
+        }
+        if !report.tech_lines.is_empty() {
+            lines.push("技术参数：".to_owned());
+            for tech in &report.tech_lines {
+                lines.push(format!("  {}", crate::sanitize_diagnostic_text(tech)));
+            }
+        }
+    } else {
+        let report = evaluate_global_checkup(ui);
+        lines.push("诊断视角：全网概况".to_owned());
+        lines.push(format!("因果结论：{}", report.headline));
+        if !report.subtitle.is_empty() {
+            lines.push(format!("原因说明：{}", report.subtitle));
+        }
+        for step in &report.steps {
+            lines.push(format!("- {}：{}", step.title, step.detail));
+        }
+        if !report.tech_lines.is_empty() {
+            lines.push("技术参数：".to_owned());
+            for tech in &report.tech_lines {
+                lines.push(format!("  {}", crate::sanitize_diagnostic_text(tech)));
+            }
+        }
+    }
+    if !base_summary.trim().is_empty() {
+        lines.push(String::new());
+        for line in base_summary.trim().lines() {
+            lines.push(crate::sanitize_diagnostic_text(line));
+        }
+    }
+    lines.join("\n")
 }

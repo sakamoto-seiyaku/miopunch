@@ -1,3 +1,44 @@
+/// Read the Android Material You / dynamic system accent RGB tuple, if available.
+#[allow(dead_code)]
+pub(crate) fn system_accent_rgb() -> Option<(u8, u8, u8)> {
+    #[cfg(target_os = "android")]
+    {
+        jni::jni_system_accent_rgb()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
+/// Synchronize Android system status/navigation bar light/dark icon appearance.
+#[allow(dead_code)]
+pub(crate) fn set_system_bar_appearance(dark: bool) {
+    #[cfg(target_os = "android")]
+    {
+        jni::jni_set_system_bar_appearance(dark);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = dark;
+    }
+}
+
+/// Open a URL in the Android system browser via Intent.ACTION_VIEW.
+#[allow(dead_code)]
+pub(crate) fn open_browser_url(url: &str) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        jni::jni_open_browser_url(url)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = url;
+        false
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
 #[cfg_attr(not(any(test, feature = "host-runtime")), allow(dead_code))]
 pub(crate) mod downloads;
 
@@ -6,12 +47,13 @@ mod jni;
 #[cfg(target_os = "android")]
 pub(crate) use jni::*;
 
-#[cfg(any(test, feature = "host-runtime"))]
+#[cfg(all(any(target_os = "android", test), any(test, feature = "host-runtime")))]
 mod lease;
 
-#[cfg(any(test, feature = "host-runtime"))]
+#[cfg(all(any(target_os = "android", test), any(test, feature = "host-runtime")))]
 pub(crate) use lease::AndroidHostSnapshot;
 
+#[cfg(any(target_os = "android", test))]
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) enum AndroidHostState {
     Running,
@@ -22,6 +64,7 @@ pub(crate) enum AndroidHostState {
     Failed(String),
 }
 
+#[cfg(any(target_os = "android", test))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) mod notifications;
 

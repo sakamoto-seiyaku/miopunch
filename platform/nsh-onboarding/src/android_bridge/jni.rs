@@ -130,6 +130,51 @@ pub(crate) fn back_availability_changed(view_id: i32, can_consume_back: bool) {
     }
 }
 
+pub(crate) fn jni_system_accent_rgb() -> Option<(u8, u8, u8)> {
+    let raw = with_bridge(|env, class| {
+        env.call_static_method(class, "systemAccentRgb", "()I", &[])?
+            .i()
+    })
+    .ok()?;
+    if raw < 0 {
+        return None;
+    }
+    let rgb = raw as u32;
+    Some((
+        ((rgb >> 16) & 0xff) as u8,
+        ((rgb >> 8) & 0xff) as u8,
+        (rgb & 0xff) as u8,
+    ))
+}
+
+pub(crate) fn jni_set_system_bar_appearance(dark: bool) {
+    if let Err(error) = with_bridge(|env, class| {
+        env.call_static_method(
+            class,
+            "setSystemBarAppearance",
+            "(Z)V",
+            &[JValue::Bool(java_bool(dark))],
+        )?
+        .v()
+    }) {
+        eprintln!("无法更新 Android 系统栏外观：{error}");
+    }
+}
+
+pub(crate) fn jni_open_browser_url(url: &str) -> bool {
+    with_bridge(|env, class| {
+        let url = env.new_string(url)?;
+        env.call_static_method(
+            class,
+            "openBrowserUrl",
+            "(Ljava/lang/String;)Z",
+            &[JValue::Object(url.as_ref())],
+        )?
+        .z()
+    })
+    .unwrap_or(false)
+}
+
 // Keep the viewer reservation across Activity pauses, not just while focused.
 #[cfg(feature = "host-runtime")]
 static VIEWER_HANDLE: AtomicI64 = AtomicI64::new(0);

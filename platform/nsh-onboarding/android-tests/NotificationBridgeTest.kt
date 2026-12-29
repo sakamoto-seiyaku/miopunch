@@ -166,6 +166,37 @@ private fun lifecycle() {
     check(next.post("key0", 5, 5, true, "update")?.revision == 2L)
 }
 
+/**
+ * Pure-JVM verification of notification mirror channel/model contracts exposed by
+ * `NotificationModels.kt`.
+ *
+ * Note: `AndroidNotificationBridge.kt` keeps `private const val MIRROR_SOUND_CHANNEL`
+ * and its `sound_enabled` channel branch inline inside `Session.show(JSONObject, Long)`
+ * alongside `android.app.NotificationChannel` / `NotificationManager`, so pure-JVM host
+ * tests (run without `android.jar`) cannot directly invoke `AndroidNotificationBridge.Session.show`.
+ */
+private fun mirrorChannelContract() {
+    // Silent mirror channel ID must stay stable for existing Android channel registrations.
+    check(MIRROR_CHANNEL == "miocube_remote_notifications")
+    check(MIRROR_MARK == "org.miocube.onboarding.MIRROR_V1")
+    check(MIRROR_ID == 0x4d430001)
+
+    // Sound-enabled channel ID derivation contract (`"${MIRROR_CHANNEL}_sound"` vs silent `MIRROR_CHANNEL`):
+    // must remain strictly distinct and non-colliding so Android OS per-channel importance/sound
+    // caches cannot bleed between silent and audible mirrored notifications.
+    val expectedSoundChannel = "${MIRROR_CHANNEL}_sound"
+    check(expectedSoundChannel == "miocube_remote_notifications_sound")
+    check(expectedSoundChannel != MIRROR_CHANNEL)
+    check(expectedSoundChannel.startsWith("${MIRROR_CHANNEL}_"))
+
+    // Channel routing does not bypass privacy redaction or single-use reply gating:
+    // normal payloads remain visible, whereas OTP/sensitive payloads stay masked.
+    val normal = prepareNotificationPreview("MioCube", "Build finished", false, null)
+    check(normal == NotificationPreview("MioCube", "Build finished"))
+    val otp = prepareNotificationPreview("MioCube", "验证码 482910", false, null)
+    check(otp == null)
+}
+
 fun main() {
     filters()
     privacy()
@@ -173,4 +204,5 @@ fun main() {
     dismissEvidence()
     singleUse()
     lifecycle()
+    mirrorChannelContract()
 }

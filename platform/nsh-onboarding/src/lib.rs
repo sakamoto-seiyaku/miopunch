@@ -1,4 +1,3 @@
-#[cfg(any(target_os = "android", test))]
 pub(crate) mod android_bridge;
 #[cfg(target_os = "android")]
 pub mod android_stream_host;
@@ -13,6 +12,7 @@ mod desktop_input;
 #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
 mod desktop_stream;
+mod dev_android_v4;
 mod dev_lens_v4;
 mod device_detail_v3;
 mod device_services_v3;
@@ -52,6 +52,12 @@ mod ui_kit;
 mod ui_preferences;
 #[cfg(test)]
 mod ui_refresh_tests;
+#[cfg(test)]
+mod win11_v4_tests;
+#[cfg(test)]
+mod android_v4_tests;
+#[cfg(test)]
+mod apple_v4_tests;
 #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
 mod web_host;
 #[cfg(all(windows, feature = "host-runtime"))]
@@ -145,6 +151,7 @@ pub(crate) struct Ui {
     delivered_join_link: Signal<Option<String>>,
     pending_deep_link: Signal<Option<String>>,
     pub(crate) pairing_draft: Signal<String>,
+    pub(crate) day0_join_open: Signal<bool>,
     pub(crate) confirm_entry: Signal<bool>,
     pub(crate) overlay: Signal<Option<Overlay>>,
     pub(crate) notifications: notifications_v3::Panel,
@@ -168,7 +175,13 @@ pub(crate) struct Ui {
     pub(crate) system_accent_rgb: Signal<Option<u32>>,
     pub(crate) skin_override: Signal<Option<theme_v4::PlatformSkin>>,
     pub(crate) selected_inspector_peer: Signal<Option<String>>,
-    pub(crate) inspector_inbound_subpage: Signal<bool>,
+    pub(crate) inspector_subpage: Signal<InspectorSubpage>,
+    pub(crate) local_host_expanded: Signal<Option<node::AclService>>,
+    pub(crate) dev_drawer: Signal<Option<DevDrawer>>,
+    pub(crate) net_policy_dirty: Signal<bool>,
+    pub(crate) pending_leave_route: Signal<Option<Route>>,
+    pub(crate) dev_secondary_launcher: Signal<ui_preferences::DevSecondaryLauncher>,
+    pub(crate) dev_web_bookmarks: Signal<Vec<ui_preferences::DevWebBookmark>>,
     pub(crate) diag_focus_peer: Signal<Option<String>>,
     pub(crate) dismissed_slow_peers: Signal<std::collections::BTreeSet<String>>,
     pub(crate) dismissed_capability_faults: Signal<std::collections::BTreeSet<String>>,
@@ -247,6 +260,29 @@ impl Route {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum InspectorSubpage {
+    #[default]
+    Main,
+    Inbound,
+    Governance,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum DevDrawer {
+    Peer(String),
+    NewSession(Option<String>),
+    EditForward(Option<String>),
+    EditBookmark(Option<String>),
+    LocalTerminal,
+    LocalPorts,
+    LocalGuests,
+    AllPeers,
+    AllSessions,
+    AllForwards,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingsSheetPage {
     Root,
@@ -303,35 +339,135 @@ pub(crate) enum Overlay {
 }
 
 #[cfg(any(target_os = "android", test))]
-#[derive(Clone, PartialEq)]
-enum BackAction {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BackAction {
+    CloseDay0Join,
+    DismissPendingLeave,
+    CloseDevDrawer,
+    InspectorMain,
     CloseOverlay,
+    RelayFromDiag,
     Navigate(Route),
     NetworkHome,
 }
 
 #[cfg(any(target_os = "android", test))]
 impl Ui {
-    fn back_action(self) -> Option<BackAction> {
+    pub(crate) fn back_action(self) -> Option<BackAction> {
         if self.shows_onboarding() {
+            if self.day0_join_open.get() || self.state.with(|s| s.stage == Stage::Pairing) {
+                return Some(BackAction::CloseDay0Join);
+            }
             return None;
+        }
+        if self.pending_leave_route.with(Option::is_some) {
+            return Some(BackAction::DismissPendingLeave);
+        }
+        if self.dev_drawer.with(Option::is_some) {
+            return Some(BackAction::CloseDevDrawer);
+        }
+        if self.inspector_subpage.get() != InspectorSubpage::Main {
+            return Some(BackAction::InspectorMain);
         }
         if self.overlay.with(Option::is_some) {
             return Some(BackAction::CloseOverlay);
         }
-        self.route.with(|route| {
-            let parent = route.root();
-            if *route != parent {
-                Some(BackAction::Navigate(parent))
-            } else if *route == Route::Network && self.network_tab.get() != NetworkTab::Members {
-                Some(BackAction::NetworkHome)
-            } else {
-                None
+        let is_android_skin = self.skin() == theme_v4::PlatformSkin::Material3Android;
+        self.route.with(|route| match route {
+            Route::SettingsPage(SettingsSheetPage::LocalServices | SettingsSheetPage::Relay) => {
+                Some(BackAction::Navigate(Route::SettingsPage(
+                    SettingsSheetPage::Advanced,
+                )))
+            }
+            Route::SettingsPage(SettingsSheetPage::RelayFromDiag) => {
+                Some(BackAction::RelayFromDiag)
+            }
+            Route::SettingsPage(SettingsSheetPage::Backup | SettingsSheetPage::Advanced) => {
+                Some(BackAction::Navigate(Route::SettingsPage(
+                    SettingsSheetPage::Root,
+                )))
+            }
+            Route::LocalHost
+            | Route::Dev
+            | Route::Mesh
+            | Route::SettingsPage(SettingsSheetPage::Root) => {
+                Some(BackAction::Navigate(Route::Devices))
+            }
+            Route::Network => {
+                if self.network_tab.get() != NetworkTab::Members {
+                    Some(BackAction::NetworkHome)
+                } else if is_android_skin {
+                    Some(BackAction::Navigate(Route::Devices))
+                } else {
+                    None
+                }
+            }
+            Route::Cross | Route::Settings => {
+                is_android_skin.then_some(BackAction::Navigate(Route::Devices))
+            }
+            _ => {
+                let parent = route.root();
+                (*route != parent).then_some(BackAction::Navigate(parent))
             }
         })
     }
 
-    fn mount_back_navigation(self, view_id: i32, notify: impl Fn(i32, bool) + 'static) {
+    pub(crate) fn execute_back_action(self, action: Option<BackAction>) -> bool {
+        match action {
+            Some(BackAction::CloseDay0Join) => {
+                let (scope, is_pairing) = self
+                    .state
+                    .with_untracked(|s| (s.scope, s.stage == Stage::Pairing));
+                self.day0_join_open.set(false);
+                if is_pairing {
+                    Self { scope, ..self }.send(Action::CancelPair);
+                }
+            }
+            Some(BackAction::DismissPendingLeave) => {
+                self.pending_leave_route.set(None);
+            }
+            Some(BackAction::CloseDevDrawer) => {
+                self.dev_drawer.set(None);
+            }
+            Some(BackAction::InspectorMain) => {
+                self.inspector_subpage.set(InspectorSubpage::Main);
+            }
+            Some(BackAction::CloseOverlay) => match self.overlay.get_untracked() {
+                Some(Overlay::AddDevice(
+                    AddDeviceSheetPage::Deliver | AddDeviceSheetPage::MoreInvites,
+                )) => {
+                    self.overlay
+                        .set(Some(Overlay::AddDevice(AddDeviceSheetPage::Root)));
+                }
+                Some(Overlay::NotifOpts(NotifSheetPage::Recent)) => {
+                    self.overlay
+                        .set(Some(Overlay::NotifOpts(NotifSheetPage::Root)));
+                }
+                Some(Overlay::Diag) if self.diag_focus_peer.with_untracked(Option::is_some) => {
+                    self.diag_focus_peer.set(None);
+                }
+                _ => self.close_overlay(),
+            },
+            Some(BackAction::RelayFromDiag) => {
+                if self.net_policy_dirty.get_untracked() {
+                    self.pending_leave_route.set(Some(Route::Devices));
+                } else {
+                    self.navigate(Route::Devices);
+                    self.open_diag(None);
+                }
+            }
+            Some(BackAction::Navigate(route)) => self.navigate(route),
+            Some(BackAction::NetworkHome) => self.network_tab.set(NetworkTab::Members),
+            None => return false,
+        }
+        true
+    }
+
+    pub(crate) fn mount_back_navigation(
+        self,
+        view_id: i32,
+        notify: impl Fn(i32, bool) + 'static,
+    ) {
         let action = computed(move || self.back_action());
         let can_consume_back = computed(move || action.with(Option::is_some));
         effect(move || {
@@ -339,15 +475,7 @@ impl Ui {
             if available {
                 // Read the current step on commit: closing a dialog over a detail
                 // changes the action without changing the registration.
-                element::on_back_press(move || {
-                    match action.get_untracked() {
-                        Some(BackAction::CloseOverlay) => self.close_overlay(),
-                        Some(BackAction::Navigate(route)) => self.navigate(route),
-                        Some(BackAction::NetworkHome) => self.network_tab.set(NetworkTab::Members),
-                        None => return false,
-                    }
-                    true
-                });
+                element::on_back_press(move || self.execute_back_action(action.get_untracked()));
             }
             notify(view_id, available);
         });
@@ -393,6 +521,7 @@ impl Ui {
             delivered_join_link: signal(None),
             pending_deep_link: signal(None),
             pairing_draft: signal(String::new()),
+            day0_join_open: signal(false),
             overlay: signal(None),
             notifications: notifications_v3::Panel::new(),
             close_to_tray: signal(DEFAULT_CLOSE_TO_TRAY),
@@ -415,7 +544,13 @@ impl Ui {
             system_accent_rgb: signal(theme_v4::detect_system_accent_rgb()),
             skin_override: signal(None),
             selected_inspector_peer: signal(None),
-            inspector_inbound_subpage: signal(false),
+            inspector_subpage: signal(InspectorSubpage::Main),
+            local_host_expanded: signal(None),
+            dev_drawer: signal(None),
+            net_policy_dirty: signal(false),
+            pending_leave_route: signal(None),
+            dev_secondary_launcher: signal(ui_preferences::DevSecondaryLauncher::default()),
+            dev_web_bookmarks: signal(Vec::new()),
             diag_focus_peer: signal(None),
             dismissed_slow_peers: signal(std::collections::BTreeSet::new()),
             dismissed_capability_faults: signal(std::collections::BTreeSet::new()),
@@ -552,7 +687,25 @@ impl Ui {
     }
 
     pub(crate) fn navigate(self, route: Route) {
+        let current = self.route.get_untracked();
+        if current != route
+            && self.net_policy_dirty.get_untracked()
+            && matches!(
+                current,
+                Route::SettingsPage(SettingsSheetPage::Relay | SettingsSheetPage::RelayFromDiag)
+            )
+        {
+            self.pending_leave_route.set(Some(route));
+            return;
+        }
+        self.force_navigate(route);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn force_navigate(self, route: Route) {
         element::batch(|| {
+            self.pending_leave_route.set(None);
+            self.net_policy_dirty.set(false);
             self.close_overlay();
             if self.route.with_untracked(|current| current != &route) {
                 self.route.set(route);
@@ -589,6 +742,7 @@ impl Ui {
         );
         ui_kit::apply_v3_theme_with_palette(dark, palette);
         theme_v4::sync_native_window_theme(dark);
+        android_bridge::set_system_bar_appearance(dark);
         if self.preferences.with_untracked(Option::is_some) {
             self.save_preference(|prefs| {
                 prefs.appearance_mode = next.appearance;
@@ -688,14 +842,128 @@ impl Ui {
     }
 
     pub(crate) fn open_device_options(self, peer_id: String, governance: bool) {
-        if !governance && self.skin() == theme_v4::PlatformSkin::FluentWin11 {
-            self.inspector_inbound_subpage.set(false);
-            self.selected_inspector_peer.set(Some(peer_id));
+        if self.skin() == theme_v4::PlatformSkin::FluentWin11 {
+            let target_subpage = if governance {
+                InspectorSubpage::Governance
+            } else {
+                InspectorSubpage::Main
+            };
+            let on_devices = self.route.with_untracked(|r| *r == Route::Devices);
+            let same_peer = self
+                .selected_inspector_peer
+                .with_untracked(|cur| cur.as_deref() == Some(peer_id.as_str()));
+            let same_subpage = self.inspector_subpage.get_untracked() == target_subpage;
+            element::batch(|| {
+                if !on_devices {
+                    self.navigate(Route::Devices);
+                } else {
+                    self.close_overlay();
+                }
+                if on_devices && same_peer && same_subpage {
+                    self.inspector_subpage.set(InspectorSubpage::Main);
+                    self.selected_inspector_peer.set(None);
+                } else {
+                    self.inspector_subpage.set(target_subpage);
+                    self.selected_inspector_peer.set(Some(peer_id));
+                }
+            });
         } else {
             self.overlay.set(Some(Overlay::DeviceSheet {
                 id: peer_id,
                 governance,
             }));
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn snapshot_files_active_count(self) -> usize {
+        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+        {
+            self.state.with(|s| s.files.active_transfer_count())
+        }
+        #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
+        {
+            0
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn snapshot_files_receive_folder(self) -> Option<String> {
+        #[cfg(all(
+            not(target_os = "android"),
+            any(windows, test, not(feature = "host-runtime"))
+        ))]
+        {
+            self.state.with(|s| {
+                s.files.receive_folder_info().map(|(_, path)| {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| path.display().to_string())
+                })
+            })
+        }
+        #[cfg(not(all(
+            not(target_os = "android"),
+            any(windows, test, not(feature = "host-runtime"))
+        )))]
+        {
+            None
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn snapshot_desktop_stream_viewing_peer(self) -> Option<String> {
+        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+        {
+            self.state
+                .with(|s| s.desktop_stream.viewing_peer().map(str::to_owned))
+        }
+        #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
+        {
+            None
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn snapshot_desktop_stream_active_viewer(self) -> Option<String> {
+        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+        {
+            self.state
+                .with(|s| s.desktop_stream.host_active_viewer().map(str::to_owned))
+        }
+        #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
+        {
+            None
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn snapshot_desktop_input_enabled(self) -> bool {
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
+        {
+            self.state.with(|s| s.desktop_input.status().enabled)
+        }
+        #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+        {
+            false
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn snapshot_peer_route_label(self, peer_id: &str) -> Option<String> {
+        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+        {
+            let label = self
+                .state
+                .with(|s| s.links.peer_route_label(peer_id, &s.devices));
+            (!label.is_empty()).then_some(label)
+        }
+        #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
+        {
+            let _ = peer_id;
+            None
         }
     }
 
@@ -915,6 +1183,47 @@ impl Ui {
                     }
                     theme_v4::PlatformSkin::AppleDesktop => {}
                 }
+            } else if matches!(
+                skin,
+                theme_v4::PlatformSkin::FluentWin11 | theme_v4::PlatformSkin::Material3Android
+            ) {
+                let day0_body = onboarding_v3::onboarding_view(
+                    self,
+                    move || {
+                        if !self.state.with_untracked(onboarding_v3::needs_onboarding) {
+                            element::batch(|| {
+                                self.delivered_join_link.set(None);
+                                self.confirm_entry.set(false);
+                                self.route_deep_link();
+                            });
+                        }
+                    },
+                    QR,
+                    p,
+                );
+                let shell = match skin {
+                    theme_v4::PlatformSkin::FluentWin11 => {
+                        shell_win11_v4::render_day0_shell(self, day0_body)
+                    }
+                    theme_v4::PlatformSkin::Material3Android => {
+                        shell_android_v4::render_day0_shell(self, day0_body)
+                    }
+                    theme_v4::PlatformSkin::AppleDesktop => unreachable!(),
+                };
+                return view()
+                    .relative()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .bg(window_root_bg(skin, p))
+                    .child(shell)
+                    .child(self.floating_toast(p))
+                    .child(dynamic(move || {
+                        self.overlay
+                            .get()
+                            .map(|overlay| self.overlay_view(overlay, p))
+                    }))
+                    .into_element();
             }
             #[cfg(target_os = "android")]
             let compact =
@@ -1902,7 +2211,11 @@ impl Ui {
                             })
                             .child(view().size(px(7.0)).rounded_full().bg(p.green))
                             .child(
-                                text(format!("正在观看 {peer_name} ›"))
+                                text(if self.skin() == theme_v4::PlatformSkin::Material3Android {
+                                    format!("正在观看 {peer_name}")
+                                } else {
+                                    format!("正在观看 {peer_name} ›")
+                                })
                                     .text_size(px(12.0))
                                     .text_color(p.terminal_text),
                             ),
@@ -1926,7 +2239,11 @@ impl Ui {
                             })
                             .child(view().size(px(7.0)).rounded_full().bg(p.accent))
                             .child(
-                                text(format!("{active_files} 个文件传输中 ›"))
+                                text(if self.skin() == theme_v4::PlatformSkin::Material3Android {
+                                    format!("{active_files} 个文件传输中")
+                                } else {
+                                    format!("{active_files} 个文件传输中 ›")
+                                })
                                     .text_size(px(12.0))
                                     .text_color(p.terminal_text),
                             ),
@@ -1990,7 +2307,12 @@ impl Ui {
                 }
                 theme_v4::PlatformSkin::AppleDesktop => daily_lens_v4::render(self, p),
             },
-            Route::Dev => dev_lens_v4::render(self, p),
+            Route::Dev => match self.skin() {
+                theme_v4::PlatformSkin::Material3Android => dev_android_v4::render(self),
+                theme_v4::PlatformSkin::FluentWin11 | theme_v4::PlatformSkin::AppleDesktop => {
+                    dev_lens_v4::render(self, p)
+                }
+            },
             Route::Mesh => mesh_lens_v4::render(self, p),
             Route::SettingsPage(page) => match self.skin() {
                 theme_v4::PlatformSkin::FluentWin11 => {
@@ -2154,13 +2476,39 @@ impl Ui {
             Overlay::ConfirmHideDailyCard { service, reason } => {
                 daily_sheets_v4::render_confirm_hide_sheet(self, service, reason, p)
             }
-            Overlay::DeviceSheet { id, governance } => {
-                if self.skin() == theme_v4::PlatformSkin::Material3Android {
+            Overlay::DeviceSheet { id, governance } => match self.skin() {
+                theme_v4::PlatformSkin::Material3Android => {
                     sheet_android_v4::render_device_bottom_sheet(self, id, governance, p)
-                } else {
+                }
+                theme_v4::PlatformSkin::FluentWin11 => {
+                    let target_subpage = if governance {
+                        InspectorSubpage::Governance
+                    } else {
+                        InspectorSubpage::Main
+                    };
+                    let peer_id = id;
+                    effect(move || {
+                        let pid = peer_id.clone();
+                        element::batch(|| {
+                            if self
+                                .overlay
+                                .with_untracked(|o| matches!(o, Some(Overlay::DeviceSheet { .. })))
+                            {
+                                self.close_overlay();
+                            }
+                            if self.route.with_untracked(|r| *r != Route::Devices) {
+                                self.navigate(Route::Devices);
+                            }
+                            self.inspector_subpage.set(target_subpage);
+                            self.selected_inspector_peer.set(Some(pid));
+                        });
+                    });
+                    view().into_element()
+                }
+                theme_v4::PlatformSkin::AppleDesktop => {
                     daily_sheets_v4::render_device_sheet(self, id, governance, p)
                 }
-            }
+            },
             Overlay::SendFile { peer } => daily_sheets_v4::render_send_file_sheet(self, peer, p),
             Overlay::DevNewTerminal { peer } => dev_lens_v4::render_new_terminal_sheet(self, peer, p),
             Overlay::DevKillTmux { peer, workspace } => {
@@ -2172,16 +2520,89 @@ impl Ui {
             Overlay::MeshPublishSubnet => mesh_lens_v4::render_publish_subnet_sheet(self, p),
             Overlay::MeshCalc4via6 => mesh_lens_v4::render_calc_4via6_sheet(self, p),
             Overlay::MeshAddRule => mesh_lens_v4::render_add_rule_sheet(self, p),
-            Overlay::AlreadyJoined => modal_backdrop_card("本机已在私有网中", close, p)
-                .child(inline_note(
-                    "本机已加入一个私有网，不能直接使用其他网络的邀请。请先在网络设置中确认是否需要退出当前私有网。",
-                    ui_kit::Tone::Neutral,
-                    p,
-                ))
-                .child(action_button("安全与恢复", ButtonVariant::Secondary, true, move || {
-                    self.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Backup)));
-                }, p).self_start())
-                .into_element(),
+            Overlay::AlreadyJoined => {
+                let open_backup = move || match self.skin() {
+                    theme_v4::PlatformSkin::FluentWin11
+                    | theme_v4::PlatformSkin::Material3Android => {
+                        self.close_overlay();
+                        self.navigate(Route::SettingsPage(SettingsSheetPage::Backup));
+                    }
+                    theme_v4::PlatformSkin::AppleDesktop => {
+                        self.overlay
+                            .set(Some(Overlay::Settings(SettingsSheetPage::Backup)));
+                    }
+                };
+                match self.skin() {
+                    theme_v4::PlatformSkin::FluentWin11 => ui_kit::fluent_content_dialog(
+                        &p,
+                        "本机已在私有网中",
+                        inline_note(
+                            "本机已加入一个私有网，不能直接使用其他网络的邀请。请先在网络设置中确认是否需要退出当前私有网。",
+                            ui_kit::Tone::Neutral,
+                            p,
+                        )
+                        .into_element(),
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(action_button("关闭", ButtonVariant::Secondary, true, close, p))
+                            .child(action_button(
+                                "安全与恢复",
+                                ButtonVariant::Primary,
+                                true,
+                                open_backup,
+                                p,
+                            ))
+                            .into_element(),
+                        close,
+                    ),
+                    theme_v4::PlatformSkin::Material3Android => ui_kit::m3_bottom_sheet(
+                        &p,
+                        Some("本机已在私有网中".to_owned()),
+                        view()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(inline_note(
+                                "本机已加入一个私有网，不能直接使用其他网络的邀请。请先在网络设置中确认是否需要退出当前私有网。",
+                                ui_kit::Tone::Neutral,
+                                p,
+                            ))
+                            .child(
+                                action_button(
+                                    "安全与恢复",
+                                    ButtonVariant::Secondary,
+                                    true,
+                                    open_backup,
+                                    p,
+                                )
+                                .self_start(),
+                            )
+                            .into_element(),
+                        close,
+                    ),
+                    theme_v4::PlatformSkin::AppleDesktop => {
+                        modal_backdrop_card("本机已在私有网中", close, p)
+                            .child(inline_note(
+                                "本机已加入一个私有网，不能直接使用其他网络的邀请。请先在网络设置中确认是否需要退出当前私有网。",
+                                ui_kit::Tone::Neutral,
+                                p,
+                            ))
+                            .child(
+                                action_button(
+                                    "安全与恢复",
+                                    ButtonVariant::Secondary,
+                                    true,
+                                    open_backup,
+                                    p,
+                                )
+                                .self_start(),
+                            )
+                            .into_element()
+                    }
+                }
+            }
         }
     }
 
@@ -2223,6 +2644,9 @@ impl Ui {
             self.mesh_l1_guide_dismissed
                 .set(prefs.mesh_l1_guide_dismissed);
             self.preferred_terminal.set(prefs.preferred_terminal);
+            self.dev_secondary_launcher
+                .set(prefs.dev_secondary_launcher);
+            self.dev_web_bookmarks.set(prefs.dev_web_bookmarks);
             self.hidden_daily_cards.set(prefs.hidden_daily_cards);
             self.dismissed_slow_peers.set(prefs.dismissed_slow_peers);
             self.dismissed_capability_faults
@@ -2240,6 +2664,7 @@ impl Ui {
             );
             ui_kit::apply_v3_theme_with_palette(dark, palette);
             theme_v4::sync_native_window_theme(dark);
+            android_bridge::set_system_bar_appearance(dark);
             self.preferences.set(Some(store));
             self.set_muted_until_ms(prefs.notif_muted_until_ms);
             self.sync_hidden_daily_cards_with_snapshot();
@@ -2650,6 +3075,28 @@ impl Ui {
         self.show_toast("已更新首选终端应用".into());
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn set_dev_secondary_launcher(
+        self,
+        launcher: ui_preferences::DevSecondaryLauncher,
+    ) {
+        self.dev_secondary_launcher.set(launcher.clone());
+        if self.preferences.with_untracked(Option::is_some) {
+            self.save_preference(|prefs| prefs.dev_secondary_launcher = launcher);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn save_dev_web_bookmarks(
+        self,
+        bookmarks: Vec<ui_preferences::DevWebBookmark>,
+    ) {
+        self.dev_web_bookmarks.set(bookmarks.clone());
+        if self.preferences.with_untracked(Option::is_some) {
+            self.save_preference(|prefs| prefs.dev_web_bookmarks = bookmarks);
+        }
+    }
+
     pub(crate) fn save_preference(
         self,
         update: impl FnOnce(&mut ui_preferences::UiPreferences),
@@ -3018,10 +3465,16 @@ pub fn App(_props: AppProps) -> impl IntoElement {
     }
     #[cfg(target_os = "android")]
     ui.mount_back_navigation(_props.view_id, android_bridge::back_availability_changed);
+    #[cfg(target_os = "android")]
+    effect(move || {
+        ui.system_dark.set(element::dark());
+        ui.system_accent_rgb.set(theme_v4::detect_system_accent_rgb());
+    });
     effect(move || {
         let (dark, palette) = ui.palette_and_dark();
         ui_kit::apply_v3_theme_with_palette(dark, palette);
         theme_v4::sync_native_window_theme(dark);
+        android_bridge::set_system_bar_appearance(dark);
     });
     effect(move || {
         let win = element::window();
@@ -3106,15 +3559,17 @@ pub fn App(_props: AppProps) -> impl IntoElement {
         }
     });
 
-    view()
+    let root = view()
         .flex_1()
         .flex_col()
         .min_h(px(0.0))
-        .p_safe_area()
         .bg(move || window_root_bg(ui.skin(), ui.palette()))
         .text_color(move || ui.palette().text_1)
         .text_size(px(13.5))
-        .child(ui.scoped_screen())
+        .child(ui.scoped_screen());
+    #[cfg(not(target_os = "android"))]
+    let root = root.p_safe_area();
+    root
 }
 
 fn window_root_bg(skin: theme_v4::PlatformSkin, p: UiPalette) -> Color {
