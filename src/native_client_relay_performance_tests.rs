@@ -443,7 +443,7 @@ async fn member_relay_bulk_protected_switch_keeps_file_and_terminal_streams() {
     }
     selected.expect("original selects MID1 with fresh bidirectional return proof before business");
     let workspace = sender
-        .request_terminal(receiver.address(), TerminalRequest::Create)
+        .request_terminal(receiver.address(), TerminalRequest::Create { workspace: None })
         .await
         .unwrap()["workspace"]
         .as_str()

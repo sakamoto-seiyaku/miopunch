@@ -481,6 +481,37 @@ pub enum LocalApiRequest {
         #[serde(default)]
         desktop_input_sync_lock_screen: Option<bool>,
     },
+    /// Create a remote terminal workspace (unnamed uses tmux default name).
+    CreateTerminalWorkspace {
+        peer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+    },
+    /// Probe local terminal provider environment (Linux tmux / Windows WSL distros).
+    TerminalEnvironments,
+    /// Enable, disable, or reconfigure the local terminal provider.
+    ConfigureTerminalProvider {
+        #[serde(default)]
+        directory: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distribution: Option<String>,
+        enabled: bool,
+    },
+    /// Configure local intranet Web proxy origins exposed to remote peers.
+    ConfigureWebOrigins {
+        origins: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        trust_roots_pem: Vec<String>,
+    },
+    /// Open an on-demand local loopback proxy session for a remote intranet Web URL.
+    OpenWebProxy {
+        peer: String,
+        url: String,
+    },
+    /// Close an active local loopback Web proxy session by ID.
+    CloseWebProxy {
+        id: String,
+    },
 }
 
 impl std::fmt::Debug for LocalApiRequest {
@@ -564,6 +595,12 @@ impl std::fmt::Debug for LocalApiRequest {
             Self::ReprobeMemberDirect { .. } => "ReprobeMemberDirect",
             Self::DailySubprefsGet => "DailySubprefsGet",
             Self::DailySubprefsSet { .. } => "DailySubprefsSet",
+            Self::CreateTerminalWorkspace { .. } => "CreateTerminalWorkspace",
+            Self::TerminalEnvironments => "TerminalEnvironments",
+            Self::ConfigureTerminalProvider { .. } => "ConfigureTerminalProvider",
+            Self::ConfigureWebOrigins { .. } => "ConfigureWebOrigins",
+            Self::OpenWebProxy { .. } => "OpenWebProxy",
+            Self::CloseWebProxy { .. } => "CloseWebProxy",
         })
     }
 }
@@ -924,6 +961,25 @@ pub enum LocalApiResponse {
     DailySubprefs {
         subprefs: crate::network_policy::DailyServiceSubprefsDto,
     },
+    TerminalWorkspaceCreated {
+        workspace: String,
+    },
+    TerminalEnvironments {
+        environments: TerminalEnvironmentsDto,
+    },
+    TerminalProviderConfigured {
+        config: TerminalProviderConfigDto,
+    },
+    WebOriginsConfigured {
+        enabled: bool,
+        origins: Vec<String>,
+    },
+    WebProxyOpened {
+        session: WebProxySessionDto,
+    },
+    WebProxyClosed {
+        closed: bool,
+    },
 }
 
 /// Result of a single send attempt. Only a matching receiver receipt proves completion.
@@ -1227,6 +1283,40 @@ pub struct LocalApiForwardEntryDto {
     pub bind_addr: String,
     pub target: String,
     pub protocol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Persisted/active local terminal provider configuration shown in Dev settings.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TerminalProviderConfigDto {
+    #[serde(default)]
+    pub directory: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distribution: Option<String>,
+    pub enabled: bool,
+}
+
+/// Local terminal environment detection summary (Linux tmux / Windows WSL distros).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TerminalEnvironmentsDto {
+    pub platform: String,
+    #[serde(default)]
+    pub distributions: Vec<String>,
+    pub tmux_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub active_user_session: bool,
+}
+
+/// One active on-demand local loopback HTTP/WebSocket proxy session for remote Web services.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WebProxySessionDto {
+    pub id: String,
+    pub peer: String,
+    pub origin: String,
+    pub local_url: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

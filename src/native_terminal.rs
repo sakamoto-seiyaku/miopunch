@@ -490,8 +490,8 @@ impl NativeTerminal {
             if !matches!(request, TerminalRequest::AttachChannel {..}) { self.activate(&owner)?; }
             let backend = self.authorize(&owner)?;
             let reply = match request {
-                TerminalRequest::Create => {
-                    let created = backend.create(&owner.cancel).await?;
+                TerminalRequest::Create { workspace } => {
+                    let created = backend.create(workspace, &owner.cancel).await?;
                     let reply = json!({"ok":true,"workspace":created.name(),"retained":true});
                     provisional = Some(created);
                     #[cfg(feature = "nat-lab-test-hooks")]
@@ -894,6 +894,69 @@ impl NativeClient {
     pub async fn terminal_environments(&self) -> Result<Value, ClientError> {
         Tmux::environments().await
     }
+    pub fn terminal_provider_config(&self) -> miocube_types::host_ipc::TerminalProviderConfigDto {
+        let client_runtime = self.runtime();
+        let state = client_runtime.terminal.state.lock().unwrap();
+        let (directory, distribution) = state
+            .backend
+            .as_ref()
+            .map(|backend| {
+                (
+                    backend.configuration.directory.clone(),
+                    backend.configuration.distribution.clone(),
+                )
+            })
+            .unwrap_or_default();
+        miocube_types::host_ipc::TerminalProviderConfigDto {
+            directory,
+            distribution,
+            enabled: state.enabled,
+        }
+    }
+    pub async fn terminal_environments_dto(
+        &self,
+    ) -> Result<miocube_types::host_ipc::TerminalEnvironmentsDto, ClientError> {
+        let preferred = self
+            .runtime()
+            .terminal
+            .state
+            .lock()
+            .unwrap()
+            .backend
+            .as_ref()
+            .and_then(|backend| backend.configuration.distribution.clone());
+        Tmux::environments_dto(preferred.as_deref()).await
+    }
+    pub async fn configure_terminal_provider(
+        &self,
+        directory: String,
+        distribution: Option<String>,
+        enabled: bool,
+    ) -> Result<miocube_types::host_ipc::TerminalProviderConfigDto, ClientError> {
+        if enabled {
+            self.enable_terminal(TerminalProvider {
+                directory,
+                distribution,
+            })
+            .await?;
+        } else {
+            self.disable_terminal().await?;
+        }
+        Ok(self.terminal_provider_config())
+    }
+    pub async fn create_terminal_workspace(
+        &self,
+        address: iroh::EndpointAddr,
+        workspace: Option<String>,
+    ) -> Result<String, ClientError> {
+        let reply = self
+            .request_terminal(address, TerminalRequest::Create { workspace })
+            .await?;
+        reply["workspace"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "remote terminal did not return a workspace".into())
+    }
     pub async fn enable_terminal(
         &self,
         configuration: TerminalProvider,
@@ -909,19 +972,28 @@ impl NativeClient {
             }
             format!("{}:{}", node.anchor.genesis, access.local)
         };
-        let existing = client_runtime
-            .terminal
-            .state
-            .lock()
-            .unwrap()
-            .backend
-            .clone();
-        let backend = if let Some(backend) = existing {
-            if backend.configuration != configuration {
-                return Err("terminal provider environment already configured".into());
-            }
+        let (existing, active_provider) = {
+            let state = client_runtime.terminal.state.lock().unwrap();
+            let active = state.active.values().any(|flow| flow.provider)
+                || state
+                    .backend
+                    .as_ref()
+                    .is_some_and(|backend| backend.live_clients.load(Ordering::Acquire) > 0);
+            (state.backend.clone(), active)
+        };
+        let reconfiguring = existing
+            .as_ref()
+            .is_some_and(|backend| backend.configuration != configuration);
+        let backend = if let Some(backend) = existing
+            && !reconfiguring
+        {
             backend
         } else {
+            if reconfiguring && active_provider {
+                return Err(
+                    "cannot reconfigure terminal provider while attachments are active".into(),
+                );
+            }
             Tmux::configure(configuration, owner).await?
         };
         let node = client_runtime.node.lock().await;
@@ -934,6 +1006,17 @@ impl NativeClient {
             let mut state = client_runtime.terminal.state.lock().unwrap();
             if state.closed {
                 return Err("terminal host closed".into());
+            }
+            if reconfiguring
+                && (state.active.values().any(|flow| flow.provider)
+                    || state
+                        .backend
+                        .as_ref()
+                        .is_some_and(|b| b.live_clients.load(Ordering::Acquire) > 0))
+            {
+                return Err(
+                    "cannot reconfigure terminal provider while attachments are active".into(),
+                );
             }
             state.backend = Some(backend);
             state.enabled = true;
@@ -1001,7 +1084,7 @@ impl NativeClient {
                 client_runtime.terminal.attach_connection(&owner, connection.clone())?;
                 let (mut stream, response) = terminal::open_on_stream(connection.stream(true).await?, &request).await?;
                 #[cfg(feature = "nat-lab-test-hooks")]
-                if matches!(request, TerminalRequest::Create) {
+                if matches!(request, TerminalRequest::Create { .. }) {
                     let hold = client_runtime.terminal.hold_create_ack.lock().unwrap().take();
                     if let Some(hold) = hold {
                         let _ = hold.send(response["workspace"].as_str().unwrap().to_owned());
@@ -1208,8 +1291,8 @@ pub(crate) fn encode_tmux_bytes(
     command_bytes: usize,
 ) -> Result<Vec<u8>, ClientError> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    const PREFIX: &[u8] = b"send-keys -t ";
-    const TARGET: &[u8] = b":0.0 -H";
+    const PREFIX: &[u8] = b"send-keys -t =";
+    const TARGET: &[u8] = b": -H";
     terminal::validate_workspace(workspace)?;
     if data.len() > terminal::MAX_BYTES || command_bytes == 0 {
         return Err("invalid terminal input size".into());
@@ -1333,7 +1416,7 @@ mod tests {
         let text = std::str::from_utf8(&encoded).unwrap();
         assert!(text.ends_with('\n'));
         assert_eq!(text.lines().count(), 16);
-        let prefix = format!("send-keys -t {workspace}:0.0 -H ");
+        let prefix = format!("send-keys -t ={workspace}: -H ");
         for (line, chunk) in text.lines().zip(data.chunks(1024)) {
             let hex = line.strip_prefix(prefix.as_str()).unwrap();
             assert_eq!(hex.len(), 3 * 1024 - 1);

@@ -19,12 +19,17 @@ pub const TERMINAL_ALPN: &[u8] = b"miocube/terminal/1";
 pub const MAX_BYTES: usize = 16 * 1024;
 pub const QUEUE_CAPACITY: usize = 16;
 pub const MAX_WORKSPACES: usize = 16;
+pub const MAX_WORKSPACE_NAME_LEN: usize = 64;
 
-/// Local provider configuration. `directory` is an absolute Linux path, also
-/// when the provider runs on Windows (inside the explicitly selected WSL distro).
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// Local provider configuration.
+///
+/// An empty `directory` (the production default) attaches directly to the user's
+/// default `tmux` server (or inside the selected WSL distribution on Windows).
+/// A non-empty absolute path selects an isolated tmux socket directory for tests.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalProvider {
+    #[serde(default)]
     pub directory: String,
     #[serde(default)]
     pub distribution: Option<String>,
@@ -33,7 +38,10 @@ pub struct TerminalProvider {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TerminalRequest {
-    Create,
+    Create {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+    },
     List,
     End {
         workspace: String,
@@ -53,7 +61,10 @@ pub enum TerminalRequest {
 impl TerminalRequest {
     pub fn validate(&self) -> io::Result<()> {
         match self {
-            Self::End { workspace } => validate_workspace(workspace),
+            Self::Create {
+                workspace: Some(workspace),
+            }
+            | Self::End { workspace } => validate_workspace(workspace),
             Self::AttachChannel {
                 workspace,
                 columns,
@@ -68,7 +79,7 @@ impl TerminalRequest {
                 validate_workspace(workspace)?;
                 validate_size(*columns, *rows)
             }
-            Self::Create | Self::List => Ok(()),
+            Self::Create { workspace: None } | Self::List => Ok(()),
         }
     }
 }
@@ -197,9 +208,13 @@ impl TerminalTail {
 }
 
 pub fn validate_workspace(value: &str) -> io::Result<()> {
-    if value.len() != 36
-        || !value.starts_with("mio-")
-        || !value.as_bytes()[4..].iter().all(u8::is_ascii_hexdigit)
+    let bytes = value.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > MAX_WORKSPACE_NAME_LEN
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
         return Err(invalid("invalid terminal workspace"));
     }
@@ -569,6 +584,56 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::{Mutex, mpsc, oneshot};
     use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn workspace_validation_accepts_tmux_names_and_rejects_delimiters_and_flags() {
+        for valid in [
+            "0",
+            "1",
+            "main",
+            "api-prod",
+            "dev_1",
+            &format!("mio-{}", "a".repeat(32)),
+            &"x".repeat(MAX_WORKSPACE_NAME_LEN),
+        ] {
+            assert!(
+                validate_workspace(valid).is_ok(),
+                "expected valid workspace: {valid:?}"
+            );
+        }
+        for invalid in [
+            "",
+            "-flag",
+            "_leading",
+            "a.b",
+            "a:b",
+            "a b",
+            "../escape",
+            "a/b",
+            "a\nb",
+            &"x".repeat(MAX_WORKSPACE_NAME_LEN + 1),
+        ] {
+            assert!(
+                validate_workspace(invalid).is_err(),
+                "expected invalid workspace: {invalid:?}"
+            );
+        }
+        assert!(
+            TerminalRequest::Create {
+                workspace: Some("api-prod".into())
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            TerminalRequest::Create {
+                workspace: Some("bad:name".into())
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(TerminalRequest::Create { workspace: None }.validate().is_ok());
+    }
 
     #[test]
     fn retained_workspace_comes_from_the_attachment_only_in_interactive_mode() {

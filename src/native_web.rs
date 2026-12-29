@@ -49,6 +49,8 @@ struct State {
     requests: BTreeMap<u64, Arc<RequestSlot>>,
     responses: BTreeMap<u64, Arc<web::ResponseSlot>>,
     flows: BTreeMap<u64, Flow>,
+    #[cfg(not(target_arch = "wasm32"))]
+    proxy: Option<std::sync::Weak<crate::native_web_proxy::NativeWebProxy>>,
     closed: bool,
     completed: u64,
     failed: u64,
@@ -210,6 +212,14 @@ impl NativeWeb {
                         .as_ref()
                         .is_none_or(|target| state.origins.contains(target)))
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn attach_proxy(
+        &self,
+        proxy: std::sync::Weak<crate::native_web_proxy::NativeWebProxy>,
+    ) {
+        self.state.lock().unwrap().proxy = Some(proxy);
+    }
+
     pub fn enforce_access(&self, access: &ServiceAccess) {
         self.enforce_shared_access(Arc::new(access.clone()));
     }
@@ -219,16 +229,37 @@ impl NativeWeb {
             access.guest_pairs_for(Service::Web),
             Default::default(),
         );
-        let mut state = self.state.lock().unwrap();
-        for flow in state.flows.values() {
-            if !Self::permitted(&state, &access, flow) {
-                flow.cancel.cancel();
-                if let Some(connection) = &flow.connection {
-                    connection.abort(1, b"Web authorization ended");
+        #[cfg(not(target_arch = "wasm32"))]
+        let proxy = {
+            let mut state = self.state.lock().unwrap();
+            for flow in state.flows.values() {
+                if !Self::permitted(&state, &access, flow) {
+                    flow.cancel.cancel();
+                    if let Some(connection) = &flow.connection {
+                        connection.abort(1, b"Web authorization ended");
+                    }
                 }
             }
+            state.access = Some(access.clone());
+            state.proxy.as_ref().and_then(std::sync::Weak::upgrade)
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut state = self.state.lock().unwrap();
+            for flow in state.flows.values() {
+                if !Self::permitted(&state, &access, flow) {
+                    flow.cancel.cancel();
+                    if let Some(connection) = &flow.connection {
+                        connection.abort(1, b"Web authorization ended");
+                    }
+                }
+            }
+            state.access = Some(access);
         }
-        state.access = Some(access);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(proxy) = proxy {
+            proxy.enforce_access(&access);
+        }
     }
     fn claim(
         self: &Arc<Self>,
@@ -549,8 +580,34 @@ impl NativeWeb {
             }
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn wait_flow_ended(&self, id: u64) {
+        loop {
+            let joined = self.joined.notified();
+            tokio::pin!(joined);
+            joined.as_mut().enable();
+            if !self.state.lock().unwrap().flows.contains_key(&id) {
+                return;
+            }
+            joined.await;
+        }
+    }
+
     pub async fn close(&self) -> Result<(), ClientError> {
-        self.state.lock().unwrap().closed = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        let proxy = {
+            let mut state = self.state.lock().unwrap();
+            state.closed = true;
+            state.proxy.as_ref().and_then(std::sync::Weak::upgrade)
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.state.lock().unwrap().closed = true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(proxy) = proxy {
+            proxy.close_all().await;
+        }
         self.cancel_all();
         self.state.lock().unwrap().sockets.clear();
         let mut tasks = self.tasks.lock().await;
@@ -620,6 +677,85 @@ impl NativeClient {
     pub fn web_status(&self) -> Value {
         let client_runtime = self.runtime();
         client_runtime.web.status()
+    }
+
+    /// Return the currently configured and sorted local provider Web Origins,
+    /// or an empty list when the local Web provider is disabled or closed.
+    pub fn web_origins(&self) -> Vec<String> {
+        let client_runtime = self.runtime();
+        let state = client_runtime.web.state.lock().unwrap();
+        if state.client.is_some() && !state.closed {
+            state.origins.iter().cloned().collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Configure local provider Web Origins; an empty list disables the local Web provider.
+    pub async fn configure_web_origins(
+        &self,
+        origins: Vec<String>,
+        trust_roots_pem: Vec<String>,
+    ) -> Result<(bool, Vec<String>), ClientError> {
+        if origins.is_empty() {
+            self.disable_web().await?;
+            Ok((false, Vec::new()))
+        } else {
+            self.enable_web(origins, trust_roots_pem).await?;
+            Ok((true, self.web_origins()))
+        }
+    }
+
+    /// Open an on-demand local loopback HTTP/WebSocket proxy session for a remote intranet Web URL.
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::unused_async))]
+    pub async fn open_web_proxy(
+        &self,
+        peer: EndpointAddr,
+        target_url: &str,
+    ) -> Result<miocube_types::host_ipc::WebProxySessionDto, ClientError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let client_runtime = self.runtime();
+            client_runtime.require_ready()?;
+            let peer_key = VerifyingKey::from_bytes(peer.id.as_bytes())?;
+            let access = {
+                let node = client_runtime.node.lock().await;
+                client_runtime.services.lock().await.access_shared(&node)?
+            };
+            client_runtime.web.enforce_shared_access(access.clone());
+            if !web::peer_permitted(&access, peer_key) {
+                return Err("Web peer not authorized".into());
+            }
+            client_runtime
+                .web_proxy
+                .open_session(
+                    Arc::downgrade(&client_runtime),
+                    peer,
+                    peer_key,
+                    target_url,
+                    &access,
+                )
+                .await
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (peer, target_url);
+            Err("Web proxy is not supported on wasm32".into())
+        }
+    }
+
+    /// Close an active local loopback Web proxy session by ID.
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::unused_async))]
+    pub async fn close_web_proxy(&self, id: &str) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.runtime().web_proxy.close_session(id).await
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = id;
+            false
+        }
     }
     pub async fn request_web(
         &self,
@@ -804,6 +940,156 @@ impl NativeClient {
                 .remove(&id);
         }
         response.map_err(ClientError::from)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct WebProxyResponseStream {
+    pub(crate) rx: tokio::sync::mpsc::Receiver<web::ResponseEvent>,
+    pub(crate) cancel: tokio_util::sync::DropGuard,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct WebProxySocketStream {
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) outgoing: tokio::sync::mpsc::Sender<web::WebSocketMessage>,
+    pub(crate) incoming: tokio::sync::mpsc::Receiver<web::WebSocketMessage>,
+    pub(crate) cancel: CancellationToken,
+    pub(crate) web: Arc<NativeWeb>,
+    pub(crate) flow_id: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WebProxySocketStream {
+    pub(crate) async fn close(self) {
+        let _ = web::close_socket(
+            &self.cancel,
+            &self.outgoing,
+            self.web.wait_flow_ended(self.flow_id),
+            || {},
+        )
+        .await;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for WebProxySocketStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_ws_origin(url: &str) -> Result<String, ClientError> {
+    let mut parsed = url::Url::parse(url)?;
+    let scheme = match parsed.scheme() {
+        "ws" => "http",
+        "wss" => "https",
+        _ => return Err("WebSocket requires ws or wss".into()),
+    };
+    parsed
+        .set_scheme(scheme)
+        .map_err(|_| "invalid WebSocket URL")?;
+    origin(parsed.as_str())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl NativeClientRuntime {
+    pub(crate) async fn open_web_proxy_response(
+        self: &Arc<Self>,
+        address: EndpointAddr,
+        request: WebRequest,
+    ) -> Result<WebProxyResponseStream, ClientError> {
+        let owner = NativeClient::prepare_web_request(self, &address, &request).await?;
+        let cancel = owner.cancel.clone().drop_guard();
+        let (sender, rx) = tokio::sync::mpsc::channel(web::RESPONSE_QUEUE_CAPACITY);
+        let mut tasks = self.web.tasks.lock().await;
+        while tasks.try_join_next().is_some() {}
+        if self.web.is_closed() {
+            return Err("Web host closed".into());
+        }
+        let runtime = self.web.clone();
+        let resources = self.resources.clone();
+        tasks.spawn(async move {
+            let result = NativeWeb::stream_response(
+                runtime,
+                resources,
+                owner,
+                address,
+                request,
+                sender.clone(),
+            )
+            .await;
+            if result.is_err() {
+                let _ = sender.try_send(web::ResponseEvent::Failed);
+            }
+        });
+        Ok(WebProxyResponseStream { rx, cancel })
+    }
+
+    pub(crate) async fn open_web_proxy_socket(
+        self: &Arc<Self>,
+        address: EndpointAddr,
+        url: String,
+        headers: Vec<(String, String)>,
+    ) -> Result<WebProxySocketStream, ClientError> {
+        self.require_ready()?;
+        validate_ws_origin(&url)?;
+        let peer = VerifyingKey::from_bytes(address.id.as_bytes())?;
+        let access = {
+            let node = self.node.lock().await;
+            self.services.lock().await.access_shared(&node)?
+        };
+        self.web.enforce_shared_access(access);
+        let owner = self.web.claim(peer, false)?;
+        let (connection, stream, ready) = tokio::select! {
+            biased;
+            _ = owner.cancel.cancelled() => return Err("WebSocket opening cancelled".into()),
+            result = async {
+                let connection = self.web.contact(&self.resources, &owner, address).await?;
+                self.web.attach(&owner, connection.clone())?;
+                let (stream, ready) =
+                    web::open_socket_on_stream(connection.stream(true).await?, url, headers)
+                        .await?;
+                Ok::<_, ClientError>((connection, stream, ready))
+            } => result?,
+        };
+        let (outgoing_tx, outgoing_rx) = tokio::sync::mpsc::channel(16);
+        let (incoming_tx, incoming_rx) = tokio::sync::mpsc::channel(16);
+        let flow_id = owner.id;
+        let cancel = owner.cancel.clone();
+        let mut tasks = self.web.tasks.lock().await;
+        while tasks.try_join_next().is_some() {}
+        if self.web.is_closed() || owner.cancel.is_cancelled() {
+            return Err("WebSocket opening cancelled".into());
+        }
+        let runtime = self.web.clone();
+        tasks.spawn(async move {
+            let (mut writer, mut reader) = stream.split();
+            let completed = tokio::select! {
+                biased;
+                _ = owner.cancel.cancelled() => false,
+                result = web::consume_socket(
+                    &mut writer,
+                    &mut reader,
+                    outgoing_rx,
+                    &incoming_tx,
+                    connection.is_member(),
+                ) => result.is_ok(),
+                _ = connection.closed() => false,
+            };
+            if completed {
+                runtime.completed(&owner);
+            }
+        });
+        Ok(WebProxySocketStream {
+            headers: ready.headers,
+            outgoing: outgoing_tx,
+            incoming: incoming_rx,
+            cancel,
+            web: self.web.clone(),
+            flow_id,
+        })
     }
 }
 impl NativeWeb {

@@ -760,7 +760,7 @@ pub async fn dispatch(client: &NativeClient, command: Command) -> Result<Value, 
             client
                 .request_terminal(
                     endpoint_address(address)?,
-                    crate::terminal::TerminalRequest::Create,
+                    crate::terminal::TerminalRequest::Create { workspace: None },
                 )
                 .await
         }

@@ -288,6 +288,8 @@ pub(crate) struct NativeClientRuntime {
     pub(crate) notifications: Arc<crate::native_notifications::NotificationRuntime>,
     pub(crate) forwarding: Arc<crate::native_forwarding::NativeForwarding>,
     pub(crate) web: Arc<crate::native_web::NativeWeb>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) web_proxy: Arc<crate::native_web_proxy::NativeWebProxy>,
     pub(crate) terminal: Arc<crate::native_terminal::NativeTerminal>,
     pub(crate) desktop_input: Arc<crate::native_desktop_input::NativeDesktopInput>,
     pub(crate) desktop_stream: Arc<crate::desktop_stream::Provider>,
@@ -295,6 +297,8 @@ pub(crate) struct NativeClientRuntime {
     _virtual_network_owner: crate::virtual_network::VirtualNetworkOwner,
     _desktop_input_owner: crate::native_desktop_input::DesktopInputOwner,
     _terminal_owner: crate::native_terminal::TerminalOwner,
+    #[cfg(not(target_arch = "wasm32"))]
+    _web_proxy_owner: crate::native_web_proxy::WebProxyOwner,
     _web_owner: crate::native_web::WebOwner,
     _forwarding_owner: crate::native_forwarding::ForwardingOwner,
     _clipboard_owner: crate::native_clipboard::ClipboardOwner,
@@ -677,6 +681,8 @@ impl NativeClient {
     }
 
     pub async fn close(self) -> Result<(), ClientError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.runtime().web_proxy.close_all().await;
         self.runtime().desktop_input.close().await;
         self.migration.stop().await?;
         let migration =
@@ -842,6 +848,10 @@ impl NativeClientRuntime {
             node.admission_gate().clone(),
             service_handles.clone(),
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        let web_proxy = crate::native_web_proxy::NativeWebProxy::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        web.attach_proxy(Arc::downgrade(&web_proxy));
         let terminal = crate::native_terminal::NativeTerminal::new(
             node.admission_gate().clone(),
             forwarding.channel_budget.clone(),
@@ -1467,6 +1477,10 @@ impl NativeClientRuntime {
             forwarding,
             _web_owner: crate::native_web::WebOwner(web.clone()),
             web,
+            #[cfg(not(target_arch = "wasm32"))]
+            _web_proxy_owner: crate::native_web_proxy::WebProxyOwner(web_proxy.clone()),
+            #[cfg(not(target_arch = "wasm32"))]
+            web_proxy,
             _terminal_owner: crate::native_terminal::TerminalOwner(terminal.clone()),
             terminal,
             _desktop_input_owner: crate::native_desktop_input::DesktopInputOwner(
@@ -3324,6 +3338,8 @@ impl NativeClientRuntime {
 
     pub(crate) async fn retire_for_migration(&self) -> Result<(), ClientError> {
         self.notifications.close().await;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.web_proxy.close_all().await;
         let terminal = self.terminal.close().await;
         let web = self.web.close().await;
         let forwarding = self.forwarding.close().await;
@@ -3340,6 +3356,8 @@ impl NativeClientRuntime {
 
     async fn close(self) -> Result<(), ClientError> {
         self.notifications.close().await;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.web_proxy.close_all().await;
         let terminal_stop = self.terminal.close().await;
         let web_stop = self.web.close().await;
         let forwarding_stop = self.forwarding.close().await;

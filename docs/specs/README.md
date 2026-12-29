@@ -33,7 +33,7 @@
 - [桌面串流与窗口远控](services/stream.md) — 四通道硬件低延迟桌面串流、单设备画质上限、系统音频回环与多端观看控制。
 - [TCP 与 UDP 端口转发](services/forwarding.md) — 本机 `127.0.0.1` 端口暴露（`serve`）与远端目标映射（`forward`）及范围约束。
 - [虚拟组网：L1 虚拟 IP 与 L3 子网路由](services/virtual-network.md) — 共享 QUIC DATAGRAM 隧道、确定性 L1 VIP、三闸门 L3 子网路由与 4via6 地址转换。
-- [应用内访问内网 Web](services/web.md) — 经授权成员节点代理访问远端内网 HTTP 服务的流式响应与隔离边界。
+- [经节点代理访问内网 Web](services/web.md) — 经授权成员节点代理访问远端内网 HTTP 服务的流式响应与原生浏览器隔离边界。
 - [远程终端与保留的工作区](services/terminal.md) — 交互式远程 Shell、命名工作区保活重连与命令退出码回传。
 
 ## 客户端与宿主（`client/` · 4 篇）

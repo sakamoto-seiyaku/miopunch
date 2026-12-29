@@ -1,24 +1,49 @@
-//! Private tmux server operations. No user socket, startup file or OS shell
-//! replacement is consulted. Windows executes these operations inside WSL.
+//! Remote tmux server operations.
+//!
+//! When `TerminalProvider::directory` is empty (production default), operations
+//! connect directly to the user's default `tmux` server (or inside the selected
+//! WSL distribution on Windows). A non-empty absolute `directory` selects an
+//! isolated socket/config directory for tests.
 use crate::{
     native_client::ClientError,
     terminal::{self, TerminalInput, TerminalProvider},
 };
+use miocube_types::host_ipc::TerminalEnvironmentsDto;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    process::Stdio,
     sync::{
         Arc, Mutex as StdMutex, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
+#[cfg(not(windows))]
+use std::process::Stdio;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
     sync::{Mutex, OwnedMutexGuard},
 };
+#[cfg(not(windows))]
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio_util::sync::CancellationToken;
+
+#[cfg(not(windows))]
+type ProcessChild = Child;
+#[cfg(not(windows))]
+pub(crate) type ControlInput = ChildStdin;
+#[cfg(not(windows))]
+pub(crate) type ControlOutput = ChildStdout;
+#[cfg(not(windows))]
+type BackendCommand = Command;
+
+#[cfg(windows)]
+type ProcessChild = crate::terminal_wsl_win::WslChild;
+#[cfg(windows)]
+pub(crate) type ControlInput = crate::terminal_wsl_win::WslStdin;
+#[cfg(windows)]
+pub(crate) type ControlOutput = crate::terminal_wsl_win::WslStdout;
+#[cfg(windows)]
+type BackendCommand = crate::terminal_wsl_win::WslCommand;
 
 const COMMAND_BUDGET: Duration = Duration::from_secs(5);
 const CANCEL_DETACH_BUDGET: Duration = Duration::from_secs(1);
@@ -41,7 +66,8 @@ report_identity() {
     printf 'mio-tmux-client %s %s\n' "$$" "${20}"
 }
 report_identity
-exec /usr/bin/tmux "$@"
+unset TMUX
+exec tmux "$@"
 "#;
 
 #[cfg(windows)]
@@ -87,7 +113,7 @@ struct GuestClient {
 
 #[cfg(windows)]
 impl GuestClient {
-    async fn read(output: &mut BufReader<ChildStdout>) -> Result<Self, ClientError> {
+    async fn read(output: &mut BufReader<ControlOutput>) -> Result<Self, ClientError> {
         let mut line = Vec::new();
         output.take(64).read_until(b'\n', &mut line).await?;
         let identity = line
@@ -110,7 +136,12 @@ impl GuestClient {
     async fn settle(&self, backend: &Tmux) -> Result<(), ClientError> {
         // The emergency path needs guest pidfd support. Without it, leave
         // ownership unresolved rather than signal a possibly reused PID.
-        let mut command = backend.command("/usr/bin/python3")?;
+        let python = if backend.is_isolated() {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        };
+        let mut command = backend.command(python)?;
         command.args([
             "-I",
             "-S",
@@ -202,11 +233,39 @@ impl PendingAttachment {
 struct WorkspaceOperations {
     gates: BTreeMap<String, Weak<Mutex<()>>>,
     provisional: BTreeSet<String>,
+    unnamed_in_flight: usize,
+}
+
+struct UnnamedReservation<'a> {
+    backend: &'a Tmux,
+    active: bool,
+}
+
+impl<'a> UnnamedReservation<'a> {
+    fn promote(mut self, workspace: &str) {
+        let mut operations = self.backend.operations.lock().unwrap();
+        if self.active {
+            operations.unnamed_in_flight = operations.unnamed_in_flight.saturating_sub(1);
+            self.active = false;
+        }
+        operations.provisional.insert(workspace.to_owned());
+    }
+}
+
+impl Drop for UnnamedReservation<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut operations = self.backend.operations.lock().unwrap();
+            operations.unnamed_in_flight = operations.unnamed_in_flight.saturating_sub(1);
+            self.active = false;
+        }
+    }
 }
 
 pub(crate) struct Tmux {
     pub configuration: TerminalProvider,
     operations: StdMutex<WorkspaceOperations>,
+    unnamed_create: Mutex<()>,
     pub live_clients: AtomicUsize,
     pub cleanup_unknown: AtomicBool,
 }
@@ -216,64 +275,125 @@ impl Tmux {
         Self {
             configuration,
             operations: StdMutex::default(),
+            unnamed_create: Mutex::new(()),
             live_clients: AtomicUsize::new(0),
             cleanup_unknown: AtomicBool::new(false),
         }
     }
-    #[cfg(windows)]
-    fn wsl_command() -> Result<Command, ClientError> {
-        let system =
-            std::env::var_os("SystemRoot").ok_or("Windows system directory unavailable")?;
-        let mut command = Command::new(std::path::Path::new(&system).join("System32/wsl.exe"));
-        command
-            .env_clear()
-            .env("SystemRoot", system)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        Ok(command)
+
+    fn is_isolated(&self) -> bool {
+        !self.configuration.directory.is_empty()
     }
+
+    pub async fn environments_dto(
+        preferred_distribution: Option<&str>,
+    ) -> Result<TerminalEnvironmentsDto, ClientError> {
+        #[cfg(windows)]
+        {
+            let active_user_session = crate::terminal_wsl_win::has_active_user_session();
+            if !active_user_session {
+                return Ok(TerminalEnvironmentsDto {
+                    platform: "windows_wsl".into(),
+                    distributions: Vec::new(),
+                    tmux_available: false,
+                    version: None,
+                    active_user_session: false,
+                });
+            }
+            let cancel = CancellationToken::new();
+            let distributions = match crate::terminal_wsl_win::list_distributions(&cancel).await {
+                Ok(distributions) => distributions,
+                Err(_) => {
+                    return Ok(TerminalEnvironmentsDto {
+                        platform: "windows_wsl".into(),
+                        distributions: Vec::new(),
+                        tmux_available: false,
+                        version: None,
+                        active_user_session: true,
+                    });
+                }
+            };
+            let probe_distro = preferred_distribution
+                .filter(|name| distributions.iter().any(|item| item == name))
+                .or_else(|| distributions.first().map(String::as_str))
+                .map(str::to_owned);
+            let (tmux_available, version) = if let Some(distro) = probe_distro {
+                let backend = Self::new(TerminalProvider {
+                    directory: String::new(),
+                    distribution: Some(distro),
+                });
+                match backend.command("tmux") {
+                    Ok(mut command) => {
+                        command.arg("-V");
+                        match Self::output(command, &cancel).await {
+                            Ok((true, bytes, _)) if bytes.starts_with(b"tmux ") => {
+                                (true, Some(String::from_utf8_lossy(&bytes).trim().to_owned()))
+                            }
+                            _ => (false, None),
+                        }
+                    }
+                    Err(_) => (false, None),
+                }
+            } else {
+                (false, None)
+            };
+            return Ok(TerminalEnvironmentsDto {
+                platform: "windows_wsl".into(),
+                distributions,
+                tmux_available,
+                version,
+                active_user_session: true,
+            });
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = preferred_distribution;
+            let backend = Self::new(TerminalProvider {
+                directory: String::new(),
+                distribution: None,
+            });
+            let mut command = backend.command("tmux")?;
+            command.arg("-V");
+            let (tmux_available, version) =
+                match Self::output(command, &CancellationToken::new()).await {
+                    Ok((true, bytes, _)) if bytes.starts_with(b"tmux ") => {
+                        (true, Some(String::from_utf8_lossy(&bytes).trim().to_owned()))
+                    }
+                    _ => (false, None),
+                };
+            return Ok(TerminalEnvironmentsDto {
+                platform: "linux".into(),
+                distributions: Vec::new(),
+                tmux_available,
+                version,
+                active_user_session: true,
+            });
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = preferred_distribution;
+            Ok(TerminalEnvironmentsDto {
+                platform: "unsupported".into(),
+                distributions: Vec::new(),
+                tmux_available: false,
+                version: None,
+                active_user_session: false,
+            })
+        }
+    }
+
     pub async fn environments() -> Result<serde_json::Value, ClientError> {
         #[cfg(windows)]
         {
-            let mut command = Self::wsl_command()?;
-            command.args(["--list", "--quiet"]);
-            let (ok, bytes, _) = Self::output(command, &CancellationToken::new()).await?;
-            if !ok {
-                return Err("WSL environment discovery failed; no installation attempted".into());
-            }
-            let text = if bytes.starts_with(&[0xff, 0xfe]) || bytes.contains(&0) {
-                if bytes.len() % 2 != 0 {
-                    return Err("invalid WSL environment output".into());
-                }
-                let words = bytes
-                    .chunks_exact(2)
-                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                    .collect::<Vec<_>>();
-                String::from_utf16(&words)?
-            } else {
-                String::from_utf8(bytes)?
-            };
-            let mut names = text
-                .trim_start_matches('\u{feff}')
-                .lines()
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            if names.len() > 32
-                || names
-                    .iter()
-                    .any(|name| name.len() > 128 || name.chars().any(char::is_control))
-            {
-                return Err("WSL environment list exceeded bounds".into());
-            }
-            names.sort();
-            names.dedup();
-            return Ok(
-                serde_json::json!({"platform":"windows_wsl","distributions":names,"runtime_probed":false,"automatic_install":false}),
-            );
+            let active_user_session = crate::terminal_wsl_win::has_active_user_session();
+            let names = crate::terminal_wsl_win::list_distributions(&CancellationToken::new()).await?;
+            return Ok(serde_json::json!({
+                "platform": "windows_wsl",
+                "distributions": names,
+                "active_user_session": active_user_session,
+                "runtime_probed": false,
+                "automatic_install": false,
+            }));
         }
         #[cfg(target_os = "linux")]
         {
@@ -281,21 +401,27 @@ impl Tmux {
                 directory: String::new(),
                 distribution: None,
             });
-            let mut command = backend.command("/usr/bin/tmux")?;
+            let mut command = backend.command("tmux")?;
             command.arg("-V");
             let (ok, bytes, _) = Self::output(command, &CancellationToken::new()).await?;
-            return Ok(
-                serde_json::json!({"platform":"linux","tmux_available":ok && bytes.starts_with(b"tmux "),
-                "version":String::from_utf8(bytes)?.trim(),"automatic_install":false}),
-            );
+            return Ok(serde_json::json!({
+                "platform": "linux",
+                "tmux_available": ok && bytes.starts_with(b"tmux "),
+                "version": String::from_utf8(bytes)?.trim(),
+                "active_user_session": true,
+                "automatic_install": false,
+            }));
         }
         #[cfg(not(any(windows, target_os = "linux")))]
-        Ok(
-            serde_json::json!({"platform":"unsupported","provider_available":false,"automatic_install":false}),
-        )
+        Ok(serde_json::json!({
+            "platform": "unsupported",
+            "provider_available": false,
+            "active_user_session": false,
+            "automatic_install": false,
+        }))
     }
-    fn command(&self, executable: &str) -> Result<Command, ClientError> {
-        let mut command;
+
+    fn command(&self, executable: &str) -> Result<BackendCommand, ClientError> {
         #[cfg(windows)]
         {
             let distribution = self
@@ -303,59 +429,92 @@ impl Tmux {
                 .distribution
                 .as_ref()
                 .ok_or("WSL distribution required")?;
-            command = Self::wsl_command()?;
-            // Windows env_clear alone does not clear the selected distro's
-            // Linux environment. No user shell startup/history is consulted.
-            command.args([
-                "--distribution",
-                distribution,
-                "--exec",
-                "/usr/bin/env",
-                "-i",
-                "PATH=/usr/local/bin:/usr/bin:/bin",
-                "LANG=C.UTF-8",
-                "TERM=xterm-256color",
-                "SHELL=/bin/bash",
-                "HISTFILE=/dev/null",
-                executable,
-            ]);
+            let mut command = crate::terminal_wsl_win::WslCommand::new();
+            if self.is_isolated() {
+                // Isolated test mode clears Linux environment so no user startup/history is consulted.
+                command.args([
+                    "--distribution",
+                    distribution.as_str(),
+                    "--exec",
+                    "/usr/bin/env",
+                    "-i",
+                    "PATH=/usr/local/bin:/usr/bin:/bin",
+                    "LANG=C.UTF-8",
+                    "TERM=xterm-256color",
+                    "SHELL=/bin/bash",
+                    "HISTFILE=/dev/null",
+                    executable,
+                ]);
+            } else {
+                // Production mode connects to the user's normal WSL environment.
+                command.args(["--distribution", distribution.as_str(), "--", executable]);
+            }
+            Ok(command)
         }
         #[cfg(not(windows))]
         {
             if self.configuration.distribution.is_some() || !cfg!(target_os = "linux") {
                 return Err("terminal provider requires Linux or selected Windows WSL".into());
             }
-            command = Command::new(executable);
-            command.env_clear();
+            let mut command = Command::new(executable);
+            if self.is_isolated() {
+                command
+                    .env_clear()
+                    .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+                    .env("LANG", "C.UTF-8")
+                    .env("TERM", "xterm-256color")
+                    .env("SHELL", "/bin/bash")
+                    .env("HISTFILE", "/dev/null");
+            } else {
+                // Production mode inherits user HOME/USER/PATH/LANG/SHELL/TMUX_TMPDIR.
+                // Remove TMUX to avoid nested-tmux refusal if launched from inside tmux.
+                command.env_remove("TMUX");
+                if std::env::var_os("TERM").is_none_or(|value| value.is_empty()) {
+                    command.env("TERM", "xterm-256color");
+                }
+            }
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            Ok(command)
         }
-        command
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .env("LANG", "C.UTF-8")
-            .env("TERM", "xterm-256color")
-            .env("SHELL", "/bin/bash")
-            .env("HISTFILE", "/dev/null")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+    }
+
+    fn tmux(&self) -> Result<BackendCommand, ClientError> {
+        let binary = if self.is_isolated() {
+            "/usr/bin/tmux"
+        } else {
+            "tmux"
+        };
+        let mut command = self.command(binary)?;
+        if self.is_isolated() {
+            command.args([
+                "-S",
+                &self.socket(),
+                "-f",
+                &format!("{}/tmux.conf", self.configuration.directory),
+            ]);
+        }
         Ok(command)
     }
-    fn tmux(&self) -> Result<Command, ClientError> {
-        let mut command = self.command("/usr/bin/tmux")?;
-        command.args([
-            "-S",
-            &self.socket(),
-            "-f",
-            &format!("{}/tmux.conf", self.configuration.directory),
-        ]);
-        Ok(command)
-    }
+
     fn socket(&self) -> String {
         format!("{}/server.sock", self.configuration.directory)
     }
 
+    #[cfg(windows)]
     async fn output(
-        mut command: Command,
+        command: BackendCommand,
+        cancel: &CancellationToken,
+    ) -> Result<(bool, Vec<u8>, Vec<u8>), ClientError> {
+        crate::terminal_wsl_win::output(command, cancel, MAX_CONTROL_LINE, COMMAND_BUDGET).await
+    }
+
+    #[cfg(not(windows))]
+    async fn output(
+        mut command: BackendCommand,
         cancel: &CancellationToken,
     ) -> Result<(bool, Vec<u8>, Vec<u8>), ClientError> {
         if cancel.is_cancelled() {
@@ -402,28 +561,44 @@ impl Tmux {
         owner: String,
     ) -> Result<Arc<Self>, ClientError> {
         let path = &configuration.directory;
-        if !path.starts_with('/')
-            || path.len() > 70
-            || path.chars().any(char::is_control)
-            || path.split('/').any(|part| matches!(part, ".." | "."))
-            || configuration.distribution.as_ref().is_some_and(|name| {
-                name.is_empty() || name.len() > 128 || name.chars().any(char::is_control)
-            })
+        if configuration.distribution.as_ref().is_some_and(|name| {
+            name.is_empty() || name.len() > 128 || name.chars().any(char::is_control)
+        }) {
+            return Err("invalid WSL distribution".into());
+        }
+        let isolated = !path.is_empty();
+        if isolated
+            && (!path.starts_with('/')
+                || path.len() > 70
+                || path.chars().any(char::is_control)
+                || path.split('/').any(|part| matches!(part, ".." | ".")))
         {
-            return Err("invalid private terminal directory or WSL distribution".into());
+            return Err("invalid private terminal directory".into());
+        }
+        let configure = CancellationToken::new();
+        #[cfg(windows)]
+        {
+            let distro = configuration
+                .distribution
+                .as_deref()
+                .ok_or("WSL distribution required")?;
+            let distributions = crate::terminal_wsl_win::list_distributions(&configure).await?;
+            if !distributions.iter().any(|name| name == distro) {
+                return Err(format!("WSL distribution '{distro}' not found").into());
+            }
         }
         let backend = Arc::new(Self::new(configuration));
-        let mut version = backend.command("/usr/bin/tmux")?;
+        let mut version = backend.command(if isolated { "/usr/bin/tmux" } else { "tmux" })?;
         version.arg("-V");
-        let configure = CancellationToken::new();
         let (ok, bytes, _) = Self::output(version, &configure).await?;
         if !ok || !bytes.starts_with(b"tmux ") {
             return Err("tmux unavailable in selected terminal environment".into());
         }
-        let mut initialize = backend.command("/bin/sh")?;
-        // Constant program and positional arguments: configuration never
-        // becomes shell syntax. Existing unmarked directories are refused.
-        initialize.args(["-c", r#"set -eu
+        if isolated {
+            let mut initialize = backend.command("/bin/sh")?;
+            // Constant program and positional arguments: configuration never
+            // becomes shell syntax. Existing unmarked directories are refused.
+            initialize.args(["-c", r#"set -eu
 root=$1
 owner=$2
 if [ -e "$root" ]; then
@@ -437,8 +612,9 @@ else
 fi
 test -x /bin/bash
 "#, "miocube-terminal", &backend.configuration.directory, &owner]);
-        if !Self::output(initialize, &configure).await?.0 {
-            return Err("terminal directory ownership or shell prerequisite failed".into());
+            if !Self::output(initialize, &configure).await?.0 {
+                return Err("terminal directory ownership or shell prerequisite failed".into());
+            }
         }
         Ok(backend)
     }
@@ -470,46 +646,61 @@ test -x /bin/bash
             // A last-session exit removes the server, sometimes leaving its
             // socket inode. Other failures are not reported as an empty list.
             let error = String::from_utf8_lossy(&err);
-            if error.starts_with("no server running on ")
-                || error.starts_with("error connecting to ")
-                    && error.contains("No such file or directory")
+            if error.starts_with("no server running")
+                || (error.starts_with("error connecting to ")
+                    && error.contains("No such file or directory"))
             {
                 return Ok(Vec::new());
             }
-            return Err(format!("private tmux session list failed: {}", error.trim()).into());
+            return Err(format!("tmux session list failed: {}", error.trim()).into());
         }
-        let names = String::from_utf8(out)?
+        let mut names = String::from_utf8_lossy(&out)
             .lines()
+            .filter(|name| terminal::validate_workspace(name).is_ok())
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        if names.len() > terminal::MAX_WORKSPACES {
-            return Err("terminal workspace limit exceeded".into());
-        }
-        for name in &names {
-            terminal::validate_workspace(name)?;
-        }
+        names.truncate(terminal::MAX_WORKSPACES);
         Ok(names)
     }
 
     pub async fn create(
         self: &Arc<Self>,
+        requested: Option<String>,
         cancel: &CancellationToken,
     ) -> Result<ProvisionalWorkspace, ClientError> {
-        let workspace = format!("mio-{}", hex::encode(rand::random::<[u8; 16]>()));
+        if let Some(workspace) = requested {
+            return self.create_named(workspace, cancel).await;
+        }
+        if self.is_isolated() {
+            let workspace = format!("mio-{}", hex::encode(rand::random::<[u8; 16]>()));
+            return self.create_named(workspace, cancel).await;
+        }
+        self.create_unnamed_default(cancel).await
+    }
+
+    async fn create_named(
+        self: &Arc<Self>,
+        workspace: String,
+        cancel: &CancellationToken,
+    ) -> Result<ProvisionalWorkspace, ClientError> {
+        terminal::validate_workspace(&workspace)?;
         let gate = self.workspace_gate(&workspace);
         let operation = gate.lock().await;
         // Reserve before listing. Each concurrent creator counts earlier
         // reservations, even if they finish while list-sessions is running.
-        let mut occupied = {
+        let (mut occupied, unnamed_in_flight) = {
             let mut operations = self.operations.lock().unwrap();
-            if operations.provisional.len() >= terminal::MAX_WORKSPACES {
+            if operations.provisional.len() + operations.unnamed_in_flight
+                >= terminal::MAX_WORKSPACES
+            {
                 return Err("terminal workspace limit reached".into());
             }
             let earlier = operations.provisional.clone();
+            let unnamed = operations.unnamed_in_flight;
             if !operations.provisional.insert(workspace.clone()) {
-                return Err("terminal workspace already reserved".into());
+                return Err("terminal workspace already exists".into());
             }
-            earlier
+            (earlier, unnamed)
         };
         let mut pending = ProvisionalWorkspace {
             backend: self.clone(),
@@ -521,27 +712,31 @@ test -x /bin/bash
         if occupied.contains(&workspace) {
             return Err("terminal workspace already exists".into());
         }
-        if occupied.len() >= terminal::MAX_WORKSPACES {
+        if occupied.len() + unnamed_in_flight >= terminal::MAX_WORKSPACES {
             return Err("terminal workspace limit reached".into());
         }
-        let directory = format!("{}/{}", self.configuration.directory, workspace);
-        let mut mkdir = self.command("/bin/mkdir")?;
-        mkdir.args(["-m", "700", "--", &directory]);
-        if !Self::output(mkdir, cancel).await?.0 {
-            return Err("terminal workspace directory creation failed".into());
-        }
         let mut command = self.tmux()?;
-        command.args([
-            "new-session",
-            "-d",
-            "-s",
-            &workspace,
-            "-c",
-            &directory,
-            "/bin/bash",
-            "--noprofile",
-            "--norc",
-        ]);
+        if self.is_isolated() {
+            let directory = format!("{}/{}", self.configuration.directory, workspace);
+            let mut mkdir = self.command("/bin/mkdir")?;
+            mkdir.args(["-p", "-m", "700", "--", &directory]);
+            if !Self::output(mkdir, cancel).await?.0 {
+                return Err("terminal workspace directory creation failed".into());
+            }
+            command.args([
+                "new-session",
+                "-d",
+                "-s",
+                &workspace,
+                "-c",
+                &directory,
+                "/bin/bash",
+                "--noprofile",
+                "--norc",
+            ]);
+        } else {
+            command.args(["new-session", "-d", "-s", &workspace]);
+        }
         if cancel.is_cancelled() {
             return Err("terminal operation cancelled".into());
         }
@@ -550,12 +745,75 @@ test -x /bin/bash
         // request. Losing its stdout is not proof that no session was created.
         let result = Self::output(command, &CancellationToken::new()).await;
         drop(operation);
-        if matches!(result, Ok((true, _, _))) {
-            return Ok(pending);
+        match result {
+            Ok((true, _, _)) => Ok(pending),
+            Ok((false, _, ref err))
+                if String::from_utf8_lossy(err).contains("duplicate session") =>
+            {
+                // Confirmed duplicate: do not kill an existing external session.
+                pending.submitted = false;
+                drop(pending);
+                Err("terminal workspace already exists".into())
+            }
+            other => {
+                pending.settle(false).await?;
+                other?;
+                Err("terminal workspace creation failed".into())
+            }
         }
-        pending.settle(false).await?;
-        result?;
-        Err("terminal workspace creation failed".into())
+    }
+
+    async fn create_unnamed_default(
+        self: &Arc<Self>,
+        cancel: &CancellationToken,
+    ) -> Result<ProvisionalWorkspace, ClientError> {
+        let _unnamed_lock = tokio::select! { biased;
+            _ = cancel.cancelled() => return Err("terminal operation cancelled".into()),
+            guard = self.unnamed_create.lock() => guard,
+        };
+        let (mut occupied, reservation) = {
+            let mut operations = self.operations.lock().unwrap();
+            if operations.provisional.len() + operations.unnamed_in_flight
+                >= terminal::MAX_WORKSPACES
+            {
+                return Err("terminal workspace limit reached".into());
+            }
+            let earlier = operations.provisional.clone();
+            operations.unnamed_in_flight += 1;
+            (
+                earlier,
+                UnnamedReservation {
+                    backend: self,
+                    active: true,
+                },
+            )
+        };
+        occupied.extend(self.list(cancel).await?);
+        if occupied.len() >= terminal::MAX_WORKSPACES {
+            return Err("terminal workspace limit reached".into());
+        }
+        if cancel.is_cancelled() {
+            return Err("terminal operation cancelled".into());
+        }
+        let mut command = self.tmux()?;
+        command.args(["new-session", "-d", "-P", "-F", "#{session_name}"]);
+        let (ok, out, err) = Self::output(command, &CancellationToken::new()).await?;
+        if !ok {
+            return Err(format!(
+                "terminal workspace creation failed: {}",
+                String::from_utf8_lossy(&err).trim()
+            )
+            .into());
+        }
+        let workspace = String::from_utf8(out)?.trim().to_owned();
+        terminal::validate_workspace(&workspace)?;
+        reservation.promote(&workspace);
+        Ok(ProvisionalWorkspace {
+            backend: self.clone(),
+            name: workspace,
+            submitted: true,
+            acknowledged: false,
+        })
     }
 
     async fn settle_creation(
@@ -651,28 +909,39 @@ test -x /bin/bash
             return Err("terminal attachment cancelled".into());
         }
         #[cfg(windows)]
-        let mut command = {
+        let mut child = {
             let mut command = self.command("/bin/sh")?;
             command.args([
                 "-c",
                 WSL_ATTACH,
                 "miocube-terminal-attach",
                 "-N", // The supervised process must never become a server.
-                "-S",
-                &self.socket(),
-                "-f",
-                &format!("{}/tmux.conf", self.configuration.directory),
             ]);
+            if self.is_isolated() {
+                command.args([
+                    "-S",
+                    &self.socket(),
+                    "-f",
+                    &format!("{}/tmux.conf", self.configuration.directory),
+                ]);
+            }
             command
+                .arg("-C")
+                .args(["attach-session", "-t", &format!("={workspace}")])
+                .stdin_piped(true)
+                .stderr_piped(false);
+            command.spawn()?
         };
         #[cfg(not(windows))]
-        let mut command = self.tmux()?;
-        command
-            .arg("-C")
-            .args(["attach-session", "-t", &format!("={workspace}")])
-            .stdin(Stdio::piped())
-            .stderr(Stdio::null());
-        let mut child = command.spawn()?;
+        let mut child = {
+            let mut command = self.tmux()?;
+            command
+                .arg("-C")
+                .args(["attach-session", "-t", &format!("={workspace}")])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::null());
+            command.spawn()?
+        };
         let input = child.stdin.take().ok_or("terminal stdin unavailable")?;
         let output = child.stdout.take().ok_or("terminal stdout unavailable")?;
         let mut client = ControlClient {
@@ -739,7 +1008,7 @@ async fn provisional_workspace_is_adopted_at_ready_not_at_resize() -> Result<(),
     .await?;
     let cancel = CancellationToken::new();
     for (ready, acknowledged) in [(false, false), (true, false), (false, true)] {
-        let created = backend.create(&cancel).await?;
+        let created = backend.create(None, &cancel).await?;
         let name = created.name().to_owned();
         let (client, handoff) = backend.attach(&name, 80, 24, &cancel).await?;
         let handoff = handoff.expect("initial resize must not settle Create");
@@ -792,15 +1061,26 @@ fn short_command_records_reach_the_pane_before_stdin_eof() {
         };
         assert_eq!(
             ControlClient::encode(&workspace, &input).unwrap(),
-            format!("send-keys -t {workspace}:0.0 -H {keys}\n").into_bytes()
+            format!("send-keys -t ={workspace}: -H {keys}\n").into_bytes()
         );
     }
+    assert_eq!(
+        ControlClient::encode(
+            "api",
+            &TerminalInput::Resize {
+                columns: 120,
+                rows: 40,
+            }
+        )
+        .unwrap(),
+        b"resize-window -t =api: -x 120 -y 40\n".to_vec()
+    );
 }
 
 pub(crate) struct ControlClient {
-    child: Child,
-    pub input: Option<ChildStdin>,
-    pub output: Option<BufReader<ChildStdout>>,
+    child: ProcessChild,
+    pub input: Option<ControlInput>,
+    pub output: Option<BufReader<ControlOutput>>,
     workspace: String,
     backend: Weak<Tmux>,
     settled: bool,
@@ -823,13 +1103,13 @@ impl ControlClient {
                 crate::native_terminal::encode_tmux_bytes(workspace, data, INPUT_COMMAND_BYTES)
             }
             TerminalInput::Resize { columns, rows } => {
-                Ok(format!("resize-window -t {workspace}:0 -x {columns} -y {rows}\n").into_bytes())
+                Ok(format!("resize-window -t ={workspace}: -x {columns} -y {rows}\n").into_bytes())
             }
             TerminalInput::Detach => Ok(b"detach-client\n".to_vec()),
         }
     }
     pub async fn write_input(
-        pipe: &mut ChildStdin,
+        pipe: &mut ControlInput,
         workspace: &str,
         input: &TerminalInput,
     ) -> Result<(), ClientError> {
@@ -933,7 +1213,7 @@ impl Drop for ControlClient {
 }
 
 pub(crate) async fn read_output(
-    reader: &mut BufReader<ChildStdout>,
+    reader: &mut BufReader<ControlOutput>,
 ) -> Result<Option<Vec<u8>>, ClientError> {
     loop {
         let mut line = Vec::new();

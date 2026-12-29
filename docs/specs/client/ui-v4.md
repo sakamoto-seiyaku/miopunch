@@ -33,7 +33,7 @@
 1. **日常透镜（默认唯一开启）**：包含「我的设备」画廊与本机协作能力卡片，覆盖日常高频协作——共享键鼠（仅桌面）、远程桌面、通用剪贴板、跨设备通知与文件传输。
    - **条件优先横幅**：仅在存在待审批入网申请（展示分组完整 NodeId 与批准/拒绝）或手动暂停联网（点击恢复）时于顶部出现；入站文件待收请求统一归口至浮动 Live Pill，不抢占设备画布。
    - **本机能力卡片隐藏与找回**：桌面端呈现 5 张均质日常能力卡（Android 端自动过滤共享键鼠，呈现 4 张）。用户可按需隐藏任意日常能力卡，状态持久化至 `ui-preferences.json` 的 `hidden_daily_cards`（编码时自动过滤非日常服务），并可在首页底部或设置中一键找回。
-2. **远程开发透镜（`Dev`，按需开启）**：在「设置 → 进阶能力与调试」开启 `dev_lens_enabled` 后呈现，承载远程终端工作区、免虚拟网卡的本机 `127.0.0.1` 端口暴露（`serve`）与端口转发（`forward`），同时在设备卡片操作行按需附带 `[终端]` 快捷入口。
+2. **远程开发透镜（`Dev`，按需开启）**：在「设置 → 进阶能力与调试」开启 `dev_lens_enabled` 后呈现。桌面端（Win11 / macOS）严格采用五层固定工作台布局（无全局机器选中联动）：L1 纯入站 3 卡（`远程终端` / `本机开放端口` / `访客链接`）→ L2 静态设备铭牌卡（`[终端]` + 可自定义第二启动器 `dev_secondary_launcher` + `[•••]`）→ L3 独立「会话」卡（按宿主色阶区分 + 2 步确认结束）→ L4 严格左右双列（左 `端口映射`、右 `快速内网服务` 跳板 Omnibar 与 `dev_web_bookmarks` 书签，经本机临时回环代理由系统浏览器打开）→ L5 折叠离线区；详情与配置统一进入 Win11 `344px Inline SplitView` 抽屉或 Apple `Sheet`。移动端（Android / iOS）采用四层同源布局（M1 顶栏 + 按需药丸 → M2 `快速内网服务` Omnibar 与书签 → M3 独立 `开发节点` 遥测卡与只读会话 Sheet → M4 折叠离线区），绝不塞入本地端口映射表或桌面终端启动器。同时在日常设备卡片操作行按需附带 `[终端]` 快捷入口。
 3. **虚拟私网透镜（`Mesh`，按需开启）**：在「设置 → 进阶能力与调试」开启 `mesh_lens_enabled` 后呈现，承载 L1 虚拟 IP 状态、L3 子网路由发布/审批/接受与站点书签（`mesh_bookmarks`）。
 4. **开发者实时诊断条（按需开启）**：在「设置 → 进阶能力与调试」开启 `developer_debug` 后于壳层底部展示底层连接与串流实时诊断条。
 
@@ -52,7 +52,7 @@
 - **原生窗口外观同步**：Windows 端通过 `DwmSetWindowAttribute` 同步 `DWMWA_USE_IMMERSIVE_DARK_MODE`（兼容 Windows 10 1903–2004 自动回退至属性 ID `19`），保持标题栏与工作台明暗一致。
 - **用户偏好持久化（`ui_preferences.rs`）**：
   - 独立于节点数据目录保存为 `ui-preferences.json`，采用同目录临时文件写入、`sync_all` 后原子 `rename` 替换；读取时忽略旧版或未知键，字段损坏或类型不符时按字段回退默认值。
-  - 核心持久化键包括：`appearance_mode`、`accent_preset`、`use_dynamic_system_accent`、`close_to_tray`、`developer_debug`、`dev_lens_enabled`、`mesh_lens_enabled`、`preferred_terminal`、`hidden_daily_cards`、`dismissed_slow_peers`、`dismissed_capability_faults`、`notification_preview`、`notif_allow_dismiss`、`notif_allow_reply`、`notif_muted_until_ms`、`mesh_bookmarks`、`mesh_l1_guide_dismissed`。
+  - 核心持久化键包括：`appearance_mode`、`accent_preset`、`use_dynamic_system_accent`、`close_to_tray`、`developer_debug`、`dev_lens_enabled`、`mesh_lens_enabled`、`preferred_terminal`、`dev_secondary_launcher`、`dev_web_bookmarks`、`hidden_daily_cards`、`dismissed_slow_peers`、`dismissed_capability_faults`、`notification_preview`、`notif_allow_dismiss`、`notif_allow_reply`、`notif_muted_until_ms`、`mesh_bookmarks`、`mesh_l1_guide_dismissed`。
   - Windows 服务模式下若 `--data-dir` 指向受保护的 `%ProgramData%\...`，用户偏好与观看偏好自动重定向至当前交互用户的 `%LOCALAPPDATA%\org.miocube.onboarding`，不向机器级服务目录写入用户态 UI 配置。
 
 ## 三套平台原生皮肤与业务等价契约
@@ -61,8 +61,8 @@
 
 | 皮肤枚举 | 目标平台 | 导航壳层与设置容器 | 设备详情容器 | 关键视觉与交互特征 |
 | --- | --- | --- | --- | --- |
-| `FluentWin11` | Windows 11 / 10 | Mica 标题栏 + 左侧可折叠 `NavigationView`（宽度 `>= 1080px` 展开 `188px`，紧凑态 `68px`，单项 `48px` 高）；设置采用全页 `BreadcrumbBar` + 最大 `820px` `SettingsCard` 栈（5 个真实子页） | `Route::Devices` 右侧固定 **`344px` `Inline SplitView`** 设备检查器（成员离网自动静默收起） | Fluent 2 `40×20` 开关（带前置 `开`/`关` 文案）；浅色画布 `#F3F3F3`、暗色画布 `#202020` / 卡片 `#2B2B2B` |
-| `Material3Android` | Android 16（API 36） | `TopAppBar` + 底部 `68px` `NavigationBar`（3→4→5 动态 Tab，`64×32` 胶囊指示器）+ `Route::Devices` Extended FAB；设置采用全页 `TopAppBar`（子页 `48×48` 返回圆钮）+ 2dp 间距 Expressive 分段圆角卡（外圆角 `24px` / 内圆角 `6px`，零 `›` 箭头） | 原生 **`ModalBottomSheet`**（顶部 `28px` 圆角 + 居中 `32×4` 拖拽条） | 移动端自动过滤仅桌面可用的 **`共享键鼠`**（本机能力固定 4 项）；`52×32` 带 `✓` 宽轨开关；暗色 5 级面阶严禁纯黑 `#000000` 并混入 4%~6% 强调色调和 |
+| `FluentWin11` | Windows 11 / 10 | `38px` Mica 标题栏（含 Day-0 无侧栏壳层）+ 左侧 `48px` 极简图标 `NavigationView` 导航轨；设置采用全页 `BreadcrumbBar` + 最大 `820px` `SettingsCard` 栈（6 组卡片 / 子页 + 策略脏态吸底 Sticky Commit Bar 与离开确认） | `Route::Devices` 与 `Route::Dev` 右侧固定 **`344px` `Inline SplitView`**（设备检查器三态与开发抽屉，成员离网自动静默收起） | Fluent 2 `40×20` 开关（带前置 `开`/`关` 文案）；浅色画布 `#F3F3F3`、暗色画布 `#202020` / 卡片 `#2B2B2B` / 100% 不透明弹层底色 |
+| `Material3Android` | Android 16（API 36） | `TopAppBar`（`pt_safe_area()`）+ 底部 `68px` `NavigationBar`（3→4→5 动态 Tab，`64×32` `primary_container` 激活胶囊，`pb_safe_area()`）+ 边缘到边缘 Day-0 壳；设置采用全页 `TopAppBar`（`>=48×48dp` 热区）+ 2dp 间距 Expressive 分段圆角卡（外圆角 `24px` / 内圆角 `6px`，全端零 `›` 箭头） | 原生 **`ModalBottomSheet`**（顶部 `28px` 圆角 + 居中 `32×4` 拖拽条 + `pb_safe_area()`） | 移动端自动过滤仅桌面可用的 **`共享键鼠`**（本机能力 4 项手风琴）；`52×32`（`>=52×48dp` 热区）宽轨开关；暗色 5 级面阶严禁纯黑 `#000000` 并混入 4%~6% 强调色调和 |
 | `AppleDesktop` | Linux 桌面 / macOS / Web | 顶栏透镜分段切换 + 独立状态胶囊与设置入口；设置以浮层 `SettingsSheet` 呈现 | 居中的毛玻璃弹层 **`DeviceSheet`**（宽 `480px`） | Sequoia 风格中性灰面阶（浅色 `#F5F5F7` / 暗色 `#1E1E1E` + `#2C2C2E` 卡片） |
 
 ## 设备卡片与设备详情红线

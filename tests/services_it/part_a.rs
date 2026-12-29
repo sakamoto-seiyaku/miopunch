@@ -12,3 +12,5 @@ mod service_policy_runtime;
 mod terminal_lifecycle;
 #[path = "web_lifecycle.rs"]
 mod web_lifecycle;
+#[path = "web_proxy.rs"]
+mod web_proxy;

@@ -263,7 +263,11 @@ fn interactive_workspace_must_be_the_actual_attachment() {
     );
     assert!(retained_workspace(meta(Some(&name)), false, Some(&name)).is_ok());
     assert!(retained_workspace(meta(Some(&name)), false, Some(&other)).is_err());
-    assert!(retained_workspace(meta(Some("bad")), false, None).is_err());
+    assert!(retained_workspace(meta(Some("api-prod")), false, None).is_ok());
+    assert!(retained_workspace(meta(Some("0")), false, None).is_ok());
+    assert!(retained_workspace(meta(Some("bad:name")), false, None).is_err());
+    assert!(retained_workspace(meta(Some("../escape")), false, None).is_err());
+    assert!(retained_workspace(meta(Some("-flag")), false, None).is_err());
     assert!(retained_workspace(meta(None), false, None).is_err());
     assert!(retained_workspace(meta(Some(&name)), true, None).is_err());
     assert_eq!(retained_workspace(meta(None), true, None).unwrap(), None);

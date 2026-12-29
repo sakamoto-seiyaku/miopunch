@@ -190,6 +190,64 @@ pub mod host_features {
                 });
             }
             UserRequest::RevokeGuest { id } => revoke_host_guest(&client, id).await?,
+            UserRequest::CreateTerminalWorkspace { peer, workspace } => {
+                let endpoint_id = peer
+                    .trim()
+                    .parse::<iroh::EndpointId>()
+                    .map_err(|_| invalid("invalid peer endpoint id"))?;
+                let workspace = client
+                    .create_terminal_workspace(iroh::EndpointAddr::new(endpoint_id), workspace)
+                    .await
+                    .map_err(failed("could not create terminal workspace"))?;
+                return Ok(UserResponse::TerminalWorkspaceCreated { workspace });
+            }
+            UserRequest::TerminalEnvironments => {
+                let environments = client
+                    .terminal_environments_dto()
+                    .await
+                    .map_err(failed("could not probe terminal environments"))?;
+                return Ok(UserResponse::TerminalEnvironments { environments });
+            }
+            UserRequest::ConfigureTerminalProvider {
+                directory,
+                distribution,
+                enabled,
+            } => {
+                let config = client
+                    .configure_terminal_provider(directory, distribution, enabled)
+                    .await
+                    .map_err(super::commands::provider_config_failure(
+                        "could not configure terminal provider",
+                    ))?;
+                return Ok(UserResponse::TerminalProviderConfigured { config });
+            }
+            UserRequest::ConfigureWebOrigins {
+                origins,
+                trust_roots_pem,
+            } => {
+                let (enabled, origins) = client
+                    .configure_web_origins(origins, trust_roots_pem)
+                    .await
+                    .map_err(super::commands::provider_config_failure(
+                        "could not configure web origins",
+                    ))?;
+                return Ok(UserResponse::WebOriginsConfigured { enabled, origins });
+            }
+            UserRequest::OpenWebProxy { peer, url } => {
+                let endpoint_id = peer
+                    .trim()
+                    .parse::<iroh::EndpointId>()
+                    .map_err(|_| invalid("invalid peer endpoint id"))?;
+                let session = client
+                    .open_web_proxy(iroh::EndpointAddr::new(endpoint_id), &url)
+                    .await
+                    .map_err(super::commands::open_web_proxy_failure)?;
+                return Ok(UserResponse::WebProxyOpened { session });
+            }
+            UserRequest::CloseWebProxy { id } => {
+                let closed = client.close_web_proxy(&id).await;
+                return Ok(UserResponse::WebProxyClosed { closed });
+            }
             _ => {
                 return Err(error(
                     Code::Unsupported,
@@ -594,7 +652,8 @@ impl LocalControl {
             | Request::VirtualNetworkAcl { .. }
             | Request::NetworkPolicyGet
             | Request::NetworkPrefsGet
-            | Request::DailySubprefsGet => ReadOnly,
+            | Request::DailySubprefsGet
+            | Request::TerminalEnvironments => ReadOnly,
 
             Request::Up
             | Request::Down
@@ -637,7 +696,12 @@ impl LocalControl {
             | Request::ProbeCustomNode { .. }
             | Request::NetworkPrefsSet { .. }
             | Request::ReprobeMemberDirect { .. }
-            | Request::DailySubprefsSet { .. } => Operator,
+            | Request::DailySubprefsSet { .. }
+            | Request::CreateTerminalWorkspace { .. }
+            | Request::ConfigureTerminalProvider { .. }
+            | Request::ConfigureWebOrigins { .. }
+            | Request::OpenWebProxy { .. }
+            | Request::CloseWebProxy { .. } => Operator,
 
             Request::Init { .. }
             | Request::NetworkPolicySet { .. }

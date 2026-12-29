@@ -2,33 +2,50 @@
 
 Use the global **`cartographer-ops`** skill (`cartographer-ops.sh`) for team **`MIO`** (`MioCube`) in the configured Cartographer vault (`main`), not Plane MCP or legacy `scripts/plane.py`.
 
-- **PRs as a request surface:** no. All active requests, bugs, enhancements, stories, and decision tickets live in Cartographer (`MIO-*`), not pull requests.
+- PRs as a request surface: no. All active requests, bugs, enhancements, stories, and decision tickets live in Cartographer (`MIO-*`), not pull requests.
 - **No hardcoded LAN URLs in repo Markdown:** Never commit hardcoded LAN IP URLs (such as `http://192.168.x.x:...`) in repository documentation. Refer to active issues by their stable key (`MIO-33`) and archived historical Plane items as `MIOPUNCH-NNN` (read-only offline export in [archive/plane-miopunch-export/](../../archive/plane-miopunch-export/README.md)).
-- **Recording protocol:** Follow the `cartographer-ops` skill's `references/recording-protocol.md` for concise human-readable progress comments, `--embed-daily`, and status boundaries.
+- **Execution mode:** Live Cartographer requests connect to the configured host and require running outside the sandbox (`BypassSandbox: true`). Do **not** run unfiltered `issue list` / `team list` / `state list` / `label list` or `schema` just to discover IDs — use the direct named flags below.
+- **Recording protocol:** For quick Backlog/debt creation, 2 steps suffice (dedup + direct `issue create`); when acting on an existing Issue/Project or posting progress updates, follow `cartographer-ops`'s `references/recording-protocol.md` (read `issue timeline`, keep comments concise 1–3 lines with `--embed-daily`).
 
 ## Common `cartographer-ops` commands
 
 ```sh
-# Check connection & workspace metadata
-rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh status
-rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh team list
-rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh state list
-rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh label list
+# 1. Dedup & lightweight lookup (avoid full-vault list dumps)
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh search "关键词"
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh issue list --team MIO --compact
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh team context MIO --with-issues
 
-# Read issues and full unified timeline (comments + daily mentions)
-rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh issue list
+# 2. Create Backlog/Todo issue in 1 step (names auto-resolve to UUIDs; auto-assigns human member)
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh issue create \
+  --team MIO --state Backlog --priority medium \
+  --label bug,needs-triage,device-required \
+  --title "简要标题" \
+  --description '## 目标
+...
+
+## 背景与现状
+...
+
+## 完成标准
+- ...'
+
+# 3. Read / update existing issues & unified timeline (comments + daily mentions)
 rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh issue get MIO-33
 rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh issue timeline MIO-33
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh issue update MIO-33 --base-version 3 --state "In Progress"
 
-# Create / update issues and post progress comments (with daily timeline embed)
-rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh issue create --json-file /tmp/issue.json
-rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh issue update MIO-33 --json-file /tmp/patch.json
-rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh comment create --embed-daily --json-file /tmp/comment.json
+# 4. Post comment in 1 step with atomic daily-note embed
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh comment create \
+  --issue MIO-33 --embed-daily \
+  --text '留个债：...，后续在 [[MIO-42]] 收口。 `[AGY/miopunch]`'
 
-# Projects & Milestones
-rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh project list
-rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh milestone list
+# 5. Advanced JSON payload (--from-file also auto-resolves names; use --text-file - for stdin body)
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh issue create --from-file /tmp/issue.json
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh issue update MIO-33 --base-version 3 --from-file /tmp/patch.json
+rtk proxy bash ~/.agents/skills/cartographer-ops/scripts/cartographer-ops.sh comment create --embed-daily --from-file /tmp/comment.json
 ```
+
+> Body field names when using `--from-file`: `issue` = `description`, `comment` = `body`, `project`/`document` = `content`. Pass `--assignee none` when creating intentionally unassigned tickets (such as wayfinder children).
 
 ## Projects, stories, and acceptance
 

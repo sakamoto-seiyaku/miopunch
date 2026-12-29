@@ -1632,6 +1632,82 @@ fn render_response(
             subprefs.notification_sound_enabled,
             subprefs.desktop_input_sync_lock_screen,
         ),
+        LocalApiResponse::TerminalWorkspaceCreated { workspace } => {
+            writeln!(out, "Created terminal workspace {}", terminal_text(workspace))
+        }
+        LocalApiResponse::TerminalEnvironments { environments } => {
+            writeln!(
+                out,
+                "Platform: {}  tmux: {}  version: {}  active_user_session: {}",
+                terminal_text(&environments.platform),
+                if environments.tmux_available {
+                    "available"
+                } else {
+                    "unavailable"
+                },
+                opt(environments.version.as_deref()),
+                environments.active_user_session,
+            )?;
+            if !environments.distributions.is_empty() {
+                writeln!(
+                    out,
+                    "Distributions: {}",
+                    environments
+                        .distributions
+                        .iter()
+                        .map(|d| terminal_text(d))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )?;
+            }
+            Ok(())
+        }
+        LocalApiResponse::TerminalProviderConfigured { config } => writeln!(
+            out,
+            "Terminal provider: {}  directory: {}  distribution: {}",
+            if config.enabled {
+                "enabled"
+            } else {
+                "disabled"
+            },
+            if config.directory.is_empty() {
+                "default"
+            } else {
+                &config.directory
+            },
+            opt(config.distribution.as_deref()),
+        ),
+        LocalApiResponse::WebOriginsConfigured { enabled, origins } => writeln!(
+            out,
+            "Web origins: {} ({})",
+            if *enabled { "enabled" } else { "disabled" },
+            if origins.is_empty() {
+                "none".to_owned()
+            } else {
+                origins
+                    .iter()
+                    .map(|o| terminal_text(o))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        ),
+        LocalApiResponse::WebProxyOpened { session } => writeln!(
+            out,
+            "Web proxy {}: {} -> {} ({})",
+            terminal_text(&session.id),
+            terminal_text(&session.local_url),
+            terminal_text(&session.peer),
+            terminal_text(&session.origin),
+        ),
+        LocalApiResponse::WebProxyClosed { closed } => writeln!(
+            out,
+            "{}",
+            if *closed {
+                "Web proxy closed."
+            } else {
+                "Web proxy not found."
+            }
+        ),
         LocalApiResponse::ArchiveReady { .. }
         | LocalApiResponse::HostLocalAcl { .. }
         | LocalApiResponse::ProviderRules { .. }

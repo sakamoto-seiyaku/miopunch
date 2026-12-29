@@ -568,6 +568,31 @@ pub enum UserControlRequest {
     ReprobeMemberDirect {
         peer: String,
     },
+    CreateTerminalWorkspace {
+        peer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+    },
+    TerminalEnvironments,
+    ConfigureTerminalProvider {
+        #[serde(default)]
+        directory: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distribution: Option<String>,
+        enabled: bool,
+    },
+    ConfigureWebOrigins {
+        origins: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        trust_roots_pem: Vec<String>,
+    },
+    OpenWebProxy {
+        peer: String,
+        url: String,
+    },
+    CloseWebProxy {
+        id: String,
+    },
 }
 
 /// The result of one host request, independent of how the client reaches the host.
@@ -712,6 +737,25 @@ pub enum UserControlResponse {
     },
     DailyServiceSubprefsSaved {
         subprefs: crate::network_policy::DailyServiceSubprefsDto,
+    },
+    TerminalWorkspaceCreated {
+        workspace: String,
+    },
+    TerminalEnvironments {
+        environments: TerminalEnvironmentsDto,
+    },
+    TerminalProviderConfigured {
+        config: TerminalProviderConfigDto,
+    },
+    WebOriginsConfigured {
+        enabled: bool,
+        origins: Vec<String>,
+    },
+    WebProxyOpened {
+        session: WebProxySessionDto,
+    },
+    WebProxyClosed {
+        closed: bool,
     },
 }
 
@@ -1022,6 +1066,10 @@ pub struct HostFeaturesSnapshot {
     pub local_network_prefs: Option<crate::network_policy::LocalNetworkPrefs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_subprefs: Option<crate::network_policy::DailyServiceSubprefsDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub web_origins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_provider: Option<TerminalProviderConfigDto>,
 }
 
 /// Runtime metadata describing the Session 0 Host Service and attached Session N Agent.
@@ -1527,6 +1575,7 @@ mod tests {
             bind_addr: "127.0.0.1:49152".into(),
             target: "127.0.0.1:8080".into(),
             protocol: "tcp".into(),
+            last_error: None,
         };
         for meta in [
             StreamOpenMeta::Terminal {

@@ -97,7 +97,7 @@ async fn terminal_revocation_and_disable_physically_tear_down_live_session() {
             provider.enable_terminal(terminal.clone()).await?;
             provider.sync_services(consumer.address()).await?;
             let workspace = consumer
-                .request_terminal(provider.address(), TerminalRequest::Create)
+                .request_terminal(provider.address(), TerminalRequest::Create { workspace: None })
                 .await?["workspace"]
                 .as_str()
                 .ok_or("workspace missing")?
@@ -154,7 +154,7 @@ async fn terminal_revocation_and_disable_physically_tear_down_live_session() {
             .map_err(|_| "timed out waiting for the consumer's live terminal attachment to end")?;
             if tokio::time::timeout(
                 Duration::from_secs(5),
-                consumer.request_terminal(provider.address(), TerminalRequest::Create),
+                consumer.request_terminal(provider.address(), TerminalRequest::Create { workspace: None }),
             )
             .await
             .map_err(|_| "timed out waiting for the post-revocation terminal Create response")?

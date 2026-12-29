@@ -106,7 +106,8 @@ pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAcc
         | VirtualNetworkStatus
         | SubnetConflicts { .. }
         | VirtualNetworkAcl { .. }
-        | PortMappingStatus => ReadOnly,
+        | PortMappingStatus
+        | TerminalEnvironments => ReadOnly,
 
         // Notifications use the same operator gate for ACLs and toggles.
         // Card data and actions never enter this control plane.
@@ -158,6 +159,11 @@ pub(super) fn required_control_tier(request: &UserControlRequest) -> LocalApiAcc
         | DisconnectDesktopStreamViewer
         | ListTerminalWorkspaces { .. }
         | EndTerminalWorkspace { .. }
+        | CreateTerminalWorkspace { .. }
+        | ConfigureTerminalProvider { .. }
+        | ConfigureWebOrigins { .. }
+        | OpenWebProxy { .. }
+        | CloseWebProxy { .. }
         | CreateGuestInvitation { .. }
         | RevokeGuest { .. }
         | SetRemoteProviderPolicy { .. }
@@ -897,6 +903,48 @@ mod tests {
             }),
             LocalApiAccessTier::Operator
         );
+    }
+
+    #[test]
+    fn terminal_and_web_control_requests_require_the_expected_tier() {
+        use LocalApiAccessTier::{Operator, ReadOnly};
+        use UserControlRequest::*;
+
+        for (request, tier) in [
+            (TerminalEnvironments, ReadOnly),
+            (
+                CreateTerminalWorkspace {
+                    peer: "peer".into(),
+                    workspace: Some("dev".into()),
+                },
+                Operator,
+            ),
+            (
+                ConfigureTerminalProvider {
+                    directory: "/tmp".into(),
+                    distribution: None,
+                    enabled: true,
+                },
+                Operator,
+            ),
+            (
+                ConfigureWebOrigins {
+                    origins: vec!["http://127.0.0.1:8080".into()],
+                    trust_roots_pem: vec![],
+                },
+                Operator,
+            ),
+            (
+                OpenWebProxy {
+                    peer: "peer".into(),
+                    url: "http://127.0.0.1:8080".into(),
+                },
+                Operator,
+            ),
+            (CloseWebProxy { id: "1".into() }, Operator),
+        ] {
+            assert_eq!(required_control_tier(&request), tier, "{request:?}");
+        }
     }
 }
 

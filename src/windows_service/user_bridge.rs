@@ -3598,17 +3598,23 @@ impl UserControlBackend for ServiceNodeHost {
                 }
                 UserControlRequest::ProbeCustomNode { url, auth_token } => {
                     let token_ref = auth_token.as_ref().map(|s| s.as_str());
-                    match crate::node_probe::probe_custom_node(
-                        &url,
-                        token_ref,
-                        std::time::Duration::from_secs(5),
-                    )
-                    .await
-                    {
+                    let outcome = if let Some(client) = self.active_client() {
+                        client
+                            .probe_custom_node(&url, token_ref)
+                            .await
+                            .map_err(|err| err.to_string())
+                    } else {
+                        crate::node_probe::probe_custom_node(
+                            &url,
+                            token_ref,
+                            std::time::Duration::from_secs(5),
+                        )
+                        .await
+                        .map_err(|err| err.to_string())
+                    };
+                    match outcome {
                         Ok(result) => UserControlResponse::CustomNodeProbed { result },
-                        Err(err) => UserControlResponse::Error {
-                            message: err.to_string(),
-                        },
+                        Err(message) => UserControlResponse::Error { message },
                     }
                 }
                 UserControlRequest::SaveLocalNetworkPrefs { prefs } => {
@@ -4479,6 +4485,110 @@ impl UserControlBackend for ServiceNodeHost {
                         },
                     }
                 }
+                UserControlRequest::CreateTerminalWorkspace { peer, workspace } => {
+                    match self.require_client() {
+                        Ok(client) => match peer.trim().parse::<iroh::EndpointId>() {
+                            Ok(endpoint_id) => match client
+                                .create_terminal_workspace(
+                                    iroh::EndpointAddr::new(endpoint_id),
+                                    workspace,
+                                )
+                                .await
+                            {
+                                Ok(workspace) => {
+                                    UserControlResponse::TerminalWorkspaceCreated { workspace }
+                                }
+                                Err(err) => UserControlResponse::Error {
+                                    message: err.to_string(),
+                                },
+                            },
+                            Err(err) => UserControlResponse::Error {
+                                message: format!("invalid peer endpoint id: {err}"),
+                            },
+                        },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                }
+                UserControlRequest::TerminalEnvironments => match self.require_client() {
+                    Ok(client) => match client.terminal_environments_dto().await {
+                        Ok(environments) => {
+                            UserControlResponse::TerminalEnvironments { environments }
+                        }
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    },
+                    Err(err) => UserControlResponse::Error {
+                        message: err.to_string(),
+                    },
+                },
+                UserControlRequest::ConfigureTerminalProvider {
+                    directory,
+                    distribution,
+                    enabled,
+                } => match self.require_client() {
+                    Ok(client) => match client
+                        .configure_terminal_provider(directory, distribution, enabled)
+                        .await
+                    {
+                        Ok(config) => UserControlResponse::TerminalProviderConfigured { config },
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    },
+                    Err(err) => UserControlResponse::Error {
+                        message: err.to_string(),
+                    },
+                },
+                UserControlRequest::ConfigureWebOrigins {
+                    origins,
+                    trust_roots_pem,
+                } => match self.require_client() {
+                    Ok(client) => match client
+                        .configure_web_origins(origins, trust_roots_pem)
+                        .await
+                    {
+                        Ok((enabled, origins)) => {
+                            UserControlResponse::WebOriginsConfigured { enabled, origins }
+                        }
+                        Err(err) => UserControlResponse::Error {
+                            message: err.to_string(),
+                        },
+                    },
+                    Err(err) => UserControlResponse::Error {
+                        message: err.to_string(),
+                    },
+                },
+                UserControlRequest::OpenWebProxy { peer, url } => match self.require_client() {
+                    Ok(client) => match peer.trim().parse::<iroh::EndpointId>() {
+                        Ok(endpoint_id) => match client
+                            .open_web_proxy(iroh::EndpointAddr::new(endpoint_id), &url)
+                            .await
+                        {
+                            Ok(session) => UserControlResponse::WebProxyOpened { session },
+                            Err(err) => UserControlResponse::Error {
+                                message: err.to_string(),
+                            },
+                        },
+                        Err(err) => UserControlResponse::Error {
+                            message: format!("invalid peer endpoint id: {err}"),
+                        },
+                    },
+                    Err(err) => UserControlResponse::Error {
+                        message: err.to_string(),
+                    },
+                },
+                UserControlRequest::CloseWebProxy { id } => match self.require_client() {
+                    Ok(client) => {
+                        let closed = client.close_web_proxy(&id).await;
+                        UserControlResponse::WebProxyClosed { closed }
+                    }
+                    Err(err) => UserControlResponse::Error {
+                        message: err.to_string(),
+                    },
+                },
                 UserControlRequest::GetRemoteProviderPolicies => {
                     rpc_response(self.remote_provider_policies().await)
                 }

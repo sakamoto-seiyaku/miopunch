@@ -1498,7 +1498,10 @@ impl LocalApiServer {
                     None => {
                         let cleanup = self.lifecycle.reserve_cleanup()?;
                         let opened = client
-                            .request_terminal(address.clone(), TerminalRequest::Create)
+                            .request_terminal(
+                                address.clone(),
+                                TerminalRequest::Create { workspace: None },
+                            )
                             .await
                             .map_err(failed("could not create the remote terminal workspace"))?;
                         let workspace = opened["workspace"]

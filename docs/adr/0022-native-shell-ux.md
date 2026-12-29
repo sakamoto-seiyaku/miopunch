@@ -28,4 +28,4 @@ Supersedes: ADR-0018
 - [UI v4 多平台工作台与皮肤契约](../specs/client/ui-v4.md)
 - [NSH 客户端与平台宿主](../specs/client/hosts.md)
 - [链路信息、因果体检与日志](../specs/client/diagnostics.md)
-- [应用内访问内网 Web](../specs/services/web.md)
+- [经节点代理访问内网 Web](../specs/services/web.md)

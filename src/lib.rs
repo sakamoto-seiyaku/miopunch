@@ -28,6 +28,8 @@ pub use miocube_core::web;
 pub mod genesis_recovery;
 mod native_terminal;
 mod terminal_tmux;
+#[cfg(windows)]
+pub(crate) mod terminal_wsl_win;
 pub use miocube_core::management_auth;
 pub mod management_recovery;
 pub mod protocol_types;
@@ -133,6 +135,8 @@ mod native_node_replacement;
 mod native_path_adapter;
 mod native_services;
 mod native_web;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod native_web_proxy;
 pub mod network_migration;
 pub use miocube_core::encrypted_envelope;
 pub use miocube_core::irc_datagram;

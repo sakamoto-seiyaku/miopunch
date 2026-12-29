@@ -26,6 +26,15 @@ struct Pair {
 }
 impl Pair {
     async fn start(name: &str) -> Result<Self, ClientError> {
+        Self::start_with_mode(name, true).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn start_user_default(name: &str) -> Result<Self, ClientError> {
+        Self::start_with_mode(name, false).await
+    }
+
+    async fn start_with_mode(name: &str, isolated: bool) -> Result<Self, ClientError> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join(name);
         std::fs::create_dir(&root)?;
@@ -79,14 +88,18 @@ impl Pair {
                 [consumer.status().await.node.node_id],
             )
             .await?;
+            let directory = if isolated {
+                pair.root
+                    .join("terminal")
+                    .to_str()
+                    .ok_or("owned path encoding")?
+                    .into()
+            } else {
+                String::new()
+            };
             provider
                 .enable_terminal(TerminalProvider {
-                    directory: pair
-                        .root
-                        .join("terminal")
-                        .to_str()
-                        .ok_or("owned path encoding")?
-                        .into(),
+                    directory,
                     distribution: None,
                 })
                 .await?;
@@ -106,13 +119,28 @@ impl Pair {
         self.consumer.as_ref().unwrap()
     }
     async fn create(&self) -> Result<String, ClientError> {
-        Ok(self
+        self.consumer()
+            .create_terminal_workspace(self.provider().address(), None)
+            .await
+    }
+    #[cfg(target_os = "linux")]
+    async fn create_named(&self, workspace: &str) -> Result<String, ClientError> {
+        self.consumer()
+            .create_terminal_workspace(self.provider().address(), Some(workspace.to_owned()))
+            .await
+    }
+    #[cfg(target_os = "linux")]
+    async fn list(&self) -> Result<Vec<String>, ClientError> {
+        let response = self
             .consumer()
-            .request_terminal(self.provider().address(), TerminalRequest::Create)
-            .await?["workspace"]
-            .as_str()
-            .ok_or("workspace missing")?
-            .into())
+            .request_terminal(self.provider().address(), TerminalRequest::List)
+            .await?;
+        Ok(response["workspaces"]
+            .as_array()
+            .ok_or("workspace list missing")?
+            .iter()
+            .filter_map(|value| value.as_str().map(str::to_owned))
+            .collect())
     }
     async fn attach(&self, workspace: &str) -> Result<String, ClientError> {
         Ok(self.open_workspace(workspace).await?.0)
@@ -678,7 +706,17 @@ async fn owned_terminal_attachment_and_workspace_limits_have_no_extra_effect() {
         pair.end(&workspace).await?;
         let mut workspaces = Vec::new();
         for _ in 0..16 { workspaces.push(pair.create().await?); }
-        if pair.consumer().request_terminal(pair.provider().address(),TerminalRequest::Create).await.is_ok() { return Err("seventeenth workspace accepted".into()); }
+        if pair
+            .consumer()
+            .request_terminal(
+                pair.provider().address(),
+                TerminalRequest::Create { workspace: None },
+            )
+            .await
+            .is_ok()
+        {
+            return Err("seventeenth workspace accepted".into());
+        }
         let response = pair.consumer().request_terminal(pair.provider().address(),TerminalRequest::List).await?;
         let mut actual = response["workspaces"].as_array().ok_or("actual workspace list")?.iter().map(|value|value.as_str().unwrap().to_owned()).collect::<Vec<_>>();
         actual.sort(); workspaces.sort();
@@ -804,5 +842,365 @@ async fn revocation_before_first_ready_reclaims_unacknowledged_workspace() {
     }
     .await;
     let cleanup = pair.close().await;
+    finish(product, cleanup);
+}
+
+#[cfg(target_os = "linux")]
+static USER_TMUX_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(target_os = "linux")]
+struct TmuxSandboxGuard {
+    tmpdir: PathBuf,
+    prev_tmpdir: Option<std::ffi::OsString>,
+    prev_tmux: Option<std::ffi::OsString>,
+    _dir: tempfile::TempDir,
+}
+
+#[cfg(target_os = "linux")]
+impl TmuxSandboxGuard {
+    fn enter() -> Result<Self, ClientError> {
+        let dir = tempfile::tempdir()?;
+        let tmpdir = dir.path().to_path_buf();
+        let prev_tmpdir = std::env::var_os("TMUX_TMPDIR");
+        let prev_tmux = std::env::var_os("TMUX");
+        // SAFETY: Serialized by USER_TMUX_TEST_LOCK; other terminal_lifecycle tests
+        // run in isolated `-S <dir>/server.sock` mode and ignore TMUX_TMPDIR/TMUX.
+        unsafe {
+            std::env::set_var("TMUX_TMPDIR", &tmpdir);
+            std::env::remove_var("TMUX");
+        }
+        Ok(Self {
+            tmpdir,
+            prev_tmpdir,
+            prev_tmux,
+            _dir: dir,
+        })
+    }
+
+    fn tmux(&self, args: &[&str]) -> std::io::Result<std::process::Output> {
+        std::process::Command::new("tmux")
+            .env("TMUX_TMPDIR", &self.tmpdir)
+            .env_remove("TMUX")
+            .args(args)
+            .output()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TmuxSandboxGuard {
+    fn drop(&mut self) {
+        let _ = self.tmux(&["kill-server"]);
+        // SAFETY: Restoring process environment while still under USER_TMUX_TEST_LOCK.
+        unsafe {
+            match &self.prev_tmpdir {
+                Some(value) => std::env::set_var("TMUX_TMPDIR", value),
+                None => std::env::remove_var("TMUX_TMPDIR"),
+            }
+            match &self.prev_tmux {
+                Some(value) => std::env::set_var("TMUX", value),
+                None => std::env::remove_var("TMUX"),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn read_window_collecting(
+    client: &NativeClient,
+    id: &str,
+    needle: &[u8],
+    forbidden: &[u8],
+) -> Result<(), ClientError> {
+    let started = Instant::now();
+    let mut bytes = Vec::new();
+    while started.elapsed() < Duration::from_secs(5) {
+        let response = client.read_terminal(id, Duration::from_millis(100)).await?;
+        if response["message"]["type"] == "bytes" {
+            let chunk: Vec<u8> = serde_json::from_value(response["message"]["data"].clone())?;
+            bytes.extend(chunk);
+            if bytes.len() > 128 * 1024 {
+                return Err("bounded output oracle exceeded".into());
+            }
+            if !forbidden.is_empty() && bytes.windows(forbidden.len()).any(|w| w == forbidden) {
+                return Err(format!(
+                    "cross-talk detected: unexpected output {:?}",
+                    String::from_utf8_lossy(forbidden)
+                )
+                .into());
+            }
+            if bytes.windows(needle.len()).any(|w| w == needle) {
+                return Ok(());
+            }
+        }
+        if response["attached"] != true {
+            return Err("terminal closed before expected output".into());
+        }
+    }
+    Err("expected terminal output not observed within five monotonic seconds".into())
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn user_default_tmux_named_native_exact_target_rename_and_base_index() {
+    let _guard_lock = USER_TMUX_TEST_LOCK.lock().await;
+    let sandbox = TmuxSandboxGuard::enter().expect("sandbox TMUX_TMPDIR");
+    let mut pair = Pair::start_user_default("user-default")
+        .await
+        .expect("fresh user-default terminal pair");
+    let product = async {
+        // 1. Environment probe & provider config DTOs in production user-default mode.
+        let env = pair.provider().terminal_environments_dto().await?;
+        if env.platform != "linux" || !env.tmux_available || env.version.is_none() || !env.active_user_session {
+            return Err(format!("unexpected linux terminal environments dto: {env:?}").into());
+        }
+        let cfg = pair.provider().terminal_provider_config();
+        if !cfg.enabled || !cfg.directory.is_empty() || cfg.distribution.is_some() {
+            return Err(format!("unexpected terminal provider config: {cfg:?}").into());
+        }
+
+        // 2. Unnamed creation uses tmux native session naming ("0").
+        let native = pair.create().await?;
+        if native != "0" {
+            return Err(format!("expected tmux native name \"0\", got {native:?}").into());
+        }
+        if !pair.list().await?.contains(&native) {
+            return Err("native workspace missing from list".into());
+        }
+
+        // 3. Simulate user tmux.conf with base-index 1 & pane-base-index 1.
+        // Pin default-shell/default-command in the sandbox tmux server so host
+        // interactive shells (e.g. zsh with slow rc/ZLE) do not interfere while
+        // still exercising MioCube's production `directory == ""` user-default path.
+        for args in [
+            ["set-option", "-g", "base-index", "1"],
+            ["set-option", "-g", "pane-base-index", "1"],
+            ["set-option", "-g", "default-shell", "/bin/sh"],
+            ["set-option", "-g", "default-command", "/bin/sh"],
+        ] {
+            let out = sandbox.tmux(&args)?;
+            if !out.status.success() {
+                return Err(format!(
+                    "tmux {args:?} failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )
+                .into());
+            }
+        }
+
+        // 4. Named workspace "api-prod" create / base-index 1 verify / reconnect / resize.
+        let prod = pair.create_named("api-prod").await?;
+        if prod != "api-prod" {
+            return Err(format!("expected \"api-prod\", got {prod:?}").into());
+        }
+        let windows_out = sandbox.tmux(&["list-windows", "-t", "=api-prod", "-F", "#{window_index}"])?;
+        if !windows_out.status.success() || String::from_utf8_lossy(&windows_out.stdout).trim() != "1" {
+            return Err(format!(
+                "expected base-index 1 window for api-prod, got {:?}",
+                String::from_utf8_lossy(&windows_out.stdout)
+            )
+            .into());
+        }
+
+        // 5. Duplicate name conflict must be rejected without destroying existing session.
+        if pair.create_named("api-prod").await.is_ok() {
+            return Err("duplicate named workspace creation was accepted".into());
+        }
+
+        let prod_id = pair
+            .consumer()
+            .attach_terminal(pair.provider().address(), "api-prod".into(), 80, 24)
+            .await?["id"]
+            .as_str()
+            .ok_or("prod attachment id")?
+            .to_owned();
+        send(
+            pair.consumer(),
+            &prod_id,
+            "stty -echo; prod_tag=KEEP_PROD; printf '%s_%s\\n' PROD BOOT\n",
+        )
+        .await?;
+        read_until(pair.consumer(), &prod_id, b"PROD_BOOT").await?;
+
+        // Resize must work with base-index 1 (no hardcoded :0).
+        pair.consumer()
+            .send_terminal(
+                &prod_id,
+                TerminalInput::Resize {
+                    columns: 100,
+                    rows: 30,
+                },
+            )
+            .await?;
+        wait_until(Duration::from_secs(5), || {
+            sandbox
+                .tmux(&[
+                    "display-message",
+                    "-p",
+                    "-t",
+                    "=api-prod:",
+                    "#{window_width}x#{window_height}",
+                ])
+                .is_ok_and(|out| {
+                    out.status.success()
+                        && String::from_utf8_lossy(&out.stdout).trim() == "100x30"
+                })
+        })
+        .await?;
+
+        // 6. Prefix-collision isolation: "api" vs "api-prod" concurrently must not cross-talk.
+        let api = pair.create_named("api").await?;
+        if api != "api" {
+            return Err(format!("expected \"api\", got {api:?}").into());
+        }
+        let api_id = pair
+            .consumer()
+            .attach_terminal(pair.provider().address(), "api".into(), 80, 24)
+            .await?["id"]
+            .as_str()
+            .ok_or("api attachment id")?
+            .to_owned();
+        send(
+            pair.consumer(),
+            &api_id,
+            "stty -echo; api_tag=KEEP_API; printf '%s_%s\\n' API BOOT\n",
+        )
+        .await?;
+        read_until(pair.consumer(), &api_id, b"API_BOOT").await?;
+
+        send(pair.consumer(), &api_id, "printf 'ONLY_API_MSG\\n'\n").await?;
+        send(pair.consumer(), &prod_id, "printf 'ONLY_PROD_MSG\\n'\n").await?;
+        read_window_collecting(pair.consumer(), &api_id, b"ONLY_API_MSG", b"ONLY_PROD_MSG")
+            .await?;
+        read_window_collecting(pair.consumer(), &prod_id, b"ONLY_PROD_MSG", b"ONLY_API_MSG")
+            .await?;
+
+        // Resize "api" independently and verify "api-prod" stays at 100x30.
+        pair.consumer()
+            .send_terminal(
+                &api_id,
+                TerminalInput::Resize {
+                    columns: 88,
+                    rows: 22,
+                },
+            )
+            .await?;
+        wait_until(Duration::from_secs(5), || {
+            sandbox
+                .tmux(&[
+                    "display-message",
+                    "-p",
+                    "-t",
+                    "=api:",
+                    "#{window_width}x#{window_height}",
+                ])
+                .is_ok_and(|out| {
+                    out.status.success()
+                        && String::from_utf8_lossy(&out.stdout).trim() == "88x22"
+                })
+        })
+        .await?;
+        let prod_size = sandbox.tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            "=api-prod:",
+            "#{window_width}x#{window_height}",
+        ])?;
+        if String::from_utf8_lossy(&prod_size.stdout).trim() != "100x30" {
+            return Err(format!(
+                "resizing api affected api-prod size: {:?}",
+                String::from_utf8_lossy(&prod_size.stdout)
+            )
+            .into());
+        }
+
+        // Detach and reconnect to "api-prod" to verify retained state.
+        pair.consumer().detach_terminal(&prod_id).await?;
+        pair.consumer().detach_terminal(&api_id).await?;
+        pair.settle_provider().await?;
+
+        let prod_re = pair
+            .consumer()
+            .attach_terminal(pair.provider().address(), "api-prod".into(), 100, 30)
+            .await?["id"]
+            .as_str()
+            .ok_or("prod reattach id")?
+            .to_owned();
+        send(
+            pair.consumer(),
+            &prod_re,
+            "printf 'REATTACH=%s\\n' \"$prod_tag\"\n",
+        )
+        .await?;
+        read_until(pair.consumer(), &prod_re, b"REATTACH=KEEP_PROD").await?;
+        pair.consumer().detach_terminal(&prod_re).await?;
+        pair.settle_provider().await?;
+
+        // 7. Live rename via `tmux rename-session` must reflect immediately in list().
+        let renamed = sandbox.tmux(&["rename-session", "-t", "=api", "api-renamed"])?;
+        if !renamed.status.success() {
+            return Err(format!(
+                "tmux rename-session failed: {}",
+                String::from_utf8_lossy(&renamed.stderr)
+            )
+            .into());
+        }
+        let listed = pair.list().await?;
+        if !listed.iter().any(|name| name == "api-renamed")
+            || listed.iter().any(|name| name == "api")
+        {
+            return Err(format!("rename-session not reflected in list: {listed:?}").into());
+        }
+        let renamed_id = pair
+            .consumer()
+            .attach_terminal(pair.provider().address(), "api-renamed".into(), 80, 24)
+            .await?["id"]
+            .as_str()
+            .ok_or("renamed attach id")?
+            .to_owned();
+        send(
+            pair.consumer(),
+            &renamed_id,
+            "printf 'RENAMED=%s\\n' \"$api_tag\"\n",
+        )
+        .await?;
+        read_until(pair.consumer(), &renamed_id, b"RENAMED=KEEP_API").await?;
+        pair.consumer().detach_terminal(&renamed_id).await?;
+        pair.settle_provider().await?;
+
+        // 8. End all workspaces explicitly.
+        for name in ["api-renamed", "api-prod", native.as_str()] {
+            pair.end(name).await?;
+        }
+        if !pair.list().await?.is_empty() {
+            return Err("workspaces remained after explicit end".into());
+        }
+
+        // 9. Hot-reconfigure provider when no attachments are active.
+        let disabled = pair
+            .provider()
+            .configure_terminal_provider(String::new(), None, false)
+            .await?;
+        if disabled.enabled {
+            return Err("provider remained enabled after disable".into());
+        }
+        let isolated_dir = pair
+            .root
+            .join("reconfigured")
+            .to_str()
+            .ok_or("isolated dir")?
+            .to_owned();
+        let switched = pair
+            .provider()
+            .configure_terminal_provider(isolated_dir.clone(), None, true)
+            .await?;
+        if !switched.enabled || switched.directory != isolated_dir {
+            return Err(format!("hot reconfigure did not take effect: {switched:?}").into());
+        }
+        Ok::<_, ClientError>(())
+    }
+    .await;
+    let cleanup = pair.close().await;
+    drop(sandbox);
     finish(product, cleanup);
 }

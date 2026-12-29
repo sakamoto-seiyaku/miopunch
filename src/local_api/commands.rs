@@ -586,6 +586,65 @@ impl LocalApiServer {
                     .map_err(failed("could not update daily service preferences"))?;
                 Ok(Response::DailySubprefs { subprefs })
             }
+            Request::CreateTerminalWorkspace { peer, workspace } => {
+                let peer_id = resolve(client, peer).await?;
+                let workspace = client
+                    .create_terminal_workspace(
+                        EndpointAddr::new(endpoint(peer_id)?),
+                        workspace.clone(),
+                    )
+                    .await
+                    .map_err(failed("could not create terminal workspace"))?;
+                Ok(Response::TerminalWorkspaceCreated { workspace })
+            }
+            Request::TerminalEnvironments => {
+                let environments = client
+                    .terminal_environments_dto()
+                    .await
+                    .map_err(failed("could not probe terminal environments"))?;
+                Ok(Response::TerminalEnvironments { environments })
+            }
+            Request::ConfigureTerminalProvider {
+                directory,
+                distribution,
+                enabled,
+            } => {
+                let _update = Exclusive::begin(&self.serve_update)?;
+                let config = client
+                    .configure_terminal_provider(
+                        directory.clone(),
+                        distribution.clone(),
+                        *enabled,
+                    )
+                    .await
+                    .map_err(provider_config_failure(
+                        "could not configure terminal provider",
+                    ))?;
+                Ok(Response::TerminalProviderConfigured { config })
+            }
+            Request::ConfigureWebOrigins {
+                origins,
+                trust_roots_pem,
+            } => {
+                let _update = Exclusive::begin(&self.serve_update)?;
+                let (enabled, origins) = client
+                    .configure_web_origins(origins.clone(), trust_roots_pem.clone())
+                    .await
+                    .map_err(provider_config_failure("could not configure web origins"))?;
+                Ok(Response::WebOriginsConfigured { enabled, origins })
+            }
+            Request::OpenWebProxy { peer, url } => {
+                let peer_id = resolve(client, peer).await?;
+                let session = client
+                    .open_web_proxy(EndpointAddr::new(endpoint(peer_id)?), url)
+                    .await
+                    .map_err(open_web_proxy_failure)?;
+                Ok(Response::WebProxyOpened { session })
+            }
+            Request::CloseWebProxy { id } => {
+                let closed = client.close_web_proxy(id).await;
+                Ok(Response::WebProxyClosed { closed })
+            }
             Request::Ping { .. }
             | Request::Status
             | Request::Netcheck
@@ -1986,6 +2045,8 @@ pub async fn read_host_features(
         network_policy,
         local_network_prefs,
         daily_subprefs,
+        web_origins: client.web_origins(),
+        terminal_provider: Some(client.terminal_provider_config()),
     }
 }
 
@@ -2493,6 +2554,42 @@ fn forward_args(
     Ok((bind, target, protocol))
 }
 
+pub(super) fn provider_config_failure(message: &'static str) -> impl FnOnce(ClientError) -> Failure {
+    move |err| {
+        if err
+            .downcast_ref::<io::Error>()
+            .is_some_and(|io_err| io_err.kind() == io::ErrorKind::InvalidInput)
+        {
+            return error(Code::InvalidArgument, err.to_string());
+        }
+        policy_failure(message)(err)
+    }
+}
+
+pub(super) fn open_web_proxy_failure(err: ClientError) -> Failure {
+    if err
+        .downcast_ref::<io::Error>()
+        .is_some_and(|io_err| io_err.kind() == io::ErrorKind::InvalidInput)
+    {
+        return error(Code::InvalidArgument, err.to_string());
+    }
+    failed("could not open web proxy")(err)
+}
+
+fn is_addr_in_use(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(source) = current {
+        if source
+            .downcast_ref::<io::Error>()
+            .is_some_and(|io_err| io_err.kind() == io::ErrorKind::AddrInUse)
+        {
+            return true;
+        }
+        current = source.source();
+    }
+    false
+}
+
 async fn start_forward(
     client: &NativeClient,
     peer: NodeId,
@@ -2503,11 +2600,18 @@ async fn start_forward(
     client
         .start_forwarding(EndpointAddr::new(endpoint(peer)?), protocol, target, bind)
         .await
-        .map_err(|_| {
-            error(
-                Code::Conflict,
-                "could not bind the listener or forwarding access was denied",
-            )
+        .map_err(|err| {
+            if is_addr_in_use(err.as_ref()) {
+                error(
+                    Code::Conflict,
+                    format!("local bind address {bind} is already in use"),
+                )
+            } else {
+                error(
+                    Code::Conflict,
+                    "could not bind the listener or forwarding access was denied",
+                )
+            }
         })
 }
 
@@ -2523,6 +2627,10 @@ fn forward_entry(
     peer: Option<NodeId>,
 ) -> ApiResult<LocalApiForwardEntryDto> {
     let invalid_status = || error(Code::Internal, "invalid native forwarding status");
+    let last_error = value["counters"]["last_error"]
+        .as_str()
+        .or_else(|| value["last_error"].as_str())
+        .map(str::to_owned);
     Ok(LocalApiForwardEntryDto {
         id: native_id(value)?,
         peer: match peer {
@@ -2544,6 +2652,7 @@ fn forward_entry(
             .as_str()
             .ok_or_else(invalid_status)?
             .to_owned(),
+        last_error,
     })
 }
 
