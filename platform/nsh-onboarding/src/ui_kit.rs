@@ -833,7 +833,7 @@ pub(super) fn copy_local_only_secret(secret: &str) -> Result<(), &'static str> {
 
     #[cfg(not(any(target_os = "android", all(windows, feature = "host-runtime"))))]
     {
-        element::set_clipboard(secret.to_owned());
+        let _ = element::set_clipboard_text(secret.to_owned());
         Ok(())
     }
 }
@@ -1180,7 +1180,7 @@ pub fn section_block_header(title: impl Into<String>, p: UiPalette) -> View {
 /// while replacing a flow's body through an NSH dynamic region.
 pub struct ModalBackdropCard {
     compact: bool,
-    modal: Modal,
+    modal: Dialog,
     backdrop: View,
     panel: View,
     body: View,

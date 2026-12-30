@@ -4493,6 +4493,9 @@ fn desktop_input_layout_drag_releases_and_saves_the_moved_tile() {
                 pressure: TouchPoint::default_pressure(phase, true),
                 tilt_x: 0.0,
                 tilt_y: 0.0,
+                coalesced: Vec::new(),
+                eraser: false,
+                barrel: false,
             }],
         }));
         core.component_event(ROOT_ID, EventKind::Touch, &payload);

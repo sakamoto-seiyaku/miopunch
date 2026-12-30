@@ -36,7 +36,7 @@ use nsh_core::{
     prelude::*,
 };
 #[cfg(not(target_os = "android"))]
-use nsh_core::{element, file_dialog::OpenDialog};
+use nsh_core::element;
 #[cfg(any(not(target_os = "android"), feature = "host-runtime", test))]
 use tokio::sync::oneshot;
 
@@ -875,7 +875,7 @@ fn files_view(ui: Ui, peer: Option<String>) -> AnyElement {
                         action_row()
                             .child(file_picker::button(
                                 "选择文件…",
-                                OpenDialog::files().multiple(true),
+                                file_picker::PickerRequest::files().multiple(true),
                                 ui.owner,
                                 move |paths| send(Action::Select(paths)),
                                 move |error| {
@@ -887,7 +887,7 @@ fn files_view(ui: Ui, peer: Option<String>) -> AnyElement {
                             ))
                             .child(file_picker::button(
                                 "选择文件夹…",
-                                OpenDialog::folders().multiple(true),
+                                file_picker::PickerRequest::folders().multiple(true),
                                 ui.owner,
                                 move |paths| send(Action::Select(paths)),
                                 move |error| {
@@ -971,7 +971,7 @@ fn files_view(ui: Ui, peer: Option<String>) -> AnyElement {
                         )
                         .child(file_picker::button(
                             "选择接收文件夹…",
-                            OpenDialog::folders().title("选择接收文件夹"),
+                            file_picker::PickerRequest::folders().title("选择接收文件夹"),
                             ui.owner,
                             move |paths| match <[PathBuf; 1]>::try_from(paths) {
                                 Ok([path]) => {
@@ -1687,9 +1687,9 @@ fn task_controls(
                     file_picker::button(
                         "重新选择源文件…",
                         if directory {
-                            OpenDialog::folders()
+                            file_picker::PickerRequest::folders()
                         } else {
-                            OpenDialog::files()
+                            file_picker::PickerRequest::files()
                         },
                         ui.owner,
                         move |paths| {

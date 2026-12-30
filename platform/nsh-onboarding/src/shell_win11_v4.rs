@@ -20,7 +20,10 @@ use crate::{
         DiagStepTone, capability_fault_hint, evaluate_topbar_health, render_global_fault_banner,
     },
     node::{Action, Snapshot},
-    theme_v4::{fluent_inspector_pane_bg, tabular_text},
+    theme_v4::{
+        fluent_card_inset_shadow, fluent_divider_color, fluent_inspector_pane_bg,
+        fluent_mica_ambient_stops, tabular_text,
+    },
     ui_icons::{FLUENT_ICON_STROKE, UiIcon, icon_view, icon_with_stroke},
     ui_kit::{UiPalette, fluent_content_dialog},
 };
@@ -68,7 +71,7 @@ pub(crate) fn fluent_toggle_switch(
                 .text_right()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::NORMAL)
-                .text_color(p.text_1),
+                .text_color(p.text_2),
         );
     }
 
@@ -133,6 +136,7 @@ pub(crate) fn fluent_secondary_button(
         .bg(p.bg_card)
         .border_1()
         .border_color(p.border_strong)
+        .border_b_color(p.ctrl_border_bottom)
         .hover(move |s| s.bg(p.bg_hover))
         .active(|s| s.opacity(0.85))
         .disabled_style(|s| s.opacity(0.45))
@@ -141,7 +145,7 @@ pub(crate) fn fluent_secondary_button(
         .child(
             text(label)
                 .text_size(px(if compact { 12.0 } else { 12.5 }))
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::NORMAL)
                 .text_color(p.text_1),
         )
         .into_element()
@@ -180,16 +184,12 @@ fn fluent_primary_button(
         .into_element()
 }
 
-fn shell_chrome_bg(p: UiPalette) -> Color {
-    #[cfg(windows)]
-    {
-        let _ = p;
-        Color::TRANSPARENT
-    }
-    #[cfg(not(windows))]
-    {
-        p.bg_rail
-    }
+fn apply_shell_mica_chrome(v: View, p: UiPalette) -> View {
+    let (c1, c2, c3) = fluent_mica_ambient_stops(p);
+    v.bg_linear_to_br()
+        .gradient_from(c1)
+        .gradient_via(c2)
+        .gradient_to(c3)
 }
 
 pub(crate) fn render_screen(ui: Ui, p: UiPalette) -> AnyElement {
@@ -340,14 +340,16 @@ pub(crate) fn render_screen(ui: Ui, p: UiPalette) -> AnyElement {
         })
     });
 
-    view()
-        .relative()
-        .flex_col()
-        .flex_1()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .bg(shell_chrome_bg(p))
-        .child(render_titlebar(ui, p))
+    apply_shell_mica_chrome(
+        view()
+            .relative()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0)),
+        p,
+    )
+    .child(render_titlebar(ui, p))
         .child(body)
         .child(when(
             move || ui.developer_debug.get(),
@@ -462,6 +464,14 @@ fn render_titlebar(ui: Ui, p: UiPalette) -> View {
         }
 
         let (label, kind, is_fault) = status_info.get();
+        // On Devices home, the page header already hosts the authoritative status dropdown;
+        // keep the Win11 titlebar serene unless actively controlling KVM or reporting a fault.
+        if ui.route.with(Route::root) == Route::Devices
+            && !is_fault
+            && matches!(kind, TitleStatusKind::Green | TitleStatusKind::Muted | TitleStatusKind::BlueInfo)
+        {
+            return view().into_element();
+        }
         let (dot, bg, border, ink) = match kind {
             TitleStatusKind::Red => (p.red, p.red_soft, p.red_border, p.red_ink),
             TitleStatusKind::Amber => (p.amber, p.bg_card, p.border, p.text_1),
@@ -509,25 +519,25 @@ fn render_titlebar(ui: Ui, p: UiPalette) -> View {
         .flex_row()
         .flex_shrink_0()
         .items_center()
-        .h(px(38.0))
-        .pl(px(14.0))
+        .h(px(36.0))
+        .pl(px(16.0))
         .bg(Color::TRANSPARENT)
         .child(
             view()
                 .flex_row()
                 .flex_shrink_0()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(10.0))
                 .child(icon_with_stroke(
                     UiIcon::Brand,
-                    18.0,
+                    16.0,
                     p.accent,
                     FLUENT_ICON_STROKE,
                 ))
                 .child(
                     text("MioCube")
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::NORMAL)
                         .text_color(p.text_1),
                 ),
         )
@@ -837,7 +847,7 @@ fn expander_toggle_row(
         .pr(px(50.0))
         .py(px(8.0))
         .border_t_1()
-        .border_t_color(p.border)
+        .border_t_color(fluent_divider_color(p))
         .child(info)
         .child(fluent_toggle_switch(
             Some(SharedString::from(title)),
@@ -867,7 +877,7 @@ fn expander_action_row(
         .pr(px(50.0))
         .py(px(8.0))
         .border_t_1()
-        .border_t_color(p.border)
+        .border_t_color(fluent_divider_color(p))
         .child(
             view()
                 .flex_col()
@@ -1222,14 +1232,17 @@ fn settings_expander_card(
         })
     });
 
-    view()
+    let mut card = view()
         .flex_col()
-        .rounded(px(8.0))
+        .rounded(px(4.0))
         .bg(p.bg_card)
         .border_1()
         .border_color(p.border)
-        .overflow_hidden()
-        .child(parent_row)
+        .overflow_hidden();
+    if let Some(sheen) = fluent_card_inset_shadow(p) {
+        card = card.shadow([sheen]);
+    }
+    card.child(parent_row)
         .child(fault_strip)
         .child(expanded_body)
 }
@@ -1810,25 +1823,25 @@ pub(crate) fn render_day0_shell(ui: Ui, body: AnyElement) -> AnyElement {
         .flex_row()
         .flex_shrink_0()
         .items_center()
-        .h(px(38.0))
-        .pl(px(14.0))
+        .h(px(36.0))
+        .pl(px(16.0))
         .bg(Color::TRANSPARENT)
         .child(
             view()
                 .flex_row()
                 .flex_shrink_0()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(10.0))
                 .child(icon_with_stroke(
                     UiIcon::Brand,
-                    18.0,
+                    16.0,
                     p.accent,
                     FLUENT_ICON_STROKE,
                 ))
                 .child(
                     text("MioCube")
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::NORMAL)
                         .text_color(p.text_1),
                 ),
         )
@@ -1842,13 +1855,15 @@ pub(crate) fn render_day0_shell(ui: Ui, body: AnyElement) -> AnyElement {
         // Reserve 140px safe zone for native Windows Caption Controls (Min/Max/Close).
         .child(view().w(px(140.0)).h_full().flex_shrink_0());
 
-    view()
-        .flex_col()
-        .flex_1()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .bg(shell_chrome_bg(p))
-        .child(titlebar)
+    apply_shell_mica_chrome(
+        view()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0)),
+        p,
+    )
+    .child(titlebar)
         .child(
             view()
                 .flex_col()

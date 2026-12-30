@@ -398,7 +398,7 @@ fn node_identity_row(peer: &str, expanded: Signal<bool>, p: UiPalette) -> View {
                     "复制节点 ID",
                     ButtonVariant::Secondary,
                     p,
-                    move || element::set_clipboard(copy_id.clone()),
+                    move || { let _ = element::set_clipboard_text(copy_id.clone()); },
                 )),
         )
         .child(when(expanded, move || {
@@ -714,7 +714,7 @@ pub(super) fn copy_virtual_address(family: &'static str, address: String, p: UiP
         .child(labeled_icon_button(
             UiIcon::Copy,
             label,
-            move || element::set_clipboard(address.clone()),
+            move || { let _ = element::set_clipboard_text(address.clone()); },
             p,
         ))
 }

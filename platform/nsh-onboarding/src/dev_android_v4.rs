@@ -25,7 +25,7 @@ use miocube_types::{
 use nsh_base::{button, input};
 use nsh_core::{
     Color,
-    element::{AnyElement, dynamic, set_clipboard, when},
+    element::{AnyElement, dynamic, set_clipboard_text, when},
     prelude::*,
 };
 
@@ -1522,7 +1522,7 @@ fn render_peer_detail_sheet(
                                     .items_center()
                                     .justify_center()
                                     .on_press(move || {
-                                        set_clipboard(cmd_copy.clone());
+                                        let _ = set_clipboard_text(cmd_copy.clone());
                                         ui.show_toast(format!("已复制命令：{cmd_copy}"));
                                     })
                                     .child(icon_view(UiIcon::Copy, 18.0, p.accent_ink)),
@@ -1666,7 +1666,7 @@ fn render_peer_detail_sheet(
                                         .items_center()
                                         .justify_center()
                                         .on_press(move || {
-                                            set_clipboard(base_cmd_copy.clone());
+                                            let _ = set_clipboard_text(base_cmd_copy.clone());
                                             ui.show_toast(format!("已复制命令：{base_cmd_copy}"));
                                         })
                                         .child(icon_view(UiIcon::Copy, 18.0, p.accent_ink)),

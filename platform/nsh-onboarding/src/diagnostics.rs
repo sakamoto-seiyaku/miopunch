@@ -825,7 +825,7 @@ fn compact_strip(ui: Ui, summary: Memo<Summary>, p: ui_kit::UiPalette) -> AnyEle
                     ButtonVariant::Secondary,
                     p,
                     move || {
-                        element::set_clipboard(summary.with_untracked(Summary::to_clipboard_text));
+                        let _ = element::set_clipboard_text(summary.with_untracked(Summary::to_clipboard_text));
                         ui.message.set("已复制诊断摘要（不含敏感信息）。".into());
                     },
                 )),
@@ -999,7 +999,7 @@ pub(crate) fn diagnostics_panel(ui: Ui) -> AnyElement {
                     ButtonVariant::Secondary,
                     palette,
                     move || {
-                        element::set_clipboard(summary.with_untracked(Summary::to_clipboard_text));
+                        let _ = element::set_clipboard_text(summary.with_untracked(Summary::to_clipboard_text));
                         ui.message.set("已复制诊断摘要（不含敏感信息）。".into());
                     },
                 )
@@ -1013,10 +1013,12 @@ pub(crate) fn diagnostics_panel(ui: Ui) -> AnyElement {
 fn export_redacted_log(ui: Ui) {
     ui.owner.run(|| {
         spawn(async move {
-            let dialog = nsh_core::file_dialog::SaveDialog::new()
+            let path = match nsh_core::file_dialog::FileDialog::new()
                 .title("导出脱敏日志")
-                .file_name("MioCube-脱敏日志.txt");
-            let path = match element::pick_save_path(dialog).await {
+                .file_name("MioCube-脱敏日志.txt")
+                .save_file()
+                .await
+            {
                 Ok(Some(path)) => path,
                 Ok(None) => return,
                 Err(_) => {

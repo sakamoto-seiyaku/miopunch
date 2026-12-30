@@ -1,10 +1,51 @@
 use std::path::PathBuf;
 
-use nsh_core::{element, file_dialog::OpenDialog, prelude::*};
+use nsh_core::{file_dialog::FileDialog, prelude::*};
+
+#[derive(Clone, Copy)]
+enum PickerKind {
+    Files,
+    Folders,
+}
+
+#[derive(Clone)]
+pub(super) struct PickerRequest {
+    dialog: FileDialog,
+    kind: PickerKind,
+    multiple: bool,
+}
+
+impl PickerRequest {
+    pub(super) fn files() -> Self {
+        Self {
+            dialog: FileDialog::new(),
+            kind: PickerKind::Files,
+            multiple: false,
+        }
+    }
+
+    pub(super) fn folders() -> Self {
+        Self {
+            dialog: FileDialog::new(),
+            kind: PickerKind::Folders,
+            multiple: false,
+        }
+    }
+
+    pub(super) fn multiple(mut self, multiple: bool) -> Self {
+        self.multiple = multiple;
+        self
+    }
+
+    pub(super) fn title(mut self, title: impl Into<String>) -> Self {
+        self.dialog = self.dialog.title(title);
+        self
+    }
+}
 
 pub(super) fn button(
     label: &'static str,
-    dialog: OpenDialog,
+    request: PickerRequest,
     app_owner: Owner,
     selected: impl Fn(Vec<PathBuf>) + Clone + 'static,
     failed: impl Fn(String) + Clone + 'static,
@@ -12,14 +53,28 @@ pub(super) fn button(
     crate::shares::file_control(label, move || {
         // A snapshot update can replace the button while its dialog is open.
         app_owner.run(|| {
-            let dialog = dialog.clone();
+            let request = request.clone();
             let selected = selected.clone();
             let failed = failed.clone();
             spawn(async move {
-                match element::pick_paths(dialog).await {
-                    Ok(Some(paths)) if !paths.is_empty() => selected(paths),
+                let outcome = match (request.kind, request.multiple) {
+                    (PickerKind::Files, true) => request.dialog.open_files().await,
+                    (PickerKind::Files, false) => request
+                        .dialog
+                        .open_file()
+                        .await
+                        .map(|path| path.into_iter().collect()),
+                    (PickerKind::Folders, true) => request.dialog.open_folders().await,
+                    (PickerKind::Folders, false) => request
+                        .dialog
+                        .open_folder()
+                        .await
+                        .map(|path| path.into_iter().collect()),
+                };
+                match outcome {
+                    Ok(paths) if !paths.is_empty() => selected(paths),
                     Ok(_) => (),
-                    Err(error) => failed(error.to_string()),
+                    Err(error) => failed(error),
                 }
             });
         });
@@ -31,7 +86,7 @@ mod tests {
     use super::*;
     use nsh_core::{
         ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, Points, ROOT_ID, Size,
-        time::Clock,
+        element, file_dialog::OpenDialogKind, time::Clock,
     };
     use std::time::{Duration, SystemTime};
 
@@ -49,7 +104,7 @@ mod tests {
                     .child(text(format!("refresh {}", snapshot.get())))
                     .child(button(
                         "选择文件…",
-                        OpenDialog::files().multiple(true),
+                        PickerRequest::files().multiple(true),
                         app_owner,
                         move |paths| picked.set(paths),
                         |error| panic!("file dialog failed: {error}"),
@@ -95,10 +150,11 @@ mod tests {
                 MountItem::Command {
                     id: ROOT_ID,
                     command: Command::FileRequest { id, request },
-                } if *request
-                    == nsh_core::file_dialog::FileRequest::OpenDialog(
-                        OpenDialog::files().multiple(true),
-                    ) =>
+                } if matches!(
+                    request.as_ref(),
+                    nsh_core::file_dialog::FileRequest::OpenDialog(dialog)
+                        if dialog.kind == OpenDialogKind::Files && dialog.multiple
+                ) =>
                 {
                     Some(id)
                 }

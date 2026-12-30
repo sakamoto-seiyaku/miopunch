@@ -176,7 +176,8 @@ def compile_dex(args, work):
     d8 = build_tools_jar(args.build_tools, "d8.jar")
     classes = work / "nsh-classes"
     classes.mkdir()
-    run(jdk_tool("javac"), "--release", "8", "-encoding", "UTF-8", "-classpath", args.android_jar,
+    run(jdk_tool("javac"), "--release", "17", "-Xlint:-options", "-encoding", "UTF-8",
+        "-classpath", args.android_jar,
         "-d", classes, *sorted(nsh_java.rglob("*.java")))
     # Kotlin's classpath and the primary DEX share this one javac output.
     nsh_classes = work / "nsh-classes.jar"

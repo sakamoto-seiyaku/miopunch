@@ -17,7 +17,7 @@ use nsh_base::button;
 use nsh_core::element::{FileDragEvent, FileDropEvent};
 use nsh_core::{
     Color, PointerEvents,
-    element::{AnyElement, dynamic, each, set_clipboard, when},
+    element::{AnyElement, dynamic, each, set_clipboard_text, when},
     prelude::*,
 };
 
@@ -27,7 +27,10 @@ use crate::{
     node::{Action, Device, PendingRequest, Snapshot},
     shell_win11_v4::fluent_toggle_switch,
     terminal_launch::{self, LaunchOutcome},
-    theme_v4::{PlatformSkin, screen_thumb_gradient, tabular_text},
+    theme_v4::{
+        PlatformSkin, fluent_card_inset_shadow, fluent_stage_border, screen_thumb_gradient,
+        tabular_text,
+    },
     ui_icons::{FLUENT_ICON_STROKE, UiIcon, icon_view, icon_with_stroke},
     ui_kit::{
         ButtonVariant, UiPalette, action_button_sm, empty_state, grouped_node_id, ios_switch,
@@ -942,7 +945,7 @@ fn render_win11_daily_header(
             .child(
                 tabular_text(h.pill_label)
                     .text_size(px(12.0))
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(p.text_1),
             )
             .child(icon_with_stroke(
@@ -968,13 +971,13 @@ fn render_win11_daily_header(
                 .flex_row()
                 .flex_shrink_0()
                 .items_center()
-                .gap(px(5.0))
+                .gap(px(6.0))
                 .h(px(28.0))
                 .px(px(9.0))
                 .rounded(px(4.0))
-                .bg(p.amber_soft)
+                .bg(Color::TRANSPARENT)
                 .border_1()
-                .border_color(p.amber_border)
+                .border_color(Color::TRANSPARENT)
                 .hover(move |s| s.bg(p.bg_hover))
                 .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
                 .on_press(move || {
@@ -984,19 +987,13 @@ fn render_win11_daily_header(
                         ui.open_diag(None);
                     }
                 })
-                .child(view().size(px(6.0)).flex_shrink_0().rounded_full().bg(p.amber))
+                .child(view().size(px(7.0)).flex_shrink_0().rounded_full().bg(p.amber))
                 .child(
                     tabular_text(label)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.amber_ink),
-                )
-                .child(icon_with_stroke(
-                    UiIcon::ChevronRight,
-                    11.0,
-                    p.amber_ink,
-                    FLUENT_ICON_STROKE,
-                )),
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(p.text_2),
+                ),
         )
     });
 
@@ -1159,23 +1156,27 @@ fn win11_mini_tiles_strip(
                 })
             });
 
+            let mut tile = view()
+                .flex_col()
+                .justify_between()
+                .gap(px(if compact { 4.0 } else { 5.0 }))
+                .px(px(if compact { 9.0 } else { 12.0 }))
+                .py(px(if compact { 8.0 } else { 10.0 }))
+                .rounded(px(6.0))
+                .bg(p.bg_card)
+                .border_1()
+                .border_color(move || {
+                    if svc_fault.with(Option::is_some) {
+                        p.amber_border
+                    } else {
+                        p.border
+                    }
+                });
+            if let Some(sheen) = fluent_card_inset_shadow(p) {
+                tile = tile.shadow([sheen]);
+            }
             grid = grid.child(
-                view()
-                    .flex_col()
-                    .justify_between()
-                    .gap(px(if compact { 6.0 } else { 8.0 }))
-                    .px(px(if compact { 10.0 } else { 12.0 }))
-                    .py(px(if compact { 8.0 } else { 10.0 }))
-                    .rounded(px(8.0))
-                    .bg(p.bg_card)
-                    .border_1()
-                    .border_color(move || {
-                        if svc_fault.with(Option::is_some) {
-                            p.amber_border
-                        } else {
-                            p.border
-                        }
-                    })
+                tile
                     .child(
                         view()
                             .flex_row()
@@ -1189,7 +1190,7 @@ fn win11_mini_tiles_strip(
                                     ))))
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(7.0))
                                     .flex_1()
                                     .min_w(px(0.0))
                                     .bg(Color::TRANSPARENT)
@@ -1201,15 +1202,17 @@ fn win11_mini_tiles_strip(
                                         icon_with_stroke(
                                             icon,
                                             15.0,
-                                            if svc_on.get() { p.accent } else { p.text_2 },
+                                            if svc_on.get() { p.text_2 } else { p.text_3 },
                                             FLUENT_ICON_STROKE,
                                         )
                                     }))
                                     .child(
                                         text(title)
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text_1)
+                                            .text_size(px(if compact { 12.0 } else { 13.0 }))
+                                            .font_weight(FontWeight::NORMAL)
+                                            .text_color(move || {
+                                                if svc_on.get() { p.text_1 } else { p.text_3 }
+                                            })
                                             .truncate(),
                                     ),
                             )
@@ -1242,12 +1245,12 @@ fn win11_mini_tiles_strip(
                                 tabular_text(move || {
                                     daily_service_short_status(ui, svc, paused.get())
                                 })
-                                .text_size(px(11.0))
+                                .text_size(px(11.5))
                                 .text_color(move || {
                                     if svc_fault.with(Option::is_some) {
                                         p.amber_ink
                                     } else {
-                                        p.text_3
+                                        p.text_2
                                     }
                                 })
                                 .truncate(),
@@ -2131,12 +2134,11 @@ fn peer_health_pill(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                     .flex_shrink_0()
                     .items_center()
                     .gap(px(3.0))
-                    .h(px(22.0))
-                    .px(px(6.0))
+                    .h(px(20.0))
+                    .px(px(5.0))
+                    .ml(px(-5.0))
                     .rounded(px(4.0))
-                    .bg(p.amber_soft)
-                    .border_1()
-                    .border_color(p.amber_border)
+                    .bg(Color::TRANSPARENT)
                     .hover(move |s| s.bg(p.bg_hover))
                     .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
                     .on_press(move || {
@@ -2144,8 +2146,8 @@ fn peer_health_pill(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                     })
                     .child(
                         tabular_text(calm_label)
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::NORMAL)
                             .text_color(p.amber_ink),
                     )
                     .child(icon_with_stroke(
@@ -2288,15 +2290,21 @@ fn screen_thumb_view(
     let is_android_touch = skin == PlatformSkin::Material3Android;
     let is_win11 = skin == PlatformSkin::FluentWin11;
     let show_hover = hovered && !is_android_touch;
-    let mut thumb = view()
+    let thumb = view()
         .relative()
         .w(px(w))
         .h(px(h))
         .p(px(6.0))
-        .rounded(px(if is_win11 { 4.0 } else { 9.0 }))
-        .border(px(if is_win11 { 1.5 } else { 2.5 }))
+        .rounded(px(if is_win11 { 6.0 } else { 9.0 }))
+        .border(px(if is_win11 { 1.0 } else { 2.5 }))
         .border_color(if show_hover {
             p.accent
+        } else if is_win11 {
+            if dark {
+                Color::rgba(255, 255, 255, 28)
+            } else {
+                Color::rgba(255, 255, 255, 115)
+            }
         } else if dark {
             p.border_strong
         } else {
@@ -2305,11 +2313,10 @@ fn screen_thumb_view(
         .bg_linear_to_br()
         .gradient_from(c1)
         .gradient_via(c2)
-        .gradient_to(c3);
-    if !is_win11 {
-        thumb = thumb.shadow([BoxShadow {
-            offset_y: px(6.0),
-            blur: px(16.0),
+        .gradient_to(c3)
+        .shadow([BoxShadow {
+            offset_y: px(if is_win11 { 6.0 } else { 6.0 }),
+            blur: px(if is_win11 { 16.0 } else { 16.0 }),
             color: if show_hover {
                 p.accent_border
             } else {
@@ -2317,7 +2324,6 @@ fn screen_thumb_view(
             },
             ..BoxShadow::default()
         }]);
-    }
     thumb
         .flex_col()
         .justify_between()
@@ -2595,13 +2601,17 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
     let stage = view()
         .w_full()
         .h(move || {
-            let base = if is_win11 { 140.0 } else { 156.0 };
+            let base = if is_win11 { 134.0 } else { 156.0 };
             px(if any_inspected.get() { base * 0.88 } else { base })
         })
         .rounded(px(if is_win11 { 4.0 } else { 14.0 }))
         .bg(p.bg_subtle)
         .border_1()
-        .border_color(p.border)
+        .border_color(if is_win11 {
+            fluent_stage_border(p)
+        } else {
+            p.border
+        })
         .relative()
         .overflow_hidden()
         .child(dynamic(move || {
@@ -2780,8 +2790,12 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
                         )
                         .child(
                             text(move || row.with(|r| device_label(&r.device)))
-                                .text_size(px(15.5))
-                                .font_weight(FontWeight::BOLD)
+                                .text_size(px(if is_win11 { 14.0 } else { 15.5 }))
+                                .font_weight(if is_win11 {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::BOLD
+                                })
                                 .text_color(p.text_1)
                                 .truncate(),
                         ),
@@ -2915,14 +2929,17 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
             text("发文件")
                 .text_size(px(if is_win11 { 12.5 } else { 13.0 }))
                 .font_weight(if is_win11 {
-                    FontWeight::MEDIUM
+                    FontWeight::NORMAL
                 } else {
                     FontWeight::SEMIBOLD
                 })
                 .text_color(p.text_1),
         );
     if is_win11 {
-        send_btn = send_btn.border_1().border_color(p.border_strong);
+        send_btn = send_btn
+            .border_1()
+            .border_color(p.border_strong)
+            .border_b_color(p.ctrl_border_bottom);
     }
 
     let mut more_btn = button()
@@ -2948,7 +2965,10 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
             PlatformSkin::AppleDesktop => icon_view(UiIcon::MoreH, 15.0, p.text_2).into_element(),
         }));
     if is_win11 {
-        more_btn = more_btn.border_1().border_color(p.border_strong);
+        more_btn = more_btn
+            .border_1()
+            .border_color(p.border_strong)
+            .border_b_color(p.ctrl_border_bottom);
     }
 
     let actions = view()
@@ -2983,7 +3003,11 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
                 p.border
             }
         });
-    if !is_win11 {
+    if is_win11 {
+        if let Some(sheen) = fluent_card_inset_shadow(p) {
+            card_view = card_view.shadow([sheen]);
+        }
+    } else {
         card_view = card_view.shadow([card_shadow(dark)]);
     }
     let card_view = card_view
@@ -3154,7 +3178,10 @@ fn headless_device_bar(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette) 
             PlatformSkin::AppleDesktop => icon_view(UiIcon::MoreH, 15.0, p.text_2).into_element(),
         }));
     if is_win11 {
-        more_btn = more_btn.border_1().border_color(p.border_strong);
+        more_btn = more_btn
+            .border_1()
+            .border_color(p.border_strong)
+            .border_b_color(p.ctrl_border_bottom);
     }
 
     let bar = bar
@@ -3581,7 +3608,7 @@ fn mesh_ip_pill(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette) -> AnyE
                     .justify_center()
                     .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
                     .on_press(move || {
-                        set_clipboard(ip_copy.clone());
+                        let _ = set_clipboard_text(ip_copy.clone());
                         ui.show_toast(format!("已复制私网地址 {}", ip_copy));
                     })
                     .child(
@@ -3616,7 +3643,7 @@ fn mesh_ip_pill(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette) -> AnyE
                 .items_center()
                 .justify_center()
                 .on_press(move || {
-                    set_clipboard(ip_copy.clone());
+                    let _ = set_clipboard_text(ip_copy.clone());
                     ui.show_toast(format!("已复制私网地址 {}", ip_copy));
                 })
                 .child(

@@ -25,8 +25,8 @@ host-runtime = [
 
 [dependencies]
 miocube-native = { path = "../..", optional = true }
-nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1" }
-nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
+nsh-core = { git = "https://github.com/longbridge/nsh", tag = "v0.11.1" }
+nsh-base = { git = "https://github.com/longbridge/nsh", tag = "v0.11.1", default-features = false }
 tokio = { version = "1.52.3", features = ["sync"] }
 serde_json = "1.0.151"
 miocube-types = { path = "../../crates/miocube-types" }
@@ -39,18 +39,18 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 miocube-share-ipc = { path = "../../crates/miocube-share-ipc" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-nsh-platform-web = { optional = true, git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
+nsh-platform-web = { optional = true, git = "https://github.com/longbridge/nsh", tag = "v0.11.1", default-features = false }
 wasm-bindgen = { version = "=0.2.129", optional = true }
 wasm-bindgen-futures = { version = "0.4.79", optional = true }
 js-sys = { version = "0.3.106", optional = true }
 web-sys = { version = "0.3.79", optional = true, features = ["Window", "Document", "Location", "Navigator", "Clipboard", "Storage", "console"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux = { optional = true, git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
+nsh-platform-linux = { optional = true, git = "https://github.com/longbridge/nsh", tag = "v0.11.1", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 url = "=2.5.9"
-nsh-platform-windows = { optional = true, git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
+nsh-platform-windows = { optional = true, git = "https://github.com/longbridge/nsh", tag = "v0.11.1", default-features = false }
 windows = { optional = true, version = "=0.62.2", features = [
     "ApplicationModel", "ApplicationModel_Activation", "ApplicationModel_DataTransfer",
     "ApplicationModel_DataTransfer_ShareTarget", "Foundation", "Storage", "Storage_Search", "Storage_Streams",
@@ -60,7 +60,7 @@ windows = { optional = true, version = "=0.62.2", features = [
 ] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-nsh-platform-android = { git = "https://github.com/longbridge/nsh", tag = "v0.6.1", default-features = false }
+nsh-platform-android = { git = "https://github.com/longbridge/nsh", tag = "v0.11.1", default-features = false }
 
 [patch.crates-io]
 swarm-discovery = { path = "../../vendor/swarm-discovery" }

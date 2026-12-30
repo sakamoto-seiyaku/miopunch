@@ -423,7 +423,7 @@ class MioCubeAppActivity : Activity() {
     }
 }
 
-/** AppActivity is final and its standalone hooks are package-private in pinned NSH v0.6.1. */
+/** AppActivity is final and its standalone hooks are package-private in pinned NSH v0.11.1. */
 private object NshShell {
     private val devActivity = Class.forName("com.longbridge.nsh.DevActivity")
     private val edge = devActivity.getDeclaredMethod("edgeToEdge", Activity::class.java).apply { isAccessible = true }

@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub(crate) mod android_bridge;
 #[cfg(target_os = "android")]
 pub mod android_stream_host;
@@ -190,6 +192,10 @@ pub(crate) struct Ui {
     external_share: Signal<Option<PendingExternalShare>>,
     #[cfg(windows)]
     quitting: Signal<bool>,
+    #[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
+    main_window_open: Signal<bool>,
+    #[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
+    main_window_ref: Signal<Option<element::desktop::WindowRef>>,
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     pub(crate) desktop_input: desktop_input::Panel,
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
@@ -559,6 +565,10 @@ impl Ui {
             external_share: signal(None),
             #[cfg(windows)]
             quitting: signal(false),
+            #[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
+            main_window_open: signal(!initial_window_hidden()),
+            #[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
+            main_window_ref: signal(None),
             #[cfg(any(windows, test, not(feature = "host-runtime")))]
             desktop_input: desktop_input::Panel::new(),
             #[cfg(any(windows, test, not(feature = "host-runtime")))]
@@ -675,7 +685,7 @@ impl Ui {
                     // put an old draft in front of the user as the Explorer result.
                     self.external_share.set(None);
                     self.open_files(None);
-                    element::desktop::main_window().focus();
+                    self.present_main_window();
                 }
             }
         });
@@ -741,6 +751,11 @@ impl Ui {
             self.system_accent_rgb.get_untracked(),
         );
         ui_kit::apply_v3_theme_with_palette(dark, palette);
+        nsh_core::prelude::set_color_scheme(match next.appearance {
+            theme_v4::AppearanceMode::System => nsh_core::prelude::Appearance::System,
+            theme_v4::AppearanceMode::Light => nsh_core::prelude::Appearance::Light,
+            theme_v4::AppearanceMode::Dark => nsh_core::prelude::Appearance::Dark,
+        });
         theme_v4::sync_native_window_theme(dark);
         android_bridge::set_system_bar_appearance(dark);
         if self.preferences.with_untracked(Option::is_some) {
@@ -3132,9 +3147,30 @@ impl Ui {
         }
     }
 
+    #[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
+    fn present_main_window(self) {
+        #[cfg(windows)]
+        node::TRAY_HIDDEN.store(false, std::sync::atomic::Ordering::Release);
+        if !self.main_window_open.get_untracked() {
+            self.main_window_open.set(true);
+        } else if let Some(window) = self.main_window_ref.get_untracked() {
+            window.focus();
+        }
+    }
+
+    #[cfg(windows)]
+    fn hide_main_window(self) {
+        node::TRAY_HIDDEN.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(window) = self.main_window_ref.get_untracked() {
+            window.hide();
+        }
+    }
+
     #[cfg(all(target_os = "linux", feature = "linux-gui"))]
     fn close_interface(self) {
-        element::desktop::main_window().minimize();
+        if let Some(window) = self.main_window_ref.get_untracked() {
+            window.minimize();
+        }
     }
 
     #[cfg(all(target_os = "linux", feature = "linux-gui"))]
@@ -3149,8 +3185,7 @@ impl Ui {
             return;
         }
         if self.close_to_tray.get_untracked() {
-            node::TRAY_HIDDEN.store(true, std::sync::atomic::Ordering::Release);
-            element::desktop::main_window().hide();
+            self.hide_main_window();
         } else if self
             .state
             .with(|state| state.runtime_mode.is_service_attached())
@@ -3192,7 +3227,7 @@ impl Ui {
                         if !self.state.with_untracked(|s| s.exit_pending) {
                             self.notifications.suspended.set(false);
                         }
-                        element::desktop::main_window().focus();
+                        self.present_main_window();
                         self.message.set(match result {
                             Ok(Err(error)) => error,
                             _ => "界面未能正常退出。".into(),
@@ -3433,7 +3468,18 @@ pub fn App(_props: AppProps) -> impl IntoElement {
     }
     #[cfg(feature = "host-runtime")]
     let Some(base) = default_data_dir() else {
-        return view().child(text("应用数据目录不可用。"));
+        #[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
+        {
+            return element::desktop::window()
+                .id("main")
+                .title("MioCube")
+                .content(|| view().child(text("应用数据目录不可用。")))
+                .into_element();
+        }
+        #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-gui"))))]
+        {
+            return view().child(text("应用数据目录不可用。")).into_element();
+        }
     };
     #[cfg(feature = "host-runtime")]
     let worker = worker(base);
@@ -3472,10 +3518,17 @@ pub fn App(_props: AppProps) -> impl IntoElement {
     });
     effect(move || {
         let (dark, palette) = ui.palette_and_dark();
+        let appearance = ui.theme_config.get().appearance;
         ui_kit::apply_v3_theme_with_palette(dark, palette);
+        nsh_core::prelude::set_color_scheme(match appearance {
+            theme_v4::AppearanceMode::System => nsh_core::prelude::Appearance::System,
+            theme_v4::AppearanceMode::Light => nsh_core::prelude::Appearance::Light,
+            theme_v4::AppearanceMode::Dark => nsh_core::prelude::Appearance::Dark,
+        });
         theme_v4::sync_native_window_theme(dark);
         android_bridge::set_system_bar_appearance(dark);
     });
+    #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-gui"))))]
     effect(move || {
         let win = element::window();
         ui.devices_home.width.set(win.width.0);
@@ -3491,7 +3544,12 @@ pub fn App(_props: AppProps) -> impl IntoElement {
         std::env::var("MIOCUBE_DEBUG_UI").as_deref() == Ok("1"),
     );
     #[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
-    keep_window_background(ui);
+    {
+        element::desktop::set_quit_mode(nsh_core::desktop::QuitMode::Explicit);
+        element::desktop::on_reopen(move || ui.present_main_window());
+        #[cfg(all(target_os = "linux", feature = "linux-gui"))]
+        element::desktop::on_quit_request(move || ui.quit());
+    }
     #[cfg(windows)]
     {
         let tray_state = computed(move || {
@@ -3559,17 +3617,93 @@ pub fn App(_props: AppProps) -> impl IntoElement {
         }
     });
 
-    let root = view()
-        .flex_1()
-        .flex_col()
-        .min_h(px(0.0))
-        .bg(move || window_root_bg(ui.skin(), ui.palette()))
-        .text_color(move || ui.palette().text_1)
-        .text_size(px(13.5))
-        .child(ui.scoped_screen());
-    #[cfg(not(target_os = "android"))]
-    let root = root.p_safe_area();
-    root
+    #[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
+    {
+        use nsh_core::{
+            Size,
+            desktop::{WindowAttributes},
+        };
+        let mut attributes = WindowAttributes::default();
+        attributes.close_on_press = Some(false);
+        attributes.min_size = Some(Some(Size::new(Points(640.0), Points(480.0))));
+        #[cfg(windows)]
+        {
+            use nsh_core::desktop::{Backdrop, TitleBarOptions, TitleBarStyle};
+            // Unified Win11 Fluent 2 title bar: the app draws the 38pt chrome bar up to
+            // the top edge while Windows keeps native caption controls & Snap Layouts.
+            let mut title_bar = TitleBarOptions::default();
+            title_bar.style = TitleBarStyle::Hidden;
+            title_bar.height = Some(Points(38.0));
+            attributes.title_bar = Some(title_bar);
+            attributes.backdrop = Some(Backdrop::Window);
+        }
+        element::desktop::window()
+            .id("main")
+            .title("MioCube")
+            .default_size(Size::new(Points(1240.0), Points(780.0)))
+            .open(ui.main_window_open)
+            .attributes(attributes)
+            .on_close_press(move |_| {
+                let scope = ui.state.with_untracked(|snapshot| snapshot.scope);
+                Ui { scope, ..ui }.close_interface();
+            })
+            .content(move || {
+                let win = element::desktop::current_window();
+                ui.main_window_ref.set(Some(win.clone()));
+                element::cleanup(move || {
+                    ui.main_window_ref.try_set(None);
+                });
+                #[cfg(windows)]
+                {
+                    win.on_focus_change(move |focused| {
+                        if focused {
+                            node::TRAY_HIDDEN.store(false, std::sync::atomic::Ordering::Release);
+                        }
+                    });
+                    theme_v4::sync_native_window_theme(ui.palette_and_dark().0);
+                }
+                let win_for_size = win.clone();
+                effect(move || {
+                    if let Some(state) = win_for_size.state() {
+                        let bounds = state.bounds;
+                        if bounds.size.width.0 > 0.0 && bounds.size.height.0 > 0.0 {
+                            ui.devices_home.width.set(bounds.size.width.0);
+                            ui.devices_home.height.set(bounds.size.height.0);
+                        }
+                    } else {
+                        let size = element::window();
+                        if size.width.0 > 0.0 && size.height.0 > 0.0 {
+                            ui.devices_home.width.set(size.width.0);
+                            ui.devices_home.height.set(size.height.0);
+                        }
+                    }
+                });
+                view()
+                    .flex_1()
+                    .flex_col()
+                    .min_h(px(0.0))
+                    .bg(move || window_root_bg(ui.skin(), ui.palette()))
+                    .text_color(move || ui.palette().text_1)
+                    .text_size(px(13.5))
+                    .p_safe_area()
+                    .child(ui.scoped_screen())
+            })
+            .into_element()
+    }
+    #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-gui"))))]
+    {
+        let root = view()
+            .flex_1()
+            .flex_col()
+            .min_h(px(0.0))
+            .bg(move || window_root_bg(ui.skin(), ui.palette()))
+            .text_color(move || ui.palette().text_1)
+            .text_size(px(13.5))
+            .child(ui.scoped_screen());
+        #[cfg(not(target_os = "android"))]
+        let root = root.p_safe_area();
+        root.into_element()
+    }
 }
 
 fn window_root_bg(skin: theme_v4::PlatformSkin, p: UiPalette) -> Color {
@@ -3636,31 +3770,23 @@ pub fn tray_menu_labels(background_controls: bool, paused: bool) -> Vec<&'static
 }
 
 #[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
-fn keep_window_background(ui: Ui) {
-    use element::desktop::main_window;
-    use nsh_core::desktop::WindowAttributes;
+static INITIAL_WINDOW_HIDDEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-    let window = main_window();
-    let mut attributes = WindowAttributes::default();
-    attributes.close_on_press = Some(false);
-    window.set(attributes);
-    #[cfg(windows)]
-    window.on_focus_change(move |focused| {
-        if focused {
-            node::TRAY_HIDDEN.store(false, std::sync::atomic::Ordering::Release);
-        }
-    });
-    window.on_close_press(move |_| {
-        let scope = ui.state.with_untracked(|snapshot| snapshot.scope);
-        Ui { scope, ..ui }.close_interface()
-    });
-    #[cfg(all(target_os = "linux", feature = "linux-gui"))]
-    element::desktop::on_quit_request(move || ui.quit());
+#[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
+fn initial_window_hidden() -> bool {
+    INITIAL_WINDOW_HIDDEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(windows)]
+pub fn set_initial_window_hidden(hidden: bool) {
+    INITIAL_WINDOW_HIDDEN.store(hidden, std::sync::atomic::Ordering::Release);
+    node::TRAY_HIDDEN.store(hidden, std::sync::atomic::Ordering::Release);
 }
 
 #[cfg(windows)]
 fn apply_tray_menu(ui: Ui, background_controls: bool, paused: bool, can_quit: bool, pending: bool) {
-    use element::desktop::{MenuItem, main_window, set_tray, tray};
+    use element::desktop::{MenuItem, set_tray, tray};
 
     let items: Vec<MenuItem> = tray_menu_descriptors(background_controls, paused)
         .into_iter()
@@ -3668,9 +3794,11 @@ fn apply_tray_menu(ui: Ui, background_controls: bool, paused: bool, can_quit: bo
             !pending || matches!(action, TrayMenuAction::Open | TrayMenuAction::Quit)
         })
         .map(|(label, action)| match action {
-            TrayMenuAction::Open => MenuItem::new(label).on_select(|| main_window().focus()),
+            TrayMenuAction::Open => {
+                MenuItem::new(label).on_select(move || ui.present_main_window())
+            }
             TrayMenuAction::OpenDiag => MenuItem::new(label).on_select(move || {
-                main_window().focus();
+                ui.present_main_window();
                 ui.open_diag(None);
             }),
             TrayMenuAction::PauseNetwork => {
@@ -3699,7 +3827,7 @@ fn apply_tray_menu(ui: Ui, background_controls: bool, paused: bool, can_quit: bo
     set_tray(
         tray()
             .tooltip(tooltip)
-            .on_click(|_| main_window().focus())
+            .on_click(move |_| ui.present_main_window())
             .menu(items),
     );
 }

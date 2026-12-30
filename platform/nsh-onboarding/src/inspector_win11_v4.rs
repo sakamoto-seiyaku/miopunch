@@ -10,7 +10,7 @@ use miocube_types::{
 use nsh_base::button;
 use nsh_core::{
     Color,
-    element::{AnyElement, dynamic, set_clipboard, when},
+    element::{AnyElement, dynamic, set_clipboard_text, when},
     prelude::*,
 };
 
@@ -733,7 +733,7 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
         .px(px(12.0))
         .py(px(10.0))
         .border_t_1()
-        .border_t_color(p.border)
+        .border_t_color(crate::theme_v4::fluent_divider_color(p))
         .child(
             view()
                 .flex_row()
@@ -887,7 +887,7 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                 .px(px(12.0))
                 .py(px(11.0))
                 .border_t_1()
-                .border_t_color(p.border)
+                .border_t_color(crate::theme_v4::fluent_divider_color(p))
                 .bg(Color::TRANSPARENT)
                 .hover(move |s| s.bg(p.bg_hover))
                 .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
@@ -1213,7 +1213,7 @@ fn render_governance_subpage(ui: Ui, peer_id: String, p: UiPalette) -> AnyElemen
                         .text_color(p.text_1),
                 )
                 .child(fluent_secondary_button("复制", true, true, p, move || {
-                    set_clipboard(id_copy.clone());
+                    let _ = set_clipboard_text(id_copy.clone());
                     ui.show_toast("已复制节点 ID".into());
                 })),
         )
@@ -1389,7 +1389,7 @@ fn render_governance_subpage(ui: Ui, peer_id: String, p: UiPalette) -> AnyElemen
                     .gap(px(8.0))
                     .p(px(12.0))
                     .border_t_1()
-                    .border_t_color(p.border)
+                    .border_t_color(crate::theme_v4::fluent_divider_color(p))
                     .bg(p.bg_subtle)
                     .child(text(note).text_size(px(11.5)).text_color(p.text_2))
                     .child(

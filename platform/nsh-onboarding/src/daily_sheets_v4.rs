@@ -31,10 +31,7 @@ use nsh_base::button;
     not(target_os = "android"),
     any(windows, test, not(feature = "host-runtime"))
 ))]
-use nsh_core::{
-    element::pick_paths,
-    file_dialog::OpenDialog,
-};
+use nsh_core::file_dialog::FileDialog;
 use nsh_core::{
     Color,
     element::{AnyElement, dynamic, each, set_interval, when},
@@ -2221,15 +2218,16 @@ pub(crate) fn render_files_sheet(ui: Ui, p: UiPalette) -> AnyElement {
             let on_change = move || {
                 owner.run(|| {
                     spawn(async move {
-                        let dialog = OpenDialog::folders().title("选择文件保存位置");
-                        match pick_paths(dialog).await {
-                            Ok(Some(paths)) => {
-                                if let Some(path) = paths.into_iter().next() {
-                                    ui.send(Action::Files(crate::shares::Action::SetReceiveFolder(
-                                        chosen_directory(path),
-                                    )));
-                                    ui.show_toast("已更新文件保存位置".to_owned());
-                                }
+                        match FileDialog::new()
+                            .title("选择文件保存位置")
+                            .open_folder()
+                            .await
+                        {
+                            Ok(Some(path)) => {
+                                ui.send(Action::Files(crate::shares::Action::SetReceiveFolder(
+                                    chosen_directory(path),
+                                )));
+                                ui.show_toast("已更新文件保存位置".to_owned());
                             }
                             Ok(None) => (),
                             Err(error) => {
@@ -4999,7 +4997,7 @@ pub(crate) fn render_send_file_sheet(ui: Ui, peer: Option<String>, p: UiPalette)
         #[cfg(windows)]
         {
             let drag_over = signal(false);
-            let launch_pick = move |dialog: nsh_core::file_dialog::OpenDialog| {
+            let launch_pick = move |folders: bool| {
                 let Some(target) = selected_peer.get_untracked() else {
                     ui.show_toast("请先选择一台接收设备".into());
                     return;
@@ -5007,8 +5005,13 @@ pub(crate) fn render_send_file_sheet(ui: Ui, peer: Option<String>, p: UiPalette)
                 let prev_sel = ui.state.with_untracked(|s| s.files.selection_id());
                 ui.owner.run(move || {
                     spawn(async move {
-                        match nsh_core::element::pick_paths(dialog).await {
-                            Ok(Some(paths)) if !paths.is_empty() => {
+                        let outcome = if folders {
+                            FileDialog::new().open_folders().await
+                        } else {
+                            FileDialog::new().open_files().await
+                        };
+                        match outcome {
+                            Ok(paths) if !paths.is_empty() => {
                                 pending_submit.set(Some((target, prev_sel)));
                                 ui.send(Action::Files(crate::shares::Action::Select(paths)));
                             }
@@ -5016,7 +5019,7 @@ pub(crate) fn render_send_file_sheet(ui: Ui, peer: Option<String>, p: UiPalette)
                             Err(err) => {
                                 ui.message.set(format!(
                                     "无法打开文件选择窗口：{}",
-                                    crate::sanitize_diagnostic_text(&err.to_string())
+                                    crate::sanitize_diagnostic_text(&err)
                                 ));
                             }
                         }
@@ -5039,7 +5042,7 @@ pub(crate) fn render_send_file_sheet(ui: Ui, peer: Option<String>, p: UiPalette)
                         .justify_center()
                         .disabled(move || selected_peer.with(Option::is_none))
                         .on_press(move || {
-                            launch_pick(nsh_core::file_dialog::OpenDialog::files().multiple(true));
+                            launch_pick(false);
                         })
                         .child(
                             text("选择本机文件发送…")
@@ -5062,9 +5065,7 @@ pub(crate) fn render_send_file_sheet(ui: Ui, peer: Option<String>, p: UiPalette)
                         .justify_center()
                         .disabled(move || selected_peer.with(Option::is_none))
                         .on_press(move || {
-                            launch_pick(
-                                nsh_core::file_dialog::OpenDialog::folders().multiple(true),
-                            );
+                            launch_pick(true);
                         })
                         .child(
                             text("选择文件夹发送…")
@@ -5187,12 +5188,17 @@ pub(crate) fn render_send_file_sheet(ui: Ui, peer: Option<String>, p: UiPalette)
             )
         ))]
         {
-            let launch_pick = move |dialog: nsh_core::file_dialog::OpenDialog| {
+            let launch_pick = move |folders: bool| {
                 let target = selected_peer.get_untracked();
                 ui.owner.run(move || {
                     spawn(async move {
-                        match nsh_core::element::pick_paths(dialog).await {
-                            Ok(Some(paths)) if !paths.is_empty() => {
+                        let outcome = if folders {
+                            FileDialog::new().open_folders().await
+                        } else {
+                            FileDialog::new().open_files().await
+                        };
+                        match outcome {
+                            Ok(paths) if !paths.is_empty() => {
                                 ui.send(Action::Files(crate::shares::Action::Select(paths)));
                                 ui.open_files(target);
                             }
@@ -5200,7 +5206,7 @@ pub(crate) fn render_send_file_sheet(ui: Ui, peer: Option<String>, p: UiPalette)
                             Err(err) => {
                                 ui.message.set(format!(
                                     "无法打开文件选择窗口：{}",
-                                    crate::sanitize_diagnostic_text(&err.to_string())
+                                    crate::sanitize_diagnostic_text(&err)
                                 ));
                             }
                         }
@@ -5223,7 +5229,7 @@ pub(crate) fn render_send_file_sheet(ui: Ui, peer: Option<String>, p: UiPalette)
                         .justify_center()
                         .disabled(move || selected_peer.with(Option::is_none))
                         .on_press(move || {
-                            launch_pick(nsh_core::file_dialog::OpenDialog::files().multiple(true));
+                            launch_pick(false);
                         })
                         .child(
                             text("选择本机文件发送…")
@@ -5246,9 +5252,7 @@ pub(crate) fn render_send_file_sheet(ui: Ui, peer: Option<String>, p: UiPalette)
                         .justify_center()
                         .disabled(move || selected_peer.with(Option::is_none))
                         .on_press(move || {
-                            launch_pick(
-                                nsh_core::file_dialog::OpenDialog::folders().multiple(true),
-                            );
+                            launch_pick(true);
                         })
                         .child(
                             text("选择文件夹发送…")

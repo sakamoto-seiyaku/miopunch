@@ -1,6 +1,6 @@
 # MioCube 入网与授权实验
 
-Windows 和 Android 共用 NSH v0.6.1 原生界面与 Rust 节点。实验使用独立的
+Windows 和 Android 共用 NSH v0.11.1 原生界面与 Rust 节点。实验使用独立的
 `org.miocube.onboarding` 数据和链接注册，保留同一实验安装里的设备身份。
 
 首次打开可以创建网络并导出恢复卡，也可以打开或粘贴邀请链接加入。已有管理员

@@ -18,7 +18,7 @@ use miocube_types::host_ipc::{
 use nsh_base::{ButtonElement, button, input};
 use nsh_core::{
     Color, LineHeight,
-    element::{clipboard_string, dynamic, each, set_clipboard, set_interval, when},
+    element::{clipboard_text, dynamic, each, set_clipboard_text, set_interval, when},
     prelude::*,
 };
 
@@ -641,7 +641,7 @@ fn trigger_peer_probe(ui: Ui, peer_id: &str) -> bool {
 
 fn copy_diag_summary(ui: Ui, summary: Memo<Summary>) {
     let base = summary.with_untracked(Summary::to_clipboard_text);
-    set_clipboard(format_checkup_clipboard_summary(ui, &base));
+    let _ = set_clipboard_text(format_checkup_clipboard_summary(ui, &base));
     ui.show_toast("已复制脱敏排障摘要".to_owned());
 }
 
@@ -1726,7 +1726,7 @@ fn diag_netcheck_card(
                                         ButtonVariant::Secondary,
                                         p,
                                         move || {
-                                            set_clipboard(copy_text.clone());
+                                            let _ = set_clipboard_text(copy_text.clone());
                                             ui.show_toast("已复制脱敏网络体检详情".to_owned());
                                         },
                                     )),
@@ -2601,7 +2601,7 @@ fn add_device_deliver(ui: Ui, skin: PlatformSkin, qr: QrCallbacks, p: UiPalette)
                                 p,
                                 move || {
                                     spawn(async move {
-                                        let value = clipboard_string().await;
+                                        let value = clipboard_text().await;
                                         let link = received_link(&value);
                                         let _ = draft.try_set(link);
                                     });

@@ -134,10 +134,10 @@ fn artwork(icon: UiIcon) -> (f32, &'static [Shape]) {
 
     match icon {
         UiIcon::Brand => (
-            1.8,
+            1.85,
             &[
-                Rect([3.0, 9.5, 11.5, 11.5], 2.8),
-                Path("M10 9.5V6a3 3 0 0 1 3-3h5a3 3 0 0 1 3 3v5a3 3 0 0 1-3 3h-3.5"),
+                Path("M12 2.5 20.5 7.4v9.2L12 21.5 3.5 16.6V7.4L12 2.5Z"),
+                Path("M12 12 20.5 7.4M12 12 3.5 7.4M12 12v9.5"),
             ],
         ),
         UiIcon::Devices => (
@@ -165,9 +165,8 @@ fn artwork(icon: UiIcon) -> (f32, &'static [Shape]) {
         UiIcon::CrossScreen => (
             1.75,
             &[
-                Rect([2.0, 5.0, 8.0, 12.0], 1.5),
-                Rect([14.0, 5.0, 8.0, 12.0], 1.5),
-                Path("M10 11h4m-1.5-1.5 1.5 1.5-1.5 1.5"),
+                Path("M4 8h16m-4-4 4 4-4 4"),
+                Path("M20 16H4m4-4-4 4 4 4"),
             ],
         ),
         UiIcon::HostSliders => (

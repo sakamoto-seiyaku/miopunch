@@ -25,7 +25,7 @@ use miocube_types::{
 use nsh_base::{button, input};
 use nsh_core::{
     Color,
-    element::{AnyElement, dynamic, set_clipboard, when},
+    element::{AnyElement, dynamic, set_clipboard_text, when},
     prelude::*,
 };
 
@@ -685,7 +685,7 @@ fn copy_ssh_tunnel_command(ui: Ui, peer_id: &str, peer_name: &str) {
 
     if let Some(port) = existing_port {
         let cmd = format!("ssh -p {port} 127.0.0.1");
-        set_clipboard(cmd.clone());
+        let _ = set_clipboard_text(cmd.clone());
         ui.show_toast(format!("已复制（复用 {peer_name}:22）：{cmd}"));
         return;
     }
@@ -703,11 +703,11 @@ fn copy_ssh_tunnel_command(ui: Ui, peer_id: &str, peer_name: &str) {
             protocol: ForwardProtocol::Tcp,
         });
         let cmd = format!("ssh -p {lport} 127.0.0.1");
-        set_clipboard(cmd.clone());
+        let _ = set_clipboard_text(cmd.clone());
         ui.show_toast(format!("已建立 :{} → {peer_name}:22 并复制：{cmd}", lport));
     } else {
         let cmd = terminal_launch::ssh_command_string(peer_name, None);
-        set_clipboard(cmd.clone());
+        let _ = set_clipboard_text(cmd.clone());
         ui.show_toast(format!("已复制：{cmd}"));
     }
 }
@@ -1058,7 +1058,7 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
                     short_web_display(&session.origin)
                 ));
             } else {
-                set_clipboard(session.local_url.clone());
+                let _ = set_clipboard_text(session.local_url.clone());
                 ui.show_toast(format!(
                     "已建立本地隔离代理，请访问已复制的链接：{}",
                     session.local_url
@@ -2398,7 +2398,7 @@ fn render_l3_session_card(
                     p,
                     move || {
                         let cmd = terminal_launch::ssh_command_string(&copy_peer, Some(&copy_ws));
-                        set_clipboard(cmd.clone());
+                        let _ = set_clipboard_text(cmd.clone());
                         ui.show_toast(format!("已复制：{cmd}"));
                     },
                 ))
@@ -2447,7 +2447,11 @@ fn render_l4_forwards_panel(
             .px(px(12.0))
             .py(px(6.0))
             .border_b_1()
-            .border_b_color(p.border)
+            .border_b_color(if win {
+                theme_v4::fluent_divider_color(p)
+            } else {
+                p.border
+            })
             .child(
                 view()
                     .flex_row()
@@ -2556,7 +2560,7 @@ fn render_l4_forwards_panel(
                         .when(!is_active, |b| b.opacity(0.62))
                         .hover(move |s| s.bg(p.bg_hover))
                         .on_press(move || {
-                            set_clipboard(copy_addr.clone());
+                            let _ = set_clipboard_text(copy_addr.clone());
                             ui.show_toast(format!(
                                 "已复制本机地址：{copy_addr}{}",
                                 if is_active { "" } else { "（当前已暂停）" }
@@ -2694,7 +2698,11 @@ fn render_l4_forwards_panel(
                     .justify_center()
                     .gap(px(4.0))
                     .border_t_1()
-                    .border_t_color(p.border)
+                    .border_t_color(if win {
+                        theme_v4::fluent_divider_color(p)
+                    } else {
+                        p.border
+                    })
                     .bg(Color::TRANSPARENT)
                     .hover(move |s| s.bg(p.bg_subtle))
                     .on_press(move || ui.dev_drawer.set(Some(DevDrawer::AllForwards)))
@@ -2806,7 +2814,11 @@ fn render_l4_web_panel(
             .px(px(12.0))
             .py(px(6.0))
             .border_b_1()
-            .border_b_color(p.border)
+            .border_b_color(if win {
+                theme_v4::fluent_divider_color(p)
+            } else {
+                p.border
+            })
             .child(left)
             .child(dev_hd_action_btn("+ 添加", !has_web, skin, p, move || {
                 ui.dev_drawer.set(Some(DevDrawer::EditBookmark(None)));
@@ -3111,7 +3123,11 @@ fn render_l4_web_panel(
                     .justify_center()
                     .gap(px(4.0))
                     .border_t_1()
-                    .border_t_color(p.border)
+                    .border_t_color(if win {
+                        theme_v4::fluent_divider_color(p)
+                    } else {
+                        p.border
+                    })
                     .bg(Color::TRANSPARENT)
                     .hover(move |s| s.bg(p.bg_subtle))
                     .on_press(move || show_all_bookmarks.update(|v| *v = !*v))
@@ -3221,7 +3237,11 @@ fn render_l5_unavailable_bar(
                         .px(px(14.0))
                         .py(px(7.0))
                         .border_t_1()
-                        .border_t_color(p.border)
+                        .border_t_color(if win {
+                        theme_v4::fluent_divider_color(p)
+                    } else {
+                        p.border
+                    })
                         .bg(Color::TRANSPARENT)
                         .hover(move |s| s.bg(p.bg_subtle))
                         .on_press(move || ui.dev_drawer.set(Some(DevDrawer::Peer(pid.clone()))))
@@ -3633,7 +3653,7 @@ pub(crate) fn render_win11_drawer(ui: Ui) -> Option<AnyElement> {
                     .pt(px(14.0))
                     .pb(px(12.0))
                     .border_b_1()
-                    .border_b_color(p.border)
+                    .border_b_color(theme_v4::fluent_divider_color(p))
                     .child(header_meta_col)
                     .child(dev_compact_icon_btn(
                         UiIcon::Close,
@@ -4090,7 +4110,7 @@ fn render_peer_drawer(ui: Ui, peer_id: String, skin: PlatformSkin, p: UiPalette)
                                                     &copy_name,
                                                     Some(&copy_ws),
                                                 );
-                                                set_clipboard(cmd.clone());
+                                                let _ = set_clipboard_text(cmd.clone());
                                                 ui.show_toast(format!("已复制：{cmd}"));
                                             },
                                         ))
@@ -6044,7 +6064,7 @@ fn render_all_sessions_drawer(ui: Ui, skin: PlatformSkin, p: UiPalette) -> AnyEl
                                             &copy_p,
                                             Some(&copy_w),
                                         );
-                                        set_clipboard(cmd.clone());
+                                        let _ = set_clipboard_text(cmd.clone());
                                         ui.show_toast(format!("已复制：{cmd}"));
                                     },
                                 ))

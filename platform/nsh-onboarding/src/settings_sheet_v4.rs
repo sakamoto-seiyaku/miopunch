@@ -18,8 +18,8 @@ use miocube_types::{
 use nsh_base::{button, input};
 use nsh_core::{
     Color,
-    element::{cleanup, dynamic, each, pick_paths, pick_save_path, when},
-    file_dialog::{FileFilter, OpenDialog, SaveDialog},
+    element::{cleanup, dynamic, each, when},
+    file_dialog::{FileDialog, FileFilter},
     prelude::*,
 };
 
@@ -4223,10 +4223,12 @@ pub(crate) fn encrypted_backup_form(
                 .child(
                     action_button_xs("选择保存位置…", ButtonVariant::Secondary, p, move || {
                         spawn(async move {
-                            let dialog = SaveDialog::new()
+                            match FileDialog::new()
                                 .title("导出加密备份包")
-                                .file_name("MioCube-加密备份.json");
-                            match pick_save_path(dialog).await {
+                                .file_name("MioCube-加密备份.json")
+                                .save_file()
+                                .await
+                            {
                                 Ok(Some(chosen)) => {
                                     let _ = path.try_set(chosen.to_string_lossy().into_owned());
                                     let _ = picker_error.try_set(false);
@@ -4348,13 +4350,13 @@ pub(crate) fn segmented_verify_form(
         .child(
             action_button_xs("选择恢复卡文件…", ButtonVariant::Secondary, p, move || {
                 spawn(async move {
-                    let dialog =
-                        OpenDialog::files().filter(FileFilter::new("恢复卡", ["txt", "json"]));
-                    match pick_paths(dialog).await {
-                        Ok(Some(paths)) => {
-                            if let Some(path) = paths.into_iter().next()
-                                && selected_file.try_set(Some(path))
-                            {
+                    match FileDialog::new()
+                        .filter(FileFilter::new("恢复卡", ["txt", "json"]))
+                        .open_file()
+                        .await
+                    {
+                        Ok(Some(path)) => {
+                            if selected_file.try_set(Some(path)) {
                                 pasted_card.set(LocalApiSecret::default());
                                 let _ = picker_error.try_set(false);
                             }

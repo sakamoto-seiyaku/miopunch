@@ -3,11 +3,7 @@
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
     use miocube_onboarding::launch::{LaunchConfig, LaunchMode};
-    use nsh_core::{
-        Points, Size,
-        desktop::{Backdrop, MainWindowOptions, TitleBarOptions, TitleBarStyle},
-        prelude::Appearance,
-    };
+    use nsh_core::prelude::Appearance;
 
     install_panic_hook(None);
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -113,21 +109,10 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     }
-    // Unified Win11 Fluent 2 title bar: the app draws the 38pt chrome bar up to
-    // the top edge while Windows keeps native caption controls & Snap Layouts.
-    let mut window_options = MainWindowOptions::default();
-    let mut title_bar = TitleBarOptions::default();
-    title_bar.style = TitleBarStyle::Hidden;
-    title_bar.height = Some(Points(38.0));
-    window_options.attributes.title_bar = Some(title_bar);
-    window_options.attributes.backdrop = Some(Backdrop::Window);
-    window_options.attributes.min_size = Some(Some(Size::new(Points(640.0), Points(480.0))));
     if launch.mode == LaunchMode::Tray && !launch.host_only {
-        window_options.default_visible = Some(false);
+        miocube_onboarding::set_initial_window_hidden(true);
     }
-    let root = miocube_onboarding::root()
-        .app_id(options.app_id.clone())
-        .main_window(window_options);
+    let root = miocube_onboarding::root().app_id(options.app_id.clone());
     nsh_platform_windows::set_ui_sets(vec![miocube_onboarding::ui_registry()]);
     nsh_platform_windows::run_app(nsh_platform_windows::AppSource::Rust(root), options)
 }

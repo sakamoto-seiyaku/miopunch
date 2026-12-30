@@ -5,8 +5,8 @@ use std::{path::PathBuf, rc::Rc};
 use miocube_types::{device::DeviceAction, host_ipc::LocalApiSecret};
 use nsh_base::input;
 use nsh_core::{
-    element::{dynamic, pick_paths, pick_save_path, when},
-    file_dialog::{FileFilter, OpenDialog, SaveDialog},
+    element::{dynamic, when},
+    file_dialog::{FileDialog, FileFilter},
     prelude::*,
 };
 
@@ -278,10 +278,10 @@ pub fn recovery_save_view(
                     }
                     #[cfg(not(target_os = "android"))]
                     {
-                        let dialog = SaveDialog::new()
+                        let destination = FileDialog::new()
                             .title("保存恢复卡")
-                            .file_name("MioCube-恢复卡.txt");
-                        let destination = pick_save_path(dialog)
+                            .file_name("MioCube-恢复卡.txt")
+                            .save_file()
                             .await
                             .map_err(|_| "无法打开保存窗口。")?
                             .ok_or("恢复卡尚未保存。")?;
@@ -427,10 +427,12 @@ fn backup_form(
                 true,
                 move || {
                     spawn(async move {
-                        let dialog = SaveDialog::new()
+                        match FileDialog::new()
                             .title("导出换机加密包")
-                            .file_name("MioCube-换机加密包.json");
-                        match pick_save_path(dialog).await {
+                            .file_name("MioCube-换机加密包.json")
+                            .save_file()
+                            .await
+                        {
                             Ok(Some(chosen)) => {
                                 let _ = path.try_set(chosen.to_string_lossy().into_owned());
                                 let _ = picker_error.try_set(false);
@@ -524,13 +526,13 @@ fn verification_form(
                 true,
                 move || {
                     spawn(async move {
-                        let dialog =
-                            OpenDialog::files().filter(FileFilter::new("恢复卡", ["txt", "json"]));
-                        match pick_paths(dialog).await {
-                            Ok(Some(paths)) => {
-                                if let Some(path) = paths.into_iter().next()
-                                    && selected_file.try_set(Some(path))
-                                {
+                        match FileDialog::new()
+                            .filter(FileFilter::new("恢复卡", ["txt", "json"]))
+                            .open_file()
+                            .await
+                        {
+                            Ok(Some(path)) => {
+                                if selected_file.try_set(Some(path)) {
                                     pasted_card.set(LocalApiSecret::default());
                                     let _ = picker_error.try_set(false);
                                 }

@@ -722,7 +722,7 @@ fn peer_row(id: NodeId, name: impl Fn() -> String + 'static, p: UiPalette) -> Vi
                     .child(when(expanded, move || {
                         let copy_id = copy_id.clone();
                         action_button_xs("复制节点 ID", ButtonVariant::Ghost, p, move || {
-                            element::set_clipboard(copy_id.clone())
+                            { let _ = element::set_clipboard_text(copy_id.clone()); }
                         })
                     })),
             )

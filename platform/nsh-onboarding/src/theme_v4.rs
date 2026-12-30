@@ -589,9 +589,65 @@ fn build_skin_palette(skin: PlatformSkin, dark: bool, accent_rgb: u32) -> UiPale
 /// Translucent Win11 right-hand inspector pane background (Mica layer tint).
 pub(crate) fn fluent_inspector_pane_bg(p: UiPalette) -> Color {
     if p.is_dark() {
-        Color::rgba(32, 32, 32, 118)
+        Color::rgba(44, 44, 44, 115)
     } else {
         Color::rgba(255, 255, 255, 112)
+    }
+}
+
+/// Subtle translucent ambient Mica gradient painted over Windows DWM Mica so the chrome
+/// shell retains cool accent-tinted depth even over dark/monochrome wallpapers or unfocused windows.
+pub(crate) fn fluent_mica_ambient_stops(p: UiPalette) -> (Color, Color, Color) {
+    let accent_rgb = color_rgb24(p.accent);
+    if p.is_dark() {
+        let top_left = mix_rgb(0x1b1d22, accent_rgb, 0.14);
+        let (r, g, b) = unpack_rgb(top_left);
+        (
+            Color::rgba(r, g, b, 158),
+            Color::rgba(27, 29, 34, 140),
+            Color::rgba(31, 31, 31, 148),
+        )
+    } else {
+        let top_left = mix_rgb(0xecf1f8, accent_rgb, 0.12);
+        let (r, g, b) = unpack_rgb(top_left);
+        (
+            Color::rgba(r, g, b, 152),
+            Color::rgba(236, 241, 248, 138),
+            Color::rgba(242, 244, 248, 146),
+        )
+    }
+}
+
+/// WinUI 3 dark-mode 1px top specular inset sheen on translucent cards (`inset 0 1px 0 rgba(255,255,255,0.045)`).
+pub(crate) fn fluent_card_inset_shadow(p: UiPalette) -> Option<nsh_core::prelude::BoxShadow> {
+    if p.is_dark() {
+        Some(nsh_core::prelude::BoxShadow {
+            inset: true,
+            offset_y: nsh_core::prelude::px(1.0),
+            blur: nsh_core::prelude::px(0.0),
+            color: Color::rgba(255, 255, 255, 12),
+            ..nsh_core::prelude::BoxShadow::default()
+        })
+    } else {
+        None
+    }
+}
+
+/// Internal horizontal divider inside Win11 cards/expanders (subtle hairline distinct from outer card stroke).
+pub(crate) fn fluent_divider_color(p: UiPalette) -> Color {
+    if p.is_dark() {
+        Color::rgba(255, 255, 255, 18)
+    } else {
+        Color::rgba(0, 0, 0, 15)
+    }
+}
+
+/// Recessed monitor-stage border inside Win11 device cards.
+pub(crate) fn fluent_stage_border(p: UiPalette) -> Color {
+    if p.is_dark() {
+        Color::rgba(255, 255, 255, 15)
+    } else {
+        Color::rgba(0, 0, 0, 13)
     }
 }
 
@@ -629,23 +685,23 @@ pub(crate) fn m3_bottom_sheet_scrim_bg() -> Color {
 
 fn fluent_light_base() -> UiPalette {
     UiPalette {
-        bg_outer: hex_color(0xeaeaea),
-        bg_rail: hex_color(0xefefef),
-        bg_canvas: Color::rgba(255, 255, 255, 133),
-        bg_card: Color::rgba(255, 255, 255, 204),
+        bg_outer: hex_color(0xedf1f7),
+        bg_rail: hex_color(0xedf1f7),
+        bg_canvas: Color::rgba(255, 255, 255, 128),
+        bg_card: Color::rgba(255, 255, 255, 179),
         bg_elevated: hex_color(0xfbfbfb),
         bg_dialog_footer: hex_color(0xf3f3f3),
         bg_well: hex_color(0xf2f2f2),
-        bg_subtle: Color::rgba(246, 246, 246, 158),
-        bg_hover: Color::rgba(249, 249, 249, 178),
+        bg_subtle: Color::rgba(235, 238, 244, 194),
+        bg_hover: Color::rgba(255, 255, 255, 219),
         border: Color::rgba(0, 0, 0, 15),
-        border_strong: Color::rgba(0, 0, 0, 28),
+        border_strong: Color::rgba(0, 0, 0, 17),
         switch_off_border: Color::rgba(0, 0, 0, 112),
         ctrl_border_bottom: Color::rgba(0, 0, 0, 41),
-        card_hover_border: Color::rgba(0, 0, 0, 36),
+        card_hover_border: Color::rgba(0, 0, 0, 33),
         text_1: hex_color(0x1a1a1a),
-        text_2: hex_color(0x5c5c5c),
-        text_3: hex_color(0x767676),
+        text_2: Color::rgba(0, 0, 0, 156),
+        text_3: Color::rgba(0, 0, 0, 112),
         green: hex_color(0x0f7b0f),
         green_soft: hex_color(0xdff6dd),
         green_border: hex_color(0xb4e3b0),
@@ -653,14 +709,14 @@ fn fluent_light_base() -> UiPalette {
         amber: hex_color(0x9d5d00),
         amber_soft: hex_color(0xf7efe0),
         amber_border: hex_color(0xe2cca4),
-        amber_ink: hex_color(0x7a4700),
+        amber_ink: hex_color(0x8a5100),
         red: hex_color(0xc42b1c),
         red_soft: hex_color(0xfde7e9),
         red_border: hex_color(0xf3b7bd),
         red_hover: hex_color(0xf9d1d5),
         red_ink: hex_color(0x9a1d12),
         on_red: hex_color(0xffffff),
-        dot_offline: hex_color(0xa6a6a6),
+        dot_offline: Color::rgba(0, 0, 0, 107),
         progress_track: hex_color(0xdfdfdf),
         ..UiPalette::light()
     }
@@ -668,38 +724,38 @@ fn fluent_light_base() -> UiPalette {
 
 fn fluent_dark_base() -> UiPalette {
     UiPalette {
-        bg_outer: hex_color(0x181818),
-        bg_rail: hex_color(0x1c1c1c),
-        bg_canvas: Color::rgba(44, 44, 44, 77),
-        bg_card: Color::rgba(255, 255, 255, 14),
+        bg_outer: hex_color(0x1b1d22),
+        bg_rail: hex_color(0x1c1e23),
+        bg_canvas: Color::rgba(58, 58, 58, 77),
+        bg_card: Color::rgba(255, 255, 255, 13),
         bg_elevated: hex_color(0x2b2b2b),
         bg_dialog_footer: hex_color(0x202020),
         bg_well: hex_color(0x202020),
-        bg_subtle: Color::rgba(0, 0, 0, 46),
-        bg_hover: Color::rgba(255, 255, 255, 22),
-        border: Color::rgba(255, 255, 255, 20),
-        border_strong: Color::rgba(255, 255, 255, 36),
+        bg_subtle: Color::rgba(0, 0, 0, 61),
+        bg_hover: Color::rgba(255, 255, 255, 21),
+        border: Color::rgba(0, 0, 0, 46),
+        border_strong: Color::rgba(255, 255, 255, 19),
         switch_off_border: Color::rgba(255, 255, 255, 138),
-        ctrl_border_bottom: Color::rgba(255, 255, 255, 24),
-        card_hover_border: Color::rgba(255, 255, 255, 52),
+        ctrl_border_bottom: Color::rgba(0, 0, 0, 38),
+        card_hover_border: Color::rgba(255, 255, 255, 38),
         text_1: hex_color(0xffffff),
-        text_2: hex_color(0xcfcfcf),
-        text_3: hex_color(0x9e9e9e),
+        text_2: Color::rgba(255, 255, 255, 189),
+        text_3: Color::rgba(255, 255, 255, 128),
         green: hex_color(0x6ccb5f),
         green_soft: hex_color(0x1c3320),
         green_border: hex_color(0x2e5634),
         green_ink: hex_color(0xa5e39b),
-        amber: hex_color(0xffb900),
-        amber_soft: hex_color(0x3a2e14),
-        amber_border: hex_color(0x6b541f),
-        amber_ink: hex_color(0xffe28a),
+        amber: hex_color(0xf2c94c),
+        amber_soft: Color::rgba(67, 53, 25, 217),
+        amber_border: Color::rgba(252, 225, 0, 51),
+        amber_ink: hex_color(0xf2c94c),
         red: hex_color(0xff99a4),
         red_soft: hex_color(0x3e2226),
         red_border: hex_color(0x753941),
         red_hover: hex_color(0x522b31),
         red_ink: hex_color(0xffc7ce),
         on_red: hex_color(0x0e141b),
-        dot_offline: hex_color(0x757575),
+        dot_offline: Color::rgba(255, 255, 255, 107),
         progress_track: hex_color(0x454545),
         toast_bg: hex_color(0x343438),
         toast_text: hex_color(0xf8fafc),
@@ -1150,15 +1206,15 @@ mod tests {
         let (dark, light_p) = cfg.resolve_palette(PlatformSkin::FluentWin11, true, None);
         assert!(!dark);
         assert!(!light_p.is_dark());
-        assert_eq!(light_p.bg_canvas, Color::rgba(255, 255, 255, 133));
-        assert_eq!(light_p.bg_rail, hex_color(0xefefef));
-        assert_eq!(light_p.bg_card, Color::rgba(255, 255, 255, 204));
+        assert_eq!(light_p.bg_canvas, Color::rgba(255, 255, 255, 128));
+        assert_eq!(light_p.bg_rail, hex_color(0xedf1f7));
+        assert_eq!(light_p.bg_card, Color::rgba(255, 255, 255, 179));
         assert_eq!(light_p.bg_elevated, hex_color(0xfbfbfb));
         assert_eq!(light_p.bg_dialog_footer, hex_color(0xf3f3f3));
-        assert_eq!(light_p.bg_subtle, Color::rgba(246, 246, 246, 158));
-        assert_eq!(light_p.bg_hover, Color::rgba(249, 249, 249, 178));
+        assert_eq!(light_p.bg_subtle, Color::rgba(235, 238, 244, 194));
+        assert_eq!(light_p.bg_hover, Color::rgba(255, 255, 255, 219));
         assert_eq!(light_p.border, Color::rgba(0, 0, 0, 15));
-        assert_eq!(light_p.border_strong, Color::rgba(0, 0, 0, 28));
+        assert_eq!(light_p.border_strong, Color::rgba(0, 0, 0, 17));
         assert_eq!(light_p.switch_off_border, Color::rgba(0, 0, 0, 112));
         assert_eq!(light_p.ctrl_border_bottom, Color::rgba(0, 0, 0, 41));
         assert_eq!(light_p.accent, hex_color(0x0067c0));
@@ -1171,17 +1227,17 @@ mod tests {
         let (dark, dark_p) = dark_cfg.resolve_palette(PlatformSkin::FluentWin11, false, None);
         assert!(dark);
         assert!(dark_p.is_dark());
-        assert_eq!(dark_p.bg_canvas, Color::rgba(44, 44, 44, 77));
-        assert_eq!(dark_p.bg_rail, hex_color(0x1c1c1c));
-        assert_eq!(dark_p.bg_card, Color::rgba(255, 255, 255, 14));
+        assert_eq!(dark_p.bg_canvas, Color::rgba(58, 58, 58, 77));
+        assert_eq!(dark_p.bg_rail, hex_color(0x1c1e23));
+        assert_eq!(dark_p.bg_card, Color::rgba(255, 255, 255, 13));
         assert_eq!(dark_p.bg_elevated, hex_color(0x2b2b2b));
         assert_eq!(dark_p.bg_dialog_footer, hex_color(0x202020));
-        assert_eq!(dark_p.bg_subtle, Color::rgba(0, 0, 0, 46));
-        assert_eq!(dark_p.bg_hover, Color::rgba(255, 255, 255, 22));
-        assert_eq!(dark_p.border, Color::rgba(255, 255, 255, 20));
-        assert_eq!(dark_p.border_strong, Color::rgba(255, 255, 255, 36));
+        assert_eq!(dark_p.bg_subtle, Color::rgba(0, 0, 0, 61));
+        assert_eq!(dark_p.bg_hover, Color::rgba(255, 255, 255, 21));
+        assert_eq!(dark_p.border, Color::rgba(0, 0, 0, 46));
+        assert_eq!(dark_p.border_strong, Color::rgba(255, 255, 255, 19));
         assert_eq!(dark_p.switch_off_border, Color::rgba(255, 255, 255, 138));
-        assert_eq!(dark_p.ctrl_border_bottom, Color::rgba(255, 255, 255, 24));
+        assert_eq!(dark_p.ctrl_border_bottom, Color::rgba(0, 0, 0, 38));
         assert_eq!(dark_p.accent, hex_color(0x60cdff));
         assert_eq!(dark_p.on_accent, hex_color(0x0e141b));
         assert!(

@@ -23,7 +23,7 @@ use miocube_types::{
 use nsh_base::{button, input};
 use nsh_core::{
     Color,
-    element::{AnyElement, dynamic, set_clipboard},
+    element::{AnyElement, dynamic, set_clipboard_text},
     prelude::*,
 };
 
@@ -1487,7 +1487,7 @@ fn local_beacon_card(
                 .hover(|s| s.bg(p.terminal_border))
                 .on_press(move || {
                     if has_real_v4 {
-                        set_clipboard(v4_copy.clone());
+                        let _ = set_clipboard_text(v4_copy.clone());
                         ui.show_toast(format!("已复制本机 IPv4 {v4_copy}"));
                     }
                 })
@@ -1525,7 +1525,7 @@ fn local_beacon_card(
                 .gap(px(4.0))
                 .hover(|s| s.bg(p.terminal_border))
                 .on_press(move || {
-                    set_clipboard(v6_copy.clone());
+                    let _ = set_clipboard_text(v6_copy.clone());
                     ui.show_toast(format!("已复制本机 IPv6 {v6_copy}"));
                 })
                 .child(
@@ -1668,7 +1668,7 @@ fn peer_v6_chip(ui: Ui, alias: String, v6: String, p: UiPalette) -> AnyElement {
         .gap(px(3.0))
         .hover(|s| s.bg(p.accent_soft).border_color(p.accent_border))
         .on_press(move || {
-            set_clipboard(v6.clone());
+            let _ = set_clipboard_text(v6.clone());
             ui.show_toast(format!("已复制 {alias} IPv6 {v6}"));
         })
         .child(
@@ -1756,7 +1756,7 @@ fn render_peer_action_buttons(
         ));
         acts = acts.child(peer_quiet_key("ping", p, move || {
             let cmd = format!("ping {target}");
-            set_clipboard(cmd.clone());
+            let _ = set_clipboard_text(cmd.clone());
             ui.show_toast(format!("已复制命令：{cmd}"));
         }));
     }
@@ -1815,7 +1815,7 @@ fn peer_nameplate_card(
             .hover(|s| s.bg(p.accent_soft))
             .on_press(move || {
                 if has_v4 {
-                    set_clipboard(v4_copy.clone());
+                    let _ = set_clipboard_text(v4_copy.clone());
                     ui.show_toast(format!("已复制 {alias_copy} IPv4 {v4_copy}"));
                 }
             })
@@ -1978,7 +1978,7 @@ fn peer_mobile_row(
             .border_color(p.border)
             .on_press(move || {
                 if has_v4 {
-                    set_clipboard(v4_copy.clone());
+                    let _ = set_clipboard_text(v4_copy.clone());
                     ui.show_toast(format!("已复制 {alias_copy} IPv4 {v4_copy}"));
                 }
             })
@@ -2270,7 +2270,7 @@ fn trigger_site_device_open(
             LaunchOutcome::Failed(msg) => ui.show_toast(msg),
         },
         Ok((addr, false)) => {
-            set_clipboard(addr.clone());
+            let _ = set_clipboard_text(addr.clone());
             let mode_tag = if use_via6 { "隔离访问地址" } else { "地址" };
             ui.show_toast(format!("已复制 {label} {mode_tag} {addr}"));
         }
@@ -2462,7 +2462,7 @@ fn subnet_site_card(
                         .gap(px(4.0))
                         .on_press(move || {
                             if !via6_copy.is_empty() {
-                                set_clipboard(via6_copy.clone());
+                                let _ = set_clipboard_text(via6_copy.clone());
                                 ui.show_toast(format!("已复制 4via6 隔离前缀 {via6_copy}"));
                             }
                         })
@@ -2877,7 +2877,7 @@ fn subnet_site_card(
                                     bm_copy.port,
                                 ) {
                                     Ok((val, _)) => {
-                                        set_clipboard(val.clone());
+                                        let _ = set_clipboard_text(val.clone());
                                         ui.show_toast(format!(
                                             "已复制 {}：{}",
                                             bm_copy.label, val
@@ -5546,7 +5546,7 @@ pub(crate) fn render_calc_4via6_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                                         ButtonVariant::Primary,
                                         p,
                                         move || {
-                                            set_clipboard(v6_copy.clone());
+                                            let _ = set_clipboard_text(v6_copy.clone());
                                             ui.show_toast(format!("已复制 4via6 地址 {v6_copy}"));
                                         },
                                     ))
@@ -5555,7 +5555,7 @@ pub(crate) fn render_calc_4via6_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                                         ButtonVariant::Secondary,
                                         p,
                                         move || {
-                                            set_clipboard(http_copy.clone());
+                                            let _ = set_clipboard_text(http_copy.clone());
                                             ui.show_toast(format!("已复制 {http_copy}"));
                                         },
                                     ))
@@ -5564,7 +5564,7 @@ pub(crate) fn render_calc_4via6_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                                         ButtonVariant::Secondary,
                                         p,
                                         move || {
-                                            set_clipboard(ping_copy.clone());
+                                            let _ = set_clipboard_text(ping_copy.clone());
                                             ui.show_toast(format!("已复制命令：{ping_copy}"));
                                         },
                                     )),

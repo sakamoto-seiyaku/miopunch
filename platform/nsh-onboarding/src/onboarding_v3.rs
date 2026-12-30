@@ -6,12 +6,10 @@ use miocube_types::host_ipc::{LocalApiAccessTier, LocalApiSecret};
 use nsh_base::{button, input};
 use nsh_core::{
     Color,
-    element::{self, ImageSrc, cleanup, clipboard_string, dynamic, pick_paths, set_clipboard, when},
-    file_dialog::{FileFilter, OpenDialog},
+    element::{self, ImageSrc, cleanup, clipboard_text, dynamic, set_clipboard_text, when},
+    file_dialog::{FileDialog, FileFilter},
     prelude::*,
 };
-#[cfg(not(target_os = "android"))]
-use nsh_core::{element::pick_save_path, file_dialog::SaveDialog};
 
 use crate::{
     Ui, is_guest_link,
@@ -444,7 +442,7 @@ fn join_screen(
                             p,
                             move || {
                                 spawn(async move {
-                                    let value = clipboard_string().await;
+                                    let value = clipboard_text().await;
                                     let link = received_link(&value);
                                     let _ = invite.try_set(link);
                                 });
@@ -682,10 +680,10 @@ fn recovery_required_screen(
                     }
                     #[cfg(not(target_os = "android"))]
                     {
-                        let dialog = SaveDialog::new()
+                        let destination = FileDialog::new()
                             .title("保存加密离线恢复卡")
-                            .file_name("MioCube-恢复卡.txt");
-                        let destination = pick_save_path(dialog)
+                            .file_name("MioCube-恢复卡.txt")
+                            .save_file()
                             .await
                             .map_err(|_| "无法打开保存窗口。")?
                             .ok_or("恢复卡尚未保存。")?;
@@ -1233,7 +1231,7 @@ pub(super) fn node_id_disclosure(id: String, p: UiPalette) -> View {
                             ButtonVariant::Secondary,
                             true,
                             move || {
-                                set_clipboard(original.clone());
+                                let _ = set_clipboard_text(original.clone());
                                 copied.set(true);
                             },
                             p,
@@ -1326,11 +1324,12 @@ pub(super) fn load_qr_button(
             busy.set(true);
             let before = draft.get_untracked();
             spawn(async move {
-                let dialog = OpenDialog::files()
-                    .filter(FileFilter::new("二维码图片", ["png", "jpg", "jpeg"]));
-                let picked = pick_paths(dialog).await;
+                let picked = FileDialog::new()
+                    .filter(FileFilter::new("二维码图片", ["png", "jpg", "jpeg"]))
+                    .open_file()
+                    .await;
                 let path = match picked {
-                    Ok(Some(paths)) => paths.into_iter().next(),
+                    Ok(Some(path)) => Some(path),
                     Ok(None) => None,
                     Err(_) => {
                         busy.set(false);

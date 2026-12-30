@@ -92,7 +92,7 @@ pub fn launch_or_copy(peer: &str, workspace: Option<&str>, preferred_app: &str) 
 
     let command_text = ssh_command_string(peer_trimmed, ws_trimmed);
     if preferred_app == "copy_only" {
-        nsh_core::element::set_clipboard(command_text.clone());
+        let _ = nsh_core::element::set_clipboard_text(command_text.clone());
         return LaunchOutcome::Copied(command_text);
     }
 
@@ -134,7 +134,7 @@ pub fn launch_or_copy(peer: &str, workspace: Option<&str>, preferred_app: &str) 
                 return LaunchOutcome::Launched(command_text);
             }
         }
-        nsh_core::element::set_clipboard(command_text.clone());
+        let _ = nsh_core::element::set_clipboard_text(command_text.clone());
         return LaunchOutcome::Failed(format!("未能直接拉起终端，已复制命令：{command_text}"));
     }
 
@@ -165,14 +165,14 @@ pub fn launch_or_copy(peer: &str, workspace: Option<&str>, preferred_app: &str) 
                 return LaunchOutcome::Launched(command_text);
             }
         }
-        nsh_core::element::set_clipboard(command_text.clone());
+        let _ = nsh_core::element::set_clipboard_text(command_text.clone());
         return LaunchOutcome::Copied(command_text);
     }
 
     #[cfg(not(any(windows, all(unix, not(target_os = "android")))))]
     {
         let _ = args;
-        nsh_core::element::set_clipboard(command_text.clone());
+        let _ = nsh_core::element::set_clipboard_text(command_text.clone());
         LaunchOutcome::Copied(command_text)
     }
 }
@@ -539,13 +539,13 @@ pub fn launch_secondary_tool(
                 return LaunchOutcome::Launched(invocation.display_command);
             }
         }
-        nsh_core::element::set_clipboard(invocation.display_command.clone());
+        let _ = nsh_core::element::set_clipboard_text(invocation.display_command.clone());
         LaunchOutcome::Copied(invocation.display_command)
     }
 
     #[cfg(not(any(windows, all(unix, not(target_os = "android")))))]
     {
-        nsh_core::element::set_clipboard(invocation.display_command.clone());
+        let _ = nsh_core::element::set_clipboard_text(invocation.display_command.clone());
         LaunchOutcome::Copied(invocation.display_command)
     }
 }
@@ -600,7 +600,7 @@ pub fn open_http_url_or_copy(url: &str) -> LaunchOutcome {
     if open_external_url(url) {
         return LaunchOutcome::Launched(url.to_owned());
     }
-    nsh_core::element::set_clipboard(url.to_owned());
+    let _ = nsh_core::element::set_clipboard_text(url.to_owned());
     LaunchOutcome::Copied(url.to_owned())
 }
 
@@ -612,7 +612,7 @@ pub fn launch_system_ssh_or_copy(host: &str, preferred_app: &str) -> LaunchOutco
 
     let command_text = format!("ssh {host}");
     if preferred_app == "copy_only" {
-        nsh_core::element::set_clipboard(command_text.clone());
+        let _ = nsh_core::element::set_clipboard_text(command_text.clone());
         return LaunchOutcome::Copied(command_text);
     }
 
@@ -665,7 +665,7 @@ pub fn launch_system_ssh_or_copy(host: &str, preferred_app: &str) -> LaunchOutco
                 return LaunchOutcome::Launched(command_text);
             }
         }
-        nsh_core::element::set_clipboard(command_text.clone());
+        let _ = nsh_core::element::set_clipboard_text(command_text.clone());
         LaunchOutcome::Copied(command_text)
     }
 
@@ -703,13 +703,13 @@ pub fn launch_system_ssh_or_copy(host: &str, preferred_app: &str) -> LaunchOutco
                 return LaunchOutcome::Launched(command_text);
             }
         }
-        nsh_core::element::set_clipboard(command_text.clone());
+        let _ = nsh_core::element::set_clipboard_text(command_text.clone());
         LaunchOutcome::Copied(command_text)
     }
 
     #[cfg(not(any(windows, all(unix, not(target_os = "android")))))]
     {
-        nsh_core::element::set_clipboard(command_text.clone());
+        let _ = nsh_core::element::set_clipboard_text(command_text.clone());
         LaunchOutcome::Copied(command_text)
     }
 }

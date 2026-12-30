@@ -8,7 +8,7 @@ use std::{
 
 use miocube_types::{device::DeviceAction, host_ipc::LocalApiAccessTier};
 use nsh_core::{
-    element::{clipboard_string, dynamic, each, set_interval, when},
+    element::{clipboard_text, dynamic, each, set_interval, when},
     prelude::*,
 };
 
@@ -701,7 +701,7 @@ pub(super) fn invitation_dialog(
                     true,
                     move || {
                         spawn(async move {
-                            pairing.set(clipboard_string().await);
+                            pairing.set(clipboard_text().await);
                         });
                     },
                     p,
@@ -1441,7 +1441,7 @@ pub(crate) mod virtual_network {
                 "复制",
                 ButtonVariant::Ghost,
                 p,
-                move || nsh_core::element::set_clipboard(address.clone()),
+                move || { let _ = nsh_core::element::set_clipboard_text(address.clone()); },
             ))
     }
 

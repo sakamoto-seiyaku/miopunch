@@ -13,7 +13,7 @@ use miocube_types::{
 use nsh_base::{button, dialog};
 use nsh_core::{
     Color,
-    element::{AnyElement, dynamic, set_clipboard, when},
+    element::{AnyElement, dynamic, set_clipboard_text, when},
     prelude::*,
 };
 
@@ -1235,7 +1235,7 @@ fn render_governance_subpage(
                             .items_center()
                             .justify_center()
                             .on_press(move || {
-                                set_clipboard(id_copy.clone());
+                                let _ = set_clipboard_text(id_copy.clone());
                                 ui.show_toast("已复制节点 ID".into());
                             })
                             .child(

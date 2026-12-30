@@ -11,7 +11,7 @@ use miocube_types::{NodeId, VerifyingKeyId, host_ipc::LocalApiSecret};
 use nsh_base::{button, input};
 use nsh_core::{
     Color,
-    element::{AnyElement, cleanup, dynamic, each, set_clipboard, when},
+    element::{AnyElement, cleanup, dynamic, each, set_clipboard_text, when},
     prelude::*,
 };
 
@@ -40,7 +40,9 @@ use crate::{
     },
     shell_win11_v4::fluent_toggle_switch,
     terminal_launch::TERMINAL_APP_OPTIONS,
-    theme_v4::{AccentPreset, AppearanceMode, tabular_text},
+    theme_v4::{
+        AccentPreset, AppearanceMode, fluent_card_inset_shadow, fluent_divider_color, tabular_text,
+    },
     ui_icons::{FLUENT_ICON_STROKE, UiIcon, icon_view_with_stroke},
     ui_kit::{
         ButtonVariant, Tone, UiPalette, action_button, action_button_sm, action_button_xs, badge,
@@ -240,15 +242,18 @@ fn fluent_card_stack() -> View {
 }
 
 fn fluent_card(p: UiPalette) -> View {
-    view()
+    let mut card = view()
         .flex_col()
         .w_full()
         .rounded(px(4.0))
         .bg(p.bg_card)
         .border_1()
         .border_color(p.border)
-        .border_b_color(p.ctrl_border_bottom)
-        .overflow_hidden()
+        .overflow_hidden();
+    if let Some(sheen) = fluent_card_inset_shadow(p) {
+        card = card.shadow([sheen]);
+    }
+    card
 }
 
 fn fluent_card_header_row() -> View {
@@ -313,17 +318,20 @@ fn fluent_nav_card(
     on_press: impl Fn() + 'static,
     p: UiPalette,
 ) -> AnyElement {
-    button()
+    let mut card = button()
         .accessibility_label(Some(SharedString::from(title)))
         .w_full()
         .rounded(px(4.0))
         .bg(p.bg_card)
         .border_1()
         .border_color(p.border)
-        .border_b_color(p.ctrl_border_bottom)
         .hover(move |s| s.bg(p.bg_hover).border_color(p.card_hover_border))
         .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
-        .on_press(on_press)
+        .on_press(on_press);
+    if let Some(sheen) = fluent_card_inset_shadow(p) {
+        card = card.shadow([sheen]);
+    }
+    card
         .child(
             fluent_card_header_row()
                 .child(
@@ -369,7 +377,7 @@ fn fluent_expander_body(p: UiPalette) -> View {
         .py(px(14.0))
         .bg(p.bg_subtle)
         .border_t_1()
-        .border_t_color(p.border)
+        .border_t_color(fluent_divider_color(p))
 }
 
 fn fluent_expander_subrow(border_top: bool, p: UiPalette) -> View {
@@ -1659,7 +1667,7 @@ fn backup_page(ui: Ui, p: UiPalette) -> AnyElement {
                             p,
                             move || {
                                 if !id.is_empty() {
-                                    set_clipboard(id.clone());
+                                    let _ = set_clipboard_text(id.clone());
                                     copied_node_id.set(true);
                                 }
                             },
@@ -2517,7 +2525,7 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
                             .pr(px(16.0))
                             .py(px(10.0))
                             .border_t_1()
-                            .border_t_color(p.border)
+                            .border_t_color(fluent_divider_color(p))
                             .child(
                                 view()
                                     .flex_col()
@@ -3463,7 +3471,7 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
         .child(
             fluent_card_header_row()
                 .border_t_1()
-                .border_t_color(p.border)
+                .border_t_color(fluent_divider_color(p))
                 .child(
                     text("查看就近中继延迟或执行端到端连接体检。")
                         .text_size(px(12.0))

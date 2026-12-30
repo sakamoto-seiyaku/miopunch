@@ -596,7 +596,7 @@ pub fn netcheck_panel(ui: Ui, expanded: Signal<bool>) -> AnyElement {
                                     if let NetcheckState::Ready(report) =
                                         ui.state.with_untracked(|state| state.netcheck.clone())
                                     {
-                                        element::set_clipboard(report_detail(&report));
+                                        let _ = element::set_clipboard_text(report_detail(&report));
                                         ui.message.set("已复制脱敏网络体检详情。".into());
                                     }
                                 },

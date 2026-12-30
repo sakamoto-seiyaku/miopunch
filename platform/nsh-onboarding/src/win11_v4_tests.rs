@@ -234,7 +234,7 @@ fn win11_fluent2_palette_and_host_tone_regression() {
     assert_ne!(color_rgb24(light.amber_soft), 0xfff4ce);
     assert_ne!(color_rgb24(dark.amber_soft), 0xfff4ce);
     assert_eq!(color_rgb24(light.amber_soft), 0xf7efe0);
-    assert_eq!(color_rgb24(dark.amber_soft), 0x3a2e14);
+    assert_eq!(color_rgb24(dark.amber_soft), 0x433519);
 
     // ToggleSwitch off-state border remains visible on both themes.
     assert!(color_alpha(light.switch_off_border) > 0);
