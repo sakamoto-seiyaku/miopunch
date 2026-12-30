@@ -291,7 +291,7 @@ impl MemberUdpProbes {
     }
 
     fn is_secondary_suppressed(&self, addr: &SocketAddr, update: &ProbeConditions<'_>) -> bool {
-        (update.direct.good_udp || update.direct.only_overlay_healthy_udp())
+        (update.direct.good_udp || update.direct.best_healthy_udp_scope.is_some())
             && !update.direct.only_hairpin_public
             && (self.is_secondary_closed_active(addr, update.now)
                 || self.scope_mismatched.contains(addr))
@@ -885,10 +885,14 @@ impl MemberUdpProbes {
                 let overlay_followup = update.direct.only_hairpin_public
                     && candidate_scope == Some(AddressScope::Overlay);
                 let direct_scope_followup = !update.direct.good_udp
-                    && matches!(
-                        candidate_scope,
-                        Some(AddressScope::Public | AddressScope::Overlay)
-                    );
+                    && match candidate_scope {
+                        Some(AddressScope::Public) => true,
+                        Some(AddressScope::Overlay) => {
+                            update.direct.best_healthy_udp_scope.is_none()
+                                || update.direct.only_overlay_healthy_udp()
+                        }
+                        _ => false,
+                    };
                 let wanted = if balancing {
                     additional == Some(*addr)
                 } else {
@@ -921,7 +925,7 @@ impl MemberUdpProbes {
                     || direct_scope_followup)
                     && (update.direct.good_udp
                         || update.direct.healthy_tcp
-                        || update.direct.only_overlay_healthy_udp())
+                        || update.direct.best_healthy_udp_scope.is_some())
                     && !update.refresh[family]
                 {
                     false
@@ -1045,7 +1049,7 @@ impl MemberUdpProbes {
                         })));
         let exclude_overlay_upgrade_only = !update.direct.only_hairpin_public
             && !update.adding_direct
-            && update.direct.only_overlay_healthy_udp();
+            && update.direct.best_healthy_udp_scope.is_some();
 
         let local_candidates: BTreeSet<_> = local
             .iter()
@@ -1132,7 +1136,15 @@ impl MemberUdpProbes {
             || (!verified.is_empty()
                 && !needs_scope_upgrade_exchange
                 && remote_candidates.is_subset(verified)
-                && !known.iter().any(|addr| addr.is_ipv6() == ipv6))
+                && !known.iter().any(|addr| {
+                    let not_excluded_overlay = !exclude_overlay_upgrade_only
+                        || scope_with_state(None, addr.ip(), update.interfaces)
+                            != Some(AddressScope::Overlay);
+                    addr.is_ipv6() == ipv6
+                        && (!only_private_lan || update.is_private_lan(addr))
+                        && not_excluded_overlay
+                        && !self.is_secondary_suppressed(addr, update)
+                }))
         {
             return None;
         }
@@ -1154,7 +1166,7 @@ impl MemberUdpProbes {
                 } else {
                     update.direct.good_udp
                         || update.direct.healthy_tcp
-                        || update.direct.only_overlay_healthy_udp()
+                        || update.direct.best_healthy_udp_scope.is_some()
                         || update.now - last.when < HOLEPUNCH_ATTEMPTS_INTERVAL
                 })
         }) {
@@ -2642,6 +2654,120 @@ mod tests {
             probes
                 .next_exchange(false, &local_all, &adv_both, &known_both, &policy, &cond_exhausted)
                 .is_none()
+        );
+    }
+
+    #[cfg(not(wasm_browser))]
+    #[test]
+    fn wan_public_udp_primary_suppresses_closed_overlay_secondary_reprobe() {
+        use netwatch::interfaces::{
+            Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net, State as InterfaceState,
+        };
+        use std::net::{IpAddr, Ipv4Addr};
+        use super::*;
+
+        let wifi_ip = Ipv4Addr::new(192, 168, 1, 6);
+        let vpn_ip = Ipv4Addr::new(172, 29, 211, 72);
+        let state = InterfaceState::from_interfaces(
+            vec![
+                Interface::from_spec(InterfaceSpec {
+                    name: "Wi-Fi".to_string(),
+                    index: 1,
+                    is_up: true,
+                    addrs: vec![IpNet::V4(Ipv4Net::new(wifi_ip, 24).unwrap())],
+                    kind: InterfaceKind::Regular,
+                    is_default_route: true,
+                    ..Default::default()
+                }),
+                Interface::from_spec(InterfaceSpec {
+                    name: "Ethernet 2".to_string(),
+                    description: Some("Wintun Userspace Tunnel".to_string()),
+                    index: 2,
+                    is_up: true,
+                    addrs: vec![IpNet::V4(Ipv4Net::new(vpn_ip, 16).unwrap())],
+                    kind: InterfaceKind::Tunnel,
+                    ..Default::default()
+                }),
+            ],
+            Some("Wi-Fi".to_string()),
+        );
+
+        let local_all = BTreeSet::from([
+            SocketAddr::new(IpAddr::V4(wifi_ip), 5000),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(111, 199, 104, 226)), 2443),
+            SocketAddr::new(IpAddr::V4(vpn_ip), 5000),
+        ]);
+        let peer_overlay = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 29, 195, 110)), 59764);
+        let peer_public = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(124, 64, 22, 116)), 51907);
+        let policy = MemberPathPolicy::new(None, |_| true);
+        let no_bypass = BTreeSet::new();
+
+        // Cross-WAN Public UDP primary at ~45ms (> GOOD_ENOUGH_LATENCY 10ms -> good_udp == false).
+        let wan_public_primary = DirectPaths {
+            ready: vec![PathId::ZERO],
+            primary_scope: Some(AddressScope::Public),
+            best_healthy_udp_scope: Some(AddressScope::Public),
+            good_udp: false,
+            good_private_lan_udp: false,
+            only_hairpin_public: false,
+            healthy_tcp: false,
+            best_tcp_scope: None,
+            verified: BTreeSet::from([peer_public]),
+        };
+
+        let t0 = Instant::now();
+        let mut probes = MemberUdpProbes::default();
+        probes.probe_started(peer_overlay, t0, false);
+        probes.secondary_closed(peer_overlay, true, t0 + Duration::from_secs(6));
+
+        let known_unverified = BTreeSet::from([peer_overlay]);
+        let advertised = [peer_overlay, peer_public];
+        let t_after_close = t0 + Duration::from_secs(7);
+        let cond = ProbeConditions {
+            direct: &wan_public_primary,
+            interfaces: Some(&state),
+            peer_ip: Some(peer_public.ip()),
+            physical_bypass_locals: &no_bypass,
+            refresh: [false, false],
+            adding_direct: false,
+            paused: [false, false],
+            public_upgrade_budget_remaining: probes.public_upgrade_budget_remaining(),
+            now: t_after_close,
+        };
+
+        // Closed/scope-mismatched Overlay MUST stay suppressed while Public UDP is healthy,
+        // even when Public RTT > 10ms (`good_udp == false`), preventing 7s open/close flapping.
+        assert!(
+            probes
+                .known_targets(&known_unverified, &BTreeSet::new(), false, &cond)
+                .is_empty(),
+            "WAN Public primary must not re-probe closed Overlay secondary"
+        );
+        assert!(
+            probes
+                .next_exchange(
+                    false,
+                    &local_all,
+                    &advertised,
+                    &known_unverified,
+                    &policy,
+                    &cond
+                )
+                .is_none(),
+            "WAN Public primary must not start Overlay QNT exchange"
+        );
+        // Even after SECONDARY_CLOSED_COOLDOWN elapses, `scope_mismatched` + inferior scope
+        // must keep Overlay suppressed while Public UDP remains healthy.
+        let t_later = t_after_close + SECONDARY_CLOSED_COOLDOWN + Duration::from_secs(10);
+        let cond_later = ProbeConditions {
+            now: t_later,
+            ..cond
+        };
+        assert!(
+            probes
+                .known_targets(&known_unverified, &BTreeSet::new(), false, &cond_later)
+                .is_empty(),
+            "WAN Public primary must keep Overlay suppressed after cooldown"
         );
     }
 
