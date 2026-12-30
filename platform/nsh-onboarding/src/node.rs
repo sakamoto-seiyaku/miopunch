@@ -258,8 +258,8 @@ pub struct OneShotSecret {
 }
 
 impl OneShotSecret {
-    #[cfg(feature = "host-runtime")]
-    fn new(kind: OneShotSecretKind, id: DigestId, value: LocalApiSecret) -> Self {
+    #[cfg(any(feature = "host-runtime", test))]
+    pub(crate) fn new(kind: OneShotSecretKind, id: DigestId, value: LocalApiSecret) -> Self {
         Self {
             kind,
             id,
@@ -359,6 +359,7 @@ pub struct Snapshot {
     pub host_features: Option<HostFeaturesSnapshot>,
     pub terminal_workspaces: std::collections::BTreeMap<String, TerminalPeerWorkspaces>,
     pub web_origins: Vec<String>,
+    pub web_trust_roots_pem: Vec<String>,
     pub terminal_provider: Option<TerminalProviderConfigDto>,
     pub terminal_environments: Option<TerminalEnvironmentsDto>,
     pub last_web_proxy: Option<WebProxySessionDto>,
@@ -939,7 +940,7 @@ pub enum Action {
     StartThroughput(NetworkAnchor, EndpointId, LinkThroughputMode),
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     StopThroughput(NetworkAnchor, EndpointId),
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     MemberDataRelayEnabled(bool),
     #[cfg(windows)]
     ControlBackgroundService(bool),
@@ -1095,7 +1096,7 @@ impl Command for Action {
             | Self::ProbeCustomNode { .. }
             | Self::ClearCustomNodeProbe
             | Self::ReprobeMemberDirect { .. } => return Class::Immediate,
-            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
             Self::MemberDataRelayEnabled(_) => MemberRelay,
             #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
             Self::Files(

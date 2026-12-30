@@ -462,7 +462,7 @@ pub(crate) fn render_global_fault_banner(
         None,
     }
 
-    let (kind, n0_ok, clear_no_iface, clear_portal) = ui.state.with(|s| {
+    let kind = ui.state.with(|s| {
         let n0 = eval_n0(s);
         let fleet = read_fleet_facts(s);
         let (n1, n2) = eval_n1_n2(s, &fleet);
@@ -473,7 +473,7 @@ pub(crate) fn render_global_fault_banner(
                 .count(),
         );
 
-        let kind = if n0 == LocalServiceNode::Disconnected {
+        if n0 == LocalServiceNode::Disconnected {
             BannerKind::ServiceDown {
                 #[cfg(windows)]
                 service_attached: s.runtime_mode.is_service_attached(),
@@ -488,32 +488,8 @@ pub(crate) fn render_global_fault_banner(
         } else {
             // Pure LAN (`LanOnlyNoWan`), Paused, Starting, or Healthy NEVER render a banner.
             BannerKind::None
-        };
-
-        (
-            kind,
-            n0 == LocalServiceNode::Ok,
-            n1 != LanNode::NoInterface,
-            n2 != WanNode::CaptivePortal,
-        )
+        }
     });
-
-    if n0_ok {
-        if clear_no_iface
-            && ui
-                .dismissed_global_banners
-                .with_untracked(|set| set.contains(BANNER_NO_INTERFACE_KEY))
-        {
-            ui.clear_global_banner_dismissal(BANNER_NO_INTERFACE_KEY);
-        }
-        if clear_portal
-            && ui
-                .dismissed_global_banners
-                .with_untracked(|set| set.contains(BANNER_CAPTIVE_PORTAL_KEY))
-        {
-            ui.clear_global_banner_dismissal(BANNER_CAPTIVE_PORTAL_KEY);
-        }
-    }
 
     let (is_red, title, detail, primary_label, dismiss_key): (
         bool,
@@ -715,169 +691,256 @@ pub(crate) fn render_global_fault_banner(
     Some(banner)
 }
 
-pub(crate) fn capability_fault_hint(ui: Ui, service: AclService) -> Option<CapabilityFault> {
+fn raw_capability_fault_in(
+    s: &Snapshot,
+    enabled: bool,
+    service: AclService,
+) -> Option<CapabilityFault> {
     let key = canonical_capability_fault_key(service)?;
-    let enabled = ui.daily_service_enabled(service);
-
-    let (n0_ok, raw_fault) = ui.state.with(|s| {
-        let n0 = eval_n0(s);
-        if n0 != LocalServiceNode::Ok {
-            return (false, None);
-        }
-        if !enabled && service != AclService::Files {
-            return (true, None);
-        }
-
-        let agent_offline = matches!(
-            s.runtime_mode,
-            RuntimeMode::ServiceAttached {
-                pipe_connected: true,
-                agent_active: false,
-                ..
-            }
-        );
-
-        let fault = match service {
-            AclService::Files => {
-                #[cfg(any(
-                    test,
-                    all(
-                        not(target_os = "android"),
-                        not(target_arch = "wasm32"),
-                        any(windows, not(feature = "host-runtime"))
-                    )
-                ))]
-                let has_folder_err = enabled && s.files.receive_folder_error().is_some();
-                #[cfg(not(any(
-                    test,
-                    all(
-                        not(target_os = "android"),
-                        not(target_arch = "wasm32"),
-                        any(windows, not(feature = "host-runtime"))
-                    )
-                )))]
-                let has_folder_err = false;
-
-                #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
-                let recent_transfer_err = s
-                    .files
-                    .diagnostic()
-                    .error
-                    .map(|err| crate::sanitize_diagnostic_text(&err.text));
-                #[cfg(not(any(
-                    windows,
-                    target_os = "android",
-                    test,
-                    not(feature = "host-runtime")
-                )))]
-                let recent_transfer_err: Option<String> = None;
-
-                if has_folder_err {
-                    Some(CapabilityFault {
-                        fault_key: key.to_owned(),
-                        summary: "保存目录无法写入".into(),
-                        action_label: "去修改",
-                    })
-                } else {
-                    recent_transfer_err.map(|msg| CapabilityFault {
-                        fault_key: key.to_owned(),
-                        summary: msg,
-                        action_label: "查看",
-                    })
-                }
-            }
-            AclService::Notifications => {
-                use NotificationCapabilityState as Cap;
-                let perm_missing = matches!(
-                    s.notifications.capture,
-                    Cap::PermissionRequired | Cap::Denied
-                ) || matches!(
-                    s.notifications.receive,
-                    Cap::PermissionRequired | Cap::Denied
-                ) || matches!(
-                    s.notifications.popup,
-                    Cap::PermissionRequired | Cap::Denied
-                );
-                perm_missing.then(|| CapabilityFault {
-                    fault_key: key.to_owned(),
-                    summary: "通知权限未开启".into(),
-                    action_label: "去开启",
-                })
-            }
-            AclService::Clipboard => {
-                let broken = s.clipboard.as_ref().is_none_or(|c| {
-                    let unavailable = !matches!(c.overview(false).as_str(), "已开启" | "已关闭");
-                    let has_last_error = c.diagnostic().error.is_some();
-                    unavailable || has_last_error
-                });
-                broken.then(|| CapabilityFault {
-                    fault_key: key.to_owned(),
-                    summary: "剪贴板暂不可用".into(),
-                    action_label: "查看",
-                })
-            }
-            AclService::DesktopInput => {
-                #[cfg(any(windows, test, not(feature = "host-runtime")))]
-                let input_not_ready = {
-                    let st = s.desktop_input.status();
-                    st.capable && !st.available
-                };
-                #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
-                let input_not_ready = false;
-
-                (agent_offline || input_not_ready).then(|| CapabilityFault {
-                    fault_key: key.to_owned(),
-                    summary: "桌面控制未就绪".into(),
-                    action_label: "查看",
-                })
-            }
-            AclService::DesktopStream => {
-                #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
-                let stream_not_ready = {
-                    use miocube_types::desktop_stream::StreamIssue;
-                    let host_not_ready = !s.desktop_stream.host_ready_state();
-                    let severe_issue = matches!(
-                        s.desktop_stream.playback().last_issue,
-                        Some(StreamIssue::Hardware | StreamIssue::Denied | StreamIssue::HostFailed)
-                    ) || s.desktop_stream.diagnostic().error.as_ref().is_some_and(|e| {
-                        e.text.contains("硬件路径不可用")
-                            || e.text.contains("未获授权")
-                            || e.text.contains("采集或远控失败")
-                    });
-                    host_not_ready && severe_issue
-                };
-                #[cfg(not(any(
-                    windows,
-                    target_os = "android",
-                    test,
-                    not(feature = "host-runtime")
-                )))]
-                let stream_not_ready = false;
-
-                (agent_offline || stream_not_ready).then(|| CapabilityFault {
-                    fault_key: key.to_owned(),
-                    summary: "画面采集未就绪".into(),
-                    action_label: "查看",
-                })
-            }
-            _ => None,
-        };
-
-        (true, fault)
-    });
-
-    if raw_fault.is_none() {
-        if n0_ok
-            && ui
-                .dismissed_capability_faults
-                .with_untracked(|set| set.contains(key))
-        {
-            ui.clear_capability_fault_dismissal(key);
-        }
+    let n0 = eval_n0(s);
+    if n0 != LocalServiceNode::Ok {
+        return None;
+    }
+    if !enabled && service != AclService::Files {
         return None;
     }
 
-    let fault = raw_fault?;
+    let agent_offline = matches!(
+        s.runtime_mode,
+        RuntimeMode::ServiceAttached {
+            pipe_connected: true,
+            agent_active: false,
+            ..
+        }
+    );
+
+    match service {
+        AclService::Files => {
+            #[cfg(any(
+                test,
+                all(
+                    not(target_os = "android"),
+                    not(target_arch = "wasm32"),
+                    any(windows, not(feature = "host-runtime"))
+                )
+            ))]
+            let has_folder_err = enabled && s.files.receive_folder_error().is_some();
+            #[cfg(not(any(
+                test,
+                all(
+                    not(target_os = "android"),
+                    not(target_arch = "wasm32"),
+                    any(windows, not(feature = "host-runtime"))
+                )
+            )))]
+            let has_folder_err = false;
+
+            #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+            let recent_transfer_err = s
+                .files
+                .diagnostic()
+                .error
+                .map(|err| crate::sanitize_diagnostic_text(&err.text));
+            #[cfg(not(any(
+                windows,
+                target_os = "android",
+                test,
+                not(feature = "host-runtime")
+            )))]
+            let recent_transfer_err: Option<String> = None;
+
+            if has_folder_err {
+                Some(CapabilityFault {
+                    fault_key: key.to_owned(),
+                    summary: "保存目录无法写入".into(),
+                    action_label: "去修改",
+                })
+            } else {
+                recent_transfer_err.map(|msg| CapabilityFault {
+                    fault_key: key.to_owned(),
+                    summary: msg,
+                    action_label: "查看",
+                })
+            }
+        }
+        AclService::Notifications => {
+            use NotificationCapabilityState as Cap;
+            let perm_missing = matches!(
+                s.notifications.capture,
+                Cap::PermissionRequired | Cap::Denied
+            ) || matches!(
+                s.notifications.receive,
+                Cap::PermissionRequired | Cap::Denied
+            ) || matches!(
+                s.notifications.popup,
+                Cap::PermissionRequired | Cap::Denied
+            );
+            perm_missing.then(|| CapabilityFault {
+                fault_key: key.to_owned(),
+                summary: "通知权限未开启".into(),
+                action_label: "去开启",
+            })
+        }
+        AclService::Clipboard => {
+            let broken = s.clipboard.as_ref().is_none_or(|c| {
+                let unavailable = !matches!(c.overview(false).as_str(), "已开启" | "已关闭");
+                let has_last_error = c.diagnostic().error.is_some();
+                unavailable || has_last_error
+            });
+            broken.then(|| CapabilityFault {
+                fault_key: key.to_owned(),
+                summary: "剪贴板暂不可用".into(),
+                action_label: "查看",
+            })
+        }
+        AclService::DesktopInput => {
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            let input_not_ready = {
+                let st = s.desktop_input.status();
+                st.capable && !st.available
+            };
+            #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+            let input_not_ready = false;
+
+            (agent_offline || input_not_ready).then(|| CapabilityFault {
+                fault_key: key.to_owned(),
+                summary: "桌面控制未就绪".into(),
+                action_label: "查看",
+            })
+        }
+        AclService::DesktopStream => {
+            #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+            let stream_not_ready = {
+                use miocube_types::desktop_stream::StreamIssue;
+                let host_not_ready = !s.desktop_stream.host_ready_state();
+                let severe_issue = matches!(
+                    s.desktop_stream.playback().last_issue,
+                    Some(StreamIssue::Hardware | StreamIssue::Denied | StreamIssue::HostFailed)
+                ) || s.desktop_stream.diagnostic().error.as_ref().is_some_and(|e| {
+                    e.text.contains("硬件路径不可用")
+                        || e.text.contains("未获授权")
+                        || e.text.contains("采集或远控失败")
+                });
+                host_not_ready && severe_issue
+            };
+            #[cfg(not(any(
+                windows,
+                target_os = "android",
+                test,
+                not(feature = "host-runtime")
+            )))]
+            let stream_not_ready = false;
+
+            (agent_offline || stream_not_ready).then(|| CapabilityFault {
+                fault_key: key.to_owned(),
+                summary: "画面采集未就绪".into(),
+                action_label: "查看",
+            })
+        }
+        _ => None,
+    }
+}
+
+fn peer_slow_recovered_in(s: &Snapshot, peer_id: &str) -> bool {
+    if eval_n0(s) != LocalServiceNode::Ok {
+        return false;
+    }
+    let Some(dev) = s.devices.iter().find(|d| d.id == peer_id) else {
+        return false;
+    };
+    let facts = read_peer_facts(s, peer_id);
+    let (_, fallback_online, _) = devices_v3::device_connection(s, dev);
+    if !(facts.connected || fallback_online) {
+        return false;
+    }
+    let scope = facts.address_scope.as_deref();
+    match (facts.kind, facts.rtt_ms) {
+        (Some(MemberPathKind::Direct), Some(rtt)) => scope != Some("overlay") && rtt < 100,
+        (Some(MemberPathKind::Relay), Some(rtt)) => rtt < 60,
+        _ => false,
+    }
+}
+
+/// Auto-reconcile recovered banner / capability-fault / slow-peer dismissals on snapshot
+/// arrival (`Ui::apply_snapshot`), keeping render/read slots 100% pure with zero synchronous
+/// preference writes during UI rendering.
+pub(crate) fn reconcile_dismissals(ui: Ui) {
+    let notif_suspended = ui.notifications.suspended.get_untracked();
+    let dismissed_banners = ui.dismissed_global_banners.get_untracked();
+    let dismissed_caps = ui.dismissed_capability_faults.get_untracked();
+    let dismissed_peers = ui.dismissed_slow_peers.get_untracked();
+    if dismissed_banners.is_empty() && dismissed_caps.is_empty() && dismissed_peers.is_empty() {
+        return;
+    }
+
+    let (clear_banners, clear_caps, clear_peers) = ui.state.with_untracked(|s| {
+        if eval_n0(s) != LocalServiceNode::Ok {
+            return (Vec::new(), Vec::new(), Vec::new());
+        }
+
+        let mut banners = Vec::new();
+        if !dismissed_banners.is_empty() {
+            let fleet = read_fleet_facts(s);
+            let (n1, n2) = eval_n1_n2(s, &fleet);
+            if n1 != LanNode::NoInterface && dismissed_banners.contains(BANNER_NO_INTERFACE_KEY) {
+                banners.push(BANNER_NO_INTERFACE_KEY);
+            }
+            if n2 != WanNode::CaptivePortal && dismissed_banners.contains(BANNER_CAPTIVE_PORTAL_KEY)
+            {
+                banners.push(BANNER_CAPTIVE_PORTAL_KEY);
+            }
+        }
+
+        let mut caps = Vec::new();
+        if !dismissed_caps.is_empty() {
+            const SERVICES: [AclService; 5] = [
+                AclService::Files,
+                AclService::Notifications,
+                AclService::Clipboard,
+                AclService::DesktopInput,
+                AclService::DesktopStream,
+            ];
+            for service in SERVICES {
+                let Some(key) = canonical_capability_fault_key(service) else {
+                    continue;
+                };
+                if !dismissed_caps.contains(key) {
+                    continue;
+                }
+                let enabled = crate::daily_service_enabled_in(s, notif_suspended, service);
+                if raw_capability_fault_in(s, enabled, service).is_none() {
+                    caps.push(key);
+                }
+            }
+        }
+
+        let mut peers = Vec::new();
+        for peer_id in &dismissed_peers {
+            if peer_slow_recovered_in(s, peer_id) {
+                peers.push(peer_id.clone());
+            }
+        }
+
+        (banners, caps, peers)
+    });
+
+    for key in clear_banners {
+        ui.clear_global_banner_dismissal(key);
+    }
+    for key in clear_caps {
+        ui.clear_capability_fault_dismissal(key);
+    }
+    for peer_id in clear_peers {
+        ui.clear_slow_peer_dismissal(&peer_id);
+    }
+}
+
+pub(crate) fn capability_fault_hint(ui: Ui, service: AclService) -> Option<CapabilityFault> {
+    let _ = canonical_capability_fault_key(service)?;
+    let enabled = ui.daily_service_enabled(service);
+    let fault = ui
+        .state
+        .with(|s| raw_capability_fault_in(s, enabled, service))?;
     if ui.is_capability_fault_dismissed(&fault.fault_key) {
         None
     } else {
@@ -887,80 +950,58 @@ pub(crate) fn capability_fault_hint(ui: Ui, service: AclService) -> Option<Capab
 
 pub(crate) fn peer_health_badge(ui: Ui, peer_id: &str) -> PeerHealthBadge {
     let dismissed = ui.is_slow_peer_dismissed(peer_id);
-    let (badge, should_clear_dismissal) = ui.state.with(|s| {
+    ui.state.with(|s| {
         match eval_n0(s) {
             LocalServiceNode::Paused => {
-                return (
-                    PeerHealthBadge {
-                        label: "同步已暂停".into(),
-                        tone: PeerHealthTone::Offline,
-                        clickable_diag: true,
-                        dismissible_slow: false,
-                    },
-                    false,
-                );
+                return PeerHealthBadge {
+                    label: "同步已暂停".into(),
+                    tone: PeerHealthTone::Offline,
+                    clickable_diag: true,
+                    dismissible_slow: false,
+                };
             }
             LocalServiceNode::Disconnected => {
-                return (
-                    PeerHealthBadge {
-                        label: "服务未运行".into(),
-                        tone: PeerHealthTone::Offline,
-                        clickable_diag: true,
-                        dismissible_slow: false,
-                    },
-                    false,
-                );
+                return PeerHealthBadge {
+                    label: "服务未运行".into(),
+                    tone: PeerHealthTone::Offline,
+                    clickable_diag: true,
+                    dismissible_slow: false,
+                };
             }
             LocalServiceNode::Starting => {
-                return (
-                    PeerHealthBadge {
-                        label: "正在启动…".into(),
-                        tone: PeerHealthTone::Offline,
-                        clickable_diag: true,
-                        dismissible_slow: false,
-                    },
-                    false,
-                );
+                return PeerHealthBadge {
+                    label: "正在启动…".into(),
+                    tone: PeerHealthTone::Offline,
+                    clickable_diag: true,
+                    dismissible_slow: false,
+                };
             }
             LocalServiceNode::Ok => {}
         }
 
         let Some(dev) = s.devices.iter().find(|d| d.id == peer_id) else {
-            return (
-                PeerHealthBadge {
-                    label: "离线".into(),
-                    tone: PeerHealthTone::Offline,
-                    clickable_diag: true,
-                    dismissible_slow: false,
-                },
-                false,
-            );
+            return PeerHealthBadge {
+                label: "离线".into(),
+                tone: PeerHealthTone::Offline,
+                clickable_diag: true,
+                dismissible_slow: false,
+            };
         };
 
         let facts = read_peer_facts(s, peer_id);
         let (fallback_label, fallback_online, _) = devices_v3::device_connection(s, dev);
         let connected = facts.connected || fallback_online;
         if !connected {
-            return (
-                PeerHealthBadge {
-                    label: "离线".into(),
-                    tone: PeerHealthTone::Offline,
-                    clickable_diag: true,
-                    dismissible_slow: false,
-                },
-                false,
-            );
+            return PeerHealthBadge {
+                label: "离线".into(),
+                tone: PeerHealthTone::Offline,
+                clickable_diag: true,
+                dismissible_slow: false,
+            };
         }
 
         let scope = facts.address_scope.as_deref();
-        let recovered = match (facts.kind, facts.rtt_ms) {
-            (Some(MemberPathKind::Direct), Some(rtt)) => scope != Some("overlay") && rtt < 100,
-            (Some(MemberPathKind::Relay), Some(rtt)) => rtt < 60,
-            _ => false,
-        };
-        let clear = dismissed && recovered;
-
-        let badge = match facts.kind {
+        match facts.kind {
             Some(MemberPathKind::Direct) => {
                 let is_lan = scope == Some("private-lan");
                 let is_overlay = scope == Some("overlay");
@@ -1065,16 +1106,8 @@ pub(crate) fn peer_health_badge(ui: Ui, peer_id: &str) -> PeerHealthBadge {
                     }
                 }
             }
-        };
-
-        (badge, clear)
-    });
-
-    if should_clear_dismissal {
-        ui.clear_slow_peer_dismissal(peer_id);
-    }
-
-    badge
+        }
+    })
 }
 
 pub(crate) fn evaluate_topbar_health(ui: Ui) -> TopbarHealthSummary {

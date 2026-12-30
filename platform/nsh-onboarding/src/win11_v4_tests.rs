@@ -500,6 +500,7 @@ fn win11_daily_headless_relay_pill_inspector_tri_state_and_local_host_accordion(
                 local_network_prefs: None,
                 daily_subprefs: None,
                 web_origins: Vec::new(),
+                web_trust_roots_pem: Vec::new(),
                 terminal_provider: None,
             }),
             links: crate::links::Snapshot::from_test_parts(
@@ -775,6 +776,7 @@ fn win11_settings_sticky_commit_bar_leave_guard_probe_gate_and_local_services() 
                 local_network_prefs: None,
                 daily_subprefs: None,
                 web_origins: Vec::new(),
+                web_trust_roots_pem: Vec::new(),
                 terminal_provider: Some(TerminalProviderConfigDto {
                     directory: String::new(),
                     distribution: Some("Ubuntu-24.04".into()),
@@ -1059,6 +1061,7 @@ fn win11_dev_v18_five_layers_and_344px_splitview_drawers() {
                 local_network_prefs: None,
                 daily_subprefs: None,
                 web_origins: vec!["http://127.0.0.1:3000".into()],
+                web_trust_roots_pem: Vec::new(),
                 terminal_provider: Some(TerminalProviderConfigDto {
                     directory: String::new(),
                     distribution: Some("Ubuntu-24.04".into()),
@@ -1407,4 +1410,298 @@ fn win11_diag_reprobe_member_direct_and_sanitized_checkup_summary() {
             "diagnostic summary leaked sensitive token `{secret}`:\n{summary}"
         );
     }
+}
+
+#[test]
+fn ui_v4_policy_save_guard_ignores_stale_error_and_commits_on_revision() {
+    let mut guard = crate::PolicySaveGuard::default();
+    assert!(!guard.in_flight);
+    guard.begin(5, Some("1:stale network error".to_owned()));
+    assert!(guard.in_flight);
+    // Pre-existing stale error must NOT unlock in-flight save.
+    assert!(!guard.failed(Some("1:stale network error")));
+    assert!(guard.in_flight);
+    // Same revision must NOT commit.
+    assert!(!guard.committed(5));
+    assert!(guard.in_flight);
+    // New error (different seq even with same text) unlocks without committing.
+    assert!(guard.failed(Some("2:stale network error")));
+    assert!(!guard.in_flight);
+
+    // Next attempt commits when revision advances.
+    guard.begin(5, Some("2:stale network error".to_owned()));
+    assert!(guard.committed(6));
+    assert!(!guard.in_flight);
+}
+
+fn make_test_worker(
+    slot: &'static Mutex<Option<UnboundedReceiver<crate::node::Submission>>>,
+) -> Worker {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    *slot.lock().unwrap() = Some(receiver);
+    Worker {
+        sender,
+        state: Arc::new(Mutex::new(Snapshot::default())),
+        #[cfg(all(windows, feature = "host-runtime"))]
+        active_client: Default::default(),
+    }
+}
+
+fn ready_local_snapshot() -> Snapshot {
+    let local_id = NodeId::from_bytes([11u8; 32]).to_string();
+    Snapshot {
+        stage: Stage::Ready,
+        administrator: true,
+        holds_genesis: true,
+        devices: vec![crate::node::Device {
+            id: local_id,
+            display_name: Some("Win11-Test".into()),
+            own: true,
+            administrator: true,
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn ui_v4_back_action_z_order_and_one_shot_secret_survival() {
+    use crate::{BackAction, DevDrawer, InspectorSubpage, Overlay, Route};
+
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+    static ACTIONS: Mutex<Option<UnboundedReceiver<crate::node::Submission>>> = Mutex::new(None);
+    static RESULT_OK: Mutex<bool> = Mutex::new(false);
+
+    #[component]
+    fn BackActionHarness() -> impl IntoElement {
+        let worker = WORKER.get_or_init(|| make_test_worker(&ACTIONS));
+        let mut snap = ready_local_snapshot();
+        let secret_id = miocube_types::DigestId::from_bytes([7u8; 32]);
+        snap.one_shot_secret = Some(crate::node::OneShotSecret::new(
+            crate::node::OneShotSecretKind::Guest,
+            secret_id,
+            LocalApiSecret::from("miocube://guest/TEST_ONE_SHOT_SECRET".to_owned()),
+        ));
+        let ui = Ui::new(worker, snap.clone());
+
+        // 1. M-P0-2: cached_one_shot_secret survives repeated reads + snapshot heartbeats.
+        let first = ui.cached_one_shot_secret(Some(crate::node::OneShotSecretKind::Guest));
+        let second = ui.cached_one_shot_secret(Some(crate::node::OneShotSecretKind::Guest));
+        assert!(first.is_some());
+        assert_eq!(
+            first.as_ref().map(|(id, _, s)| (*id, s.as_str().to_owned())),
+            second
+                .as_ref()
+                .map(|(id, _, s)| (*id, s.as_str().to_owned())),
+        );
+        assert!(
+            ui.cached_one_shot_secret(Some(crate::node::OneShotSecretKind::Precode))
+                .is_none()
+        );
+
+        // Snapshot heartbeat with same receipt keeps cached secret intact.
+        let mut hb = snap.clone();
+        hb.message = "heartbeat".into();
+        ui.apply_snapshot(hb);
+        assert!(
+            ui.cached_one_shot_secret(Some(crate::node::OneShotSecretKind::Guest))
+                .is_some()
+        );
+
+        // Explicit clear removes cache immediately and dispatches Action::ClearOneShotSecret.
+        ui.clear_one_shot_secret();
+        assert!(ui.one_shot_secret_cache.get_untracked().is_none());
+        assert!(
+            ui.cached_one_shot_secret(Some(crate::node::OneShotSecretKind::Guest))
+                .is_none()
+        );
+
+        // 2. M-P0-5: back_action Z-order: Overlay > DevDrawer > InspectorSubpage > Route.
+        ui.route.set(Route::Dev);
+        ui.inspector_subpage.set(InspectorSubpage::Inbound);
+        ui.dev_drawer.set(Some(DevDrawer::LocalPorts));
+        ui.overlay.set(Some(Overlay::Diag));
+        assert_eq!(ui.back_action(), Some(BackAction::CloseOverlay));
+
+        ui.overlay.set(None);
+        assert_eq!(ui.back_action(), Some(BackAction::CloseDevDrawer));
+
+        ui.dev_drawer.set(None);
+        assert_eq!(ui.back_action(), Some(BackAction::InspectorMain));
+
+        // RelayFromDiag preserves original return route across dirty-leave confirmation.
+        ui.settings_relay_return_route.set(Some(Route::Dev));
+        ui.route
+            .set(Route::SettingsPage(crate::SettingsSheetPage::RelayFromDiag));
+        ui.net_policy_dirty.set(true);
+        assert!(ui.execute_back_action(Some(BackAction::RelayFromDiag)));
+        assert_eq!(ui.pending_leave_route.get_untracked(), Some(Route::Dev));
+        assert_eq!(
+            ui.settings_relay_return_route.get_untracked(),
+            Some(Route::Dev)
+        );
+        ui.net_policy_dirty.set(false);
+        ui.pending_leave_route.set(None);
+        assert!(ui.execute_back_action(Some(BackAction::RelayFromDiag)));
+        assert_eq!(ui.route.get_untracked(), Route::Dev);
+        assert_eq!(ui.overlay.get_untracked(), Some(Overlay::Diag));
+        assert_eq!(ui.settings_relay_return_route.get_untracked(), None);
+        ui.overlay.set(None);
+
+        // Navigating away from Route::Devices resets inspector_subpage.
+        ui.route.set(Route::Devices);
+        ui.inspector_subpage.set(InspectorSubpage::Inbound);
+        ui.force_navigate(Route::Settings);
+        assert_eq!(ui.inspector_subpage.get_untracked(), InspectorSubpage::Main);
+
+        // Stage::Removed force-clears net_policy_dirty & pending_leave_route.
+        ui.net_policy_dirty.set(true);
+        ui.pending_leave_route.set(Some(Route::Devices));
+        let mut removed = snap;
+        removed.stage = Stage::Removed;
+        ui.apply_snapshot(removed);
+        assert!(!ui.net_policy_dirty.get_untracked());
+        assert_eq!(ui.pending_leave_route.get_untracked(), None);
+
+        *RESULT_OK.lock().unwrap() = true;
+        view()
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(800.0), Points(600.0)));
+    core.mount_root(&element::Root::of::<BackActionHarness>());
+    let _ = core.commit().expect("mounted");
+    assert!(*RESULT_OK.lock().unwrap());
+    let actions = drain_actions(&ACTIONS);
+    assert!(
+        actions.iter().any(|a| matches!(a, Action::ClearOneShotSecret)),
+        "clear_one_shot_secret must dispatch Action::ClearOneShotSecret"
+    );
+}
+
+#[test]
+fn win11_settings_theme_switch_preserves_appearance_expander_and_name_edit() {
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+    static ACTIONS: Mutex<Option<UnboundedReceiver<crate::node::Submission>>> = Mutex::new(None);
+    static EXPANDED_AFTER: Mutex<Option<(bool, bool, String)>> = Mutex::new(None);
+
+    #[component]
+    fn SettingsThemeHarness() -> impl IntoElement {
+        let worker = WORKER.get_or_init(|| make_test_worker(&ACTIONS));
+        let snap = ready_local_snapshot();
+        let ui = Ui::new(worker, snap);
+        ui.skin_override.set(Some(PlatformSkin::FluentWin11));
+        ui.route.set(crate::Route::Settings);
+        ui.settings_appearance_expanded.set(true);
+        ui.settings_editing_name.set(true);
+        ui.settings_name_draft.set("My-Workstation".to_owned());
+
+        let toggle_theme = driver_button("driver:switch-dark", move || {
+            let mut next = ThemeConfig::default();
+            next.appearance = AppearanceMode::Dark;
+            ui.set_theme_config(next);
+            *EXPANDED_AFTER.lock().unwrap() = Some((
+                ui.settings_appearance_expanded.get_untracked(),
+                ui.settings_editing_name.get_untracked(),
+                ui.settings_name_draft.get_untracked(),
+            ));
+        });
+
+        view()
+            .flex_col()
+            .w_full()
+            .h_full()
+            .child(toggle_theme)
+            .child(ui.screen_region())
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(1280.0), Points(860.0)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<SettingsThemeHarness>());
+    let mounted = core.commit().expect("settings mounted");
+    let switch_btn = find_accessible_view(&mounted.items, "driver:switch-dark");
+    let _ = press(&mut core, switch_btn);
+    assert_eq!(
+        *EXPANDED_AFTER.lock().unwrap(),
+        Some((true, true, "My-Workstation".to_owned())),
+        "switching theme must NOT collapse appearance expander or wipe device name draft"
+    );
+}
+
+#[test]
+fn win11_dev_drawer_inputs_survive_heartbeat_and_preserve_web_trust_roots() {
+    static WORKER: OnceLock<Worker> = OnceLock::new();
+    static ACTIONS: Mutex<Option<UnboundedReceiver<crate::node::Submission>>> = Mutex::new(None);
+
+    #[component]
+    fn DevDrawerHarness() -> impl IntoElement {
+        let worker = WORKER.get_or_init(|| make_test_worker(&ACTIONS));
+        let mut snap = ready_local_snapshot();
+        let trust_pem = "-----BEGIN CERTIFICATE-----\nMIIFAKE\n-----END CERTIFICATE-----".to_owned();
+        snap.web_origins = vec!["https://existing.internal:8443".to_owned()];
+        snap.web_trust_roots_pem = vec![trust_pem.clone()];
+        snap.host_features = Some(HostFeaturesSnapshot {
+            web_origins: snap.web_origins.clone(),
+            web_trust_roots_pem: vec![trust_pem],
+            ..Default::default()
+        });
+        let ui = Ui::new(worker, snap.clone());
+        ui.skin_override.set(Some(PlatformSkin::FluentWin11));
+        ui.dev_lens_enabled.set(true);
+        ui.route.set(crate::Route::Dev);
+        ui.dev_drawer.set(Some(crate::DevDrawer::LocalPorts));
+
+        let hb_snap = snap;
+        let pulse = driver_button("driver:heartbeat", move || {
+            let mut next = hb_snap.clone();
+            next.message = "snapshot-heartbeat".into();
+            ui.apply_snapshot(next);
+        });
+
+        view()
+            .flex_col()
+            .w_full()
+            .h_full()
+            .child(pulse)
+            .child(ui.screen_region())
+    }
+
+    let mut core = Core::new(ApproxTextEngine, Size::new(Points(1280.0), Points(860.0)));
+    core.set_content_culling(false);
+    core.mount_root(&element::Root::of::<DevDrawerHarness>());
+    let mounted = core.commit().expect("dev drawer mounted");
+
+    let origin_input_id = find_accessible_view(&mounted.items, "允许代理的源站");
+    let _ = type_text(&mut core, origin_input_id, "https://127.0.0.1:9000");
+
+    // Snapshot heartbeat MUST NOT delete/remount the active <input> node.
+    let hb_btn = find_accessible_view(&mounted.items, "driver:heartbeat");
+    let after_hb = press(&mut core, hb_btn);
+    assert!(
+        !after_hb
+            .iter()
+            .any(|item| matches!(item, MountItem::Delete { id } if *id == origin_input_id)),
+        "M-P0-3 regression: snapshot heartbeat destroyed active Dev drawer <input>"
+    );
+
+    let _ = drain_actions(&ACTIONS);
+    let add_origin_btn = find_press_node(&mounted.items, "添加");
+    let after_add = press(&mut core, add_origin_btn);
+    let actions = drain_actions(&ACTIONS);
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            Action::ConfigureWebOrigins { origins, trust_roots_pem }
+                if origins.iter().any(|o| o == "https://127.0.0.1:9000")
+                    && trust_roots_pem.len() == 1
+                    && trust_roots_pem[0].contains("MIIFAKE")
+        )),
+        "M-P1-11 regression: adding a Web origin must preserve existing web_trust_roots_pem (actions_len={}, after_add_texts={:?})",
+        actions.len(),
+        after_add
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Text { text, .. } => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    );
 }

@@ -138,6 +138,42 @@ const QR: QrCallbacks = QrCallbacks {
     decode: Some(decode_qr),
 };
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PolicySaveGuard {
+    pub in_flight: bool,
+    pub base_revision: u64,
+    pub base_error: Option<String>,
+}
+
+impl PolicySaveGuard {
+    #[allow(dead_code)]
+    pub(crate) fn begin(&mut self, current_revision: u64, current_error: Option<String>) {
+        self.in_flight = true;
+        self.base_revision = current_revision;
+        self.base_error = current_error;
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn committed(&mut self, next_revision: u64) -> bool {
+        if self.in_flight && next_revision > self.base_revision {
+            self.in_flight = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn failed(&mut self, next_error: Option<&str>) -> bool {
+        if self.in_flight && next_error.is_some() && next_error != self.base_error.as_deref() {
+            self.in_flight = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Ui {
     pub(crate) worker: &'static Worker,
@@ -188,6 +224,23 @@ pub(crate) struct Ui {
     pub(crate) dismissed_slow_peers: Signal<std::collections::BTreeSet<String>>,
     pub(crate) dismissed_capability_faults: Signal<std::collections::BTreeSet<String>>,
     pub(crate) dismissed_global_banners: Signal<std::collections::BTreeSet<String>>,
+    #[allow(dead_code)]
+    pub(crate) settings_appearance_expanded: Signal<bool>,
+    #[allow(dead_code)]
+    pub(crate) settings_runtime_expanded: Signal<bool>,
+    #[allow(dead_code)]
+    pub(crate) settings_editing_name: Signal<bool>,
+    #[allow(dead_code)]
+    pub(crate) settings_name_draft: Signal<String>,
+    #[allow(dead_code)]
+    pub(crate) settings_relay_return_route: Signal<Option<Route>>,
+    one_shot_secret_cache: Signal<
+        Option<(
+            miocube_types::DigestId,
+            node::OneShotSecretKind,
+            miocube_types::host_ipc::LocalApiSecret,
+        )>,
+    >,
     #[cfg(windows)]
     external_share: Signal<Option<PendingExternalShare>>,
     #[cfg(windows)]
@@ -369,14 +422,14 @@ impl Ui {
         if self.pending_leave_route.with(Option::is_some) {
             return Some(BackAction::DismissPendingLeave);
         }
+        if self.overlay.with(Option::is_some) {
+            return Some(BackAction::CloseOverlay);
+        }
         if self.dev_drawer.with(Option::is_some) {
             return Some(BackAction::CloseDevDrawer);
         }
         if self.inspector_subpage.get() != InspectorSubpage::Main {
             return Some(BackAction::InspectorMain);
-        }
-        if self.overlay.with(Option::is_some) {
-            return Some(BackAction::CloseOverlay);
         }
         let is_android_skin = self.skin() == theme_v4::PlatformSkin::Material3Android;
         self.route.with(|route| match route {
@@ -454,14 +507,7 @@ impl Ui {
                 }
                 _ => self.close_overlay(),
             },
-            Some(BackAction::RelayFromDiag) => {
-                if self.net_policy_dirty.get_untracked() {
-                    self.pending_leave_route.set(Some(Route::Devices));
-                } else {
-                    self.navigate(Route::Devices);
-                    self.open_diag(None);
-                }
-            }
+            Some(BackAction::RelayFromDiag) => self.leave_relay_from_diag(),
             Some(BackAction::Navigate(route)) => self.navigate(route),
             Some(BackAction::NetworkHome) => self.network_tab.set(NetworkTab::Members),
             None => return false,
@@ -481,7 +527,14 @@ impl Ui {
             if available {
                 // Read the current step on commit: closing a dialog over a detail
                 // changes the action without changing the registration.
-                element::on_back_press(move || self.execute_back_action(action.get_untracked()));
+                // When `available` becomes `false`, `effect` re-runs and drops the
+                // prior `BackSubscription` cleanup before notifying the host.
+                element::on_back_press(move || {
+                    if !can_consume_back.get_untracked() {
+                        return false;
+                    }
+                    self.execute_back_action(action.get_untracked())
+                });
             }
             notify(view_id, available);
         });
@@ -507,6 +560,10 @@ fn confirms_entry(stage: &Stage) -> bool {
 impl Ui {
     fn new(worker: &'static Worker, snapshot: Snapshot) -> Self {
         let initial_stream_issue_at = snapshot_stream_issue(&snapshot).0;
+        let initial_one_shot_secret = snapshot
+            .one_shot_secret
+            .as_ref()
+            .and_then(|receipt| receipt.take().map(|secret| (receipt.id, receipt.kind, secret)));
         Self {
             worker,
             scope: snapshot.scope,
@@ -561,6 +618,12 @@ impl Ui {
             dismissed_slow_peers: signal(std::collections::BTreeSet::new()),
             dismissed_capability_faults: signal(std::collections::BTreeSet::new()),
             dismissed_global_banners: signal(std::collections::BTreeSet::new()),
+            settings_appearance_expanded: signal(false),
+            settings_runtime_expanded: signal(false),
+            settings_editing_name: signal(false),
+            settings_name_draft: signal(String::new()),
+            settings_relay_return_route: signal(None),
+            one_shot_secret_cache: signal(initial_one_shot_secret),
             #[cfg(windows)]
             external_share: signal(None),
             #[cfg(windows)]
@@ -658,14 +721,35 @@ impl Ui {
                 self.confirm_entry.set(true);
             }
             if stage_changed && matches!(next.stage, Stage::Removed | Stage::GuestEnded) {
-                self.navigate(Route::Devices);
+                self.net_policy_dirty.set(false);
+                self.pending_leave_route.set(None);
+                self.force_navigate(Route::Devices);
                 self.delivered_join_link.set(None);
+            }
+            match next.one_shot_secret.as_ref() {
+                None => {
+                    if self.one_shot_secret_cache.with_untracked(Option::is_some) {
+                        self.one_shot_secret_cache.set(None);
+                    }
+                }
+                Some(receipt) => {
+                    let already_cached = self.one_shot_secret_cache.with_untracked(|slot| {
+                        slot.as_ref().is_some_and(|(id, _, _)| *id == receipt.id)
+                    });
+                    if !already_cached {
+                        if let Some(secret) = receipt.take() {
+                            self.one_shot_secret_cache
+                                .set(Some((receipt.id, receipt.kind, secret)));
+                        }
+                    }
+                }
             }
             let (issue_at, issue) = snapshot_stream_issue(&next);
             self.sync_stream_issue_toast(issue_at, issue);
             let scope = next.scope;
             self.state.set(next);
             self.sync_hidden_daily_cards_with_snapshot();
+            diag_slots::reconcile_dismissals(self);
             Self { scope, ..self }.route_deep_link();
             #[cfg(windows)]
             {
@@ -691,9 +775,51 @@ impl Ui {
         });
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn cached_one_shot_secret(
+        self,
+        kind: Option<node::OneShotSecretKind>,
+    ) -> Option<(
+        miocube_types::DigestId,
+        node::OneShotSecretKind,
+        miocube_types::host_ipc::LocalApiSecret,
+    )> {
+        self.one_shot_secret_cache
+            .get()
+            .filter(|(_, entry_kind, _)| kind.is_none_or(|expected| expected == *entry_kind))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn clear_one_shot_secret(self) {
+        self.one_shot_secret_cache.set(None);
+        self.send(Action::ClearOneShotSecret);
+    }
+
     pub(crate) fn close_overlay(self) {
+        let closing_add_device = matches!(
+            self.overlay.get_untracked(),
+            Some(Overlay::AddDevice(_))
+        );
         self.overlay.set(None);
         self.pairing_draft.set(String::new());
+        if closing_add_device && self.one_shot_secret_cache.with_untracked(Option::is_some) {
+            self.clear_one_shot_secret();
+        }
+    }
+
+    pub(crate) fn leave_relay_from_diag(self) {
+        let target = self
+            .settings_relay_return_route
+            .get_untracked()
+            .unwrap_or(Route::Devices);
+        if self.net_policy_dirty.get_untracked() {
+            self.settings_relay_return_route.set(Some(target.clone()));
+            self.pending_leave_route.set(Some(target));
+        } else {
+            self.settings_relay_return_route.set(None);
+            self.force_navigate(target);
+            self.open_diag(None);
+        }
     }
 
     pub(crate) fn navigate(self, route: Route) {
@@ -717,6 +843,11 @@ impl Ui {
             self.pending_leave_route.set(None);
             self.net_policy_dirty.set(false);
             self.close_overlay();
+            if route != Route::Devices
+                && self.inspector_subpage.get_untracked() != InspectorSubpage::Main
+            {
+                self.inspector_subpage.set(InspectorSubpage::Main);
+            }
             if self.route.with_untracked(|current| current != &route) {
                 self.route.set(route);
             }
@@ -744,6 +875,9 @@ impl Ui {
     }
 
     pub(crate) fn set_theme_config(self, next: theme_v4::ThemeConfig) {
+        if self.theme_config.with_untracked(|current| *current == next) {
+            return;
+        }
         self.theme_config.set(next);
         let (dark, palette) = next.resolve_palette(
             self.skin(),
@@ -1664,14 +1798,16 @@ impl Ui {
     }
 
     pub(crate) fn global_privacy_layer(self, p: UiPalette) -> AnyElement {
-        #[cfg(any(windows, test, not(feature = "host-runtime")))]
+        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
         {
             let active_viewer = computed(move || {
+                // Desktop Win11 and Apple shells already render the authoritative active-viewer
+                // red disconnect pill in their titlebars at every window width. Android has no
+                // desktop titlebar pill, so show this floating privacy pill whenever viewed.
+                if self.skin() != theme_v4::PlatformSkin::Material3Android {
+                    return None;
+                }
                 self.state.with(|s| {
-                    let narrow = self.devices_home.width.get() < 640.0;
-                    if !narrow {
-                        return None;
-                    }
                     s.desktop_stream
                         .host_active_viewer()
                         .map(|peer| peer_label(&s.devices, peer))
@@ -1682,12 +1818,14 @@ impl Ui {
                 move || {
                     view()
                         .absolute()
-                        .top(px(8.0))
+                        .top_0()
+                        .pt_safe_area()
                         .left_0()
                         .right_0()
                         .items_center()
                         .child(
                             view()
+                                .mt(px(8.0))
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
@@ -1711,10 +1849,13 @@ impl Ui {
                                 )
                                 .child(
                                     button()
-                                        .px(px(8.0))
+                                        .min_h(px(32.0))
+                                        .px(px(10.0))
                                         .py(px(2.0))
                                         .rounded_full()
                                         .bg(p.red)
+                                        .items_center()
+                                        .justify_center()
                                         .on_press(move || {
                                             self.send(Action::DesktopStream(
                                                 desktop_stream::Action::DisconnectViewer,
@@ -1733,7 +1874,7 @@ impl Ui {
             )
             .into_element()
         }
-        #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+        #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
         {
             let _ = p;
             view().into_element()
@@ -2436,16 +2577,21 @@ impl Ui {
         } else {
             "← 返回全部设备"
         };
+        let is_android = self.skin() == theme_v4::PlatformSkin::Material3Android;
+        let header = view()
+            .bg(p.bg_card)
+            .when(is_android, |v| v.pt_safe_area())
+            .child(
+                view().px(px(24.0)).pt(px(8.0)).child(
+                    ui_kit::link_button(label, p.accent, p, move || self.navigate(parent.clone()))
+                        .self_start(),
+                ),
+            );
         view()
             .flex_col()
             .flex_1()
             .min_h(px(0.0))
-            .child(
-                view().bg(p.bg_card).px(px(24.0)).pt(px(8.0)).child(
-                    ui_kit::link_button(label, p.accent, p, move || self.navigate(parent.clone()))
-                        .self_start(),
-                ),
-            )
+            .child(header)
             .child(self.scrolling_page(body))
             .into_element()
     }
@@ -2678,6 +2824,11 @@ impl Ui {
                 self.system_accent_rgb.get_untracked(),
             );
             ui_kit::apply_v3_theme_with_palette(dark, palette);
+            nsh_core::prelude::set_color_scheme(match loaded_theme.appearance {
+                theme_v4::AppearanceMode::System => nsh_core::prelude::Appearance::System,
+                theme_v4::AppearanceMode::Light => nsh_core::prelude::Appearance::Light,
+                theme_v4::AppearanceMode::Dark => nsh_core::prelude::Appearance::Dark,
+            });
             theme_v4::sync_native_window_theme(dark);
             android_bridge::set_system_bar_appearance(dark);
             self.preferences.set(Some(store));
@@ -2832,7 +2983,7 @@ impl Ui {
         self,
         service: node::AclService,
     ) -> Option<&'static str> {
-        self.state.with_untracked(|s| match service {
+        self.state.with_untracked(|#[allow(unused_variables)] s| match service {
             node::AclService::DesktopInput => {
                 #[cfg(any(windows, test, not(feature = "host-runtime")))]
                 {

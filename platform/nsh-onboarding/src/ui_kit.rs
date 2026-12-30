@@ -1,6 +1,6 @@
 //! MioCube's v3 palette and composable NSH controls.
 
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use nsh_base::{ButtonElement, ProgressElement, Theme, button, dialog, progress};
 use nsh_core::{
@@ -637,7 +637,11 @@ fn action(
     button()
         .accessibility_label(label.into_reactive())
         .disabled(!enabled)
-        .on_press(on_press)
+        .on_press(move || {
+            if enabled {
+                on_press();
+            }
+        })
         .flex_row()
         .items_center()
         .justify_center()
@@ -697,7 +701,11 @@ pub fn action_button_sm_disabled(
     variant: ButtonVariant,
     p: UiPalette,
 ) -> ButtonElement {
-    action_button_sm(label, variant, p, || {}).disabled(true)
+    action_button(label, variant, false, || {}, p)
+        .h(px(control_height(29.0)))
+        .px(px(11.0))
+        .text_size(px(12.5))
+        .rounded(px(RADIUS_SM))
 }
 
 pub fn action_button_xs(
@@ -767,7 +775,11 @@ pub fn reactive_chip_toggle_button(
         .accessibility_label(move || Some(label.get()))
         .selected(selected)
         .disabled(disabled)
-        .on_press(on_press)
+        .on_press(move || {
+            if !disabled {
+                on_press();
+            }
+        })
         .items_center()
         .justify_center()
         .h(px(control_height(27.0)))
@@ -1513,10 +1525,27 @@ pub(crate) fn m3_bottom_sheet(
     body: AnyElement,
     on_close: impl Fn() + 'static,
 ) -> AnyElement {
-    let p = *p;
     let on_close = Rc::new(on_close);
-    let cancel = on_close.clone();
-    let backdrop_press = on_close;
+    let backdrop = on_close.clone();
+    let cancel = on_close;
+    m3_bottom_sheet_with_cancel(p, title, body, move || backdrop(), move || cancel())
+}
+
+/// Variant of [`m3_bottom_sheet`] with separate backdrop-dismiss and system-back (`on_cancel`)
+/// callbacks, plus a per-mount re-entry guard so rapid backdrop clicks or simultaneous
+/// `on_cancel` / `on_back_press` signals never double-consume a single sheet instance.
+#[allow(dead_code)]
+pub(crate) fn m3_bottom_sheet_with_cancel(
+    p: &UiPalette,
+    title: Option<String>,
+    body: AnyElement,
+    on_backdrop_close: impl Fn() + 'static,
+    on_cancel: impl Fn() + 'static,
+) -> AnyElement {
+    let p = *p;
+    let dismissed = Rc::new(Cell::new(false));
+    let cancel_dismissed = dismissed.clone();
+    let backdrop_dismissed = dismissed;
     let header_title = title.filter(|t| !t.trim().is_empty());
     let a11y_label = header_title
         .clone()
@@ -1564,7 +1593,11 @@ pub(crate) fn m3_bottom_sheet(
     dialog()
         .label(a11y_label)
         .animation(ModalAnimation::None)
-        .on_cancel(move || cancel())
+        .on_cancel(move || {
+            if !cancel_dismissed.replace(true) {
+                on_cancel();
+            }
+        })
         .child(
             view()
                 .size_full()
@@ -1578,7 +1611,11 @@ pub(crate) fn m3_bottom_sheet(
                         .bg(crate::theme_v4::m3_bottom_sheet_scrim_bg())
                         .focusable(false)
                         .accessible(false)
-                        .on_press(move || backdrop_press()),
+                        .on_press(move || {
+                            if !backdrop_dismissed.replace(true) {
+                                on_backdrop_close();
+                            }
+                        }),
                 )
                 .child(
                     panel.child(

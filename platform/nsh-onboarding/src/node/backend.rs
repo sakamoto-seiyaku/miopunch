@@ -1810,7 +1810,7 @@ impl JobHost {
             Action::DesktopInput(action) => self.target().desktop_input(action).await?,
             #[cfg(any(windows, target_os = "android", test))]
             Action::Files(action) => perform_file_command(&self.target(), action).await?,
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, target_os = "android", test))]
             Action::MemberDataRelayEnabled(enabled) => match self.target() {
                 NodeBackend::Standalone(client) => {
                     client.set_member_data_relay_enabled(enabled).await?
@@ -2851,6 +2851,7 @@ impl Controller {
             state.last_error = recorded;
             state.host_features = None;
             state.web_origins.clear();
+            state.web_trust_roots_pem.clear();
             state.terminal_provider = None;
             state.terminal_environments = None;
             state.last_web_proxy = None;
@@ -5832,6 +5833,11 @@ impl Controller {
             .filter(|f| !f.web_origins.is_empty())
             .map(|f| f.web_origins.clone())
             .unwrap_or_else(|| client.web_origins());
+        let web_trust_roots_pem = host_features
+            .as_ref()
+            .filter(|f| !f.web_trust_roots_pem.is_empty())
+            .map(|f| f.web_trust_roots_pem.clone())
+            .unwrap_or_else(|| client.web_trust_roots_pem());
         let terminal_provider = host_features
             .as_ref()
             .and_then(|f| f.terminal_provider.clone())
@@ -5839,6 +5845,9 @@ impl Controller {
         if let Some(features) = host_features.as_mut() {
             if features.web_origins.is_empty() {
                 features.web_origins = web_origins.clone();
+            }
+            if features.web_trust_roots_pem.is_empty() {
+                features.web_trust_roots_pem = web_trust_roots_pem.clone();
             }
             if features.terminal_provider.is_none() {
                 features.terminal_provider = terminal_provider.clone();
@@ -5851,6 +5860,7 @@ impl Controller {
         state.guest_mode = guest_mode;
         state.host_features = host_features;
         state.web_origins = web_origins;
+        state.web_trust_roots_pem = web_trust_roots_pem;
         state.terminal_provider = terminal_provider;
         state.notifications = client.notification_status();
         #[cfg(target_os = "android")]
@@ -6124,6 +6134,12 @@ impl Controller {
             .features
             .as_ref()
             .map(|f| f.web_origins.clone())
+            .unwrap_or_default();
+        state.web_trust_roots_pem = snapshot
+            .runtime
+            .features
+            .as_ref()
+            .map(|f| f.web_trust_roots_pem.clone())
             .unwrap_or_default();
         state.terminal_provider = snapshot
             .runtime

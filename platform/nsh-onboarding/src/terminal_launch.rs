@@ -135,7 +135,7 @@ pub fn launch_or_copy(peer: &str, workspace: Option<&str>, preferred_app: &str) 
             }
         }
         let _ = nsh_core::element::set_clipboard_text(command_text.clone());
-        return LaunchOutcome::Failed(format!("未能直接拉起终端，已复制命令：{command_text}"));
+        return LaunchOutcome::Copied(command_text);
     }
 
     #[cfg(all(unix, not(target_os = "android")))]
@@ -177,20 +177,125 @@ pub fn launch_or_copy(peer: &str, workspace: Option<&str>, preferred_app: &str) 
     }
 }
 
-fn is_safe_http_url(url: &str) -> bool {
-    let Some(rest) = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-    else {
-        return false;
+fn validate_http_authority(authority: &str) -> Result<(), &'static str> {
+    if authority.is_empty() {
+        return Err("请输入完整的内网服务主机地址");
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some(end_bracket) = after_open.find(']') else {
+            return Err("IPv6 主机地址缺少右括号");
+        };
+        if end_bracket == 0 {
+            return Err("请输入完整的内网服务主机地址");
+        }
+        let tail = &after_open[end_bracket + 1..];
+        if !tail.is_empty() {
+            let Some(port_str) = tail.strip_prefix(':') else {
+                return Err("端口格式无效，端口需为 1–65535");
+            };
+            let Ok(port) = port_str.parse::<u16>() else {
+                return Err("端口格式无效，端口需为 1–65535");
+            };
+            if port == 0 {
+                return Err("端口号需在 1–65535 之间");
+            }
+        }
+        return Ok(());
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return Err("请输入有效的 HTTP(S) 内网服务地址");
+        }
+        let Ok(port) = port_str.parse::<u16>() else {
+            return Err("端口格式无效，端口需为 1–65535");
+        };
+        if port == 0 {
+            return Err("端口号需在 1–65535 之间");
+        }
+    }
+    Ok(())
+}
+
+/// Unified intranet HTTP(S) service URL normalizer & validator shared by Desktop & Android Dev lens.
+/// Accepts case-insensitive `http://` / `https://`, port shorthand (`:3000`, `:8080/ui`, `3000`),
+/// and bare `host[:port][/path]`, while rejecting port `:0`, non-HTTP(S) schemes, whitespace,
+/// control characters, and shell-unsafe characters.
+pub(crate) fn normalize_http_service_url(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请输入端口（如 :3000）或 http(s):// 地址");
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '"' | '\'' | '\\' | '`' | '<' | '>' | '|' | ';' | '$')
+    }) {
+        return Err("地址包含空白、控制字符或不允许的特殊字符");
+    }
+    if let Ok(port) = trimmed.parse::<u16>() {
+        if port == 0 {
+            return Err("端口号需在 1–65535 之间");
+        }
+        return Ok(format!("http://127.0.0.1:{port}"));
+    }
+    if let Some(rest) = trimmed.strip_prefix(':') {
+        let port_str = rest.split(['/', '?', '#']).next().unwrap_or("");
+        match port_str.parse::<u16>() {
+            Ok(port) if port > 0 => {
+                return Ok(format!("http://127.0.0.1:{rest}")
+                    .trim_end_matches('/')
+                    .to_owned());
+            }
+            Ok(_) => return Err("端口号需在 1–65535 之间"),
+            Err(_) => return Err("端口格式无效，例如 :3000 或 :8080/ui"),
+        }
+    }
+    let candidate = if trimmed.contains("://") {
+        if trimmed
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        {
+            format!("https://{}", &trimmed[8..])
+        } else if trimmed
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        {
+            format!("http://{}", &trimmed[7..])
+        } else {
+            return Err("仅支持 http:// 或 https:// 内网服务地址");
+        }
+    } else {
+        format!("http://{trimmed}")
     };
-    !rest.is_empty()
-        && !rest.starts_with('/')
-        && !rest.starts_with('?')
-        && !rest.starts_with('#')
-        && !url
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\' | '`'))
+    let rest = candidate
+        .strip_prefix("http://")
+        .or_else(|| candidate.strip_prefix("https://"))
+        .ok_or("仅支持 http:// 或 https:// 内网服务地址")?;
+    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#') {
+        return Err("请输入完整的内网服务主机地址");
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    validate_http_authority(authority)?;
+    Ok(candidate.trim_end_matches('/').to_owned())
+}
+
+fn is_safe_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let has_http_scheme = trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        || trimmed
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
+    has_http_scheme && normalize_http_service_url(trimmed).is_ok()
+}
+
+fn is_safe_peer_alias(peer: &str) -> bool {
+    let trimmed = peer.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('-')
+        && !contains_shell_metachar(trimmed)
+        && !trimmed.chars().any(|c| matches!(c, '"' | '\'' | '\\'))
 }
 
 fn is_safe_ssh_host(host: &str) -> bool {
@@ -470,9 +575,8 @@ fn build_secondary_invocation(
             let raw_tokens = split_safe_argv(template).map_err(str::to_owned)?;
             validate_template_placeholders(&raw_tokens)?;
             let needs_port = raw_tokens.iter().any(|t| t.contains("{port}"));
-            let needs_peer = raw_tokens
-                .iter()
-                .any(|t| t.contains("{peer}") || t.contains("{host}"));
+            let needs_peer = raw_tokens.iter().any(|t| t.contains("{peer}"));
+            let needs_host = raw_tokens.iter().any(|t| t.contains("{host}"));
 
             let port_str = if needs_port {
                 let Some(p) = port else {
@@ -483,16 +587,27 @@ fn build_secondary_invocation(
                 String::new()
             };
 
-            if needs_peer && !is_safe_ssh_host(peer) {
+            if needs_peer && !is_safe_peer_alias(peer) {
                 return Err("目标设备名包含不安全字符，无法安全代入自定义启动模板".to_owned());
             }
+            let host_str = if needs_host {
+                if is_safe_ssh_host(peer) {
+                    peer
+                } else if port.is_some() {
+                    "127.0.0.1"
+                } else {
+                    return Err("目标主机名无效，无法安全代入自定义启动模板".to_owned());
+                }
+            } else {
+                ""
+            };
 
             let mut expanded = Vec::with_capacity(raw_tokens.len());
             for tok in raw_tokens {
                 let replaced = tok
                     .replace("{port}", &port_str)
                     .replace("{peer}", peer)
-                    .replace("{host}", peer);
+                    .replace("{host}", host_str);
                 if contains_shell_metachar(&replaced) {
                     return Err("展开后的命令参数包含不允许的字符".to_owned());
                 }
@@ -891,5 +1006,51 @@ mod tests {
         assert!(validate_custom_secondary_template("code {host} {workspace}").is_err());
         assert!(validate_custom_secondary_template("code {unclosed").is_err());
         assert!(validate_custom_secondary_template("code stray}").is_err());
+    }
+
+    #[test]
+    fn supports_chinese_and_spaced_peer_aliases_and_normalizes_http_urls() {
+        assert_eq!(
+            ssh_command_string("办公室 工作站", Some("测试 会话")),
+            "miocube ssh \"办公室 工作站\" --workspace \"测试 会话\""
+        );
+        let custom = DevSecondaryLauncher::Custom {
+            label: "WezTerm".into(),
+            template: "wezterm ssh -p {port} {host} --title {peer}".into(),
+        };
+        let inv = build_secondary_invocation(&custom, "办公室 工作站", Some(2222))
+            .expect("chinese spaced peer with local ssh port");
+        assert_eq!(inv.programs, vec!["wezterm"]);
+        assert_eq!(
+            inv.args,
+            vec!["ssh", "-p", "2222", "127.0.0.1", "--title", "办公室 工作站"]
+        );
+        assert_eq!(
+            inv.display_command,
+            "wezterm ssh -p 2222 127.0.0.1 --title \"办公室 工作站\""
+        );
+
+        assert_eq!(
+            normalize_http_service_url("HTTP://192.168.1.10:8080/ui").as_deref(),
+            Ok("http://192.168.1.10:8080/ui")
+        );
+        assert_eq!(
+            normalize_http_service_url("Https://nas.lan:443/").as_deref(),
+            Ok("https://nas.lan:443")
+        );
+        assert_eq!(
+            normalize_http_service_url(":3000").as_deref(),
+            Ok("http://127.0.0.1:3000")
+        );
+        assert!(normalize_http_service_url(":0").is_err());
+        assert!(normalize_http_service_url("0").is_err());
+        assert!(normalize_http_service_url("http://127.0.0.1:0/ui").is_err());
+        assert!(normalize_http_service_url("file:///etc/passwd").is_err());
+        assert!(normalize_http_service_url("javascript:alert(1)").is_err());
+        assert!(normalize_http_service_url("http://127.0.0.1:3000/a;rm").is_err());
+        assert!(normalize_http_service_url("中文字://127.0.0.1:3000").is_err());
+        assert!(is_safe_http_url("Http://192.168.10.10:8080/ui"));
+        assert!(!is_safe_http_url("http://192.168.10.10:0/ui"));
+        assert!(!is_safe_http_url("中文字://127.0.0.1:3000"));
     }
 }

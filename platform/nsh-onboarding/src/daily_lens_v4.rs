@@ -110,6 +110,9 @@ fn peer_is_headless(snapshot: &Snapshot, device: &Device) -> bool {
 }
 
 fn peer_local_service_denied(snapshot: &Snapshot, device: &Device, service: AclService) -> bool {
+    if cfg!(target_os = "android") && service == AclService::DesktopInput {
+        return false;
+    }
     let Ok(node_id) = device.id.parse::<NodeId>() else {
         return false;
     };
@@ -118,17 +121,40 @@ fn peer_local_service_denied(snapshot: &Snapshot, device: &Device, service: AclS
         .as_ref()
         .and_then(|f| f.local_acl.as_ref())
         .and_then(|acl| acl.services.iter().find(|s| s.service == service))
-        .is_some_and(|row| row.peer_rules.get(&node_id) == Some(&false))
+        .is_some_and(|row| {
+            !crate::settings_sheet_v4::acl_peer_allowed(
+                row.members_default_allow,
+                &row.peer_rules,
+                &node_id,
+            )
+        })
 }
 
 fn local_service_denied_count(snapshot: &Snapshot, service: AclService) -> usize {
-    snapshot
+    if cfg!(target_os = "android") && service == AclService::DesktopInput {
+        return 0;
+    }
+    let Some(row) = snapshot
         .host_features
         .as_ref()
         .and_then(|f| f.local_acl.as_ref())
         .and_then(|acl| acl.services.iter().find(|s| s.service == service))
-        .map(|row| row.peer_rules.values().filter(|&&allowed| !allowed).count())
-        .unwrap_or(0)
+    else {
+        return 0;
+    };
+    snapshot
+        .devices
+        .iter()
+        .filter(|d| !d.own)
+        .filter_map(|d| d.id.parse::<NodeId>().ok())
+        .filter(|nid| {
+            !crate::settings_sheet_v4::acl_peer_allowed(
+                row.members_default_allow,
+                &row.peer_rules,
+                nid,
+            )
+        })
+        .count()
 }
 
 fn peer_exit_route_label(snapshot: &Snapshot, device: &Device) -> Option<String> {
@@ -547,8 +573,12 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
     let continuity_bar = dynamic(move || {
         let skin = ui.skin();
         match skin {
-            PlatformSkin::FluentWin11 => Some(win11_mini_tiles_strip(ui, paused, insp_open, p)),
-            PlatformSkin::Material3Android => Some(android_local_pills_strip(ui, paused, p)),
+            PlatformSkin::FluentWin11 => {
+                Some(win11_mini_tiles_strip(ui, visible_daily_cards, paused, insp_open, p))
+            }
+            PlatformSkin::Material3Android => {
+                Some(android_local_pills_strip(ui, visible_daily_cards, paused, p))
+            }
             PlatformSkin::AppleDesktop => {
                 let (cards, cols, density, single_desktop_cap) = grid_layout.get();
                 if cards.is_empty() {
@@ -810,6 +840,7 @@ fn priority_strip(
                             .child(
                                 view()
                                     .flex_row()
+                                    .flex_shrink_0()
                                     .items_center()
                                     .gap(px(6.0))
                                     .child(action_button_sm(
@@ -1116,222 +1147,348 @@ fn daily_service_short_status(ui: Ui, service: AclService, paused: bool) -> Stri
 
 fn win11_mini_tiles_strip(
     ui: Ui,
+    visible_daily_cards: Memo<Vec<AclService>>,
     paused: Memo<bool>,
     insp_open: Memo<bool>,
     p: UiPalette,
 ) -> AnyElement {
-    let services = crate::daily_cards_for_platform();
     let cols = computed(move || {
+        let count = visible_daily_cards.with(Vec::len).max(1);
         let raw_w = ui.devices_home.width.get();
         let avail = (raw_w - 48.0 - if insp_open.get() { 344.0 } else { 0.0 }).max(320.0);
         if avail >= 760.0 {
-            services.len().min(5) as u16
+            count.min(5) as u16
         } else if avail >= 520.0 {
-            3u16
+            count.min(3) as u16
         } else {
-            2u16
+            count.min(2) as u16
         }
     });
 
     dynamic(move || {
+        let services = visible_daily_cards.get();
+        let hidden_count = ui.hidden_daily_cards_count();
+        if services.is_empty() && hidden_count == 0 {
+            return view().into_element();
+        }
         let compact = insp_open.get();
-        let mut grid = view()
-            .grid()
-            .grid_template_columns(grid_columns_template(cols.get()))
-            .gap(px(if compact { 6.0 } else { 8.0 }));
+        let mut container = view().flex_col().gap(px(6.0));
+        if !services.is_empty() {
+            let mut grid = view()
+                .grid()
+                .grid_template_columns(grid_columns_template(cols.get()))
+                .gap(px(if compact { 6.0 } else { 8.0 }));
 
-        for &svc in services {
-            let title = crate::daily_card_label(svc);
-            let icon = daily_service_icon(svc);
-            let svc_on = computed(move || !paused.get() && ui.daily_service_enabled(svc));
-            let svc_fault = computed(move || diag_slots::capability_fault_hint(ui, svc));
-            let svc_supported = computed(move || {
-                ui.state.with(|s| {
-                    s.host_features
-                        .as_ref()
-                        .and_then(|f| f.local_acl.as_ref())
-                        .and_then(|acl| acl.services.iter().find(|r| r.service == svc))
-                        .map(|r| r.supported)
-                        .unwrap_or(true)
-                })
-            });
-
-            let mut tile = view()
-                .flex_col()
-                .justify_between()
-                .gap(px(if compact { 4.0 } else { 5.0 }))
-                .px(px(if compact { 9.0 } else { 12.0 }))
-                .py(px(if compact { 8.0 } else { 10.0 }))
-                .rounded(px(6.0))
-                .bg(p.bg_card)
-                .border_1()
-                .border_color(move || {
-                    if svc_fault.with(Option::is_some) {
-                        p.amber_border
-                    } else {
-                        p.border
-                    }
+            for svc in services {
+                let title = crate::daily_card_label(svc);
+                let icon = daily_service_icon(svc);
+                let svc_on = computed(move || !paused.get() && ui.daily_service_enabled(svc));
+                let svc_fault = computed(move || diag_slots::capability_fault_hint(ui, svc));
+                let svc_supported = computed(move || {
+                    ui.state.with(|s| {
+                        s.host_features
+                            .as_ref()
+                            .and_then(|f| f.local_acl.as_ref())
+                            .and_then(|acl| acl.services.iter().find(|r| r.service == svc))
+                            .map(|r| r.supported)
+                            .unwrap_or(true)
+                    })
                 });
-            if let Some(sheen) = fluent_card_inset_shadow(p) {
-                tile = tile.shadow([sheen]);
-            }
-            grid = grid.child(
-                tile
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                button()
-                                    .accessibility_label(Some(SharedString::from(format!(
-                                        "打开本机协作：{title}"
-                                    ))))
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(7.0))
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .bg(Color::TRANSPARENT)
-                                    .on_press(move || {
-                                        ui.local_host_expanded.set(Some(svc));
-                                        ui.navigate(Route::LocalHost);
-                                    })
-                                    .child(dynamic(move || {
-                                        icon_with_stroke(
-                                            icon,
-                                            15.0,
-                                            if svc_on.get() { p.text_2 } else { p.text_3 },
-                                            FLUENT_ICON_STROKE,
-                                        )
-                                    }))
-                                    .child(
-                                        text(title)
-                                            .text_size(px(if compact { 12.0 } else { 13.0 }))
-                                            .font_weight(FontWeight::NORMAL)
-                                            .text_color(move || {
-                                                if svc_on.get() { p.text_1 } else { p.text_3 }
-                                            })
-                                            .truncate(),
-                                    ),
-                            )
-                            .child(dynamic(move || {
-                                let disabled = paused.get() || !svc_supported.get();
-                                fluent_toggle_switch(
-                                    Some(SharedString::from(format!("开关{title}"))),
-                                    move || svc_on.get(),
-                                    disabled,
-                                    false,
-                                    move |next| ui.set_daily_service_enabled(svc, next),
-                                    p,
+
+                let mut tile = view()
+                    .flex_col()
+                    .min_w(px(0.0))
+                    .justify_between()
+                    .gap(px(if compact { 4.0 } else { 5.0 }))
+                    .px(px(if compact { 9.0 } else { 12.0 }))
+                    .py(px(if compact { 8.0 } else { 10.0 }))
+                    .rounded(px(6.0))
+                    .bg(p.bg_card)
+                    .border_1()
+                    .border_color(move || {
+                        if svc_fault.with(Option::is_some) {
+                            p.amber_border
+                        } else {
+                            p.border
+                        }
+                    });
+                if let Some(sheen) = fluent_card_inset_shadow(p) {
+                    tile = tile.shadow([sheen]);
+                }
+                grid = grid.child(
+                    tile
+                        .child(
+                            view()
+                                .flex_row()
+                                .min_w(px(0.0))
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    button()
+                                        .accessibility_label(Some(SharedString::from(format!(
+                                            "打开本机协作：{title}"
+                                        ))))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .bg(Color::TRANSPARENT)
+                                        .on_press(move || {
+                                            ui.local_host_expanded.set(Some(svc));
+                                            ui.navigate(Route::LocalHost);
+                                        })
+                                        .child(dynamic(move || {
+                                            icon_with_stroke(
+                                                icon,
+                                                15.0,
+                                                if svc_on.get() { p.text_2 } else { p.text_3 },
+                                                FLUENT_ICON_STROKE,
+                                            )
+                                        }))
+                                        .child(
+                                            text(title)
+                                                .text_size(px(if compact { 12.0 } else { 13.0 }))
+                                                .font_weight(FontWeight::NORMAL)
+                                                .text_color(move || {
+                                                    if svc_on.get() { p.text_1 } else { p.text_3 }
+                                                })
+                                                .truncate(),
+                                        ),
                                 )
-                            })),
+                                .child(dynamic(move || {
+                                    let disabled = paused.get() || !svc_supported.get();
+                                    fluent_toggle_switch(
+                                        Some(SharedString::from(format!("开关{title}"))),
+                                        move || svc_on.get(),
+                                        disabled,
+                                        false,
+                                        move |next| ui.set_daily_service_enabled(svc, next),
+                                        p,
+                                    )
+                                })),
+                        )
+                        .child(
+                            button()
+                                .accessibility_label(Some(SharedString::from(format!(
+                                    "管理{title}详细选项"
+                                ))))
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .items_center()
+                                .bg(Color::TRANSPARENT)
+                                .on_press(move || {
+                                    ui.local_host_expanded.set(Some(svc));
+                                    ui.navigate(Route::LocalHost);
+                                })
+                                .child(
+                                    tabular_text(move || {
+                                        daily_service_short_status(ui, svc, paused.get())
+                                    })
+                                    .text_size(px(11.5))
+                                    .text_color(move || {
+                                        if svc_fault.with(Option::is_some) {
+                                            p.amber_ink
+                                        } else {
+                                            p.text_2
+                                        }
+                                    })
+                                    .truncate(),
+                                ),
+                        ),
+                );
+            }
+            container = container.child(grid);
+        }
+
+        if hidden_count > 0 {
+            container = container.child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        tabular_text(format!("已隐藏 {hidden_count} 项协作卡片"))
+                            .text_size(px(11.5))
+                            .text_color(p.text_3),
                     )
                     .child(
                         button()
-                            .accessibility_label(Some(SharedString::from(format!(
-                                "管理{title}详细选项"
-                            ))))
-                            .w_full()
-                            .flex_row()
+                            .accessibility_label(Some(SharedString::from("恢复已隐藏的协作卡片")))
+                            .flex_shrink_0()
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(4.0))
+                            .bg(p.bg_card)
+                            .border_1()
+                            .border_color(p.border)
+                            .hover(move |s| s.bg(p.bg_hover))
+                            .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
                             .items_center()
-                            .bg(Color::TRANSPARENT)
+                            .justify_center()
                             .on_press(move || {
-                                ui.local_host_expanded.set(Some(svc));
-                                ui.navigate(Route::LocalHost);
+                                for &svc in crate::daily_cards_for_platform() {
+                                    if ui.is_daily_card_hidden(svc) {
+                                        ui.restore_daily_card_fail_closed(svc);
+                                    }
+                                }
                             })
                             .child(
-                                tabular_text(move || {
-                                    daily_service_short_status(ui, svc, paused.get())
-                                })
-                                .text_size(px(11.5))
-                                .text_color(move || {
-                                    if svc_fault.with(Option::is_some) {
-                                        p.amber_ink
-                                    } else {
-                                        p.text_2
-                                    }
-                                })
-                                .truncate(),
+                                text("恢复显示")
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_2),
+                            ),
+                    )
+                    .child(
+                        button()
+                            .accessibility_label(Some(SharedString::from("管理首页协作卡片")))
+                            .flex_shrink_0()
+                            .h(px(24.0))
+                            .px(px(8.0))
+                            .rounded(px(4.0))
+                            .bg(Color::TRANSPARENT)
+                            .hover(move |s| s.bg(p.bg_hover))
+                            .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+                            .items_center()
+                            .justify_center()
+                            .on_press(move || {
+                                ui.overlay.set(Some(Overlay::DailyCardsCustomize));
+                            })
+                            .child(
+                                text("管理卡片")
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.accent_ink),
                             ),
                     ),
             );
         }
 
-        grid.into_element()
+        container.into_element()
     })
     .into_element()
 }
 
-fn android_local_pills_strip(ui: Ui, paused: Memo<bool>, p: UiPalette) -> AnyElement {
-    let services = crate::daily_cards_for_platform();
-    let mut row = view().flex_row().flex_wrap().items_center().gap(px(8.0));
+fn android_local_pills_strip(
+    ui: Ui,
+    visible_daily_cards: Memo<Vec<AclService>>,
+    paused: Memo<bool>,
+    p: UiPalette,
+) -> AnyElement {
+    dynamic(move || {
+        let services = visible_daily_cards.get();
+        let hidden_count = ui.hidden_daily_cards_count();
+        if services.is_empty() && hidden_count == 0 {
+            return view().into_element();
+        }
+        let mut row = view().flex_row().flex_wrap().items_center().gap(px(8.0));
 
-    for &svc in services {
-        let title = crate::daily_card_label(svc);
-        let icon = daily_service_icon(svc);
-        let svc_on = computed(move || !paused.get() && ui.daily_service_enabled(svc));
-        let svc_fault = computed(move || diag_slots::capability_fault_hint(ui, svc));
+        for svc in services {
+            let title = crate::daily_card_label(svc);
+            let icon = daily_service_icon(svc);
+            let svc_on = computed(move || !paused.get() && ui.daily_service_enabled(svc));
+            let svc_fault = computed(move || diag_slots::capability_fault_hint(ui, svc));
 
-        row = row.child(dynamic(move || {
-            let on = svc_on.get();
-            let fault: Option<CapabilityFault> = svc_fault.get();
-            let (bg, border, ink) = if fault.is_some() {
-                (p.amber_soft, p.amber_border, p.amber_ink)
-            } else if on {
-                (p.primary_container, p.accent_border, p.on_primary_container)
-            } else {
-                (p.bg_card, p.border, p.text_2)
-            };
-            let status_hint = if fault.is_some() {
-                "异常".to_owned()
-            } else if paused.get() {
-                "暂停".to_owned()
-            } else if on {
-                "开".to_owned()
-            } else {
-                "关".to_owned()
-            };
-            button()
-                .accessibility_label(Some(SharedString::from(format!(
-                    "{title} · {status_hint}"
-                ))))
-                .flex_row()
-                .flex_shrink_0()
-                .items_center()
-                .justify_center()
-                .gap(px(6.0))
-                .min_h(px(48.0))
-                .px(px(14.0))
-                .rounded_full()
-                .bg(bg)
-                .border_1()
-                .border_color(border)
-                .hover(move |s| s.bg(p.bg_hover))
-                .active(|s| s.opacity(0.84))
-                .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
-                .on_press(move || {
-                    ui.local_host_expanded.set(Some(svc));
-                    ui.navigate(Route::LocalHost);
-                })
-                .child(icon_view(icon, 16.0, ink))
-                .child(
-                    text(title)
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ink),
-                )
-                .child(
-                    tabular_text(status_hint)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ink),
-                )
-        }));
-    }
+            row = row.child(dynamic(move || {
+                let on = svc_on.get();
+                let fault: Option<CapabilityFault> = svc_fault.get();
+                let (bg, border, ink) = if fault.is_some() {
+                    (p.amber_soft, p.amber_border, p.amber_ink)
+                } else if on {
+                    (p.primary_container, p.accent_border, p.on_primary_container)
+                } else {
+                    (p.bg_card, p.border, p.text_2)
+                };
+                let status_hint = if fault.is_some() {
+                    "异常".to_owned()
+                } else if paused.get() {
+                    "暂停".to_owned()
+                } else if on {
+                    "开".to_owned()
+                } else {
+                    "关".to_owned()
+                };
+                button()
+                    .accessibility_label(Some(SharedString::from(format!(
+                        "{title} · {status_hint}"
+                    ))))
+                    .flex_row()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .min_h(px(48.0))
+                    .px(px(14.0))
+                    .rounded_full()
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .hover(move |s| s.bg(p.bg_hover))
+                    .active(|s| s.opacity(0.84))
+                    .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+                    .on_press(move || {
+                        ui.local_host_expanded.set(Some(svc));
+                        ui.navigate(Route::LocalHost);
+                    })
+                    .child(icon_view(icon, 16.0, ink))
+                    .child(
+                        text(title)
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ink),
+                    )
+                    .child(
+                        tabular_text(status_hint)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ink),
+                    )
+            }));
+        }
 
-    row.into_element()
+        if hidden_count > 0 {
+            row = row.child(
+                button()
+                    .accessibility_label(Some(SharedString::from(format!(
+                        "恢复已隐藏的 {hidden_count} 项协作卡片"
+                    ))))
+                    .flex_row()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .min_h(px(48.0))
+                    .px(px(14.0))
+                    .rounded_full()
+                    .bg(p.bg_subtle)
+                    .border_1()
+                    .border_color(p.border)
+                    .hover(move |s| s.bg(p.bg_hover))
+                    .active(|s| s.opacity(0.84))
+                    .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+                    .on_press(move || {
+                        for &svc in crate::daily_cards_for_platform() {
+                            if ui.is_daily_card_hidden(svc) {
+                                ui.restore_daily_card_fail_closed(svc);
+                            }
+                        }
+                    })
+                    .child(
+                        tabular_text(format!("已隐藏 {hidden_count} 项 · 恢复"))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_2),
+                    ),
+            );
+        }
+
+        row.into_element()
+    })
+    .into_element()
 }
 
 fn bento_icon_box(
@@ -2749,7 +2906,7 @@ fn hardware_device_card(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette)
     // Meta info section (below stage)
     let denied_count = computed(move || {
         row.with(|r| {
-            usize::from(r.kvm_denied)
+            usize::from(!is_android && r.kvm_denied)
                 + usize::from(r.stream_denied)
                 + usize::from(r.clip_denied)
                 + usize::from(r.files_denied)
@@ -3116,6 +3273,7 @@ fn headless_device_bar(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette) 
     let mut send_btn = button()
         .accessibility_label(Some(SharedString::from("发文件")))
         .flex_row()
+        .flex_shrink_0()
         .h(px(btn_h))
         .px(px(12.0))
         .gap(px(5.0))
@@ -3295,6 +3453,7 @@ fn headless_device_bar(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette) 
         .child(
             view()
                 .flex_row()
+                .flex_shrink_0()
                 .items_center()
                 .gap(px(7.0))
                 .child(send_btn)
@@ -3430,7 +3589,6 @@ fn offline_section(
         .bg(p.bg_card)
         .border_1()
         .border_color(p.border)
-        .overflow_hidden()
         .child(header_btn)
         .child(when(expanded, move || {
             view().flex_col().child(each(
@@ -3450,6 +3608,7 @@ fn offline_device_row(ui: Ui, row: ReadSignal<RemoteDeviceCard>, p: UiPalette) -
 
     let mut opt_btn = button()
         .accessibility_label(Some(SharedString::from("单机选项")))
+        .flex_shrink_0()
         .h(px(if is_android { 48.0 } else { 30.0 }))
         .min_w(px(if is_android { 48.0 } else { 30.0 }))
         .px(px(if is_android { 14.0 } else { 10.0 }))

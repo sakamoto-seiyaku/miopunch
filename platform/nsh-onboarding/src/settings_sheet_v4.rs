@@ -57,22 +57,89 @@ pub(crate) const DEV_SERVICE_ORDER: &[AclService] = &[
 /// Render the single-layer AppleDesktop Settings Sheet for the active subpage.
 pub(crate) fn render(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyElement {
     let title = page_title(page);
+    let pending_leave: Signal<Option<Option<Overlay>>> = signal(None);
+
+    effect(move || {
+        if !ui.net_policy_dirty.get() && pending_leave.with_untracked(Option::is_some) {
+            pending_leave.set(None);
+        }
+    });
+
+    let request_leave = move |target: Option<Overlay>| {
+        let on_relay = matches!(
+            page,
+            SettingsSheetPage::Relay | SettingsSheetPage::RelayFromDiag
+        );
+        if on_relay && ui.net_policy_dirty.get_untracked() {
+            pending_leave.set(Some(target));
+        } else {
+            pending_leave.set(None);
+            match target {
+                Some(ov) => ui.overlay.set(Some(ov)),
+                None => ui.close_overlay(),
+            }
+        }
+    };
 
     let back: Option<(String, Rc<dyn Fn()>)> = match page {
         SettingsSheetPage::Root => None,
         SettingsSheetPage::LocalServices | SettingsSheetPage::Relay => Some((
             "进阶能力与调试".to_owned(),
-            Rc::new(move || ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Advanced)))),
+            Rc::new(move || {
+                request_leave(Some(Overlay::Settings(SettingsSheetPage::Advanced)))
+            }),
         )),
         SettingsSheetPage::RelayFromDiag => Some((
             "连接体检".to_owned(),
-            Rc::new(move || ui.overlay.set(Some(Overlay::Diag))),
+            Rc::new(move || request_leave(Some(Overlay::Diag))),
         )),
         SettingsSheetPage::Backup | SettingsSheetPage::Advanced => Some((
             "设置".to_owned(),
-            Rc::new(move || ui.overlay.set(Some(Overlay::Settings(SettingsSheetPage::Root)))),
+            Rc::new(move || request_leave(Some(Overlay::Settings(SettingsSheetPage::Root)))),
         )),
     };
+
+    let leave_guard_banner = dynamic(move || {
+        pending_leave.get().map(|target| {
+            view()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(p.amber_soft)
+                .border_1()
+                .border_color(p.amber_border)
+                .child(
+                    text("接入策略有未保存的修改，离开将丢弃未保存内容。")
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.amber_ink),
+                )
+                .child(
+                    button_row()
+                        .justify_end()
+                        .child(action_button_xs(
+                            "继续编辑",
+                            ButtonVariant::Secondary,
+                            p,
+                            move || pending_leave.set(None),
+                        ))
+                        .child(action_button_xs(
+                            "放弃并离开",
+                            ButtonVariant::Danger,
+                            p,
+                            move || {
+                                pending_leave.set(None);
+                                ui.net_policy_dirty.set(false);
+                                match target.clone() {
+                                    Some(ov) => ui.overlay.set(Some(ov)),
+                                    None => ui.close_overlay(),
+                                }
+                            },
+                        )),
+                )
+        })
+    });
 
     let body = match page {
         SettingsSheetPage::Root => root_page(ui, p),
@@ -82,7 +149,8 @@ pub(crate) fn render(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyElemen
         SettingsSheetPage::Advanced => advanced_page(ui, p),
     };
 
-    apple_sheet(title, 480.0, back, move || ui.close_overlay(), p)
+    apple_sheet(title, 480.0, back, move || request_leave(None), p)
+        .child(leave_guard_banner)
         .child(body)
         .into_element()
 }
@@ -466,7 +534,7 @@ pub(crate) fn dispatch_leave_local_network(ui: Ui, close_overlay: bool) {
 }
 
 pub(crate) fn member_relay_status_memo(ui: Ui) -> Memo<Option<Option<bool>>> {
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     {
         computed(move || {
             ui.state.with(|s| {
@@ -480,7 +548,7 @@ pub(crate) fn member_relay_status_memo(ui: Ui) -> Memo<Option<Option<bool>>> {
             })
         })
     }
-    #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+    #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
     {
         let _ = ui;
         computed(|| None)
@@ -488,15 +556,20 @@ pub(crate) fn member_relay_status_memo(ui: Ui) -> Memo<Option<Option<bool>>> {
 }
 
 pub(crate) const fn member_relay_supported() -> bool {
-    cfg!(any(windows, test, not(feature = "host-runtime")))
+    cfg!(any(
+        windows,
+        target_os = "android",
+        test,
+        not(feature = "host-runtime")
+    ))
 }
 
 pub(crate) fn set_member_relay_enabled(ui: Ui, next: bool) {
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
+    #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
     {
         ui.send(Action::MemberDataRelayEnabled(next));
     }
-    #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+    #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
     {
         let _ = (ui, next);
     }
@@ -559,8 +632,8 @@ pub(crate) fn appearance_summary(cfg: ThemeConfig) -> String {
 
 fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
     let state = ui.state;
-    let editing_name = signal(false);
-    let name_draft = signal(String::new());
+    let editing_name = ui.settings_editing_name;
+    let name_draft = ui.settings_name_draft;
 
     let display_name = display_name_memo(state);
     let has_alias = computed(move || state.with(|s| s.has_device_alias));
@@ -841,7 +914,9 @@ fn apple_appearance_section(ui: Ui, p: UiPalette) -> View {
                                                         view()
                                                             .size(px(6.0))
                                                             .rounded_full()
-                                                            .bg(p.on_accent)
+                                                            .bg(crate::theme_v4::swatch_check_color(
+                                                                preset.preview_rgb(),
+                                                            ))
                                                     })),
                                             ),
                                     )
@@ -2497,6 +2572,8 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
     let editable_by_local = computed(move || committed_dto.with(|d| d.editable_by_local));
     let draft = signal(state.with_untracked(|s| s.editable_network_policy()));
     let last_synced_dto = signal(state.with_untracked(|s| s.effective_network_policy()));
+    let save_guard = signal(crate::PolicySaveGuard::default());
+    let save_error: Signal<Option<String>> = signal(None);
     let saved_token_ids: Signal<BTreeSet<String>> = signal(state.with_untracked(|s| {
         s.effective_network_policy()
             .custom_nodes
@@ -2518,18 +2595,55 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
 
     effect(move || {
         let next = committed_dto.get();
-        if next != last_synced_dto.get_untracked() {
-            last_synced_dto.set(next.clone());
-            if !is_dirty.get_untracked() {
-                saved_token_ids.set(
-                    next.custom_nodes
-                        .iter()
-                        .filter(|n| n.has_auth_token)
-                        .map(|n| n.id.clone())
-                        .collect(),
-                );
-                draft.set(state.with_untracked(|s| s.editable_network_policy()));
+        let latest_err = state.with(|s| {
+            s.last_error
+                .as_ref()
+                .or(s.service_last_error.as_ref())
+                .map(|e| (format!("{}:{}", e.seq, e.text), e.text.clone()))
+        });
+        let mut guard = save_guard.get_untracked();
+        let mut committed_now = false;
+        let mut failed_now = false;
+        if guard.in_flight {
+            if guard.committed(next.revision) {
+                committed_now = true;
+                save_guard.set(guard);
+            } else if guard.failed(latest_err.as_ref().map(|(key, _)| key.as_str())) {
+                failed_now = true;
+                save_guard.set(guard);
             }
+        }
+        if committed_now {
+            last_synced_dto.set(next.clone());
+            saved_token_ids.set(
+                next.custom_nodes
+                    .iter()
+                    .filter(|n| n.has_auth_token)
+                    .map(|n| n.id.clone())
+                    .collect(),
+            );
+            // Refresh draft from committed baseline so redacted `auth_token` fields clear `is_dirty`.
+            draft.set(state.with_untracked(|s| s.editable_network_policy()));
+            save_error.set(None);
+            return;
+        }
+        if failed_now {
+            if let Some((_, err)) = latest_err {
+                save_error.set(Some(crate::sanitize_diagnostic_text(&err)));
+            }
+            return;
+        }
+        let in_flight = save_guard.with_untracked(|g| g.in_flight);
+        if !in_flight && !is_dirty.get_untracked() && next != last_synced_dto.get_untracked() {
+            last_synced_dto.set(next.clone());
+            saved_token_ids.set(
+                next.custom_nodes
+                    .iter()
+                    .filter(|n| n.has_auth_token)
+                    .map(|n| n.id.clone())
+                    .collect(),
+            );
+            draft.set(state.with_untracked(|s| s.editable_network_policy()));
         }
     });
 
@@ -2591,9 +2705,11 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
         let editable = editable_by_local.get();
         if editable {
             let dirty = is_dirty.get();
+            let in_flight = save_guard.with(|g| g.in_flight);
             let val = validation.get();
-            let can_save = val.is_ok();
+            let can_save = val.is_ok() && !in_flight;
             let rev = committed_dto.with(|d| d.revision);
+            let err_banner = save_error.get();
             view()
                 .flex_col()
                 .gap(px(8.0))
@@ -2634,34 +2750,57 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                             .child(
                                 button_row()
                                     .justify_end()
-                                    .child(action_button_xs(
-                                        "恢复默认",
-                                        ButtonVariant::Secondary,
-                                        p,
-                                        move || {
-                                            draft.set(NetworkAccessPolicy::default_official());
-                                            saved_token_ids.set(BTreeSet::new());
-                                        },
-                                    ))
-                                    .child(action_button_sm(
-                                        "保存策略",
-                                        ButtonVariant::Primary,
-                                        p,
-                                        move || {
-                                            let current = draft.get_untracked();
-                                            if current.validate().is_ok() {
-                                                ui.send(Action::SaveNetworkPolicy {
-                                                    policy: current,
-                                                    confirmation: None,
-                                                });
-                                            }
-                                        },
+                                    .child(
+                                        action_button_xs(
+                                            "恢复默认",
+                                            ButtonVariant::Secondary,
+                                            p,
+                                            move || {
+                                                if save_guard.with_untracked(|g| g.in_flight) {
+                                                    return;
+                                                }
+                                                draft.set(NetworkAccessPolicy::default_official());
+                                                saved_token_ids.set(BTreeSet::new());
+                                                save_error.set(None);
+                                            },
+                                        )
+                                        .disabled(in_flight),
                                     )
-                                    .disabled(!can_save)),
+                                    .child(
+                                        action_button_sm(
+                                            if in_flight { "保存中…" } else { "保存策略" },
+                                            ButtonVariant::Primary,
+                                            p,
+                                            move || {
+                                                if save_guard.with_untracked(|g| g.in_flight) {
+                                                    return;
+                                                }
+                                                let current = draft.get_untracked();
+                                                if current.validate().is_ok() {
+                                                    let rev = committed_dto
+                                                        .with_untracked(|d| d.revision);
+                                                    let cur_err = state.with_untracked(|s| {
+                                                        s.last_error
+                                                            .as_ref()
+                                                            .or(s.service_last_error.as_ref())
+                                                            .map(|e| format!("{}:{}", e.seq, e.text))
+                                                    });
+                                                    save_error.set(None);
+                                                    save_guard.update(|g| g.begin(rev, cur_err));
+                                                    ui.send(Action::SaveNetworkPolicy {
+                                                        policy: current,
+                                                        confirmation: None,
+                                                    });
+                                                }
+                                            },
+                                        )
+                                        .disabled(!can_save),
+                                    ),
                             ),
                     ),
                 )
                 .child(val.err().map(|err| inline_note(policy_validation_message(err), Tone::Red, p)))
+                .child(err_banner.map(|err| inline_note(err, Tone::Red, p)))
                 .into_element()
         } else {
             inline_note(
@@ -2955,9 +3094,44 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                         ButtonVariant::Secondary,
                                         p,
                                         move || {
+                                            if state.with_untracked(|s| {
+                                                matches!(
+                                                    s.custom_node_probe,
+                                                    CustomNodeProbeUiState::Probing { .. }
+                                                )
+                                            }) {
+                                                return;
+                                            }
                                             let raw = node_url_input.get_untracked();
+                                            if raw.trim().is_empty() {
+                                                node_form_notice.set(Some((
+                                                    Tone::Red,
+                                                    "请先输入服务器地址".to_owned(),
+                                                )));
+                                                return;
+                                            }
                                             match split_url_and_token(&raw) {
                                                 Ok((clean_url, url_tok)) => {
+                                                    let editing_id =
+                                                        node_editing_id.get_untracked();
+                                                    let is_dup = draft.with_untracked(|pol| {
+                                                        pol.custom_nodes.iter().any(|n| {
+                                                            editing_id.as_deref()
+                                                                != Some(n.id.as_str())
+                                                                && policy_url_eq_canonical(
+                                                                    &n.url,
+                                                                    &clean_url,
+                                                                )
+                                                        })
+                                                    });
+                                                    if is_dup {
+                                                        node_form_notice.set(Some((
+                                                            Tone::Red,
+                                                            "该服务器地址已存在，请直接编辑原节点或更换地址"
+                                                                .to_owned(),
+                                                        )));
+                                                        return;
+                                                    }
                                                     if let Some(tok) = url_tok {
                                                         node_url_input.set(clean_url.clone());
                                                         node_token_input.set(tok);
@@ -2995,6 +3169,9 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                         .child(dynamic(move || {
                                             let probe = state.with(|s| s.custom_node_probe.clone());
                                             let current_url = node_url_input.get();
+                                            let token_blank = node_token_input
+                                                .with(|t| t.as_str().trim().is_empty());
+                                            let editing_id = node_editing_id.get();
                                             let passed_caps = match &probe {
                                                 CustomNodeProbeUiState::Ready(res)
                                                     if policy_url_eq_canonical(
@@ -3013,16 +3190,50 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                                 }
                                                 _ => None,
                                             };
-                                            let can_commit = passed_caps.is_some();
+                                            // Alias-only edit (same canonical URL and no new token) saves without re-probing.
+                                            let alias_only_caps = if passed_caps.is_none()
+                                                && token_blank
+                                            {
+                                                editing_id.as_deref().and_then(|id| {
+                                                    let (clean, inline_tok) =
+                                                        split_url_and_token(&current_url).ok()?;
+                                                    if inline_tok.is_some() {
+                                                        return None;
+                                                    }
+                                                    draft.with(|pol| {
+                                                        pol.custom_nodes
+                                                            .iter()
+                                                            .find(|n| n.id == id)
+                                                            .filter(|n| {
+                                                                policy_url_eq_canonical(
+                                                                    &n.url,
+                                                                    &clean,
+                                                                ) && !n.capabilities.is_empty()
+                                                            })
+                                                            .map(|n| n.capabilities.clone())
+                                                    })
+                                                })
+                                            } else {
+                                                None
+                                            };
+                                            let effective_caps = passed_caps.or(alias_only_caps);
+                                            let can_commit = effective_caps.is_some();
                                             action_button_sm(
                                                 if is_edit { "保存服务器" } else { "添加服务器" },
                                                 ButtonVariant::Primary,
                                                 p,
                                                 move || {
-                                                    let Some(caps) = passed_caps.clone() else {
+                                                    let Some(caps) = effective_caps.clone() else {
                                                         return;
                                                     };
                                                     let raw_url = node_url_input.get_untracked();
+                                                    if raw_url.trim().is_empty() {
+                                                        node_form_notice.set(Some((
+                                                            Tone::Red,
+                                                            "请先输入服务器地址".to_owned(),
+                                                        )));
+                                                        return;
+                                                    }
                                                     let (clean_url, url_tok) =
                                                         match split_url_and_token(&raw_url) {
                                                             Ok(pair) => pair,
@@ -3032,6 +3243,26 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                                                 return;
                                                             }
                                                         };
+                                                    let editing_id =
+                                                        node_editing_id.get_untracked();
+                                                    let is_dup = draft.with_untracked(|pol| {
+                                                        pol.custom_nodes.iter().any(|n| {
+                                                            editing_id.as_deref()
+                                                                != Some(n.id.as_str())
+                                                                && policy_url_eq_canonical(
+                                                                    &n.url,
+                                                                    &clean_url,
+                                                                )
+                                                        })
+                                                    });
+                                                    if is_dup {
+                                                        node_form_notice.set(Some((
+                                                            Tone::Red,
+                                                            "该服务器地址已存在，请直接编辑原节点或更换地址"
+                                                                .to_owned(),
+                                                        )));
+                                                        return;
+                                                    }
                                                     let auth_token = url_tok.or_else(|| {
                                                         node_token_input.with_untracked(|t| {
                                                             let trimmed = t.as_str().trim();
@@ -3049,8 +3280,6 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                                             .to_owned();
                                                         (!trimmed.is_empty()).then_some(trimmed)
                                                     };
-                                                    let editing_id =
-                                                        node_editing_id.get_untracked();
                                                     let has_new_token = auth_token.is_some();
                                                     let mut saved_id = String::new();
                                                     draft.update(|pol| {
@@ -3293,8 +3522,8 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                         if policy_url_eq_canonical(url, OFFICIAL_MQTT_SIGNALING_URL) {
                             (
                                 "broker.emqx.io".to_owned(),
-                                ("公共 MQTT 备份", Tone::Neutral),
-                                "MQTTS 加密信令备份通道".to_owned(),
+                                ("MQTT 信令", Tone::Neutral),
+                                "MQTTS 加密信令通道".to_owned(),
                             )
                         } else {
                             (
@@ -3309,8 +3538,8 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                         if policy_url_eq_canonical(url, OFFICIAL_IRC_SIGNALING_URL) {
                             (
                                 "irc.ergo.chat".to_owned(),
-                                ("公共 IRC 备份", Tone::Neutral),
-                                "IRCS 加密信令备份通道".to_owned(),
+                                ("IRC 信令", Tone::Neutral),
+                                "IRCS 加密信令通道".to_owned(),
                             )
                         } else {
                             (
@@ -3457,7 +3686,7 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                         if policy_url_eq_canonical(&rule.url, OFFICIAL_HTTPS_OBSERVER_URL) {
                             (
                                 "observe.jasper1024.com".to_owned(),
-                                ("HTTPS 观测 #1", Tone::Blue),
+                                ("HTTPS 观测", Tone::Blue),
                                 "HTTPS 加密地址观测".to_owned(),
                             )
                         } else {
@@ -3657,7 +3886,7 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                             .child(
                                 style_input(input(), p)
                                     .label("本机固定监听端口")
-                                    .placeholder("1–65535，留空或填 0 自动分配")
+                                    .placeholder("1024–65535，留空恢复自动分配")
                                     .value(move || port_draft.get())
                                     .on_change(move |v: &str| {
                                         port_draft.set(v.to_owned());
@@ -3676,10 +3905,13 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                         move || {
                                             let raw = port_draft.get_untracked();
                                             let trimmed = raw.trim();
-                                            let parsed = if trimmed.is_empty() || trimmed == "0" {
+                                            let parsed = if trimmed.is_empty() {
                                                 Ok(None)
                                             } else {
-                                                trimmed.parse::<u16>().map(Some).map_err(|_| ())
+                                                match trimmed.parse::<u16>() {
+                                                    Ok(port) if port >= 1024 => Ok(Some(port)),
+                                                    _ => Err(()),
+                                                }
                                             };
                                             match parsed {
                                                 Ok(listen_port) => {
@@ -3694,7 +3926,7 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                                 }
                                                 Err(()) => {
                                                     port_error.set(Some(
-                                                        "请输入 1–65535 之间的有效端口号，留空或填 0 自动分配。"
+                                                        "请输入 1024–65535 之间的有效端口号，或留空恢复自动分配。"
                                                             .to_owned(),
                                                     ));
                                                 }

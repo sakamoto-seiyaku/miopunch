@@ -72,21 +72,21 @@ fn read_mobile_service_acl(
     match service {
         AclService::DesktopStream => {
             let supported = acl_row.map(|r| r.supported).unwrap_or(true);
-            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
             let local_enabled = acl_row
                 .map(|r| r.enabled)
                 .unwrap_or_else(|| s.desktop_stream.host_enabled_state());
-            #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+            #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
             let local_enabled = acl_row.map(|r| r.enabled).unwrap_or(false);
-            let allowed = peer_node_id.is_some_and(|nid| {
-                acl_row.is_some_and(|r| {
-                    crate::settings_sheet_v4::acl_peer_allowed(
-                        r.members_default_allow,
-                        &r.peer_rules,
-                        &nid,
-                    )
-                })
-            });
+            let allowed = match (acl_row, peer_node_id) {
+                (Some(r), Some(nid)) => crate::settings_sheet_v4::acl_peer_allowed(
+                    r.members_default_allow,
+                    &r.peer_rules,
+                    &nid,
+                ),
+                (None, Some(_)) => true,
+                _ => false,
+            };
             MobileServiceAclState {
                 supported,
                 local_enabled,
@@ -119,15 +119,15 @@ fn read_mobile_service_acl(
             let local_enabled = acl_row
                 .map(|r| r.enabled)
                 .unwrap_or(s.notifications.enabled);
-            let allowed = peer_node_id.is_some_and(|nid| {
-                acl_row.is_some_and(|r| {
-                    crate::settings_sheet_v4::acl_peer_allowed(
-                        r.members_default_allow,
-                        &r.peer_rules,
-                        &nid,
-                    )
-                })
-            });
+            let allowed = match (acl_row, peer_node_id) {
+                (Some(r), Some(nid)) => crate::settings_sheet_v4::acl_peer_allowed(
+                    r.members_default_allow,
+                    &r.peer_rules,
+                    &nid,
+                ),
+                (None, Some(_)) => true,
+                _ => false,
+            };
             MobileServiceAclState {
                 supported,
                 local_enabled,
@@ -228,12 +228,17 @@ fn dispatch_mobile_service_acl(
                     allowed,
                 });
             } else {
-                #[cfg(any(windows, test, not(feature = "host-runtime")))]
+                #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
                 ui.send(Action::Files(crate::shares::Action::Access(
                     peer_id.to_owned(),
                     allowed,
                 )));
-                #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+                #[cfg(not(any(
+                    windows,
+                    target_os = "android",
+                    test,
+                    not(feature = "host-runtime")
+                )))]
                 let _ = (peer_id, allowed);
             }
         }
@@ -264,6 +269,22 @@ pub(crate) fn render_device_bottom_sheet(
                     .unwrap_or_else(|| crate::short_id(&d.id).to_owned())
             })
             .unwrap_or_else(|| "设备选项".to_owned())
+    });
+
+    // Auto-close the device sheet if the inspected member leaves or is removed from the network.
+    let pid_watch = peer_id.clone();
+    let peer_present = computed(move || {
+        ui.state
+            .with(|s| s.devices.iter().any(|d| d.id == pid_watch))
+    });
+    let had_peer = signal(peer_present.get_untracked());
+    effect(move || {
+        let present = peer_present.get();
+        if present {
+            had_peer.set(true);
+        } else if had_peer.get_untracked() {
+            ui.close_overlay();
+        }
     });
 
     let peer_for_body = peer_id.clone();
@@ -381,7 +402,10 @@ fn render_root_page(
         ui.state.with(|s| {
             ANDROID_LOCAL_SERVICES
                 .iter()
-                .filter(|&&svc| read_mobile_service_acl(s, &pid_allowed, peer_node_id, svc).allowed)
+                .filter(|&&svc| {
+                    let st = read_mobile_service_acl(s, &pid_allowed, peer_node_id, svc);
+                    st.supported && st.local_enabled && st.allowed
+                })
                 .count()
         })
     });
@@ -903,7 +927,17 @@ fn render_inbound_subpage(
     let any_allowed = computed(move || {
         ui.state.with(|s| {
             ANDROID_LOCAL_SERVICES.iter().any(|&svc| {
-                read_mobile_service_acl(s, &pid_any, peer_node_id, svc).allowed
+                let st = read_mobile_service_acl(s, &pid_any, peer_node_id, svc);
+                st.supported && st.local_enabled && st.allowed
+            })
+        })
+    });
+    let pid_ctrl = peer_id.clone();
+    let any_controllable = computed(move || {
+        ui.state.with(|s| {
+            ANDROID_LOCAL_SERVICES.iter().any(|&svc| {
+                let st = read_mobile_service_acl(s, &pid_ctrl, peer_node_id, svc);
+                st.supported && st.local_enabled
             })
         })
     });
@@ -959,6 +993,7 @@ fn render_inbound_subpage(
         )
         .child(dynamic(move || {
             let has_any = any_allowed.get();
+            let controllable = any_controllable.get();
             let target_peer = pid_batch.clone();
             let (label, bg, ink) = if has_any {
                 ("全部禁止", p.red_soft, p.red_ink)
@@ -967,6 +1002,8 @@ fn render_inbound_subpage(
             };
             button()
                 .accessibility_label(Some(SharedString::from(label)))
+                .disabled(!controllable)
+                .disabled_style(|s| s.opacity(0.42))
                 .flex_shrink_0()
                 .min_h(px(48.0))
                 .px(px(16.0))
@@ -977,12 +1014,15 @@ fn render_inbound_subpage(
                 .items_center()
                 .justify_center()
                 .on_press(move || {
+                    if !any_controllable.get_untracked() {
+                        return;
+                    }
                     let next = !has_any;
                     for svc in ANDROID_LOCAL_SERVICES {
                         let st = ui.state.with_untracked(|s| {
                             read_mobile_service_acl(s, &target_peer, peer_node_id, svc)
                         });
-                        if st.supported && st.allowed != next {
+                        if st.supported && st.local_enabled && st.allowed != next {
                             dispatch_mobile_service_acl(ui, &target_peer, peer_node_id, svc, next);
                         }
                     }

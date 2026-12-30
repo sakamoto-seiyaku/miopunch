@@ -1,6 +1,6 @@
 //! Setup gallery and lifecycle screens (v4). Stage comes from the running host.
 
-use std::{collections::BTreeSet, rc::Rc};
+use std::rc::Rc;
 
 use miocube_types::host_ipc::{LocalApiAccessTier, LocalApiSecret};
 use nsh_base::{button, input};
@@ -99,12 +99,60 @@ pub(super) fn onboarding_view(
         })
     });
 
+    let creating_team = signal(false);
+    let pair_in_flight = signal(false);
+    let prev_stage = signal(state.with_untracked(|s| s.stage.clone()));
+    effect(move || {
+        let (stg, has_err) = state.with(|s| {
+            (
+                s.stage.clone(),
+                s.last_error.is_some() || s.service_last_error.is_some(),
+            )
+        });
+        let last = prev_stage.get_untracked();
+        if last != stg {
+            prev_stage.set(stg.clone());
+        }
+        if stg != Stage::New && stg != Stage::Saving {
+            creating_team.set(false);
+        } else if stg == Stage::New && (has_err || last == Stage::Saving) {
+            creating_team.set(false);
+        }
+        if stg != Stage::New && stg != Stage::Pairing {
+            pair_in_flight.set(false);
+        }
+    });
+
+    let guarded_dispatch: Dispatch = {
+        let base = dispatch.clone();
+        Rc::new(move |action: Action| {
+            match &action {
+                Action::Create(_) | Action::CreateTeamWithPolicy { .. } => {
+                    let busy = creating_team.get_untracked()
+                        || state.with_untracked(|s| s.stage == Stage::Saving);
+                    if busy {
+                        return;
+                    }
+                    creating_team.set(true);
+                }
+                Action::Pair(_) => {
+                    pair_in_flight.set(true);
+                }
+                Action::CancelPair | Action::Join { .. } => {
+                    pair_in_flight.set(false);
+                }
+                _ => {}
+            }
+            base(action);
+        })
+    };
+
     view()
         .w_full()
         .flex_1()
         .bg(p.bg_canvas)
         .child(
-            scroll().flex_1().child(
+            scroll().flex_1().min_h(px(0.0)).child(
                 view()
                     .flex_col()
                     .min_h(relative(1.0))
@@ -133,7 +181,7 @@ pub(super) fn onboarding_view(
                             .child(dynamic(move || {
                                 let (stage, reconnecting, member) = stage.get();
                                 let skin = ui.skin();
-                                let send = dispatch.clone();
+                                let send = guarded_dispatch.clone();
                                 if reconnecting {
                                     return reconnect_card(send, p);
                                 }
@@ -144,6 +192,7 @@ pub(super) fn onboarding_view(
                                                 state,
                                                 skin,
                                                 false,
+                                                pair_in_flight,
                                                 alias,
                                                 invite_draft,
                                                 join_open,
@@ -159,6 +208,7 @@ pub(super) fn onboarding_view(
                                         state,
                                         skin,
                                         true,
+                                        pair_in_flight,
                                         alias,
                                         invite_draft,
                                         join_open,
@@ -220,6 +270,7 @@ fn join_screen(
     state: Signal<Snapshot>,
     skin: PlatformSkin,
     is_pairing_stage: bool,
+    pair_in_flight: Signal<bool>,
     alias: Signal<String>,
     invite: Signal<String>,
     join_open: Signal<bool>,
@@ -267,7 +318,10 @@ fn join_screen(
             .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
             .on_press(move || {
                 join_open.set(false);
-                if is_pairing_stage {
+                if is_pairing_stage
+                    || pair_in_flight.get_untracked()
+                    || state.with_untracked(|s| s.stage == Stage::Pairing)
+                {
                     send_back(Action::CancelPair);
                 }
             })
@@ -288,7 +342,10 @@ fn join_screen(
             .hover(|s| s.bg(p.bg_hover))
             .on_press(move || {
                 join_open.set(false);
-                if is_pairing_stage {
+                if is_pairing_stage
+                    || pair_in_flight.get_untracked()
+                    || state.with_untracked(|s| s.stage == Stage::Pairing)
+                {
                     send_back(Action::CancelPair);
                 }
             })
@@ -482,9 +539,7 @@ fn join_screen(
                                     let precode = has_precode(&code);
                                     let device_alias = alias.get_untracked().trim().to_owned();
                                     invite.set(String::new());
-                                    if is_pairing_stage {
-                                        send_join(Action::CancelPair);
-                                    }
+                                    pair_in_flight.set(false);
                                     send_join(Action::Join {
                                         invitation: code.into(),
                                         alias: device_alias,
@@ -659,11 +714,15 @@ fn recovery_required_screen(
 
     let send_export = send.clone();
     let on_save = move || {
+        if saving.get_untracked() {
+            return;
+        }
         saving.set(true);
         save_result.set(None);
-        let mut secret = LocalApiSecret::default();
-        passphrase.update(|src| std::mem::swap(&mut secret, src));
-        confirm.set(LocalApiSecret::default());
+        // Keep the user's passphrase & confirmation intact until the file-picker
+        // and async write actually succeed, so cancelling/failing never wipes inputs.
+        let secret = passphrase
+            .with_untracked(|src| LocalApiSecret::from(src.as_str().to_owned()));
         let send = send_export.clone();
         let (done, prepared) = tokio::sync::oneshot::channel();
         send(Action::PrepareRecoveryFile {
@@ -697,6 +756,10 @@ fn recovery_required_screen(
                     }
                 }
                 .await;
+                if outcome.is_ok() {
+                    let _ = passphrase.try_set(LocalApiSecret::default());
+                    let _ = confirm.try_set(LocalApiSecret::default());
+                }
                 let _ = save_result.try_set(Some(outcome));
                 let _ = saving.try_set(false);
             });

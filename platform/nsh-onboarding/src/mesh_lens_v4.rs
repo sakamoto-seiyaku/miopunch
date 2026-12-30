@@ -23,7 +23,7 @@ use miocube_types::{
 use nsh_base::{button, input};
 use nsh_core::{
     Color,
-    element::{AnyElement, dynamic, set_clipboard_text},
+    element::{AnyElement, dynamic, set_clipboard_text, when},
     prelude::*,
 };
 
@@ -31,11 +31,13 @@ use crate::{
     Overlay, Ui,
     node::{Action, Device, InitialSubnetRuleSpec, Snapshot, virtual_network_key},
     terminal_launch::{self, LaunchOutcome},
+    theme_v4::PlatformSkin,
     ui_icons::{UiIcon, icon_view},
     ui_kit::{
         ButtonVariant, Tone, UiPalette, action_button, action_button_sm, action_button_xs,
         apple_group_card, apple_list_row, apple_seg_bar, apple_seg_item, apple_sheet, badge,
-        empty_state, inline_note, ios_switch, obsidian_stage, short_node_id,
+        empty_state, fluent_content_dialog_sized, inline_note, ios_switch, m3_bottom_sheet,
+        obsidian_stage, short_node_id,
     },
     ui_preferences::MeshSiteBookmark,
 };
@@ -43,6 +45,7 @@ use crate::{
 thread_local! {
     static INITIAL_NET_CONFIG_POOL_OPEN: Cell<bool> = const { Cell::new(false) };
     static INITIAL_CALC_SITE_ID: RefCell<Option<String>> = const { RefCell::new(None) };
+    static INITIAL_ADD_RULE_ROUTE_ID: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 const POOL_PRESETS: [(&str, &str); 4] = [
@@ -67,8 +70,132 @@ fn open_publish_subnet_sheet(ui: Ui) {
     ui.overlay.set(Some(Overlay::MeshPublishSubnet));
 }
 
-fn open_add_rule_sheet(ui: Ui) {
+fn open_add_rule_sheet(ui: Ui, initial_route_id: Option<String>) {
+    INITIAL_ADD_RULE_ROUTE_ID.with(|slot| *slot.borrow_mut() = initial_route_id);
     ui.overlay.set(Some(Overlay::MeshAddRule));
+}
+
+fn is_android(skin: PlatformSkin) -> bool {
+    matches!(skin, PlatformSkin::Material3Android)
+}
+
+fn nav_label(base: &'static str, skin: PlatformSkin) -> SharedString {
+    if is_android(skin) {
+        SharedString::from(base)
+    } else {
+        SharedString::from(format!("{base} ›"))
+    }
+}
+
+fn mesh_chip_btn(
+    label: impl AsRef<str>,
+    variant: ButtonVariant,
+    skin: PlatformSkin,
+    p: UiPalette,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    action_button_xs(label, variant, p, on_press).when(is_android(skin), |b| {
+        b.min_h(px(48.0)).px(px(14.0)).rounded(px(12.0))
+    })
+}
+
+fn mesh_switch(
+    skin: PlatformSkin,
+    label: impl Into<SharedString>,
+    checked: impl Fn() -> bool + 'static,
+    disabled: bool,
+    on_toggle: impl Fn(bool) + 'static,
+    p: UiPalette,
+) -> AnyElement {
+    let label = label.into();
+    match skin {
+        PlatformSkin::Material3Android => {
+            crate::shell_android_v4::m3_switch(Some(label), checked, disabled, on_toggle, p)
+        }
+        PlatformSkin::FluentWin11 => crate::shell_win11_v4::fluent_toggle_switch(
+            Some(label),
+            checked,
+            disabled,
+            false,
+            on_toggle,
+            p,
+        ),
+        PlatformSkin::AppleDesktop => {
+            ios_switch(Some(label), checked, disabled, false, on_toggle, p).into_element()
+        }
+    }
+}
+
+fn mesh_sheet(
+    skin: PlatformSkin,
+    title: impl Into<String>,
+    width: f32,
+    body: AnyElement,
+    on_close: impl Fn() + 'static,
+    p: UiPalette,
+) -> AnyElement {
+    let title = title.into();
+    match skin {
+        PlatformSkin::Material3Android => m3_bottom_sheet(&p, Some(title), body, on_close),
+        PlatformSkin::FluentWin11 => {
+            let close_rc = Rc::new(on_close);
+            let close_btn = close_rc.clone();
+            let footer = action_button(
+                "关闭",
+                ButtonVariant::Secondary,
+                true,
+                move || close_btn(),
+                p,
+            )
+            .into_element();
+            fluent_content_dialog_sized(&p, title, width, body, footer, move || close_rc())
+        }
+        PlatformSkin::AppleDesktop => {
+            apple_sheet(title, width, None, on_close, p)
+                .child(body)
+                .into_element()
+        }
+    }
+}
+
+fn is_local_primary_or_existing_provider(
+    route: &SubnetRouteViewDto,
+    local_key: Option<VerifyingKeyId>,
+) -> bool {
+    let Some(lk) = local_key else {
+        return false;
+    };
+    route.primary_provider == Some(lk)
+        || route.offers.iter().any(|o| {
+            o.provider == lk
+                && matches!(
+                    o.approval,
+                    SubnetOfferApproval::Approved | SubnetOfferApproval::Pending
+                )
+        })
+}
+
+fn local_primary_cidrs(
+    routes: &[SubnetRouteViewDto],
+    local_key: Option<VerifyingKeyId>,
+) -> BTreeSet<String> {
+    let Some(lk) = local_key else {
+        return BTreeSet::new();
+    };
+    routes
+        .iter()
+        .filter(|r| r.primary_provider == Some(lk))
+        .map(|r| r.prefix.clone())
+        .collect()
+}
+
+fn is_backup_route_conflict(
+    route: &SubnetRouteViewDto,
+    local_key: Option<VerifyingKeyId>,
+    own_primary_cidrs: &BTreeSet<String>,
+) -> bool {
+    is_local_primary_or_existing_provider(route, local_key)
+        || own_primary_cidrs.contains(&route.prefix)
 }
 
 fn plate_stage_bg(p: UiPalette) -> Color {
@@ -79,12 +206,12 @@ fn soft_blue_colors(p: UiPalette) -> (Color, Color, Color) {
     (p.accent_soft, p.accent_border, p.accent_ink)
 }
 
-fn styled_input(p: UiPalette) -> nsh_base::Input {
+fn styled_input(skin: PlatformSkin, p: UiPalette) -> nsh_base::Input {
     input()
         .w_full()
-        .h(px(34.0))
-        .px(px(10.0))
-        .rounded(px(8.0))
+        .h(px(if is_android(skin) { 48.0 } else { 34.0 }))
+        .px(px(if is_android(skin) { 12.0 } else { 10.0 }))
+        .rounded(px(if is_android(skin) { 12.0 } else { 8.0 }))
         .border_1()
         .border_color(p.border_strong)
         .bg(p.bg_card)
@@ -750,9 +877,10 @@ struct SiteCardLocalState {
 }
 
 pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
+    let skin = ui.skin();
     let gallery_expanded = signal(false);
     let rules_open = signal(false);
-    let acl_filter = signal(String::from("all"));
+    let acl_filter = signal(Option::<VerifyingKeyId>::None);
     let acl_route_filter = signal(Option::<String>::None);
     let site_card_state = SiteCardLocalState {
         bookmark_adding_route: signal(Option::<String>::None),
@@ -770,12 +898,38 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
         if let Some(target_provider) = ui.mesh_rules_open_request.get() {
             acl_requested_jump.set(true);
             rules_open.set(true);
-            acl_filter.set("all".to_owned());
+            acl_filter.set(None);
             acl_route_filter.set(None);
             ui.mesh_rules_open_request.set(None);
             ui.send(Action::RefreshVirtualNetworkAcl {
                 provider: target_provider,
             });
+        }
+    });
+
+    // Auto-reset peer ACL filter to All when the filtered subset becomes empty
+    // (for example after deleting the last rule for that peer or refreshing ACLs).
+    effect(move || {
+        let Some(selected_peer) = acl_filter.get() else {
+            return;
+        };
+        let active_route = acl_route_filter.get();
+        let still_has_match = ui.state.with(|s| {
+            let Some(acl) = s.acl_view().rules() else {
+                return true;
+            };
+            let vip_match = active_route.is_none()
+                && acl.virtual_ip_rules.iter().any(|r| r.peer == selected_peer);
+            let subnet_match = acl.subnet_rules.iter().any(|r| {
+                r.peer == selected_peer
+                    && active_route
+                        .as_deref()
+                        .is_none_or(|rid| r.route_id == rid)
+            });
+            vip_match || subnet_match
+        });
+        if !still_has_match {
+            acl_filter.set(None);
         }
     });
 
@@ -815,6 +969,10 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
         }
     });
     let is_compact = computed(move || ui.devices_home.width.get() < 640.0);
+    let vn_enabled_memo = computed(move || {
+        ui.state
+            .with(|s| s.virtual_network.as_ref().is_some_and(|v| v.enabled))
+    });
     let padding = move || px(if ui.devices_home.width.get() < 780.0 { 14.0 } else { 28.0 });
 
     scroll()
@@ -931,7 +1089,7 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
                         seg1 = seg1.child(
                             button()
                                 .w_full()
-                                .h(px(36.0))
+                                .h(px(if is_android(skin) { 48.0 } else { 36.0 }))
                                 .rounded(px(12.0))
                                 .bg(p.bg_card)
                                 .border_1()
@@ -957,7 +1115,7 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
 
                     root = root.child(seg1);
 
-                    // Seg 2: 远端局域网
+                    // Seg 2: 远端局域网 (read-only site cards; inline forms hoisted outside ui.state)
                     root = root.child(render_remote_lan_section(
                         ui,
                         &snapshot,
@@ -971,19 +1129,504 @@ pub(crate) fn render(ui: Ui, p: UiPalette) -> AnyElement {
                         p,
                     ));
 
-                    // Seg 3: 私网访问规则 (Collapsible Drawer)
-                    root = root.child(render_acl_drawer(
+                    root.into_element()
+                }))
+                // Hoisted inline bookmark composer (outside ui.state dynamic so heartbeats never break IME/focus)
+                .child(when(
+                    move || {
+                        vn_enabled_memo.get()
+                            && site_card_state
+                                .bookmark_adding_route
+                                .with(Option::is_some)
+                    },
+                    move || render_hoisted_bookmark_composer(ui, site_card_state, skin, p),
+                ))
+                // Hoisted inline offer approval form (outside ui.state dynamic so heartbeats never break IME/focus)
+                .child(when(
+                    move || {
+                        vn_enabled_memo.get()
+                            && site_card_state.approving_offer.with(Option::is_some)
+                    },
+                    move || render_hoisted_approve_panel(ui, site_card_state, skin, p),
+                ))
+                // Seg 3: 私网访问规则 (Collapsible Drawer)
+                .child(dynamic(move || {
+                    let snapshot = ui.state.get();
+                    let status = snapshot.virtual_network.as_ref()?;
+                    if !status.enabled {
+                        return None;
+                    }
+                    Some(render_acl_drawer(
                         ui,
                         &snapshot,
-                        &status,
+                        status,
                         rules_open,
                         acl_filter,
                         acl_route_filter,
                         p,
-                    ));
-
-                    root.into_element()
+                    ))
                 })),
+        )
+        .into_element()
+}
+
+fn render_hoisted_bookmark_composer(
+    ui: Ui,
+    site_card_state: SiteCardLocalState,
+    skin: PlatformSkin,
+    p: UiPalette,
+) -> AnyElement {
+    let target_meta = computed(move || {
+        let rid = site_card_state.bookmark_adding_route.get()?;
+        ui.state.with(|s| {
+            let vn = s.virtual_network.as_ref()?;
+            let route = vn.routes.iter().find(|r| r.route_id == rid)?;
+            Some((site_display_name(route), route.prefix.clone()))
+        })
+    });
+
+    view()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(14.0))
+        .rounded(px(14.0))
+        .bg(p.bg_card)
+        .border_1()
+        .border_color(p.accent_border)
+        .child(dynamic(move || {
+            let title = target_meta
+                .get()
+                .map(|(name, prefix)| format!("添加内网快捷设备 · {name} ({prefix})"))
+                .unwrap_or_else(|| "添加内网快捷设备".to_owned());
+            text(title)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_1)
+        }))
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    view().flex_1().min_w(px(140.0)).child(
+                        styled_input(skin, p)
+                            .label("内网设备地址")
+                            .placeholder("如 .50:5000 或 192.168.1.50")
+                            .value(move || site_card_state.bookmark_addr_input.get())
+                            .on_change(move |v: &str| {
+                                if site_card_state
+                                    .bookmark_err
+                                    .with_untracked(Option::is_some)
+                                {
+                                    site_card_state.bookmark_err.set(None);
+                                }
+                                site_card_state.bookmark_addr_input.set(v.to_owned());
+                            }),
+                    ),
+                )
+                .child(
+                    view().flex_1().min_w(px(120.0)).child(
+                        styled_input(skin, p)
+                            .label("设备备注名")
+                            .placeholder("备注（如 群晖 NAS）")
+                            .value(move || site_card_state.bookmark_label_input.get())
+                            .on_change(move |v: &str| {
+                                site_card_state.bookmark_label_input.set(v.to_owned());
+                            }),
+                    ),
+                )
+                .child(mesh_chip_btn(
+                    "保存",
+                    ButtonVariant::Primary,
+                    skin,
+                    p,
+                    move || {
+                        let Some(rid_save) = site_card_state.bookmark_adding_route.get_untracked()
+                        else {
+                            return;
+                        };
+                        let Some(prefix_save) = ui.state.with_untracked(|s| {
+                            s.virtual_network
+                                .as_ref()?
+                                .routes
+                                .iter()
+                                .find(|r| r.route_id == rid_save)
+                                .map(|r| r.prefix.clone())
+                        }) else {
+                            site_card_state
+                                .bookmark_err
+                                .set(Some("目标站点已不可用，请关闭后重试。".to_owned()));
+                            return;
+                        };
+                        let raw_addr = site_card_state.bookmark_addr_input.get_untracked();
+                        let (ip, port) = match parse_site_device_addr(&raw_addr, &prefix_save, true)
+                        {
+                            Ok(parsed) => parsed,
+                            Err(err) => {
+                                site_card_state.bookmark_err.set(Some(err.to_owned()));
+                                return;
+                            }
+                        };
+                        let raw_label = site_card_state
+                            .bookmark_label_input
+                            .get_untracked()
+                            .trim()
+                            .to_owned();
+                        let final_label = if raw_label.is_empty() {
+                            format!("设备 .{}", ip.octets()[3])
+                        } else {
+                            raw_label
+                        };
+                        let mut next = ui.mesh_bookmarks.get_untracked();
+                        next.push(MeshSiteBookmark {
+                            route_id: rid_save,
+                            ipv4: ip.to_string(),
+                            port,
+                            label: final_label.clone(),
+                        });
+                        ui.save_mesh_bookmarks(next);
+                        site_card_state.bookmark_err.set(None);
+                        site_card_state.bookmark_adding_route.set(None);
+                        ui.show_toast(format!("已添加内网书签：{final_label}"));
+                    },
+                ))
+                .child(mesh_chip_btn(
+                    "取消",
+                    ButtonVariant::Ghost,
+                    skin,
+                    p,
+                    move || {
+                        site_card_state.bookmark_err.set(None);
+                        site_card_state.bookmark_adding_route.set(None);
+                    },
+                )),
+        )
+        .child(dynamic(move || {
+            site_card_state.bookmark_err.get().map(|err| {
+                text(err)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.red_ink)
+            })
+        }))
+        .into_element()
+}
+
+fn render_hoisted_approve_panel(
+    ui: Ui,
+    site_card_state: SiteCardLocalState,
+    skin: PlatformSkin,
+    p: UiPalette,
+) -> AnyElement {
+    let offer_meta = computed(move || {
+        let offer_id = site_card_state.approving_offer.get()?;
+        ui.state.with(|s| {
+            let status = s.virtual_network.as_ref()?;
+            if !status.can_approve_routes || s.virtual_network_stale {
+                return None;
+            }
+            for route in &status.routes {
+                if let Some(offer) = route
+                    .offers
+                    .iter()
+                    .find(|o| o.offer_id == offer_id && o.approval == SubnetOfferApproval::Pending)
+                {
+                    let short_id = short_route_id_label(route);
+                    let display_rid = if let Some(ref backup_rid) = offer.backup_for_route_id {
+                        backup_rid.clone()
+                    } else if let Some(ref rid) = offer.route_id
+                        && !rid.trim().is_empty()
+                    {
+                        if is_legacy_hex_route_id(rid) {
+                            short_id
+                        } else {
+                            rid.clone()
+                        }
+                    } else {
+                        short_id
+                    };
+                    return Some((
+                        offer.backup_for_route_id.clone(),
+                        display_rid,
+                        offer.prefix.clone(),
+                        site_display_name(route),
+                    ));
+                }
+            }
+            None
+        })
+    });
+
+    let is_backup_memo = computed(move || {
+        offer_meta
+            .get()
+            .is_some_and(|(backup_rid, _, _, _)| backup_rid.is_some())
+    });
+
+    view()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(14.0))
+        .rounded(px(14.0))
+        .bg(p.bg_card)
+        .border_1()
+        .border_color(p.amber_border)
+        .child(dynamic(move || {
+            let Some((backup_rid, display_rid, prefix, site_name)) = offer_meta.get() else {
+                return text("待批准路由已更新或不再需要审批")
+                    .text_size(px(12.0))
+                    .text_color(p.text_3)
+                    .into_element();
+            };
+            let header = if let Some(fixed_rid) = backup_rid {
+                format!("批准「{site_name}」备用出口 · 关联目标站点：{fixed_rid}")
+            } else {
+                format!("批准站点「{site_name}」· 标识：{display_rid} ({prefix})")
+            };
+            text(header)
+                .font_family("Consolas, monospace")
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text_1)
+                .into_element()
+        }))
+        .child(dynamic(move || {
+            if is_backup_memo.get() {
+                return None;
+            }
+            let scope = site_card_state.approve_scope_mode.get();
+            Some(
+                view()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        text("初始 L3 放行范围")
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_2),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(5.0))
+                            .child(mesh_chip_btn(
+                                "放行全部成员访问整段",
+                                if scope == 0 {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Secondary
+                                },
+                                skin,
+                                p,
+                                move || {
+                                    site_card_state.approve_err.set(None);
+                                    site_card_state.approve_scope_mode.set(0);
+                                },
+                            ))
+                            .child(mesh_chip_btn(
+                                "仅放行单台 IP (/32)",
+                                if scope == 1 {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Secondary
+                                },
+                                skin,
+                                p,
+                                move || {
+                                    site_card_state.approve_err.set(None);
+                                    site_card_state.approve_scope_mode.set(1);
+                                },
+                            ))
+                            .child(mesh_chip_btn(
+                                "暂不添加规则",
+                                if scope == 2 {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Secondary
+                                },
+                                skin,
+                                p,
+                                move || {
+                                    site_card_state.approve_err.set(None);
+                                    site_card_state.approve_scope_mode.set(2);
+                                },
+                            )),
+                    ),
+            )
+        }))
+        .child(when(
+            move || !is_backup_memo.get() && site_card_state.approve_scope_mode.get() == 1,
+            move || {
+                styled_input(skin, p)
+                    .label("放行单台内网 IP")
+                    .placeholder("输入内网 IP 或尾号，如 .50 或 192.168.1.50")
+                    .value(move || site_card_state.approve_host_ip_input.get())
+                    .on_change(move |v: &str| {
+                        if site_card_state
+                            .approve_err
+                            .with_untracked(Option::is_some)
+                        {
+                            site_card_state.approve_err.set(None);
+                        }
+                        site_card_state.approve_host_ip_input.set(v.to_owned());
+                    })
+            },
+        ))
+        .child(dynamic(move || {
+            site_card_state.approve_err.get().map(|err| {
+                text(err)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.red_ink)
+            })
+        }))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(6.0))
+                .child(mesh_chip_btn(
+                    "取消",
+                    ButtonVariant::Ghost,
+                    skin,
+                    p,
+                    move || {
+                        site_card_state.approve_err.set(None);
+                        site_card_state.approving_offer.set(None);
+                    },
+                ))
+                .child(mesh_chip_btn(
+                    "确认批准并生效",
+                    ButtonVariant::Primary,
+                    skin,
+                    p,
+                    move || {
+                        let Some(offer_id) = site_card_state.approving_offer.get_untracked() else {
+                            return;
+                        };
+                        let resolved = ui.state.with_untracked(|s| {
+                            let status = s.virtual_network.as_ref()?;
+                            if !status.can_approve_routes || s.virtual_network_stale {
+                                return None;
+                            }
+                            let all_members: Vec<VerifyingKeyId> = s
+                                .devices
+                                .iter()
+                                .filter_map(|d| virtual_network_key(&d.id).ok())
+                                .collect();
+                            for route in &status.routes {
+                                if let Some(offer) = route.offers.iter().find(|o| {
+                                    o.offer_id == offer_id
+                                        && o.approval == SubnetOfferApproval::Pending
+                                }) {
+                                    let short_id = short_route_id_label(route);
+                                    let display_rid =
+                                        if let Some(ref backup_rid) = offer.backup_for_route_id {
+                                            backup_rid.clone()
+                                        } else if let Some(ref rid) = offer.route_id
+                                            && !rid.trim().is_empty()
+                                        {
+                                            if is_legacy_hex_route_id(rid) {
+                                                short_id
+                                            } else {
+                                                rid.clone()
+                                            }
+                                        } else {
+                                            short_id
+                                        };
+                                    let peers: Vec<VerifyingKeyId> = all_members
+                                        .into_iter()
+                                        .filter(|id| *id != offer.provider)
+                                        .collect();
+                                    return Some((
+                                        offer.provider,
+                                        offer.backup_for_route_id.clone(),
+                                        offer.prefix.clone(),
+                                        display_rid,
+                                        peers,
+                                    ));
+                                }
+                            }
+                            None
+                        });
+
+                        let Some((
+                            offer_provider,
+                            fixed_backup_rid,
+                            prefix_submit,
+                            display_rid_toast,
+                            peers_submit,
+                        )) = resolved
+                        else {
+                            site_card_state.approve_err.set(Some(
+                                "该审批项已失效或当前无权限审批。".to_owned(),
+                            ));
+                            return;
+                        };
+
+                        let is_backup_offer = fixed_backup_rid.is_some();
+                        let mut initial_rules = Vec::new();
+                        if !is_backup_offer && !peers_submit.is_empty() {
+                            match site_card_state.approve_scope_mode.get_untracked() {
+                                0 => {
+                                    initial_rules.push(InitialSubnetRuleSpec {
+                                        peers: peers_submit,
+                                        sub_prefix: None,
+                                        selector: VirtualNetworkSelectorDto {
+                                            proto: None,
+                                            port_start: None,
+                                            port_end: None,
+                                        },
+                                        effect: VirtualNetworkRuleEffect::Allow,
+                                    });
+                                }
+                                1 => {
+                                    let raw_ip =
+                                        site_card_state.approve_host_ip_input.get_untracked();
+                                    let (ip, _) = match parse_site_device_addr(
+                                        &raw_ip,
+                                        &prefix_submit,
+                                        false,
+                                    ) {
+                                        Ok(parsed) => parsed,
+                                        Err(err) => {
+                                            site_card_state
+                                                .approve_err
+                                                .set(Some(err.to_owned()));
+                                            return;
+                                        }
+                                    };
+                                    initial_rules.push(InitialSubnetRuleSpec {
+                                        peers: peers_submit,
+                                        sub_prefix: Some(format!("{ip}/32")),
+                                        selector: VirtualNetworkSelectorDto {
+                                            proto: None,
+                                            port_start: None,
+                                            port_end: None,
+                                        },
+                                        effect: VirtualNetworkRuleEffect::Allow,
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        site_card_state.approve_err.set(None);
+                        site_card_state.approving_offer.set(None);
+                        ui.send(Action::ApproveSubnetRoute {
+                            offer_id,
+                            provider: Some(offer_provider),
+                            route_id: fixed_backup_rid,
+                            priority: None,
+                            initial_rules,
+                        });
+                        ui.show_toast(format!("已批准局域网站点：{display_rid_toast}"));
+                    },
+                )),
         )
         .into_element()
 }
@@ -1187,12 +1830,14 @@ fn render_paused_view(
             .unsupported_reason
             .clone()
             .unwrap_or_else(|| "当前平台或运行模式暂不支持虚拟网卡私网。".to_owned());
+        let skin = ui.skin();
         col = col.child(alert_bar(
             reason,
             false,
-            view().child(action_button_xs(
-                "打开自诊断 ›",
+            view().child(mesh_chip_btn(
+                nav_label("打开自诊断", skin),
                 ButtonVariant::Secondary,
+                skin,
                 p,
                 move || ui.open_diag(None),
             )),
@@ -1251,6 +1896,7 @@ fn render_global_alerts(
     is_revoked: bool,
     p: UiPalette,
 ) -> Option<View> {
+    let skin = ui.skin();
     let mut stack = view().flex_col().gap(px(8.0));
     let mut count = 0usize;
 
@@ -1262,9 +1908,10 @@ fn render_global_alerts(
         stack = stack.child(alert_bar(
             reason,
             false,
-            view().child(action_button_xs(
-                "打开自诊断 ›",
+            view().child(mesh_chip_btn(
+                nav_label("打开自诊断", skin),
                 ButtonVariant::Secondary,
+                skin,
                 p,
                 move || ui.open_diag(None),
             )),
@@ -1282,9 +1929,10 @@ fn render_global_alerts(
         stack = stack.child(alert_bar(
             msg,
             false,
-            view().child(action_button_xs(
-                "修改私网网段 ›",
+            view().child(mesh_chip_btn(
+                nav_label("修改私网网段", skin),
                 ButtonVariant::Primary,
+                skin,
                 p,
                 move || open_net_config_sheet(ui, true),
             )),
@@ -1308,15 +1956,17 @@ fn render_global_alerts(
                 .flex_row()
                 .flex_wrap()
                 .gap(px(6.0))
-                .child(action_button_xs(
-                    "查看网段 ›",
+                .child(mesh_chip_btn(
+                    nav_label("查看网段", skin),
                     ButtonVariant::Secondary,
+                    skin,
                     p,
                     move || open_net_config_sheet(ui, false),
                 ))
-                .child(action_button_xs(
-                    "打开自诊断 ›",
+                .child(mesh_chip_btn(
+                    nav_label("打开自诊断", skin),
                     ButtonVariant::Ghost,
+                    skin,
                     p,
                     move || ui.open_diag(None),
                 )),
@@ -1344,9 +1994,10 @@ fn render_global_alerts(
         };
 
         let action_el = if status.can_claim_conflict_ip() {
-            action_button_xs(
+            mesh_chip_btn(
                 "一键重新申领无冲突地址",
                 ButtonVariant::Primary,
+                skin,
                 p,
                 move || {
                     ui.send(Action::ClaimVirtualIpConflict {
@@ -1358,9 +2009,13 @@ fn render_global_alerts(
             )
             .disabled(snapshot.virtual_network_stale)
         } else {
-            action_button_xs("修改私网网段 ›", ButtonVariant::Secondary, p, move || {
-                open_net_config_sheet(ui, true)
-            })
+            mesh_chip_btn(
+                nav_label("修改私网网段", skin),
+                ButtonVariant::Secondary,
+                skin,
+                p,
+                move || open_net_config_sheet(ui, true),
+            )
         };
 
         stack = stack.child(alert_bar(msg, false, view().child(action_el), p));
@@ -1589,20 +2244,21 @@ fn local_beacon_card(
                                 .text_color(p.terminal_muted),
                         ),
                 )
-                .child(ios_switch(
-                    Some(SharedString::from("虚拟私网总开关")),
+                .child(mesh_switch(
+                    ui.skin(),
+                    "虚拟私网总开关",
                     move || enabled,
                     !can_toggle,
-                    false,
                     move |next| ui.send(Action::SetVirtualNetworkEnabled(next)),
                     p,
                 )),
         )
         .child(keys_row)
-        .child(
+        .child({
+            let skin = ui.skin();
             button()
                 .w_full()
-                .h(px(22.0))
+                .min_h(px(if is_android(skin) { 48.0 } else { 22.0 }))
                 .px(px(4.0))
                 .rounded(px(6.0))
                 .flex_row()
@@ -1611,12 +2267,12 @@ fn local_beacon_card(
                 .hover(|s| s.bg(p.terminal_header))
                 .on_press(move || open_net_config_sheet(ui, false))
                 .child(trigger_left)
-                .child(
+                .child((!is_android(skin)).then(|| {
                     text("›")
                         .text_size(px(13.0))
-                        .text_color(p.terminal_muted),
-                ),
-        );
+                        .text_color(p.terminal_muted)
+                }))
+        });
 
     // Porcelain outer shell matching peer nameplate geometry
     view()
@@ -2067,7 +2723,7 @@ fn render_remote_lan_section(
     local_key: Option<VerifyingKeyId>,
     site_columns: Memo<u16>,
     rules_open: Signal<bool>,
-    acl_filter: Signal<String>,
+    acl_filter: Signal<Option<VerifyingKeyId>>,
     acl_route_filter: Signal<Option<String>>,
     site_card_state: SiteCardLocalState,
     p: UiPalette,
@@ -2286,7 +2942,7 @@ fn subnet_site_card(
     route: &SubnetRouteViewDto,
     local_key: Option<VerifyingKeyId>,
     rules_open: Signal<bool>,
-    acl_filter: Signal<String>,
+    acl_filter: Signal<Option<VerifyingKeyId>>,
     acl_route_filter: Signal<Option<String>>,
     site_card_state: SiteCardLocalState,
     p: UiPalette,
@@ -2518,13 +3174,14 @@ fn subnet_site_card(
 
     if is_local_only_provider {
         let rid_manage = route.route_id.clone();
-        meta_right = meta_right.child(action_button_xs(
+        meta_right = meta_right.child(mesh_chip_btn(
             "管理放行",
             ButtonVariant::Soft,
+            ui.skin(),
             p,
             move || {
                 rules_open.set(true);
-                acl_filter.set("all".to_owned());
+                acl_filter.set(None);
                 acl_route_filter.set(Some(rid_manage.clone()));
                 ui.send(Action::RefreshVirtualNetworkAcl { provider: None });
             },
@@ -2559,13 +3216,14 @@ fn subnet_site_card(
         && status.can_edit_remote_acl
     {
         let rid_check = route.route_id.clone();
-        meta_right = meta_right.child(action_button_xs(
+        meta_right = meta_right.child(mesh_chip_btn(
             "核查访问权限",
             ButtonVariant::Ghost,
+            ui.skin(),
             p,
             move || {
                 rules_open.set(true);
-                acl_filter.set("all".to_owned());
+                acl_filter.set(None);
                 acl_route_filter.set(Some(rid_check.clone()));
                 ui.send(Action::RefreshVirtualNetworkAcl {
                     provider: Some(prov),
@@ -2596,29 +3254,26 @@ fn subnet_site_card(
         None
     } else {
         let site_name_switch = site_name.clone();
-        Some(
-            ios_switch(
-                Some(SharedString::from(format!("接入 {site_name_switch}"))),
-                move || accepted,
-                !can_accept_now,
-                false,
-                move |next| {
-                    if next {
-                        ui.send(Action::AcceptSubnetRoute {
-                            route_id: route_id_toggle.clone(),
-                            mode: target_mode,
-                            preferred_provider: None,
-                        });
-                    } else {
-                        ui.send(Action::UnacceptSubnetRoute {
-                            route_id: route_id_toggle.clone(),
-                        });
-                    }
-                },
-                p,
-            )
-            .into_element(),
-        )
+        Some(mesh_switch(
+            ui.skin(),
+            format!("接入 {site_name_switch}"),
+            move || accepted,
+            !can_accept_now,
+            move |next| {
+                if next {
+                    ui.send(Action::AcceptSubnetRoute {
+                        route_id: route_id_toggle.clone(),
+                        mode: target_mode,
+                        preferred_provider: None,
+                    });
+                } else {
+                    ui.send(Action::UnacceptSubnetRoute {
+                        route_id: route_id_toggle.clone(),
+                    });
+                }
+            },
+            p,
+        ))
     };
 
     let mut card_inner = view()
@@ -3019,122 +3674,6 @@ fn subnet_site_card(
             },
         ));
 
-        let rid_inline = route.route_id.clone();
-        let prefix_inline = route.prefix.clone();
-        let inline_add_row = dynamic(move || {
-            let is_adding = site_card_state
-                .bookmark_adding_route
-                .with(|cur| cur.as_deref() == Some(rid_inline.as_str()));
-            if !is_adding {
-                return None;
-            }
-            let rid_save = rid_inline.clone();
-            let prefix_save = prefix_inline.clone();
-            Some(
-                view()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .p(px(9.0))
-                    .rounded(px(10.0))
-                    .bg(p.bg_subtle)
-                    .border_1()
-                    .border_color(p.border)
-                    .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                view().flex_1().min_w(px(130.0)).child(
-                                    styled_input(p)
-                                        .label("内网设备地址")
-                                        .placeholder("如 .50:5000 或 192.168.1.50")
-                                        .value(move || site_card_state.bookmark_addr_input.get())
-                                        .on_change(move |v: &str| {
-                                            if site_card_state
-                                                .bookmark_err
-                                                .with_untracked(Option::is_some)
-                                            {
-                                                site_card_state.bookmark_err.set(None);
-                                            }
-                                            site_card_state.bookmark_addr_input.set(v.to_owned());
-                                        }),
-                                ),
-                            )
-                            .child(
-                                view().flex_1().min_w(px(110.0)).child(
-                                    styled_input(p)
-                                        .label("设备备注名")
-                                        .placeholder("备注（如 群晖 NAS）")
-                                        .value(move || site_card_state.bookmark_label_input.get())
-                                        .on_change(move |v: &str| {
-                                            site_card_state.bookmark_label_input.set(v.to_owned());
-                                        }),
-                                ),
-                            )
-                            .child(action_button_xs(
-                                "保存",
-                                ButtonVariant::Primary,
-                                p,
-                                move || {
-                                    let raw_addr =
-                                        site_card_state.bookmark_addr_input.get_untracked();
-                                    let (ip, port) =
-                                        match parse_site_device_addr(&raw_addr, &prefix_save, true)
-                                        {
-                                            Ok(parsed) => parsed,
-                                            Err(err) => {
-                                                site_card_state
-                                                    .bookmark_err
-                                                    .set(Some(err.to_owned()));
-                                                return;
-                                            }
-                                        };
-                                    let raw_label = site_card_state
-                                        .bookmark_label_input
-                                        .get_untracked()
-                                        .trim()
-                                        .to_owned();
-                                    let final_label = if raw_label.is_empty() {
-                                        format!("设备 .{}", ip.octets()[3])
-                                    } else {
-                                        raw_label
-                                    };
-                                    let mut next = ui.mesh_bookmarks.get_untracked();
-                                    next.push(MeshSiteBookmark {
-                                        route_id: rid_save.clone(),
-                                        ipv4: ip.to_string(),
-                                        port,
-                                        label: final_label.clone(),
-                                    });
-                                    ui.save_mesh_bookmarks(next);
-                                    site_card_state.bookmark_err.set(None);
-                                    site_card_state.bookmark_adding_route.set(None);
-                                    ui.show_toast(format!("已添加内网书签：{final_label}"));
-                                },
-                            ))
-                            .child(action_button_xs(
-                                "取消",
-                                ButtonVariant::Ghost,
-                                p,
-                                move || {
-                                    site_card_state.bookmark_err.set(None);
-                                    site_card_state.bookmark_adding_route.set(None);
-                                },
-                            )),
-                    )
-                    .child(dynamic(move || {
-                        site_card_state.bookmark_err.get().map(|err| {
-                            text(err)
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.red_ink)
-                        })
-                    })),
-            )
-        });
-
         card_inner = card_inner.child(
             view()
                 .flex_col()
@@ -3164,8 +3703,7 @@ fn subnet_site_card(
                             .text_color(p.text_3),
                         ),
                 )
-                .child(bm_chips)
-                .child(inline_add_row),
+                .child(bm_chips),
         );
     }
 
@@ -3178,13 +3716,7 @@ fn subnet_site_card(
         .overflow_hidden()
         .child(card_inner);
 
-    // Pending approval amber strips with inline "approve & set initial L3 scope" panel
-    let all_members: Vec<VerifyingKeyId> = snapshot
-        .devices
-        .iter()
-        .filter_map(|d| virtual_network_key(&d.id).ok())
-        .collect();
-
+    // Pending approval amber strips (inline form panel is hoisted outside ui.state dynamic in render())
     for offer in pending_offers {
         let provider_name = device_short_label(&snapshot.devices, offer.provider);
         let msg = if offer.backup_for_route_id.is_some() {
@@ -3193,264 +3725,35 @@ fn subnet_site_card(
             format!("{provider_name} 申请发布「{site_name}」({})", offer.prefix)
         };
         let offer_id = offer.offer_id;
-        let offer_provider = offer.provider;
-        let offer_prefix = offer.prefix.clone();
-        let backup_target = offer.backup_for_route_id.clone();
         let can_approve = status.can_approve_routes && !snapshot.virtual_network_stale;
 
-        let display_offer_route_id = if let Some(ref backup_rid) = backup_target {
-            backup_rid.clone()
-        } else if let Some(ref rid) = offer.route_id
-            && !rid.trim().is_empty()
-        {
-            if is_legacy_hex_route_id(rid) {
-                short_id.clone()
-            } else {
-                rid.clone()
-            }
-        } else {
-            short_id.clone()
-        };
-
-        let peer_targets: Vec<VerifyingKeyId> = all_members
-            .iter()
-            .copied()
-            .filter(|id| *id != offer_provider)
-            .collect();
-        let backup_target_panel = backup_target.clone();
-        let prefix_panel = offer_prefix.clone();
-        let display_rid_panel = display_offer_route_id.clone();
-
-        let inline_approve_panel = dynamic(move || {
-            let is_open = site_card_state.approving_offer.get() == Some(offer_id);
-            if !is_open || !can_approve {
-                return None;
-            }
-            let scope = site_card_state.approve_scope_mode.get();
-            let is_backup_offer = backup_target_panel.is_some();
-            let fixed_backup_rid = backup_target_panel.clone();
-            let prefix_submit = prefix_panel.clone();
-            let peers_submit = peer_targets.clone();
-            let display_rid_toast = display_rid_panel.clone();
-
-            let mut panel = view()
-                .flex_col()
+        card = card.child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
                 .gap(px(8.0))
                 .px(px(14.0))
-                .py(px(10.0))
-                .bg(p.bg_subtle)
+                .py(px(8.0))
+                .bg(p.amber_soft)
                 .border_t_1()
-                .border_t_color(p.border);
-
-            if let Some(ref fixed_rid) = fixed_backup_rid {
-                panel = panel.child(
-                    text(format!("关联目标站点：{fixed_rid}"))
-                        .font_family("Consolas, monospace")
-                        .text_size(px(11.5))
-                        .text_color(p.text_2),
-                );
-            } else {
-                panel = panel.child(
-                    text(format!(
-                        "批准站点标识：{} ({})",
-                        display_rid_panel, prefix_panel
-                    ))
-                    .font_family("Consolas, monospace")
-                    .text_size(px(11.5))
-                    .text_color(p.text_2),
-                );
-            }
-
-            if !is_backup_offer {
-                panel = panel
-                    .child(
-                        view()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                text("初始 L3 放行范围")
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_2),
-                            )
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap(px(5.0))
-                                    .child(action_button_xs(
-                                        "放行全部成员访问整段",
-                                        if scope == 0 {
-                                            ButtonVariant::Primary
-                                        } else {
-                                            ButtonVariant::Secondary
-                                        },
-                                        p,
-                                        move || {
-                                            site_card_state.approve_err.set(None);
-                                            site_card_state.approve_scope_mode.set(0);
-                                        },
-                                    ))
-                                    .child(action_button_xs(
-                                        "仅放行单台 IP (/32)",
-                                        if scope == 1 {
-                                            ButtonVariant::Primary
-                                        } else {
-                                            ButtonVariant::Secondary
-                                        },
-                                        p,
-                                        move || {
-                                            site_card_state.approve_err.set(None);
-                                            site_card_state.approve_scope_mode.set(1);
-                                        },
-                                    ))
-                                    .child(action_button_xs(
-                                        "暂不添加规则",
-                                        if scope == 2 {
-                                            ButtonVariant::Primary
-                                        } else {
-                                            ButtonVariant::Secondary
-                                        },
-                                        p,
-                                        move || {
-                                            site_card_state.approve_err.set(None);
-                                            site_card_state.approve_scope_mode.set(2);
-                                        },
-                                    )),
-                            ),
-                    )
-                    .child((scope == 1).then(|| {
-                        styled_input(p)
-                            .label("放行单台内网 IP")
-                            .placeholder("输入内网 IP 或尾号，如 .50 或 192.168.1.50")
-                            .value(move || site_card_state.approve_host_ip_input.get())
-                            .on_change(move |v: &str| {
-                                if site_card_state
-                                    .approve_err
-                                    .with_untracked(Option::is_some)
-                                {
-                                    site_card_state.approve_err.set(None);
-                                }
-                                site_card_state.approve_host_ip_input.set(v.to_owned());
-                            })
-                    }));
-            }
-
-            panel = panel
-                .child(dynamic(move || {
-                    site_card_state.approve_err.get().map(|err| {
-                        text(err)
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.red_ink)
-                    })
-                }))
+                .border_t_color(p.amber_border)
                 .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(6.0))
-                        .child(action_button_xs(
-                            "取消",
-                            ButtonVariant::Ghost,
-                            p,
-                            move || {
-                                site_card_state.approve_err.set(None);
-                                site_card_state.approving_offer.set(None);
-                            },
-                        ))
-                        .child(action_button_xs(
-                            "确认批准并生效",
-                            ButtonVariant::Primary,
-                            p,
-                            move || {
-                                let mut initial_rules = Vec::new();
-                                if !is_backup_offer && !peers_submit.is_empty() {
-                                    match site_card_state.approve_scope_mode.get_untracked() {
-                                        0 => {
-                                            initial_rules.push(InitialSubnetRuleSpec {
-                                                peers: peers_submit.clone(),
-                                                sub_prefix: None,
-                                                selector: VirtualNetworkSelectorDto {
-                                                    proto: None,
-                                                    port_start: None,
-                                                    port_end: None,
-                                                },
-                                                effect: VirtualNetworkRuleEffect::Allow,
-                                            });
-                                        }
-                                        1 => {
-                                            let raw_ip = site_card_state
-                                                .approve_host_ip_input
-                                                .get_untracked();
-                                            let (ip, _) = match parse_site_device_addr(
-                                                &raw_ip,
-                                                &prefix_submit,
-                                                false,
-                                            ) {
-                                                Ok(parsed) => parsed,
-                                                Err(err) => {
-                                                    site_card_state
-                                                        .approve_err
-                                                        .set(Some(err.to_owned()));
-                                                    return;
-                                                }
-                                            };
-                                            initial_rules.push(InitialSubnetRuleSpec {
-                                                peers: peers_submit.clone(),
-                                                sub_prefix: Some(format!("{ip}/32")),
-                                                selector: VirtualNetworkSelectorDto {
-                                                    proto: None,
-                                                    port_start: None,
-                                                    port_end: None,
-                                                },
-                                                effect: VirtualNetworkRuleEffect::Allow,
-                                            });
-                                        }
-                                        _ => {}
-                                    }
-                                }
-
-                                site_card_state.approve_err.set(None);
-                                site_card_state.approving_offer.set(None);
-                                ui.send(Action::ApproveSubnetRoute {
-                                    offer_id,
-                                    provider: Some(offer_provider),
-                                    route_id: fixed_backup_rid.clone(),
-                                    priority: None,
-                                    initial_rules,
-                                });
-                                ui.show_toast(format!("已批准局域网站点：{display_rid_toast}"));
-                            },
-                        )),
-                );
-            Some(panel)
-        });
-
-        card = card
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .px(px(14.0))
-                    .py(px(8.0))
-                    .bg(p.amber_soft)
-                    .border_t_1()
-                    .border_t_color(p.amber_border)
-                    .child(
-                        text(msg)
-                            .flex_1()
-                            .min_w(px(160.0))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.amber_ink),
-                    )
-                    .child(can_approve.then(|| {
-                        action_button_xs("批准…", ButtonVariant::Primary, p, move || {
+                    text(msg)
+                        .flex_1()
+                        .min_w(px(160.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.amber_ink),
+                )
+                .child(can_approve.then(|| {
+                    mesh_chip_btn(
+                        "批准…",
+                        ButtonVariant::Primary,
+                        ui.skin(),
+                        p,
+                        move || {
                             let already =
                                 site_card_state.approving_offer.get_untracked() == Some(offer_id);
                             site_card_state.approve_err.set(None);
@@ -3461,10 +3764,10 @@ fn subnet_site_card(
                                 site_card_state.approve_host_ip_input.set(String::new());
                                 site_card_state.approving_offer.set(Some(offer_id));
                             }
-                        })
-                    })),
-            )
-            .child(inline_approve_panel);
+                        },
+                    )
+                })),
+        );
     }
 
     card.into_element()
@@ -3514,10 +3817,12 @@ fn render_acl_drawer(
     snapshot: &Snapshot,
     status: &VirtualNetworkStatusDto,
     rules_open: Signal<bool>,
-    acl_filter: Signal<String>,
+    acl_filter: Signal<Option<VerifyingKeyId>>,
     acl_route_filter: Signal<Option<String>>,
     p: UiPalette,
 ) -> View {
+    let skin = ui.skin();
+    let android = is_android(skin);
     let acl_view = snapshot.acl_view();
     let selected_provider = acl_view.selected();
     let loaded_acl = acl_view.rules().cloned();
@@ -3597,7 +3902,7 @@ fn render_acl_drawer(
         .items_center()
         .justify_between()
         .gap(px(8.0))
-        .min_h(px(46.0))
+        .min_h(px(if android { 56.0 } else { 46.0 }))
         .px(px(12.0))
         .py(px(6.0))
         .when(is_open, |v| v.bg(p.bg_subtle))
@@ -3605,7 +3910,7 @@ fn render_acl_drawer(
             button()
                 .flex_1()
                 .min_w(px(200.0))
-                .min_h(px(34.0))
+                .min_h(px(if android { 48.0 } else { 34.0 }))
                 .px(px(6.0))
                 .py(px(4.0))
                 .rounded(px(10.0))
@@ -3650,15 +3955,15 @@ fn render_acl_drawer(
                 .flex_shrink_0()
                 .child(
                     button()
-                        .h(px(25.0))
-                        .px(px(9.0))
-                        .rounded(px(6.0))
+                        .min_h(px(if android { 48.0 } else { 25.0 }))
+                        .px(px(if android { 14.0 } else { 9.0 }))
+                        .rounded(px(if android { 12.0 } else { 6.0 }))
                         .bg(sb_bg)
                         .border_1()
                         .border_color(sb_border)
                         .items_center()
                         .justify_center()
-                        .on_press(move || open_add_rule_sheet(ui))
+                        .on_press(move || open_add_rule_sheet(ui, acl_route_filter.get_untracked()))
                         .child(
                             text("+ 添加规则")
                                 .text_size(px(11.5))
@@ -3666,9 +3971,10 @@ fn render_acl_drawer(
                                 .text_color(sb_ink),
                         ),
                 )
-                .child(action_button_xs(
+                .child(mesh_chip_btn(
                     if is_open { "收起 ▴" } else { "展开 ▾" },
                     ButtonVariant::Ghost,
+                    skin,
                     p,
                     toggle_expand,
                 )),
@@ -3705,16 +4011,17 @@ fn render_acl_drawer(
             );
         for (pid, plabel) in providers {
             let active = selected_provider == Some(pid);
-            pills = pills.child(action_button_xs(
+            pills = pills.child(mesh_chip_btn(
                 plabel,
                 if active {
                     ButtonVariant::Soft
                 } else {
                     ButtonVariant::Ghost
                 },
+                skin,
                 p,
                 move || {
-                    acl_filter.set("all".to_owned());
+                    acl_filter.set(None);
                     acl_route_filter.set(None);
                     ui.send(Action::RefreshVirtualNetworkAcl {
                         provider: Some(pid),
@@ -3722,9 +4029,10 @@ fn render_acl_drawer(
                 },
             ));
         }
-        prov_row = prov_row.child(pills).child(action_button_xs(
+        prov_row = prov_row.child(pills).child(mesh_chip_btn(
             "刷新规则",
             ButtonVariant::Ghost,
+            skin,
             p,
             move || {
                 ui.send(Action::RefreshVirtualNetworkAcl {
@@ -3766,9 +4074,10 @@ fn render_acl_drawer(
                         .text_size(px(12.0))
                         .text_color(p.text_3),
                 )
-                .child(action_button_xs(
+                .child(mesh_chip_btn(
                     "重新读取",
                     ButtonVariant::Secondary,
+                    skin,
                     p,
                     move || {
                         ui.send(Action::RefreshVirtualNetworkAcl {
@@ -3806,27 +4115,43 @@ fn render_acl_drawer(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(sb_ink),
                 )
-                .child(action_button_xs(
+                .child(mesh_chip_btn(
                     "查看全部规则",
                     ButtonVariant::Ghost,
+                    skin,
                     p,
                     move || acl_route_filter.set(None),
                 )),
         );
     }
 
-    // Filter pills when > 5 rules
-    let show_filter = entries.len() > 5;
+    let route_matched_entries: Vec<AclRowEntry> = entries
+        .into_iter()
+        .filter(|entry| match &active_route_filter {
+            None => true,
+            Some(rid) => matches!(entry, AclRowEntry::Subnet { route_id, .. } if route_id == rid),
+        })
+        .collect();
+
+    // Filter pills by stable VerifyingKeyId when > 5 rules
+    let show_filter = route_matched_entries.len() > 5;
+    let peer_keys: BTreeSet<VerifyingKeyId> = route_matched_entries
+        .iter()
+        .map(AclRowEntry::peer)
+        .collect();
     let active_filter = if show_filter {
-        acl_filter.get()
+        acl_filter.get().filter(|k| peer_keys.contains(k))
     } else {
-        "all".to_owned()
+        None
     };
     if show_filter {
-        let mut peer_names: BTreeSet<String> = BTreeSet::new();
-        for entry in &entries {
-            peer_names.insert(device_short_label(&snapshot.devices, entry.peer()));
-        }
+        let mut peer_items: Vec<(VerifyingKeyId, String)> = peer_keys
+            .iter()
+            .copied()
+            .map(|key| (key, device_short_label(&snapshot.devices, key)))
+            .collect();
+        peer_items.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
         let mut bar = view()
             .flex_row()
             .flex_wrap()
@@ -3836,45 +4161,39 @@ fn render_acl_drawer(
             .py(px(8.0))
             .border_t_1()
             .border_t_color(p.border)
-            .child(action_button_xs(
+            .child(mesh_chip_btn(
                 "全部",
-                if active_filter == "all" {
+                if active_filter.is_none() {
                     ButtonVariant::Soft
                 } else {
                     ButtonVariant::Ghost
                 },
+                skin,
                 p,
-                move || acl_filter.set("all".to_owned()),
+                move || acl_filter.set(None),
             ));
-        for name in peer_names {
-            let active = active_filter == name;
-            let name_set = name.clone();
-            bar = bar.child(action_button_xs(
-                name,
+        for (peer_key, peer_label) in peer_items {
+            let active = active_filter == Some(peer_key);
+            bar = bar.child(mesh_chip_btn(
+                peer_label,
                 if active {
                     ButtonVariant::Soft
                 } else {
                     ButtonVariant::Ghost
                 },
+                skin,
                 p,
-                move || acl_filter.set(name_set.clone()),
+                move || acl_filter.set(Some(peer_key)),
             ));
         }
         drawer = drawer.child(bar);
     }
 
-    let filtered: Vec<AclRowEntry> = entries
+    let filtered: Vec<AclRowEntry> = route_matched_entries
         .into_iter()
-        .filter(|entry| {
-            let peer_ok = active_filter == "all"
-                || device_short_label(&snapshot.devices, entry.peer()) == active_filter;
-            let route_ok = match &active_route_filter {
-                None => true,
-                Some(rid) => matches!(entry, AclRowEntry::Subnet { route_id, .. } if route_id == rid),
-            };
-            peer_ok && route_ok
-        })
+        .filter(|entry| active_filter.is_none_or(|k| entry.peer() == k))
         .collect();
+    let filtered_len = filtered.len();
 
     if filtered.is_empty() {
         let empty_msg = if active_route_filter.is_some() {
@@ -3925,6 +4244,7 @@ fn render_acl_drawer(
         };
         let scope_text = format_selector(entry.selector());
         let delete_entry = entry.clone();
+        let reset_filter_after_delete = active_filter.is_some() && filtered_len <= 1;
 
         drawer = drawer.child(
             apple_list_row(p, true)
@@ -3977,48 +4297,53 @@ fn render_acl_drawer(
                 .child(
                     button()
                         .accessibility_label(Some(SharedString::from("删除此规则")))
-                        .size(px(26.0))
+                        .size(px(if android { 48.0 } else { 26.0 }))
                         .rounded_full()
                         .bg(p.bg_subtle)
                         .items_center()
                         .justify_center()
                         .disabled(!editable)
                         .hover(|s| s.bg(p.red_soft))
-                        .on_press(move || match &delete_entry {
-                            AclRowEntry::VirtualIp {
-                                provider,
-                                peer,
-                                selector,
-                                ..
-                            } => {
-                                ui.send(Action::SetVirtualIpRule {
-                                    provider: Some(*provider),
-                                    peers: vec![*peer],
-                                    selector: selector.clone(),
-                                    effect: None,
-                                });
+                        .on_press(move || {
+                            if reset_filter_after_delete {
+                                acl_filter.set(None);
                             }
-                            AclRowEntry::Subnet {
-                                provider,
-                                route_id,
-                                peer,
-                                sub_prefix,
-                                selector,
-                                ..
-                            } => {
-                                ui.send(Action::SetSubnetRule {
-                                    provider: Some(*provider),
-                                    route_id: route_id.clone(),
-                                    peers: vec![*peer],
-                                    sub_prefix: sub_prefix.clone(),
-                                    selector: selector.clone(),
-                                    effect: None,
-                                });
+                            match &delete_entry {
+                                AclRowEntry::VirtualIp {
+                                    provider,
+                                    peer,
+                                    selector,
+                                    ..
+                                } => {
+                                    ui.send(Action::SetVirtualIpRule {
+                                        provider: Some(*provider),
+                                        peers: vec![*peer],
+                                        selector: selector.clone(),
+                                        effect: None,
+                                    });
+                                }
+                                AclRowEntry::Subnet {
+                                    provider,
+                                    route_id,
+                                    peer,
+                                    sub_prefix,
+                                    selector,
+                                    ..
+                                } => {
+                                    ui.send(Action::SetSubnetRule {
+                                        provider: Some(*provider),
+                                        route_id: route_id.clone(),
+                                        peers: vec![*peer],
+                                        sub_prefix: sub_prefix.clone(),
+                                        selector: selector.clone(),
+                                        effect: None,
+                                    });
+                                }
                             }
                         })
                         .child(
                             text("×")
-                                .text_size(px(13.0))
+                                .text_size(px(if android { 18.0 } else { 13.0 }))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(if editable { p.text_2 } else { p.dot_offline }),
                         ),
@@ -4034,6 +4359,7 @@ fn render_acl_drawer(
 // ============================================================================
 
 pub(crate) fn render_net_config_sheet(ui: Ui, p: UiPalette) -> AnyElement {
+    let skin = ui.skin();
     let initial_pool_open = INITIAL_NET_CONFIG_POOL_OPEN.with(|slot| slot.replace(false));
     let (init_cidr, init_ula, init_overlap) = ui.state.with_untracked(|s| {
         s.virtual_network.as_ref().map_or_else(
@@ -4061,394 +4387,528 @@ pub(crate) fn render_net_config_sheet(ui: Ui, p: UiPalette) -> AnyElement {
     let ula_input = signal(init_ula);
     let error_msg = signal(Option::<String>::None);
 
-    apple_sheet("私网网段设置", 480.0, None, move || ui.close_overlay(), p)
-        .child(dynamic(move || {
-            let snapshot = ui.state.get();
-            let Some(status) = snapshot.virtual_network.clone() else {
-                return empty_state(
+    let has_vn = computed(move || ui.state.with(|s| s.virtual_network.is_some()));
+    let can_manage_memo = computed(move || {
+        ui.state.with(|s| {
+            s.virtual_network
+                .as_ref()
+                .is_some_and(|vn| vn.can_manage_pool && !s.virtual_network_stale)
+        })
+    });
+    let net_header_memo = computed(move || {
+        ui.state.with(|s| {
+            s.virtual_network.as_ref().map(|vn| {
+                (
+                    vn.pool.ipv4_cidr.clone(),
+                    !vn.pool_overlay_warnings.is_empty(),
+                    matches!(vn.overlay_probe_state, OverlayProbeState::Unavailable { .. }),
+                    vn.mtu,
+                    vn.can_manage_pool,
+                    vn.peers.len() + 1,
+                    vn.pool_overlay_warnings.clone(),
+                )
+            })
+        })
+    });
+    let overlaps_memo = computed(move || {
+        ui.state.with(|s| {
+            s.virtual_network
+                .as_ref()
+                .map(|vn| {
+                    vn.routes
+                        .iter()
+                        .filter(|r| !r.overlapping_local_subnets.is_empty())
+                        .map(|r| {
+                            (
+                                r.prefix.clone(),
+                                site_display_name(r),
+                                r.overlapping_local_subnets.join("、"),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    });
+
+    let body = view()
+        .flex_col()
+        .gap(px(12.0))
+        .child(when(
+            move || !has_vn.get(),
+            move || {
+                empty_state(
                     "私网状态尚未就绪",
                     "请稍候等待虚拟私网配置同步完成。",
                     p,
                 )
-                .into_element();
-            };
-
-            let open = pool_open.get();
-            let confirming = confirm_step.get();
-            let can_manage = status.can_manage_pool && !snapshot.virtual_network_stale;
-            let has_overlap = !status.pool_overlay_warnings.is_empty();
-            let member_count = status.peers.len() + 1;
-            let current_cidr = status.pool.ipv4_cidr.clone();
-
-            let probe_badge = if has_overlap {
-                badge("检测到网段重叠", Tone::Amber, p)
-            } else if matches!(status.overlay_probe_state, OverlayProbeState::Unavailable { .. }) {
-                badge("暂无法检测是否重叠", Tone::Amber, p)
-            } else {
-                badge("未检测到冲突", Tone::Green, p)
-            };
-
-            let desc_text = if matches!(
-                status.overlay_probe_state,
-                OverlayProbeState::Unavailable { .. }
-            ) {
-                "当前环境暂无法检测是否与本机其他虚拟网重叠".to_owned()
-            } else {
-                format!(
-                    "全网设备共享同一虚拟网段（MTU {}），由网络管理员统一变更",
-                    status.mtu
-                )
-            };
-
-            let mut pool_card = apple_group_card(p).child(
-                apple_list_row(p, false)
-                    .child(
-                        view()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        text(current_cidr.clone())
-                                            .font_family("Consolas, monospace")
-                                            .text_size(px(14.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_1),
-                                    )
-                                    .child(probe_badge),
+            },
+        ))
+        .child(when(
+            move || has_vn.get(),
+            move || {
+                let pool_card = apple_group_card(p)
+                    .child(dynamic(move || {
+                        let Some((
+                            current_cidr,
+                            has_overlap,
+                            probe_unavail,
+                            mtu,
+                            can_manage_pool,
+                            _,
+                            _,
+                        )) = net_header_memo.get()
+                        else {
+                            return view().into_element();
+                        };
+                        let open = pool_open.get();
+                        let probe_badge = if has_overlap {
+                            badge("检测到网段重叠", Tone::Amber, p)
+                        } else if probe_unavail {
+                            badge("暂无法检测是否重叠", Tone::Amber, p)
+                        } else {
+                            badge("未检测到冲突", Tone::Green, p)
+                        };
+                        let desc_text = if probe_unavail {
+                            "当前环境暂无法检测是否与本机其他虚拟网重叠".to_owned()
+                        } else {
+                            format!(
+                                "全网设备共享同一虚拟网段（MTU {mtu}），由网络管理员统一变更"
                             )
-                            .child(
-                                text(desc_text)
+                        };
+
+                        let mut header = view().flex_col().child(
+                            apple_list_row(p, false)
+                                .child(
+                                    view()
+                                        .flex_col()
+                                        .gap(px(3.0))
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    text(current_cidr)
+                                                        .font_family("Consolas, monospace")
+                                                        .text_size(px(14.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(p.text_1),
+                                                )
+                                                .child(probe_badge),
+                                        )
+                                        .child(
+                                            text(desc_text)
+                                                .text_size(px(11.5))
+                                                .text_color(p.text_3),
+                                        ),
+                                )
+                                .child((!open && can_manage_pool).then(|| {
+                                    action_button_sm(
+                                        "更换网段…",
+                                        ButtonVariant::Secondary,
+                                        p,
+                                        move || {
+                                            error_msg.set(None);
+                                            confirm_step.set(false);
+                                            pool_open.set(true);
+                                        },
+                                    )
+                                })),
+                        );
+                        if !can_manage_pool {
+                            header = header.child(apple_list_row(p, true).child(
+                                text("当前账号为普通成员，仅网络管理员可变更全网私网网段与 ULA 前缀。")
                                     .text_size(px(11.5))
                                     .text_color(p.text_3),
-                            ),
-                    )
-                    .child((!open && status.can_manage_pool).then(|| {
-                        action_button_sm("更换网段…", ButtonVariant::Secondary, p, move || {
-                            error_msg.set(None);
-                            confirm_step.set(false);
-                            pool_open.set(true);
-                        })
-                    })),
-            );
-
-            if !status.can_manage_pool {
-                pool_card = pool_card.child(apple_list_row(p, true).child(
-                    text("当前账号为普通成员，仅网络管理员可变更全网私网网段与 ULA 前缀。")
-                        .text_size(px(11.5))
-                        .text_color(p.text_3),
-                ));
-            }
-
-            if open {
-                for (preset_cidr, preset_desc) in POOL_PRESETS {
-                    pool_card = pool_card.child(
-                        button()
-                            .w_full()
-                            .bg(Color::TRANSPARENT)
-                            .hover(|s| s.bg(p.bg_hover))
-                            .on_press(move || {
-                                error_msg.set(None);
-                                confirm_step.set(false);
-                                custom_cidr.set(String::new());
-                                selected_cidr.set(preset_cidr.to_owned());
-                            })
-                            .child(
+                            ));
+                        }
+                        header.into_element()
+                    }))
+                    .child(when(
+                        move || pool_open.get(),
+                        move || {
+                            // Pool preset rows + custom CIDR input (hoisted outside ui.state dynamic)
+                            let mut presets_block = view().flex_col();
+                            for (preset_cidr, preset_desc) in POOL_PRESETS {
+                                presets_block = presets_block.child(
+                                    button()
+                                        .w_full()
+                                        .bg(Color::TRANSPARENT)
+                                        .hover(|s| s.bg(p.bg_hover))
+                                        .on_press(move || {
+                                            error_msg.set(None);
+                                            confirm_step.set(false);
+                                            custom_cidr.set(String::new());
+                                            selected_cidr.set(preset_cidr.to_owned());
+                                        })
+                                        .child(
+                                            apple_list_row(p, true)
+                                                .w_full()
+                                                .child(
+                                                    view()
+                                                        .flex_col()
+                                                        .items_start()
+                                                        .gap(px(2.0))
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .child(
+                                                            text(preset_cidr)
+                                                                .font_family("Consolas, monospace")
+                                                                .text_size(px(13.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(p.text_1),
+                                                        )
+                                                        .child(
+                                                            text(preset_desc)
+                                                                .text_size(px(11.5))
+                                                                .text_color(p.text_3),
+                                                        ),
+                                                )
+                                                .child(dynamic(move || {
+                                                    let is_checked = custom_cidr
+                                                        .with(|v| v.trim().is_empty())
+                                                        && selected_cidr.with(|s| s == preset_cidr);
+                                                    view()
+                                                        .size(px(20.0))
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(if is_checked {
+                                                            p.accent
+                                                        } else {
+                                                            p.border_strong
+                                                        })
+                                                        .bg(if is_checked {
+                                                            p.accent
+                                                        } else {
+                                                            Color::TRANSPARENT
+                                                        })
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(is_checked.then(|| {
+                                                            text("✓")
+                                                                .text_size(px(11.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(p.on_accent)
+                                                        }))
+                                                })),
+                                        ),
+                                );
+                            }
+                            presets_block.child(
                                 apple_list_row(p, true)
-                                    .w_full()
+                                    .flex_col()
+                                    .items_stretch()
+                                    .gap(px(6.0))
                                     .child(
-                                        view()
-                                            .flex_col()
-                                            .items_start()
-                                            .gap(px(2.0))
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .child(
-                                                text(preset_cidr)
-                                                    .font_family("Consolas, monospace")
-                                                    .text_size(px(13.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(p.text_1),
-                                            )
-                                            .child(
-                                                text(preset_desc)
-                                                    .text_size(px(11.5))
-                                                    .text_color(p.text_3),
-                                            ),
+                                        text("自定义 IPv4 网段（可选）")
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_2),
                                     )
-                                    .child(dynamic(move || {
-                                        let is_checked = custom_cidr
-                                            .with(|v| v.trim().is_empty())
-                                            && selected_cidr.with(|s| s == preset_cidr);
-                                        view()
-                                            .size(px(20.0))
-                                            .rounded_full()
-                                            .border_1()
-                                            .border_color(if is_checked {
-                                                p.accent
-                                            } else {
-                                                p.border_strong
-                                            })
-                                            .bg(if is_checked {
-                                                p.accent
-                                            } else {
-                                                Color::TRANSPARENT
-                                            })
-                                            .items_center()
-                                            .justify_center()
-                                            .child(is_checked.then(|| {
-                                                text("✓")
-                                                    .text_size(px(11.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(p.on_accent)
-                                            }))
-                                    })),
-                            ),
-                    );
-                }
+                                    .child(
+                                        styled_input(skin, p)
+                                            .label("自定义 IPv4 网段")
+                                            .placeholder("例如 10.233.0.0/16（留空使用上方所选候选）")
+                                            .value(move || custom_cidr.get())
+                                            .on_change(move |v: &str| {
+                                                if error_msg.with_untracked(Option::is_some) {
+                                                    error_msg.set(None);
+                                                }
+                                                if confirm_step.get_untracked() {
+                                                    confirm_step.set(false);
+                                                }
+                                                custom_cidr.set(v.to_owned());
+                                            }),
+                                    ),
+                            )
+                        },
+                    ));
 
-                // Custom CIDR input row (unsubscribed in outer dynamic to preserve typing focus)
-                pool_card = pool_card.child(
-                    apple_list_row(p, true)
-                        .flex_col()
-                        .items_stretch()
-                        .gap(px(6.0))
-                        .child(
-                            text("自定义 IPv4 网段（可选）")
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_2),
+                let warnings_section = dynamic(move || {
+                    let warnings = net_header_memo
+                        .get()
+                        .map(|(_, _, _, _, _, _, w)| w)
+                        .unwrap_or_default();
+                    if warnings.is_empty() {
+                        return None;
+                    }
+                    let mut col = view().flex_col().gap(px(8.0));
+                    for w in warnings {
+                        col = col.child(inline_note(format!("网段冲突提醒：{w}"), Tone::Amber, p));
+                    }
+                    Some(col)
+                });
+
+                let pool_actions = dynamic(move || {
+                    if !pool_open.get() {
+                        return None;
+                    }
+                    let can_manage = can_manage_memo.get();
+                    let member_count = net_header_memo
+                        .get()
+                        .map(|(_, _, _, _, _, count, _)| count)
+                        .unwrap_or(1);
+                    if confirm_step.get() {
+                        let effective_cidr = pending_confirm_cidr.get();
+                        let cidr_apply = effective_cidr.clone();
+                        Some(
+                            view()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .child(inline_note(
+                                    format!(
+                                        "二次确认 · 切换至 {effective_cidr}：全网 {member_count} 台设备的虚拟 IPv4 将重新分配，私网连接会短暂中断 2–5 秒（日常文件、剪贴板与串流不受影响）。确认执行吗？"
+                                    ),
+                                    Tone::Red,
+                                    p,
+                                ))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .gap(px(8.0))
+                                        .child(
+                                            action_button(
+                                                "返回重选",
+                                                ButtonVariant::Secondary,
+                                                true,
+                                                move || confirm_step.set(false),
+                                                p,
+                                            )
+                                            .flex_1(),
+                                        )
+                                        .child(
+                                            action_button(
+                                                "确认更换网段",
+                                                ButtonVariant::Primary,
+                                                can_manage,
+                                                move || {
+                                                    ui.send(Action::SetVirtualNetworkPool {
+                                                        ipv4_cidr: cidr_apply.clone(),
+                                                        ipv6_ula: None,
+                                                    });
+                                                    ui.show_toast(format!(
+                                                        "已提交网段变更：{cidr_apply}"
+                                                    ));
+                                                    ui.close_overlay();
+                                                },
+                                                p,
+                                            )
+                                            .flex_1(),
+                                        ),
+                                ),
                         )
-                        .child(
-                            styled_input(p)
-                                .label("自定义 IPv4 网段")
-                                .placeholder("例如 10.233.0.0/16（留空使用上方所选候选）")
-                                .value(move || custom_cidr.get())
-                                .on_change(move |v: &str| {
-                                    if error_msg.with_untracked(Option::is_some) {
-                                        error_msg.set(None);
-                                    }
-                                    if confirm_step.get_untracked() {
-                                        confirm_step.set(false);
-                                    }
-                                    custom_cidr.set(v.to_owned());
-                                }),
-                        ),
-                );
-            }
-
-            let mut body = view().flex_col().gap(px(12.0)).child(pool_card);
-
-            for w in &status.pool_overlay_warnings {
-                body = body.child(inline_note(format!("网段冲突提醒：{w}"), Tone::Amber, p));
-            }
-
-            body = body.child(dynamic(move || {
-                error_msg.get().map(|err| inline_note(err, Tone::Red, p))
-            }));
-
-            if open {
-                if confirming {
-                    let effective_cidr = pending_confirm_cidr.get();
-                    let cidr_apply = effective_cidr.clone();
-                    body = body
-                        .child(inline_note(
-                            format!(
-                                "二次确认 · 切换至 {effective_cidr}：全网 {member_count} 台设备的虚拟 IPv4 将重新分配，私网连接会短暂中断 2–5 秒（日常文件、剪贴板与串流不受影响）。确认执行吗？"
-                            ),
-                            Tone::Red,
-                            p,
-                        ))
-                        .child(
+                    } else {
+                        Some(
                             view()
                                 .flex_row()
                                 .gap(px(8.0))
+                                .child(action_button(
+                                    "取消",
+                                    ButtonVariant::Secondary,
+                                    true,
+                                    move || {
+                                        error_msg.set(None);
+                                        pool_open.set(false);
+                                    },
+                                    p,
+                                ))
                                 .child(
                                     action_button(
-                                        "返回重选",
-                                        ButtonVariant::Secondary,
-                                        true,
-                                        move || confirm_step.set(false),
-                                        p,
-                                    )
-                                    .flex_1(),
-                                )
-                                .child(
-                                    action_button(
-                                        "确认更换网段",
+                                        "下一步：确认更换网段影响",
                                         ButtonVariant::Primary,
                                         can_manage,
                                         move || {
-                                            ui.send(Action::SetVirtualNetworkPool {
-                                                ipv4_cidr: cidr_apply.clone(),
-                                                ipv6_ula: None,
-                                            });
-                                            ui.show_toast(format!(
-                                                "已提交网段变更：{cidr_apply}"
-                                            ));
-                                            ui.close_overlay();
+                                            let custom = custom_cidr.get_untracked();
+                                            let effective = if custom.trim().is_empty() {
+                                                selected_cidr.get_untracked()
+                                            } else {
+                                                custom.trim().to_owned()
+                                            };
+                                            if !valid_ipv4_cidr(&effective) {
+                                                error_msg.set(Some(
+                                                    "请输入有效的 IPv4 CIDR（例如 10.220.0.0/16）。"
+                                                        .to_owned(),
+                                                ));
+                                                return;
+                                            }
+                                            error_msg.set(None);
+                                            pending_confirm_cidr.set(effective);
+                                            confirm_step.set(true);
                                         },
                                         p,
                                     )
                                     .flex_1(),
                                 ),
-                        );
-                } else {
-                    body = body.child(
+                        )
+                    }
+                });
+
+                // IPv6 ULA editor (hoisted outside ui.state dynamic) + narrow overlaps dynamic
+                let ula_section = when(
+                    move || !pool_open.get(),
+                    move || {
+                        let ula_card = apple_group_card(p)
+                            .child(
+                                apple_list_row(p, false)
+                                    .flex_col()
+                                    .items_stretch()
+                                    .gap(px(8.0))
+                                    .child(
+                                        view()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                text("IPv6 ULA 私网前缀")
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_1),
+                                            )
+                                            .child(
+                                                text("全局唯一 /48 前缀，支撑 4via6 跨局域网无冲突访问")
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.text_3),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                view().flex_1().min_w(px(0.0)).child(
+                                                    styled_input(skin, p)
+                                                        .label("IPv6 ULA 私网前缀")
+                                                        .placeholder("fd7a:1b2c:3d4e::/48")
+                                                        .value(move || ula_input.get())
+                                                        .on_change(move |v: &str| {
+                                                            if error_msg
+                                                                .with_untracked(Option::is_some)
+                                                            {
+                                                                error_msg.set(None);
+                                                            }
+                                                            ula_input.set(v.to_owned());
+                                                        }),
+                                                ),
+                                            )
+                                            .child(dynamic(move || {
+                                                let can_manage = can_manage_memo.get();
+                                                action_button_sm(
+                                                    "保存",
+                                                    ButtonVariant::Secondary,
+                                                    p,
+                                                    move || {
+                                                        let val =
+                                                            ula_input.get_untracked().trim().to_owned();
+                                                        if !valid_ipv6_ula_48(&val) {
+                                                            error_msg.set(Some(
+                                                                "请输入有效的 IPv6 ULA /48 前缀（如 fd7a:1b2c:3d4e::/48）。"
+                                                                    .to_owned(),
+                                                            ));
+                                                            return;
+                                                        }
+                                                        let current_v4 = ui.state.with_untracked(
+                                                            |s| {
+                                                                s.virtual_network
+                                                                    .as_ref()
+                                                                    .map(|vn| {
+                                                                        vn.pool.ipv4_cidr.clone()
+                                                                    })
+                                                                    .unwrap_or_else(|| {
+                                                                        "100.64.0.0/10".to_owned()
+                                                                    })
+                                                            },
+                                                        );
+                                                        error_msg.set(None);
+                                                        ui.send(Action::SetVirtualNetworkPool {
+                                                            ipv4_cidr: current_v4,
+                                                            ipv6_ula: Some(val.clone()),
+                                                        });
+                                                        ui.show_toast(format!(
+                                                            "已提交 IPv6 ULA 前缀：{val}"
+                                                        ));
+                                                    },
+                                                )
+                                                .disabled(!can_manage)
+                                            })),
+                                    ),
+                            )
+                            .child(dynamic(move || {
+                                let overlaps = overlaps_memo.get();
+                                if overlaps.is_empty() {
+                                    return None;
+                                }
+                                let mut rows = view().flex_col();
+                                for (prefix, site_name, overlap_str) in overlaps {
+                                    rows = rows.child(
+                                        apple_list_row(p, true)
+                                            .child(
+                                                view()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .child(
+                                                        text(format!("子网冲突自动避让 · {prefix}"))
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(p.text_1),
+                                                    )
+                                                    .child(
+                                                        text(format!(
+                                                            "与本机物理网段 {overlap_str} 重叠（站点「{site_name}」）· 可通过 4via6 隔离访问"
+                                                        ))
+                                                        .text_size(px(11.5))
+                                                        .text_color(p.text_3),
+                                                    ),
+                                            )
+                                            .child(badge("已隔离", Tone::Green, p)),
+                                    );
+                                }
+                                Some(rows)
+                            }));
+
                         view()
-                            .flex_row()
-                            .gap(px(8.0))
-                            .child(action_button(
-                                "取消",
-                                ButtonVariant::Secondary,
-                                true,
-                                move || {
-                                    error_msg.set(None);
-                                    pool_open.set(false);
-                                },
-                                p,
-                            ))
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(ula_card)
                             .child(
                                 action_button(
-                                    "下一步：确认更换网段影响",
+                                    "完成",
                                     ButtonVariant::Primary,
-                                    can_manage,
-                                    move || {
-                                        let custom = custom_cidr.get_untracked();
-                                        let effective = if custom.trim().is_empty() {
-                                            selected_cidr.get_untracked()
-                                        } else {
-                                            custom.trim().to_owned()
-                                        };
-                                        if !valid_ipv4_cidr(&effective) {
-                                            error_msg.set(Some(
-                                                "请输入有效的 IPv4 CIDR（例如 10.220.0.0/16）。"
-                                                    .to_owned(),
-                                            ));
-                                            return;
-                                        }
-                                        error_msg.set(None);
-                                        pending_confirm_cidr.set(effective);
-                                        confirm_step.set(true);
-                                    },
+                                    true,
+                                    move || ui.close_overlay(),
                                     p,
                                 )
-                                .flex_1(),
-                            ),
-                    );
-                }
-            } else {
-                // IPv6 ULA editor + real subnet overlap avoidance rows
-                let current_v4_for_ula = current_cidr.clone();
-                let mut ula_card = apple_group_card(p).child(
-                    apple_list_row(p, false)
-                        .flex_col()
-                        .items_stretch()
-                        .gap(px(8.0))
-                        .child(
-                            view()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    text("IPv6 ULA 私网前缀")
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text_1),
-                                )
-                                .child(
-                                    text("全局唯一 /48 前缀，支撑 4via6 跨局域网无冲突访问")
-                                        .text_size(px(11.5))
-                                        .text_color(p.text_3),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    view().flex_1().min_w(px(0.0)).child(
-                                        styled_input(p)
-                                            .label("IPv6 ULA 私网前缀")
-                                            .placeholder("fd7a:1b2c:3d4e::/48")
-                                            .value(move || ula_input.get())
-                                            .on_change(move |v: &str| {
-                                                if error_msg.with_untracked(Option::is_some) {
-                                                    error_msg.set(None);
-                                                }
-                                                ula_input.set(v.to_owned());
-                                            }),
-                                    ),
-                                )
-                                .child(
-                                    action_button_sm("保存", ButtonVariant::Secondary, p, move || {
-                                        let val = ula_input.get_untracked().trim().to_owned();
-                                        if !valid_ipv6_ula_48(&val) {
-                                            error_msg.set(Some(
-                                                "请输入有效的 IPv6 ULA /48 前缀（如 fd7a:1b2c:3d4e::/48）。"
-                                                    .to_owned(),
-                                            ));
-                                            return;
-                                        }
-                                        error_msg.set(None);
-                                        ui.send(Action::SetVirtualNetworkPool {
-                                            ipv4_cidr: current_v4_for_ula.clone(),
-                                            ipv6_ula: Some(val.clone()),
-                                        });
-                                        ui.show_toast(format!("已提交 IPv6 ULA 前缀：{val}"));
-                                    })
-                                    .disabled(!can_manage),
-                                ),
-                        ),
+                                .w_full(),
+                            )
+                    },
                 );
 
-                // Real subnet conflict avoidance items derived from overlapping_local_subnets
-                for route in &status.routes {
-                    if !route.overlapping_local_subnets.is_empty() {
-                        let site_name = site_display_name(route);
-                        let overlaps = route.overlapping_local_subnets.join("、");
-                        ula_card = ula_card.child(
-                            apple_list_row(p, true)
-                                .child(
-                                    view()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .child(
-                                            text(format!("子网冲突自动避让 · {}", route.prefix))
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(p.text_1),
-                                        )
-                                        .child(
-                                            text(format!(
-                                                "与本机物理网段 {overlaps} 重叠（站点「{site_name}」）· 可通过 4via6 隔离访问"
-                                            ))
-                                            .text_size(px(11.5))
-                                            .text_color(p.text_3),
-                                        ),
-                                )
-                                .child(badge("已隔离", Tone::Green, p)),
-                        );
-                    }
-                }
+                view()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(pool_card)
+                    .child(warnings_section)
+                    .child(dynamic(move || {
+                        error_msg.get().map(|err| inline_note(err, Tone::Red, p))
+                    }))
+                    .child(pool_actions)
+                    .child(ula_section)
+            },
+        ));
 
-                body = body.child(ula_card).child(
-                    action_button("完成", ButtonVariant::Primary, true, move || ui.close_overlay(), p)
-                        .w_full(),
-                );
-            }
-
-            body.into_element()
-        }))
-        .into_element()
+    mesh_sheet(
+        skin,
+        "私网网段设置",
+        480.0,
+        body.into_element(),
+        move || ui.close_overlay(),
+        p,
+    )
 }
 
 // ============================================================================
@@ -4456,22 +4916,26 @@ pub(crate) fn render_net_config_sheet(ui: Ui, p: UiPalette) -> AnyElement {
 // ============================================================================
 
 pub(crate) fn render_publish_subnet_sheet(ui: Ui, p: UiPalette) -> AnyElement {
+    let skin = ui.skin();
     let (init_cidr, init_route_id) = ui.state.with_untracked(|s| {
         let Some(vn) = s.virtual_network.as_ref() else {
             return (String::new(), String::new());
         };
+        let local_key = local_provider_key(s);
+        let own_primary_cidrs = local_primary_cidrs(&vn.routes, local_key);
         let first_v4 = vn
             .local_physical_subnets
             .iter()
             .find(|c| valid_ipv4_cidr(c))
             .cloned()
             .unwrap_or_default();
-        let first_route = vn
+        let first_eligible_backup = vn
             .routes
-            .first()
+            .iter()
+            .find(|r| !is_backup_route_conflict(r, local_key, &own_primary_cidrs))
             .map(|r| r.route_id.clone())
             .unwrap_or_default();
-        (first_v4, first_route)
+        (first_v4, first_eligible_backup)
     });
 
     let init_slug = derive_route_id_slug("", &init_cidr);
@@ -4491,13 +4955,74 @@ pub(crate) fn render_publish_subnet_sheet(ui: Ui, p: UiPalette) -> AnyElement {
     let selected_peers = signal(BTreeSet::<VerifyingKeyId>::new());
     let error_msg = signal(Option::<String>::None);
 
-    apple_sheet("发布本机局域网", 520.0, None, move || ui.close_overlay(), p)
+    let has_vn = computed(move || ui.state.with(|s| s.virtual_network.is_some()));
+    let can_approve_memo = computed(move || {
+        ui.state.with(|s| {
+            s.virtual_network
+                .as_ref()
+                .is_some_and(|vn| vn.can_approve_routes)
+        })
+    });
+    let physical_v4_memo = computed(move || {
+        ui.state.with(|s| {
+            s.virtual_network
+                .as_ref()
+                .map(|vn| {
+                    vn.local_physical_subnets
+                        .iter()
+                        .filter(|c| valid_ipv4_cidr(c))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    });
+    // (route_id, display_name, prefix, is_conflict_with_local_primary)
+    let backup_routes_memo = computed(move || {
+        ui.state.with(|s| {
+            let Some(vn) = s.virtual_network.as_ref() else {
+                return Vec::new();
+            };
+            let local_key = local_provider_key(s);
+            let own_primary_cidrs = local_primary_cidrs(&vn.routes, local_key);
+            vn.routes
+                .iter()
+                .map(|r| {
+                    (
+                        r.route_id.clone(),
+                        site_display_name(r),
+                        r.prefix.clone(),
+                        is_backup_route_conflict(r, local_key, &own_primary_cidrs),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let other_peers_memo = computed(move || {
+        ui.state.with(|s| {
+            let Some(vn) = s.virtual_network.as_ref() else {
+                return Vec::new();
+            };
+            let local_key = local_provider_key(s);
+            other_member_keys(s, vn, local_key)
+                .into_iter()
+                .map(|id| (id, device_short_label(&s.devices, id)))
+                .collect::<Vec<_>>()
+        })
+    });
+    let can_manage_local_memo = computed(move || {
+        ui.state.with(|s| {
+            s.virtual_network
+                .as_ref()
+                .is_some_and(|vn| vn.can_manage_local && !s.virtual_network_stale)
+        })
+    });
+
+    let body = view()
+        .flex_col()
+        .gap(px(10.0))
         .child(dynamic(move || {
-            let can_approve = ui.state.with(|s| {
-                s.virtual_network
-                    .as_ref()
-                    .is_some_and(|vn| vn.can_approve_routes)
-            });
+            let can_approve = can_approve_memo.get();
             let subtitle = if can_approve {
                 "把本机所在的局域网共享给其他成员访问；作为管理员可一步完成发布、批准并写入初始放行范围，随时可撤回。"
             } else {
@@ -4522,198 +5047,234 @@ pub(crate) fn render_publish_subnet_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                     is_backup,
                     move || {
                         error_msg.set(None);
+                        // Sync to first non-conflicting backup target site & its primary CIDR.
+                        let picked = ui.state.with_untracked(|s| {
+                            let vn = s.virtual_network.as_ref()?;
+                            let local_key = local_provider_key(s);
+                            let own_primary = local_primary_cidrs(&vn.routes, local_key);
+                            let cur = backup_route_id.get_untracked();
+                            vn.routes
+                                .iter()
+                                .find(|r| {
+                                    r.route_id == cur
+                                        && !is_backup_route_conflict(r, local_key, &own_primary)
+                                })
+                                .or_else(|| {
+                                    vn.routes.iter().find(|r| {
+                                        !is_backup_route_conflict(r, local_key, &own_primary)
+                                    })
+                                })
+                                .map(|r| (r.route_id.clone(), r.prefix.clone()))
+                        });
+                        if let Some((rid, prefix)) = picked {
+                            backup_route_id.set(rid);
+                            cidr.set(prefix);
+                        } else {
+                            backup_route_id.set(String::new());
+                        }
                         mode_backup.set(true);
                     },
                     p,
                 ))
         }))
-        .child(dynamic(move || {
-            let snapshot = ui.state.get();
-            let Some(status) = snapshot.virtual_network.clone() else {
-                return empty_state("私网状态尚未就绪", "请稍后再试。", p).into_element();
-            };
-
-            let is_backup = mode_backup.get();
-            let local_key = local_provider_key(&snapshot);
-            let can_approve = status.can_approve_routes;
-            let auto_approve_on = can_approve && auto_approve_sig.get();
-            let other_peers: Vec<(VerifyingKeyId, String)> =
-                other_member_keys(&snapshot, &status, local_key)
-                    .into_iter()
-                    .map(|id| (id, device_short_label(&snapshot.devices, id)))
-                    .collect();
-            let all_other_peer_ids: Vec<VerifyingKeyId> =
-                other_peers.iter().map(|(id, _)| *id).collect();
-
-            let physical_v4: Vec<String> = status
-                .local_physical_subnets
-                .iter()
-                .filter(|c| valid_ipv4_cidr(c))
-                .cloned()
-                .collect();
-
-            let mut form_wrap = view().flex_col().gap(px(10.0));
-
-            if !physical_v4.is_empty() && !is_backup {
-                let mut quick = view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        text("检测到的本机物理网段：")
-                            .text_size(px(11.5))
-                            .text_color(p.text_3),
-                    );
-                for sub in physical_v4 {
-                    let sub_set = sub.clone();
-                    quick = quick.child(action_button_xs(
-                        sub,
-                        ButtonVariant::Secondary,
-                        p,
-                        move || {
-                            error_msg.set(None);
-                            cidr.set(sub_set.clone());
-                            if !route_id_manual.get_untracked() {
-                                let name_now = label.get_untracked();
-                                route_id_slug.set(derive_route_id_slug(&name_now, &sub_set));
+        .child(when(
+            move || !has_vn.get(),
+            move || empty_state("私网状态尚未就绪", "请稍后再试。", p),
+        ))
+        .child(when(
+            move || has_vn.get(),
+            move || {
+                // Mode 1: Publish New LAN (hoisted inputs outside ui.state dynamic)
+                let new_mode_section = when(
+                    move || !mode_backup.get(),
+                    move || {
+                        let physical_quick = dynamic(move || {
+                            let physical_v4 = physical_v4_memo.get();
+                            if physical_v4.is_empty() {
+                                return None;
                             }
-                        },
-                    ));
-                }
-                form_wrap = form_wrap.child(quick);
-            }
-
-            let mut card = apple_group_card(p);
-            if !is_backup {
-                card = card
-                    .child(
-                        apple_list_row(p, false)
-                            .flex_col()
-                            .items_stretch()
-                            .gap(px(6.0))
-                            .child(
-                                text("站点名称（必填）")
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_1),
-                            )
-                            .child(
-                                styled_input(p)
-                                    .label("站点名称")
-                                    .placeholder("例如 家里局域网 / Office LAN")
-                                    .value(move || label.get())
-                                    .on_change(move |v: &str| {
-                                        if error_msg.with_untracked(Option::is_some) {
-                                            error_msg.set(None);
-                                        }
-                                        label.set(v.to_owned());
+                            let mut quick = view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    text("检测到的本机物理网段：")
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_3),
+                                );
+                            for sub in physical_v4 {
+                                let sub_set = sub.clone();
+                                quick = quick.child(mesh_chip_btn(
+                                    sub,
+                                    ButtonVariant::Secondary,
+                                    skin,
+                                    p,
+                                    move || {
+                                        error_msg.set(None);
+                                        cidr.set(sub_set.clone());
                                         if !route_id_manual.get_untracked() {
-                                            let cidr_now = cidr.get_untracked();
-                                            route_id_slug.set(derive_route_id_slug(v, &cidr_now));
+                                            let name_now = label.get_untracked();
+                                            route_id_slug
+                                                .set(derive_route_id_slug(&name_now, &sub_set));
                                         }
-                                    }),
-                            ),
-                    )
-                    .child(
-                        apple_list_row(p, true)
-                            .flex_col()
-                            .items_stretch()
-                            .gap(px(6.0))
+                                    },
+                                ));
+                            }
+                            Some(quick)
+                        });
+
+                        let card = apple_group_card(p)
                             .child(
-                                view()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
+                                apple_list_row(p, false)
+                                    .flex_col()
+                                    .items_stretch()
                                     .gap(px(6.0))
                                     .child(
-                                        text("站点短代号 (route_id)")
+                                        text("站点名称（必填）")
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.text_1),
                                     )
                                     .child(
-                                        text("自动生成 · 1–32 位小写字母/数字/连字符")
-                                            .text_size(px(10.5))
-                                            .text_color(p.text_3),
+                                        styled_input(skin, p)
+                                            .label("站点名称")
+                                            .placeholder("例如 家里局域网 / Office LAN")
+                                            .value(move || label.get())
+                                            .on_change(move |v: &str| {
+                                                if error_msg.with_untracked(Option::is_some) {
+                                                    error_msg.set(None);
+                                                }
+                                                label.set(v.to_owned());
+                                                if !route_id_manual.get_untracked() {
+                                                    let cidr_now = cidr.get_untracked();
+                                                    route_id_slug
+                                                        .set(derive_route_id_slug(v, &cidr_now));
+                                                }
+                                            }),
                                     ),
                             )
                             .child(
-                                styled_input(p)
-                                    .label("站点短代号")
-                                    .placeholder("例如 office-lan 或 lan-192-168-1")
-                                    .value(move || route_id_slug.get())
-                                    .on_change(move |v: &str| {
-                                        if error_msg.with_untracked(Option::is_some) {
-                                            error_msg.set(None);
-                                        }
-                                        route_id_manual.set(true);
-                                        route_id_slug.set(v.to_owned());
-                                    }),
-                            ),
-                    )
-                    .child(
-                        apple_list_row(p, true)
-                            .flex_col()
-                            .items_stretch()
-                            .gap(px(6.0))
-                            .child(
-                                text("局域网段 (IPv4 CIDR)")
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_1),
+                                apple_list_row(p, true)
+                                    .flex_col()
+                                    .items_stretch()
+                                    .gap(px(6.0))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                text("站点短代号 (route_id)")
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text_1),
+                                            )
+                                            .child(
+                                                text("自动生成 · 1–32 位小写字母/数字/连字符")
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.text_3),
+                                            ),
+                                    )
+                                    .child(
+                                        styled_input(skin, p)
+                                            .label("站点短代号")
+                                            .placeholder("例如 office-lan 或 lan-192-168-1")
+                                            .value(move || route_id_slug.get())
+                                            .on_change(move |v: &str| {
+                                                if error_msg.with_untracked(Option::is_some) {
+                                                    error_msg.set(None);
+                                                }
+                                                route_id_manual.set(true);
+                                                route_id_slug.set(v.to_owned());
+                                            }),
+                                    ),
                             )
                             .child(
-                                styled_input(p)
-                                    .label("局域网段 CIDR")
-                                    .placeholder("例如 192.168.1.0/24")
-                                    .value(move || cidr.get())
-                                    .on_change(move |v: &str| {
-                                        if error_msg.with_untracked(Option::is_some) {
+                                apple_list_row(p, true)
+                                    .flex_col()
+                                    .items_stretch()
+                                    .gap(px(6.0))
+                                    .child(
+                                        text("局域网段 (IPv4 CIDR)")
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_1),
+                                    )
+                                    .child(
+                                        styled_input(skin, p)
+                                            .label("局域网段 CIDR")
+                                            .placeholder("例如 192.168.1.0/24")
+                                            .value(move || cidr.get())
+                                            .on_change(move |v: &str| {
+                                                if error_msg.with_untracked(Option::is_some) {
+                                                    error_msg.set(None);
+                                                }
+                                                cidr.set(v.to_owned());
+                                                if !route_id_manual.get_untracked() {
+                                                    let name_now = label.get_untracked();
+                                                    route_id_slug
+                                                        .set(derive_route_id_slug(&name_now, v));
+                                                }
+                                            }),
+                                    ),
+                            );
+
+                        view()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(physical_quick)
+                            .child(card)
+                    },
+                );
+
+                // Mode 2: Backup Exit (hoisted CIDR input + primary CIDR conflict guard)
+                let backup_mode_section = when(
+                    move || mode_backup.get(),
+                    move || {
+                        let picker_row = dynamic(move || {
+                            let routes = backup_routes_memo.get();
+                            let selected_id = backup_route_id.get();
+                            if routes.is_empty() {
+                                return apple_list_row(p, false)
+                                    .child(
+                                        text("当前网络还没有已发布的站点，请先切换为「发布新局域网」。")
+                                            .text_size(px(12.0))
+                                            .text_color(p.text_3),
+                                    )
+                                    .into_element();
+                            }
+                            let eligible_count = routes.iter().filter(|(_, _, _, c)| !*c).count();
+                            let mut picker = view().flex_row().flex_wrap().gap(px(6.0));
+                            for (rid, site_name, prefix, is_conflict) in routes {
+                                let active = !is_conflict && selected_id == rid;
+                                let title = if is_conflict {
+                                    format!("{site_name} ({prefix}) · 本机主站点")
+                                } else {
+                                    format!("{site_name} ({prefix})")
+                                };
+                                picker = picker.child(
+                                    mesh_chip_btn(
+                                        title,
+                                        if active {
+                                            ButtonVariant::Primary
+                                        } else {
+                                            ButtonVariant::Secondary
+                                        },
+                                        skin,
+                                        p,
+                                        move || {
                                             error_msg.set(None);
-                                        }
-                                        cidr.set(v.to_owned());
-                                        if !route_id_manual.get_untracked() {
-                                            let name_now = label.get_untracked();
-                                            route_id_slug.set(derive_route_id_slug(&name_now, v));
-                                        }
-                                    }),
-                            ),
-                    );
-            } else {
-                let selected_id = backup_route_id.get();
-                if status.routes.is_empty() {
-                    card = card.child(apple_list_row(p, false).child(
-                        text("当前网络还没有已发布的站点，请先切换为「发布新局域网」。")
-                            .text_size(px(12.0))
-                            .text_color(p.text_3),
-                    ));
-                } else {
-                    let mut picker = view().flex_row().flex_wrap().gap(px(6.0));
-                    for route in &status.routes {
-                        let active = selected_id == route.route_id;
-                        let rid = route.route_id.clone();
-                        let prefix = route.prefix.clone();
-                        let title = format!("{} ({})", site_display_name(route), route.prefix);
-                        picker = picker.child(action_button_xs(
-                            title,
-                            if active {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Secondary
-                            },
-                            p,
-                            move || {
-                                error_msg.set(None);
-                                backup_route_id.set(rid.clone());
-                                cidr.set(prefix.clone());
-                            },
-                        ));
-                    }
-                    card = card
-                        .child(
-                            apple_list_row(p, false)
+                                            backup_route_id.set(rid.clone());
+                                            cidr.set(prefix.clone());
+                                        },
+                                    )
+                                    .disabled(is_conflict),
+                                );
+                            }
+                            let mut row = apple_list_row(p, false)
                                 .flex_col()
                                 .items_stretch()
                                 .gap(px(6.0))
@@ -4723,554 +5284,662 @@ pub(crate) fn render_publish_subnet_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.text_1),
                                 )
-                                .child(picker),
-                        )
-                        .child(
-                            apple_list_row(p, true)
-                                .flex_col()
-                                .items_stretch()
-                                .gap(px(6.0))
-                                .child(
-                                    text("对应局域网段 (CIDR)")
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text_1),
-                                )
-                                .child(
-                                    styled_input(p)
-                                        .label("对应局域网段 CIDR")
-                                        .placeholder("与目标站点一致的 IPv4 CIDR")
-                                        .value(move || cidr.get())
-                                        .on_change(move |v: &str| {
-                                            if error_msg.with_untracked(Option::is_some) {
-                                                error_msg.set(None);
-                                            }
-                                            cidr.set(v.to_owned());
-                                        }),
-                                ),
-                        );
-                }
-            }
-
-            form_wrap = form_wrap.child(card);
-
-            // Admin one-click auto-approve + embedded initial L3 ACL scope
-            if can_approve {
-                let mut approve_card = apple_group_card(p).child(
-                    button()
-                        .w_full()
-                        .bg(Color::TRANSPARENT)
-                        .hover(|s| s.bg(p.bg_hover))
-                        .on_press(move || {
-                            error_msg.set(None);
-                            auto_approve_sig.update(|v| *v = !*v);
-                        })
-                        .child(
-                            apple_list_row(p, false)
-                                .w_full()
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .child(
-                                            view()
-                                                .size(px(18.0))
-                                                .rounded(px(5.0))
-                                                .border_1()
-                                                .border_color(if auto_approve_on {
-                                                    p.accent
-                                                } else {
-                                                    p.border_strong
-                                                })
-                                                .bg(if auto_approve_on {
-                                                    p.accent
-                                                } else {
-                                                    Color::TRANSPARENT
-                                                })
-                                                .items_center()
-                                                .justify_center()
-                                                .child(auto_approve_on.then(|| {
-                                                    text("✓")
-                                                        .text_size(px(11.0))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(p.on_accent)
-                                                })),
-                                        )
-                                        .child(
-                                            text(if is_backup {
-                                                "发布后立即批准此备用出口"
-                                            } else {
-                                                "发布后立即批准并写入上述放行规则"
-                                            })
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_1),
-                                        ),
-                                )
-                                .child(badge("管理员快捷", Tone::Blue, p)),
-                        ),
-                );
-
-                if !is_backup && auto_approve_on {
-                    let other_peers_acl = other_peers.clone();
-                    let acl_section = dynamic(move || {
-                        let preset = acl_preset.get();
-                        let pm = port_mode.get();
-                        let all_peers_flag = target_all_peers.get();
-                        let picked_set = selected_peers.get();
-
-                        let mut sec = view().flex_col();
-
-                        // Preset selector row
-                        sec = sec.child(
-                            apple_list_row(p, true)
-                                .flex_col()
-                                .items_stretch()
-                                .gap(px(6.0))
-                                .child(
-                                    text("初始放行范围（L3 访问规则）")
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text_1),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap(px(6.0))
-                                        .child(action_button_xs(
-                                            "指定单台内网设备 (/32) · 推荐",
-                                            if preset == 0 {
-                                                ButtonVariant::Primary
-                                            } else {
-                                                ButtonVariant::Secondary
-                                            },
-                                            p,
-                                            move || {
-                                                error_msg.set(None);
-                                                acl_preset.set(0);
-                                            },
-                                        ))
-                                        .child(action_button_xs(
-                                            "整段局域网（对齐 Tailscale）",
-                                            if preset == 1 {
-                                                ButtonVariant::Primary
-                                            } else {
-                                                ButtonVariant::Secondary
-                                            },
-                                            p,
-                                            move || {
-                                                error_msg.set(None);
-                                                acl_preset.set(1);
-                                            },
-                                        ))
-                                        .child(action_button_xs(
-                                            "暂不放行（稍后手动配置）",
-                                            if preset == 2 {
-                                                ButtonVariant::Primary
-                                            } else {
-                                                ButtonVariant::Secondary
-                                            },
-                                            p,
-                                            move || {
-                                                error_msg.set(None);
-                                                acl_preset.set(2);
-                                            },
-                                        )),
-                                ),
-                        );
-
-                        if preset == 0 {
-                            sec = sec
-                                .child(
-                                    apple_list_row(p, true)
-                                        .flex_col()
-                                        .items_stretch()
-                                        .gap(px(6.0))
-                                        .child(
-                                            text("目标内网设备 IP")
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(p.text_2),
-                                        )
-                                        .child(
-                                            styled_input(p)
-                                                .label("目标内网设备 IP")
-                                                .placeholder("支持尾号如 .50 或完整 192.168.1.50")
-                                                .value(move || host_ip_input.get())
-                                                .on_change(move |v: &str| {
-                                                    if error_msg.with_untracked(Option::is_some) {
-                                                        error_msg.set(None);
-                                                    }
-                                                    host_ip_input.set(v.to_owned());
-                                                }),
-                                        ),
-                                )
-                                .child(
-                                    apple_list_row(p, true)
-                                        .flex_col()
-                                        .items_stretch()
-                                        .gap(px(6.0))
-                                        .child(
-                                            text("放行端口范围")
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(p.text_2),
-                                        )
-                                        .child(
-                                            view()
-                                                .flex_row()
-                                                .flex_wrap()
-                                                .gap(px(5.0))
-                                                .child(action_button_xs(
-                                                    "全端口",
-                                                    if pm == 0 {
-                                                        ButtonVariant::Primary
-                                                    } else {
-                                                        ButtonVariant::Secondary
-                                                    },
-                                                    p,
-                                                    move || {
-                                                        error_msg.set(None);
-                                                        port_mode.set(0);
-                                                    },
-                                                ))
-                                                .child(action_button_xs(
-                                                    "常用 Web+SSH+SMB (:80,:443,:5000,:22,:445)",
-                                                    if pm == 1 {
-                                                        ButtonVariant::Primary
-                                                    } else {
-                                                        ButtonVariant::Secondary
-                                                    },
-                                                    p,
-                                                    move || {
-                                                        error_msg.set(None);
-                                                        port_mode.set(1);
-                                                    },
-                                                ))
-                                                .child(action_button_xs(
-                                                    "自定义端口",
-                                                    if pm == 2 {
-                                                        ButtonVariant::Primary
-                                                    } else {
-                                                        ButtonVariant::Secondary
-                                                    },
-                                                    p,
-                                                    move || {
-                                                        error_msg.set(None);
-                                                        port_mode.set(2);
-                                                    },
-                                                )),
-                                        )
-                                        .child((pm == 2).then(|| {
-                                            styled_input(p)
-                                                .label("自定义 TCP 端口")
-                                                .placeholder("例如 22, 80, 443, 5000-5001")
-                                                .value(move || custom_ports_input.get())
-                                                .on_change(move |v: &str| {
-                                                    if error_msg.with_untracked(Option::is_some) {
-                                                        error_msg.set(None);
-                                                    }
-                                                    custom_ports_input.set(v.to_owned());
-                                                })
-                                        })),
+                                .child(picker);
+                            if eligible_count == 0 {
+                                row = row.child(
+                                    text("当前站点均由本机担任主出口或与本机主站点网段冲突，暂无可作为备用出口的目标站点。")
+                                        .text_size(px(11.5))
+                                        .text_color(p.amber_ink),
                                 );
-                        }
-
-                        if preset == 0 || preset == 1 {
-                            let mut peer_picker = view()
-                                .flex_row()
-                                .flex_wrap()
-                                .gap(px(5.0))
-                                .child(action_button_xs(
-                                    "全部其他成员",
-                                    if all_peers_flag {
-                                        ButtonVariant::Primary
-                                    } else {
-                                        ButtonVariant::Secondary
-                                    },
-                                    p,
-                                    move || {
-                                        error_msg.set(None);
-                                        target_all_peers.set(true);
-                                    },
-                                ))
-                                .child(action_button_xs(
-                                    "勾选指定成员",
-                                    if !all_peers_flag {
-                                        ButtonVariant::Primary
-                                    } else {
-                                        ButtonVariant::Secondary
-                                    },
-                                    p,
-                                    move || {
-                                        error_msg.set(None);
-                                        target_all_peers.set(false);
-                                    },
-                                ));
-
-                            if !all_peers_flag {
-                                for (pid, plabel) in &other_peers_acl {
-                                    let pid_val = *pid;
-                                    let checked = picked_set.contains(&pid_val);
-                                    peer_picker = peer_picker.child(action_button_xs(
-                                        if checked {
-                                            format!("✓ {plabel}")
-                                        } else {
-                                            plabel.clone()
-                                        },
-                                        if checked {
-                                            ButtonVariant::Soft
-                                        } else {
-                                            ButtonVariant::Ghost
-                                        },
-                                        p,
-                                        move || {
-                                            error_msg.set(None);
-                                            selected_peers.update(|set| {
-                                                if !set.remove(&pid_val) {
-                                                    set.insert(pid_val);
-                                                }
-                                            });
-                                        },
-                                    ));
-                                }
                             }
+                            row.into_element()
+                        });
 
-                            sec = sec.child(
+                        apple_group_card(p)
+                            .child(picker_row)
+                            .child(
                                 apple_list_row(p, true)
                                     .flex_col()
                                     .items_stretch()
                                     .gap(px(6.0))
                                     .child(
-                                        text("放行对象")
-                                            .text_size(px(12.0))
+                                        text("对应局域网段 (CIDR)")
+                                            .text_size(px(12.5))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text_2),
+                                            .text_color(p.text_1),
                                     )
-                                    .child(if other_peers_acl.is_empty() {
-                                        text("当前网络暂无其他成员，规则将在后续成员加入后按需配置。")
-                                            .text_size(px(11.5))
-                                            .text_color(p.text_3)
-                                            .into_element()
-                                    } else {
-                                        peer_picker.into_element()
-                                    }),
-                            );
-                        } else {
-                            sec = sec.child(apple_list_row(p, true).child(
-                                text("路由批准后默认拦截全部入站，稍后可在下方「私网访问规则」按需添加放行规则。")
-                                    .text_size(px(11.5))
-                                    .text_color(p.text_3),
-                            ));
-                        }
+                                    .child(
+                                        styled_input(skin, p)
+                                            .label("对应局域网段 CIDR")
+                                            .placeholder("与目标站点一致的 IPv4 CIDR")
+                                            .value(move || cidr.get())
+                                            .on_change(move |v: &str| {
+                                                if error_msg.with_untracked(Option::is_some) {
+                                                    error_msg.set(None);
+                                                }
+                                                cidr.set(v.to_owned());
+                                            }),
+                                    ),
+                            )
+                    },
+                );
 
-                        sec
-                    });
-                    approve_card = approve_card.child(acl_section);
-                }
-
-                form_wrap = form_wrap.child(approve_card);
-            } else if !is_backup {
-                form_wrap = form_wrap.child(inline_note(
-                    "提交后需网络管理员批准并设定放行范围；批准后其他成员即可按需接入此局域网。",
-                    Tone::Neutral,
-                    p,
-                ));
-            }
-
-            form_wrap = form_wrap
-                .child(inline_note(
-                    "冲突自动隔离：非冲突网段自动原生 IPv4 直连；若成员本地存在相同网段，系统将自动透明切换至 4via6 隔离直连，保护本地网络不中断。",
-                    Tone::Blue,
-                    p,
-                ))
-                .child(dynamic(move || {
-                    error_msg.get().map(|err| inline_note(err, Tone::Red, p))
-                }));
-
-            let can_submit = status.can_manage_local
-                && !snapshot.virtual_network_stale
-                && (!is_backup || !status.routes.is_empty());
-
-            let submit_label = if is_backup {
-                if auto_approve_on {
-                    "发布备用出口并立即生效"
-                } else {
-                    "提交备用出口申请"
-                }
-            } else if auto_approve_on {
-                "发布并立即生效"
-            } else {
-                "提交发布申请"
-            };
-
-            let all_peers_submit = all_other_peer_ids;
-
-            form_wrap = form_wrap.child(
-                action_button(
-                    submit_label,
-                    ButtonVariant::Primary,
-                    can_submit,
+                // Admin one-click auto-approve + hoisted initial L3 ACL inputs
+                let admin_approve_section = when(
+                    move || can_approve_memo.get(),
                     move || {
-                        let cidr_val = cidr.get_untracked().trim().to_owned();
-                        if !valid_ipv4_cidr(&cidr_val) {
-                            error_msg.set(Some(
-                                "请输入合法的 IPv4 网段（例如 192.168.1.0/24）。".to_owned(),
-                            ));
-                            return;
-                        }
-                        let (route_id_opt, label_opt, backup_for) = if is_backup {
-                            let id = backup_route_id.get_untracked().trim().to_owned();
-                            if id.is_empty() {
-                                error_msg.set(Some("请选择要关联的目标站点。".to_owned()));
-                                return;
-                            }
-                            (None, None, Some(id))
+                        let approve_toggle_row = dynamic(move || {
+                            let auto_approve_on = auto_approve_sig.get();
+                            let is_backup = mode_backup.get();
+                            button()
+                                .w_full()
+                                .bg(Color::TRANSPARENT)
+                                .hover(|s| s.bg(p.bg_hover))
+                                .on_press(move || {
+                                    error_msg.set(None);
+                                    auto_approve_sig.update(|v| *v = !*v);
+                                })
+                                .child(
+                                    apple_list_row(p, false)
+                                        .w_full()
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .child(
+                                                    view()
+                                                        .size(px(18.0))
+                                                        .rounded(px(5.0))
+                                                        .border_1()
+                                                        .border_color(if auto_approve_on {
+                                                            p.accent
+                                                        } else {
+                                                            p.border_strong
+                                                        })
+                                                        .bg(if auto_approve_on {
+                                                            p.accent
+                                                        } else {
+                                                            Color::TRANSPARENT
+                                                        })
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(auto_approve_on.then(|| {
+                                                            text("✓")
+                                                                .text_size(px(11.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(p.on_accent)
+                                                        })),
+                                                )
+                                                .child(
+                                                    text(if is_backup {
+                                                        "发布后立即批准此备用出口"
+                                                    } else {
+                                                        "发布后立即批准并写入上述放行规则"
+                                                    })
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_1),
+                                                ),
+                                        )
+                                        .child(badge("管理员快捷", Tone::Blue, p)),
+                                )
+                        });
+
+                        let initial_acl_section = when(
+                            move || !mode_backup.get() && auto_approve_sig.get(),
+                            move || {
+                                view()
+                                    .flex_col()
+                                    .child(dynamic(move || {
+                                        let preset = acl_preset.get();
+                                        apple_list_row(p, true)
+                                            .flex_col()
+                                            .items_stretch()
+                                            .gap(px(6.0))
+                                            .child(
+                                                text("初始放行范围（L3 访问规则）")
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text_1),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .gap(px(6.0))
+                                                    .child(mesh_chip_btn(
+                                                        "指定单台内网设备 (/32) · 推荐",
+                                                        if preset == 0 {
+                                                            ButtonVariant::Primary
+                                                        } else {
+                                                            ButtonVariant::Secondary
+                                                        },
+                                                        skin,
+                                                        p,
+                                                        move || {
+                                                            error_msg.set(None);
+                                                            acl_preset.set(0);
+                                                        },
+                                                    ))
+                                                    .child(mesh_chip_btn(
+                                                        "整段局域网（对齐 Tailscale）",
+                                                        if preset == 1 {
+                                                            ButtonVariant::Primary
+                                                        } else {
+                                                            ButtonVariant::Secondary
+                                                        },
+                                                        skin,
+                                                        p,
+                                                        move || {
+                                                            error_msg.set(None);
+                                                            acl_preset.set(1);
+                                                        },
+                                                    ))
+                                                    .child(mesh_chip_btn(
+                                                        "暂不放行（稍后手动配置）",
+                                                        if preset == 2 {
+                                                            ButtonVariant::Primary
+                                                        } else {
+                                                            ButtonVariant::Secondary
+                                                        },
+                                                        skin,
+                                                        p,
+                                                        move || {
+                                                            error_msg.set(None);
+                                                            acl_preset.set(2);
+                                                        },
+                                                    )),
+                                            )
+                                    }))
+                                    // Hoisted host_ip_input + custom_ports_input (zero ui.state subscription)
+                                    .child(when(
+                                        move || acl_preset.get() == 0,
+                                        move || {
+                                            view()
+                                                .flex_col()
+                                                .child(
+                                                    apple_list_row(p, true)
+                                                        .flex_col()
+                                                        .items_stretch()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            text("目标内网设备 IP")
+                                                                .text_size(px(12.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(p.text_2),
+                                                        )
+                                                        .child(
+                                                            styled_input(skin, p)
+                                                                .label("目标内网设备 IP")
+                                                                .placeholder(
+                                                                    "支持尾号如 .50 或完整 192.168.1.50",
+                                                                )
+                                                                .value(move || host_ip_input.get())
+                                                                .on_change(move |v: &str| {
+                                                                    if error_msg.with_untracked(
+                                                                        Option::is_some,
+                                                                    ) {
+                                                                        error_msg.set(None);
+                                                                    }
+                                                                    host_ip_input
+                                                                        .set(v.to_owned());
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    apple_list_row(p, true)
+                                                        .flex_col()
+                                                        .items_stretch()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            text("放行端口范围")
+                                                                .text_size(px(12.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(p.text_2),
+                                                        )
+                                                        .child(dynamic(move || {
+                                                            let pm = port_mode.get();
+                                                            view()
+                                                                .flex_row()
+                                                                .flex_wrap()
+                                                                .gap(px(5.0))
+                                                                .child(mesh_chip_btn(
+                                                                    "全端口",
+                                                                    if pm == 0 {
+                                                                        ButtonVariant::Primary
+                                                                    } else {
+                                                                        ButtonVariant::Secondary
+                                                                    },
+                                                                    skin,
+                                                                    p,
+                                                                    move || {
+                                                                        error_msg.set(None);
+                                                                        port_mode.set(0);
+                                                                    },
+                                                                ))
+                                                                .child(mesh_chip_btn(
+                                                                    "常用 Web+SSH+SMB (:80,:443,:5000,:22,:445)",
+                                                                    if pm == 1 {
+                                                                        ButtonVariant::Primary
+                                                                    } else {
+                                                                        ButtonVariant::Secondary
+                                                                    },
+                                                                    skin,
+                                                                    p,
+                                                                    move || {
+                                                                        error_msg.set(None);
+                                                                        port_mode.set(1);
+                                                                    },
+                                                                ))
+                                                                .child(mesh_chip_btn(
+                                                                    "自定义端口",
+                                                                    if pm == 2 {
+                                                                        ButtonVariant::Primary
+                                                                    } else {
+                                                                        ButtonVariant::Secondary
+                                                                    },
+                                                                    skin,
+                                                                    p,
+                                                                    move || {
+                                                                        error_msg.set(None);
+                                                                        port_mode.set(2);
+                                                                    },
+                                                                ))
+                                                        }))
+                                                        .child(when(
+                                                            move || port_mode.get() == 2,
+                                                            move || {
+                                                                styled_input(skin, p)
+                                                                    .label("自定义 TCP 端口")
+                                                                    .placeholder(
+                                                                        "例如 22, 80, 443, 5000-5001",
+                                                                    )
+                                                                    .value(move || {
+                                                                        custom_ports_input.get()
+                                                                    })
+                                                                    .on_change(move |v: &str| {
+                                                                        if error_msg.with_untracked(
+                                                                            Option::is_some,
+                                                                        ) {
+                                                                            error_msg.set(None);
+                                                                        }
+                                                                        custom_ports_input
+                                                                            .set(v.to_owned());
+                                                                    })
+                                                            },
+                                                        )),
+                                                )
+                                        },
+                                    ))
+                                    .child(dynamic(move || {
+                                        let preset = acl_preset.get();
+                                        if preset != 0 && preset != 1 {
+                                            return apple_list_row(p, true)
+                                                .child(
+                                                    text("路由批准后默认拦截全部入站，稍后可在下方「私网访问规则」按需添加放行规则。")
+                                                        .text_size(px(11.5))
+                                                        .text_color(p.text_3),
+                                                )
+                                                .into_element();
+                                        }
+                                        let all_peers_flag = target_all_peers.get();
+                                        let picked_set = selected_peers.get();
+                                        let other_peers_acl = other_peers_memo.get();
+                                        let mut peer_picker = view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap(px(5.0))
+                                            .child(mesh_chip_btn(
+                                                "全部其他成员",
+                                                if all_peers_flag {
+                                                    ButtonVariant::Primary
+                                                } else {
+                                                    ButtonVariant::Secondary
+                                                },
+                                                skin,
+                                                p,
+                                                move || {
+                                                    error_msg.set(None);
+                                                    target_all_peers.set(true);
+                                                },
+                                            ))
+                                            .child(mesh_chip_btn(
+                                                "勾选指定成员",
+                                                if !all_peers_flag {
+                                                    ButtonVariant::Primary
+                                                } else {
+                                                    ButtonVariant::Secondary
+                                                },
+                                                skin,
+                                                p,
+                                                move || {
+                                                    error_msg.set(None);
+                                                    target_all_peers.set(false);
+                                                },
+                                            ));
+
+                                        if !all_peers_flag {
+                                            for (pid, plabel) in &other_peers_acl {
+                                                let pid_val = *pid;
+                                                let checked = picked_set.contains(&pid_val);
+                                                peer_picker = peer_picker.child(mesh_chip_btn(
+                                                    if checked {
+                                                        format!("✓ {plabel}")
+                                                    } else {
+                                                        plabel.clone()
+                                                    },
+                                                    if checked {
+                                                        ButtonVariant::Soft
+                                                    } else {
+                                                        ButtonVariant::Ghost
+                                                    },
+                                                    skin,
+                                                    p,
+                                                    move || {
+                                                        error_msg.set(None);
+                                                        selected_peers.update(|set| {
+                                                            if !set.remove(&pid_val) {
+                                                                set.insert(pid_val);
+                                                            }
+                                                        });
+                                                    },
+                                                ));
+                                            }
+                                        }
+
+                                        apple_list_row(p, true)
+                                            .flex_col()
+                                            .items_stretch()
+                                            .gap(px(6.0))
+                                            .child(
+                                                text("放行对象")
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(p.text_2),
+                                            )
+                                            .child(if other_peers_acl.is_empty() {
+                                                text("当前网络暂无其他成员，规则将在后续成员加入后按需配置。")
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.text_3)
+                                                    .into_element()
+                                            } else {
+                                                peer_picker.into_element()
+                                            })
+                                            .into_element()
+                                    }))
+                            },
+                        );
+
+                        apple_group_card(p)
+                            .child(approve_toggle_row)
+                            .child(initial_acl_section)
+                    },
+                );
+
+                let non_admin_note = dynamic(move || {
+                    if can_approve_memo.get() || mode_backup.get() {
+                        return None;
+                    }
+                    Some(inline_note(
+                        "提交后需网络管理员批准并设定放行范围；批准后其他成员即可按需接入此局域网。",
+                        Tone::Neutral,
+                        p,
+                    ))
+                });
+
+                let submit_btn = dynamic(move || {
+                    let is_backup = mode_backup.get();
+                    let can_approve = can_approve_memo.get();
+                    let auto_approve_on = can_approve && auto_approve_sig.get();
+                    let has_eligible_backup = backup_routes_memo
+                        .with(|routes| routes.iter().any(|(_, _, _, conflict)| !*conflict));
+                    let can_submit =
+                        can_manage_local_memo.get() && (!is_backup || has_eligible_backup);
+
+                    let submit_label = if is_backup {
+                        if auto_approve_on {
+                            "发布备用出口并立即生效"
                         } else {
-                            let name_trimmed = label.get_untracked().trim().to_owned();
-                            if name_trimmed.is_empty() {
+                            "提交备用出口申请"
+                        }
+                    } else if auto_approve_on {
+                        "发布并立即生效"
+                    } else {
+                        "提交发布申请"
+                    };
+
+                    action_button(
+                        submit_label,
+                        ButtonVariant::Primary,
+                        can_submit,
+                        move || {
+                            let is_backup = mode_backup.get_untracked();
+                            let cidr_val = cidr.get_untracked().trim().to_owned();
+                            if !valid_ipv4_cidr(&cidr_val) {
                                 error_msg.set(Some(
-                                    "请填写站点名称（例如 家里局域网 或 Office LAN）。"
-                                        .to_owned(),
+                                    "请输入合法的 IPv4 网段（例如 192.168.1.0/24）。".to_owned(),
                                 ));
                                 return;
                             }
-                            let slug_raw = route_id_slug.get_untracked().trim().to_owned();
-                            let slug_final = if slug_raw.is_empty() {
-                                derive_route_id_slug(&name_trimmed, &cidr_val)
+                            let (route_id_opt, label_opt, backup_for) = if is_backup {
+                                let id = backup_route_id.get_untracked().trim().to_owned();
+                                if id.is_empty() {
+                                    error_msg
+                                        .set(Some("请选择要关联的非冲突目标站点。".to_owned()));
+                                    return;
+                                }
+                                let backup_check = ui.state.with_untracked(|s| {
+                                    let vn = s.virtual_network.as_ref()?;
+                                    let local_key = local_provider_key(s);
+                                    let own_primary = local_primary_cidrs(&vn.routes, local_key);
+                                    let route = vn.routes.iter().find(|r| r.route_id == id)?;
+                                    Some((
+                                        route.prefix.clone(),
+                                        is_backup_route_conflict(route, local_key, &own_primary),
+                                        own_primary.contains(&cidr_val),
+                                    ))
+                                });
+                                match backup_check {
+                                    None => {
+                                        error_msg.set(Some(
+                                            "目标站点已不存在，请重新选择。".to_owned(),
+                                        ));
+                                        return;
+                                    }
+                                    Some((_, true, _)) | Some((_, _, true)) => {
+                                        error_msg.set(Some(
+                                            "该站点由本机担任主出口或网段与本机主站点冲突，不能选作备用出口。"
+                                                .to_owned(),
+                                        ));
+                                        return;
+                                    }
+                                    Some((expected_prefix, false, false))
+                                        if expected_prefix != cidr_val =>
+                                    {
+                                        error_msg.set(Some(format!(
+                                            "备用出口网段必须与目标站点主网段一致（{expected_prefix}）。"
+                                        )));
+                                        return;
+                                    }
+                                    Some(_) => {}
+                                }
+                                (None, None, Some(id))
                             } else {
-                                slug_raw
-                            };
-                            if !valid_route_id_slug(&slug_final) {
-                                error_msg.set(Some(
-                                    "站点短代号 (route_id) 需为 1–32 位小写字母、数字或连字符，且不能以连字符开头或结尾。"
-                                        .to_owned(),
-                                ));
-                                return;
-                            }
-                            (Some(slug_final), Some(name_trimmed), None)
-                        };
-
-                        let auto_approve = can_approve && auto_approve_sig.get_untracked();
-                        let mut initial_rules: Vec<InitialSubnetRuleSpec> = Vec::new();
-
-                        if !is_backup && auto_approve {
-                            let preset = acl_preset.get_untracked();
-                            if preset == 0 || preset == 1 {
-                                let target_peers: Vec<VerifyingKeyId> =
-                                    if target_all_peers.get_untracked() {
-                                        all_peers_submit.clone()
-                                    } else {
-                                        selected_peers.get_untracked().into_iter().collect()
-                                    };
-                                if !all_peers_submit.is_empty() && target_peers.is_empty() {
+                                let name_trimmed = label.get_untracked().trim().to_owned();
+                                if name_trimmed.is_empty() {
                                     error_msg.set(Some(
-                                        "请至少勾选 1 台要放行的成员设备，或选择「全部其他成员」。"
+                                        "请填写站点名称（例如 家里局域网 或 Office LAN）。"
                                             .to_owned(),
                                     ));
                                     return;
                                 }
-                                if preset == 0 {
-                                    let raw_ip = host_ip_input.get_untracked();
-                                    let (ip, _) =
-                                        match parse_site_device_addr(&raw_ip, &cidr_val, false) {
+                                let slug_raw = route_id_slug.get_untracked().trim().to_owned();
+                                let slug_final = if slug_raw.is_empty() {
+                                    derive_route_id_slug(&name_trimmed, &cidr_val)
+                                } else {
+                                    slug_raw
+                                };
+                                if !valid_route_id_slug(&slug_final) {
+                                    error_msg.set(Some(
+                                        "站点短代号 (route_id) 需为 1–32 位小写字母、数字或连字符，且不能以连字符开头或结尾。"
+                                            .to_owned(),
+                                    ));
+                                    return;
+                                }
+                                (Some(slug_final), Some(name_trimmed), None)
+                            };
+
+                            let (can_approve_now, all_peers_submit) = ui.state.with_untracked(|s| {
+                                let Some(vn) = s.virtual_network.as_ref() else {
+                                    return (false, Vec::new());
+                                };
+                                let lk = local_provider_key(s);
+                                (vn.can_approve_routes, other_member_keys(s, vn, lk))
+                            });
+                            let auto_approve = can_approve_now && auto_approve_sig.get_untracked();
+                            let mut initial_rules: Vec<InitialSubnetRuleSpec> = Vec::new();
+
+                            if !is_backup && auto_approve {
+                                let preset = acl_preset.get_untracked();
+                                if preset == 0 || preset == 1 {
+                                    let target_peers: Vec<VerifyingKeyId> =
+                                        if target_all_peers.get_untracked() {
+                                            all_peers_submit.clone()
+                                        } else {
+                                            selected_peers.get_untracked().into_iter().collect()
+                                        };
+                                    if !all_peers_submit.is_empty() && target_peers.is_empty() {
+                                        error_msg.set(Some(
+                                            "请至少勾选 1 台要放行的成员设备，或选择「全部其他成员」。"
+                                                .to_owned(),
+                                        ));
+                                        return;
+                                    }
+                                    if preset == 0 {
+                                        let raw_ip = host_ip_input.get_untracked();
+                                        let (ip, _) = match parse_site_device_addr(
+                                            &raw_ip, &cidr_val, false,
+                                        ) {
                                             Ok(parsed) => parsed,
                                             Err(err) => {
                                                 error_msg.set(Some(err.to_owned()));
                                                 return;
                                             }
                                         };
-                                    let selectors = match port_mode.get_untracked() {
-                                        0 => vec![VirtualNetworkSelectorDto {
-                                            proto: None,
-                                            port_start: None,
-                                            port_end: None,
-                                        }],
-                                        1 => [80u16, 443, 5000, 22, 445]
-                                            .into_iter()
-                                            .map(|port| VirtualNetworkSelectorDto {
-                                                proto: Some(VirtualNetworkProto::Tcp),
-                                                port_start: Some(port),
-                                                port_end: Some(port),
-                                            })
-                                            .collect(),
-                                        _ => {
-                                            let spec = custom_ports_input.get_untracked();
-                                            if spec.trim().is_empty() {
-                                                error_msg.set(Some(
-                                                    "请填写自定义端口号（如 22, 80, 443），或切换为「全端口」。"
-                                                        .to_owned(),
-                                                ));
-                                                return;
-                                            }
-                                            match parse_ports_spec(
-                                                Some(VirtualNetworkProto::Tcp),
-                                                &spec,
-                                            ) {
-                                                Ok(list) => list,
-                                                Err(err) => {
-                                                    error_msg.set(Some(err.to_owned()));
+                                        let selectors = match port_mode.get_untracked() {
+                                            0 => vec![VirtualNetworkSelectorDto {
+                                                proto: None,
+                                                port_start: None,
+                                                port_end: None,
+                                            }],
+                                            1 => [80u16, 443, 5000, 22, 445]
+                                                .into_iter()
+                                                .map(|port| VirtualNetworkSelectorDto {
+                                                    proto: Some(VirtualNetworkProto::Tcp),
+                                                    port_start: Some(port),
+                                                    port_end: Some(port),
+                                                })
+                                                .collect(),
+                                            _ => {
+                                                let spec = custom_ports_input.get_untracked();
+                                                if spec.trim().is_empty() {
+                                                    error_msg.set(Some(
+                                                        "请填写自定义端口号（如 22, 80, 443），或切换为「全端口」。"
+                                                            .to_owned(),
+                                                    ));
                                                     return;
                                                 }
+                                                match parse_ports_spec(
+                                                    Some(VirtualNetworkProto::Tcp),
+                                                    &spec,
+                                                ) {
+                                                    Ok(list) => list,
+                                                    Err(err) => {
+                                                        error_msg.set(Some(err.to_owned()));
+                                                        return;
+                                                    }
+                                                }
+                                            }
+                                        };
+                                        if !target_peers.is_empty() {
+                                            let sub = Some(format!("{ip}/32"));
+                                            for selector in selectors {
+                                                initial_rules.push(InitialSubnetRuleSpec {
+                                                    peers: target_peers.clone(),
+                                                    sub_prefix: sub.clone(),
+                                                    selector,
+                                                    effect: VirtualNetworkRuleEffect::Allow,
+                                                });
                                             }
                                         }
-                                    };
-                                    if !target_peers.is_empty() {
-                                        let sub = Some(format!("{ip}/32"));
-                                        for selector in selectors {
-                                            initial_rules.push(InitialSubnetRuleSpec {
-                                                peers: target_peers.clone(),
-                                                sub_prefix: sub.clone(),
-                                                selector,
-                                                effect: VirtualNetworkRuleEffect::Allow,
-                                            });
-                                        }
+                                    } else if !target_peers.is_empty() {
+                                        initial_rules.push(InitialSubnetRuleSpec {
+                                            peers: target_peers,
+                                            sub_prefix: None,
+                                            selector: VirtualNetworkSelectorDto {
+                                                proto: None,
+                                                port_start: None,
+                                                port_end: None,
+                                            },
+                                            effect: VirtualNetworkRuleEffect::Allow,
+                                        });
                                     }
-                                } else if !target_peers.is_empty() {
-                                    initial_rules.push(InitialSubnetRuleSpec {
-                                        peers: target_peers,
-                                        sub_prefix: None,
-                                        selector: VirtualNetworkSelectorDto {
-                                            proto: None,
-                                            port_start: None,
-                                            port_end: None,
-                                        },
-                                        effect: VirtualNetworkRuleEffect::Allow,
-                                    });
                                 }
                             }
-                        }
 
-                        error_msg.set(None);
-                        ui.send(Action::AdvertiseSubnetRoute {
-                            #[cfg(all(feature = "host-runtime", target_os = "android"))]
-                            selection: ui.state.with_untracked(|s| s.wifi_selection),
-                            cidr: cidr_val.clone(),
-                            route_id: route_id_opt,
-                            label: label_opt,
-                            backup_for,
-                            auto_approve,
-                            initial_rules,
-                        });
-                        if auto_approve {
-                            ui.show_toast(format!("已发布并生效局域网路由：{cidr_val}"));
-                        } else {
-                            ui.show_toast(format!("已提交局域网路由申请：{cidr_val}"));
-                        }
-                        ui.close_overlay();
-                    },
-                    p,
-                )
-                .w_full(),
-            );
+                            error_msg.set(None);
+                            ui.send(Action::AdvertiseSubnetRoute {
+                                #[cfg(all(feature = "host-runtime", target_os = "android"))]
+                                selection: ui.state.with_untracked(|s| s.wifi_selection),
+                                cidr: cidr_val.clone(),
+                                route_id: route_id_opt,
+                                label: label_opt,
+                                backup_for,
+                                auto_approve,
+                                initial_rules,
+                            });
+                            if auto_approve {
+                                ui.show_toast(format!("已发布并生效局域网路由：{cidr_val}"));
+                            } else {
+                                ui.show_toast(format!("已提交局域网路由申请：{cidr_val}"));
+                            }
+                            ui.close_overlay();
+                        },
+                        p,
+                    )
+                    .w_full()
+                });
 
-            form_wrap.into_element()
-        }))
-        .into_element()
+                view()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(new_mode_section)
+                    .child(backup_mode_section)
+                    .child(admin_approve_section)
+                    .child(non_admin_note)
+                    .child(inline_note(
+                        "冲突自动隔离：非冲突网段自动原生 IPv4 直连；若成员本地存在相同网段，系统将自动透明切换至 4via6 隔离直连，保护本地网络不中断。",
+                        Tone::Blue,
+                        p,
+                    ))
+                    .child(dynamic(move || {
+                        error_msg.get().map(|err| inline_note(err, Tone::Red, p))
+                    }))
+                    .child(submit_btn)
+            },
+        ));
+
+    mesh_sheet(
+        skin,
+        "发布本机局域网",
+        520.0,
+        body.into_element(),
+        move || ui.close_overlay(),
+        p,
+    )
 }
 
 // ============================================================================
@@ -5278,6 +5947,7 @@ pub(crate) fn render_publish_subnet_sheet(ui: Ui, p: UiPalette) -> AnyElement {
 // ============================================================================
 
 pub(crate) fn render_calc_4via6_sheet(ui: Ui, p: UiPalette) -> AnyElement {
+    let skin = ui.skin();
     let requested_site = INITIAL_CALC_SITE_ID.with(|slot| slot.borrow_mut().take());
     let (init_site_id, init_ip, init_manual_prefix) = ui.state.with_untracked(|s| {
         let Some(vn) = s.virtual_network.as_ref() else {
@@ -5313,268 +5983,288 @@ pub(crate) fn render_calc_4via6_sheet(ui: Ui, p: UiPalette) -> AnyElement {
     let ip_input = signal(init_ip);
     let manual_prefix = signal(init_manual_prefix);
 
-    apple_sheet(
-        "换算跨网段地址（4via6）",
-        480.0,
-        None,
-        move || ui.close_overlay(),
-        p,
-    )
-    .child(dynamic(move || {
-        let routes: Vec<SubnetRouteViewDto> = ui.state.with(|s| {
+    let via6_routes_memo = computed(move || {
+        ui.state.with(|s| {
             s.virtual_network
                 .as_ref()
                 .map(|vn| {
                     vn.routes
                         .iter()
                         .filter(|r| !r.via6_prefix.is_empty())
-                        .cloned()
-                        .collect()
+                        .map(|r| {
+                            (
+                                r.route_id.clone(),
+                                site_display_name(r),
+                                r.prefix.clone(),
+                                r.via6_prefix.clone(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
                 })
                 .unwrap_or_default()
-        });
-        if routes.is_empty() {
-            return view()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    text("手动指定 4via6 /96 前缀")
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(p.text_2),
-                )
-                .child(
-                    styled_input(p)
-                        .label("4via6 /96 前缀")
-                        .placeholder("例如 fd7a:1b2c:3d4e:4601::/96")
-                        .value(move || manual_prefix.get())
-                        .on_change(move |v: &str| manual_prefix.set(v.to_owned())),
-                )
-                .into_element();
-        }
+        })
+    });
+    let has_via6_routes = computed(move || via6_routes_memo.with(|r| !r.is_empty()));
 
-        let current_id = selected_site_id.get();
-        let active_id = routes
-            .iter()
-            .find(|r| r.route_id == current_id)
-            .map(|r| r.route_id.clone())
-            .unwrap_or_else(|| routes[0].route_id.clone());
-
-        let mut pills = view().flex_row().flex_wrap().gap(px(6.0));
-        for route in routes {
-            let active = route.route_id == active_id;
-            let rid = route.route_id.clone();
-            let prefix_cidr = route.prefix.clone();
-            let title = format!("{} · {}", site_display_name(&route), route.prefix);
-            pills = pills.child(action_button_xs(
-                title,
-                if active {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Secondary
-                },
-                p,
-                move || {
-                    selected_site_id.set(rid.clone());
-                    ip_input.set(default_ip_for_cidr(&prefix_cidr));
-                },
-            ));
-        }
-
-        view()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                text("目标远端局域网")
-                    .text_size(px(12.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text_2),
-            )
-            .child(pills)
-            .into_element()
-    }))
-    .child(
-        apple_group_card(p)
-            .p(px(14.0))
-            .gap(px(10.0))
-            .child(
+    let body = view()
+        .flex_col()
+        .gap(px(12.0))
+        // Hoisted manual_prefix input (never destroyed by 1-2s Snapshot heartbeats)
+        .child(when(
+            move || !has_via6_routes.get(),
+            move || {
                 view()
                     .flex_col()
                     .gap(px(6.0))
                     .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                text("输入局域网 IPv4")
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_2),
-                            )
-                            .child(dynamic(move || {
-                                let prefix = ui.state.with(|s| {
-                                    let sid = selected_site_id.get();
-                                    s.virtual_network
-                                        .as_ref()
-                                        .and_then(|vn| {
-                                            vn.routes
-                                                .iter()
-                                                .find(|r| r.route_id == sid && !r.via6_prefix.is_empty())
-                                                .or_else(|| {
-                                                    vn.routes.iter().find(|r| !r.via6_prefix.is_empty())
-                                                })
-                                                .map(|r| r.via6_prefix.clone())
-                                        })
-                                        .unwrap_or_else(|| manual_prefix.get())
-                                });
-                                text(prefix)
-                                    .font_family("Consolas, monospace")
-                                    .text_size(px(10.5))
-                                    .text_color(p.text_3)
-                            })),
+                        text("手动指定 4via6 /96 前缀")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_2),
                     )
                     .child(
-                        styled_input(p)
-                            .label("局域网 IPv4 地址")
-                            .placeholder("例如 192.168.1.100")
-                            .value(move || ip_input.get())
-                            .on_change(move |v: &str| ip_input.set(v.to_owned())),
-                    ),
-            )
-            .child(dynamic(move || {
-                let cidr_opt = ui.state.with(|s| {
-                    let sid = selected_site_id.get();
-                    s.virtual_network.as_ref().and_then(|vn| {
-                        vn.routes
-                            .iter()
-                            .find(|r| r.route_id == sid && !r.via6_prefix.is_empty())
-                            .or_else(|| vn.routes.iter().find(|r| !r.via6_prefix.is_empty()))
-                            .map(|r| r.prefix.clone())
-                    })
-                });
-                let shortcuts = cidr_opt
-                    .as_deref()
-                    .map(site_shortcuts)
-                    .unwrap_or_else(|| site_shortcuts("192.168.1.0/24"));
-                if shortcuts.is_empty() {
-                    return None;
-                }
-                let mut row = view().flex_row().flex_wrap().gap(px(6.0));
-                for (lbl, ip) in shortcuts {
-                    let ip_fill = ip.clone();
-                    row = row.child(action_button_xs(
-                        lbl,
-                        ButtonVariant::Secondary,
-                        p,
-                        move || ip_input.set(ip_fill.clone()),
-                    ));
-                }
-                Some(
+                        styled_input(skin, p)
+                            .label("4via6 /96 前缀")
+                            .placeholder("例如 fd7a:1b2c:3d4e:4601::/96")
+                            .value(move || manual_prefix.get())
+                            .on_change(move |v: &str| manual_prefix.set(v.to_owned())),
+                    )
+            },
+        ))
+        .child(when(
+            move || has_via6_routes.get(),
+            move || {
+                dynamic(move || {
+                    let routes = via6_routes_memo.get();
+                    if routes.is_empty() {
+                        return view().into_element();
+                    }
+                    let current_id = selected_site_id.get();
+                    let active_id = routes
+                        .iter()
+                        .find(|(rid, _, _, _)| rid == &current_id)
+                        .map(|(rid, _, _, _)| rid.clone())
+                        .unwrap_or_else(|| routes[0].0.clone());
+
+                    let mut pills = view().flex_row().flex_wrap().gap(px(6.0));
+                    for (rid, site_name, prefix_cidr, _) in routes {
+                        let active = rid == active_id;
+                        let title = format!("{site_name} · {prefix_cidr}");
+                        pills = pills.child(mesh_chip_btn(
+                            title,
+                            if active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            },
+                            skin,
+                            p,
+                            move || {
+                                selected_site_id.set(rid.clone());
+                                ip_input.set(default_ip_for_cidr(&prefix_cidr));
+                            },
+                        ));
+                    }
+
                     view()
                         .flex_col()
-                        .gap(px(5.0))
+                        .gap(px(6.0))
                         .child(
-                            text("常用尾段快捷填入：")
-                                .text_size(px(11.0))
-                                .text_color(p.text_3),
-                        )
-                        .child(row),
-                )
-            }))
-            .child(dynamic(move || {
-                let (prefix, site_cidr) = ui.state.with(|s| {
-                    let sid = selected_site_id.get();
-                    s.virtual_network
-                        .as_ref()
-                        .and_then(|vn| {
-                            vn.routes
-                                .iter()
-                                .find(|r| r.route_id == sid && !r.via6_prefix.is_empty())
-                                .or_else(|| vn.routes.iter().find(|r| !r.via6_prefix.is_empty()))
-                                .map(|r| (r.via6_prefix.clone(), Some(r.prefix.clone())))
-                        })
-                        .unwrap_or_else(|| (manual_prefix.get(), None))
-                });
-                let raw_ip = ip_input.get();
-                match calc_4via6(&prefix, site_cidr.as_deref(), &raw_ip) {
-                    Err(err) => view()
-                        .p(px(12.0))
-                        .rounded(px(10.0))
-                        .bg(p.amber_soft)
-                        .border_1()
-                        .border_color(p.amber_border)
-                        .child(
-                            text(err)
+                            text("目标远端局域网")
                                 .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.amber_ink),
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_2),
                         )
-                        .into_element(),
-                    Ok(res) => {
-                        let is_warn = res.warn.is_some();
-                        let v6_copy = res.ipv6.clone();
-                        let http_copy = res.http_url.clone();
-                        let ping_copy = res.ping_cmd.clone();
+                        .child(pills)
+                        .into_element()
+                })
+            },
+        ))
+        .child(
+            apple_group_card(p)
+                .p(px(14.0))
+                .gap(px(10.0))
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(
+                                    text("输入局域网 IPv4")
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_2),
+                                )
+                                .child(dynamic(move || {
+                                    let sid = selected_site_id.get();
+                                    let prefix = via6_routes_memo.with(|routes| {
+                                        routes
+                                            .iter()
+                                            .find(|(rid, _, _, _)| rid == &sid)
+                                            .or_else(|| routes.first())
+                                            .map(|(_, _, _, v6)| v6.clone())
+                                    });
+                                    let prefix = prefix.unwrap_or_else(|| manual_prefix.get());
+                                    text(prefix)
+                                        .font_family("Consolas, monospace")
+                                        .text_size(px(10.5))
+                                        .text_color(p.text_3)
+                                })),
+                        )
+                        .child(
+                            styled_input(skin, p)
+                                .label("局域网 IPv4 地址")
+                                .placeholder("例如 192.168.1.100")
+                                .value(move || ip_input.get())
+                                .on_change(move |v: &str| ip_input.set(v.to_owned())),
+                        ),
+                )
+                .child(dynamic(move || {
+                    let sid = selected_site_id.get();
+                    let cidr_opt = via6_routes_memo.with(|routes| {
+                        routes
+                            .iter()
+                            .find(|(rid, _, _, _)| rid == &sid)
+                            .or_else(|| routes.first())
+                            .map(|(_, _, cidr, _)| cidr.clone())
+                    });
+                    let shortcuts = cidr_opt
+                        .as_deref()
+                        .map(site_shortcuts)
+                        .unwrap_or_else(|| site_shortcuts("192.168.1.0/24"));
+                    if shortcuts.is_empty() {
+                        return None;
+                    }
+                    let mut row = view().flex_row().flex_wrap().gap(px(6.0));
+                    for (lbl, ip) in shortcuts {
+                        let ip_fill = ip.clone();
+                        row = row.child(mesh_chip_btn(
+                            lbl,
+                            ButtonVariant::Secondary,
+                            skin,
+                            p,
+                            move || ip_input.set(ip_fill.clone()),
+                        ));
+                    }
+                    Some(
                         view()
                             .flex_col()
-                            .gap(px(8.0))
+                            .gap(px(5.0))
+                            .child(
+                                text("常用尾段快捷填入：")
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_3),
+                            )
+                            .child(row),
+                    )
+                }))
+                .child(dynamic(move || {
+                    let sid = selected_site_id.get();
+                    let (prefix, site_cidr) = via6_routes_memo
+                        .with(|routes| {
+                            routes
+                                .iter()
+                                .find(|(rid, _, _, _)| rid == &sid)
+                                .or_else(|| routes.first())
+                                .map(|(_, _, cidr, v6)| (v6.clone(), Some(cidr.clone())))
+                        })
+                        .unwrap_or_else(|| (manual_prefix.get(), None));
+                    let raw_ip = ip_input.get();
+                    match calc_4via6(&prefix, site_cidr.as_deref(), &raw_ip) {
+                        Err(err) => view()
                             .p(px(12.0))
                             .rounded(px(10.0))
-                            .bg(if is_warn { p.amber_soft } else { p.bg_subtle })
+                            .bg(p.amber_soft)
                             .border_1()
-                            .border_color(if is_warn { p.amber_border } else { p.border })
+                            .border_color(p.amber_border)
                             .child(
-                                text(res.ipv6)
-                                    .font_family("Consolas, monospace")
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_1),
+                                text(err)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.amber_ink),
                             )
-                            .child(res.warn.map(|w| {
-                                text(w).text_size(px(11.0)).text_color(p.amber_ink)
-                            }))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap(px(6.0))
-                                    .child(action_button_xs(
-                                        "复制 IPv6",
-                                        ButtonVariant::Primary,
-                                        p,
-                                        move || {
-                                            let _ = set_clipboard_text(v6_copy.clone());
-                                            ui.show_toast(format!("已复制 4via6 地址 {v6_copy}"));
-                                        },
-                                    ))
-                                    .child(action_button_xs(
-                                        "复制 http://[…]",
-                                        ButtonVariant::Secondary,
-                                        p,
-                                        move || {
-                                            let _ = set_clipboard_text(http_copy.clone());
-                                            ui.show_toast(format!("已复制 {http_copy}"));
-                                        },
-                                    ))
-                                    .child(action_button_xs(
-                                        "复制 ping -6",
-                                        ButtonVariant::Secondary,
-                                        p,
-                                        move || {
-                                            let _ = set_clipboard_text(ping_copy.clone());
-                                            ui.show_toast(format!("已复制命令：{ping_copy}"));
-                                        },
-                                    )),
-                            )
-                            .into_element()
+                            .into_element(),
+                        Ok(res) => {
+                            let is_warn = res.warn.is_some();
+                            let v6_copy = res.ipv6.clone();
+                            let http_copy = res.http_url.clone();
+                            let ping_copy = res.ping_cmd.clone();
+                            view()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .p(px(12.0))
+                                .rounded(px(10.0))
+                                .bg(if is_warn { p.amber_soft } else { p.bg_subtle })
+                                .border_1()
+                                .border_color(if is_warn { p.amber_border } else { p.border })
+                                .child(
+                                    text(res.ipv6)
+                                        .font_family("Consolas, monospace")
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.text_1),
+                                )
+                                .child(res.warn.map(|w| {
+                                    text(w).text_size(px(11.0)).text_color(p.amber_ink)
+                                }))
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .child(mesh_chip_btn(
+                                            "复制 IPv6",
+                                            ButtonVariant::Primary,
+                                            skin,
+                                            p,
+                                            move || {
+                                                let _ = set_clipboard_text(v6_copy.clone());
+                                                ui.show_toast(format!(
+                                                    "已复制 4via6 地址 {v6_copy}"
+                                                ));
+                                            },
+                                        ))
+                                        .child(mesh_chip_btn(
+                                            "复制 http://[…]",
+                                            ButtonVariant::Secondary,
+                                            skin,
+                                            p,
+                                            move || {
+                                                let _ = set_clipboard_text(http_copy.clone());
+                                                ui.show_toast(format!("已复制 {http_copy}"));
+                                            },
+                                        ))
+                                        .child(mesh_chip_btn(
+                                            "复制 ping -6",
+                                            ButtonVariant::Secondary,
+                                            skin,
+                                            p,
+                                            move || {
+                                                let _ = set_clipboard_text(ping_copy.clone());
+                                                ui.show_toast(format!("已复制命令：{ping_copy}"));
+                                            },
+                                        )),
+                                )
+                                .into_element()
+                        }
                     }
-                }
-            })),
+                })),
+        );
+
+    mesh_sheet(
+        skin,
+        "换算跨网段地址（4via6）",
+        480.0,
+        body.into_element(),
+        move || ui.close_overlay(),
+        p,
     )
-    .into_element()
 }
 
 // ============================================================================
@@ -5582,116 +6272,136 @@ pub(crate) fn render_calc_4via6_sheet(ui: Ui, p: UiPalette) -> AnyElement {
 // ============================================================================
 
 pub(crate) fn render_add_rule_sheet(ui: Ui, p: UiPalette) -> AnyElement {
-    let init_provider = ui.state.with_untracked(|s| {
-        s.acl_view()
+    let skin = ui.skin();
+    let requested_route = INITIAL_ADD_RULE_ROUTE_ID.with(|slot| slot.borrow_mut().take());
+    let (init_provider, init_route) = ui.state.with_untracked(|s| {
+        let provider = s
+            .acl_view()
             .selected()
-            .or_else(|| local_provider_key(s))
+            .or_else(|| local_provider_key(s));
+        let valid_route = requested_route.filter(|rid| {
+            s.virtual_network
+                .as_ref()
+                .is_some_and(|vn| vn.routes.iter().any(|r| r.route_id == *rid))
+        });
+        (provider, valid_route)
     });
 
     let provider_sig = signal(init_provider);
     let effect_sig = signal(VirtualNetworkRuleEffect::Allow);
     let selected_peer = signal(Option::<VerifyingKeyId>::None);
-    let target_route = signal(Option::<String>::None);
+    let target_route = signal(init_route);
     let sub_prefix = signal(String::new());
     let proto_sig = signal(Option::<VirtualNetworkProto>::None);
     let ports_sig = signal(String::new());
     let selected_tpl = signal(Option::<usize>::None);
     let error_msg = signal(Option::<String>::None);
 
-    apple_sheet("添加访问规则", 480.0, None, move || ui.close_overlay(), p)
-        .child(dynamic(move || {
-            let snapshot = ui.state.get();
-            let Some(status) = snapshot.virtual_network.clone() else {
-                return empty_state("私网状态尚未就绪", "请稍后再试。", p).into_element();
-            };
-
-            let acl_view = snapshot.acl_view();
-            let active_provider = provider_sig
-                .get()
-                .or_else(|| acl_view.selected())
-                .or_else(|| local_provider_key(&snapshot));
-            let providers: Vec<(VerifyingKeyId, String)> = acl_view
+    let has_vn = computed(move || ui.state.with(|s| s.virtual_network.is_some()));
+    let providers_memo = computed(move || {
+        ui.state.with(|s| {
+            let can_edit_remote = s
+                .virtual_network
+                .as_ref()
+                .is_some_and(|vn| vn.can_edit_remote_acl);
+            let acl_view = s.acl_view();
+            let default_selected = acl_view.selected().or_else(|| local_provider_key(s));
+            let providers = acl_view
                 .providers()
                 .map(|(id, d)| {
                     let lbl = if d.own {
-                        format!("{} (本机)", local_device_name(&snapshot))
+                        format!("{} (本机)", local_device_name(s))
                     } else {
-                        device_short_label(&snapshot.devices, id)
+                        device_short_label(&s.devices, id)
                     };
                     (id, lbl)
                 })
-                .collect();
+                .collect::<Vec<_>>();
+            (can_edit_remote, default_selected, providers)
+        })
+    });
+    let routes_memo = computed(move || {
+        ui.state.with(|s| {
+            s.virtual_network
+                .as_ref()
+                .map(|vn| {
+                    vn.routes
+                        .iter()
+                        .map(|r| (r.route_id.clone(), site_display_name(r), r.prefix.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    });
+    let stale_memo = computed(move || ui.state.with(|s| s.virtual_network_stale));
 
-            let source_candidates: Vec<(VerifyingKeyId, String)> = providers
-                .iter()
-                .filter(|(id, _)| Some(*id) != active_provider)
-                .cloned()
-                .collect();
+    let body = view()
+        .flex_col()
+        .gap(px(12.0))
+        .child(when(
+            move || !has_vn.get(),
+            move || empty_state("私网状态尚未就绪", "请稍后再试。", p),
+        ))
+        .child(when(
+            move || has_vn.get(),
+            move || {
+                // 1. Quick Scenario Templates (zero ui.state subscription)
+                let templates_section = dynamic(move || {
+                    let active_tpl = selected_tpl.get();
+                    let mut tpl_row = view().flex_row().flex_wrap().gap(px(8.0));
+                    for (idx, (title, meta, _desc, ports_spec)) in ACL_TEMPLATES.iter().enumerate() {
+                        let picked = active_tpl == Some(idx);
+                        tpl_row = tpl_row.child(
+                            button()
+                                .flex_1()
+                                .min_w(px(120.0))
+                                .min_h(px(if is_android(skin) { 48.0 } else { 0.0 }))
+                                .flex_col()
+                                .items_start()
+                                .gap(px(2.0))
+                                .p(px(10.0))
+                                .rounded(px(12.0))
+                                .bg(if picked { p.accent_soft } else { p.bg_card })
+                                .border_1()
+                                .border_color(if picked { p.accent } else { p.border })
+                                .on_press(move || {
+                                    error_msg.set(None);
+                                    selected_tpl.set(Some(idx));
+                                    proto_sig.set(Some(VirtualNetworkProto::Tcp));
+                                    ports_sig.set((*ports_spec).to_owned());
+                                })
+                                .child(
+                                    text(*title)
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if picked { p.accent_ink } else { p.text_1 }),
+                                )
+                                .child(
+                                    text(*meta)
+                                        .font_family("Consolas, monospace")
+                                        .text_size(px(10.5))
+                                        .text_color(p.text_3),
+                                ),
+                        );
+                    }
+                    view()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            text("常用端口模板")
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_2),
+                        )
+                        .child(tpl_row)
+                        .child(active_tpl.map(|idx| {
+                            let (_, _, desc, _) = ACL_TEMPLATES[idx];
+                            text(desc).text_size(px(11.5)).text_color(p.text_3)
+                        }))
+                });
 
-            let is_allow = effect_sig.get() == VirtualNetworkRuleEffect::Allow;
-            let active_peer = selected_peer.get();
-            let active_route = target_route.get();
-            let active_proto = proto_sig.get();
-
-            // 1. Quick Scenario Templates (isolated dynamic so typing in ports never blurs input)
-            let templates_section = dynamic(move || {
-                let active_tpl = selected_tpl.get();
-                let mut tpl_row = view().flex_row().flex_wrap().gap(px(8.0));
-                for (idx, (title, meta, _desc, ports_spec)) in ACL_TEMPLATES.iter().enumerate() {
-                    let picked = active_tpl == Some(idx);
-                    tpl_row = tpl_row.child(
-                        button()
-                            .flex_1()
-                            .min_w(px(120.0))
-                            .flex_col()
-                            .items_start()
-                            .gap(px(2.0))
-                            .p(px(10.0))
-                            .rounded(px(12.0))
-                            .bg(if picked { p.accent_soft } else { p.bg_card })
-                            .border_1()
-                            .border_color(if picked { p.accent } else { p.border })
-                            .on_press(move || {
-                                error_msg.set(None);
-                                selected_tpl.set(Some(idx));
-                                proto_sig.set(Some(VirtualNetworkProto::Tcp));
-                                ports_sig.set((*ports_spec).to_owned());
-                            })
-                            .child(
-                                text(*title)
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if picked { p.accent_ink } else { p.text_1 }),
-                            )
-                            .child(
-                                text(*meta)
-                                    .font_family("Consolas, monospace")
-                                    .text_size(px(10.5))
-                                    .text_color(p.text_3),
-                            ),
-                    );
-                }
-                view()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        text("常用端口模板")
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_2),
-                    )
-                    .child(tpl_row)
-                    .child(active_tpl.map(|idx| {
-                        let (_, _, desc, _) = ACL_TEMPLATES[idx];
-                        text(desc).text_size(px(11.5)).text_color(p.text_3)
-                    }))
-            });
-
-            let mut body = view()
-                .flex_col()
-                .gap(px(12.0))
-                .child(templates_section)
-                .child(
+                let effect_bar = dynamic(move || {
+                    let is_allow = effect_sig.get() == VirtualNetworkRuleEffect::Allow;
                     apple_seg_bar(p)
                         .child(apple_seg_item(
                             "允许",
@@ -5704,141 +6414,117 @@ pub(crate) fn render_add_rule_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                             !is_allow,
                             move || effect_sig.set(VirtualNetworkRuleEffect::Deny),
                             p,
-                        )),
-                );
+                        ))
+                });
 
-            let mut card = apple_group_card(p);
-            let mut has_prev_row = false;
+                let provider_and_source_rows = dynamic(move || {
+                    let (can_edit_remote, default_selected, providers) = providers_memo.get();
+                    let active_provider = provider_sig.get().or(default_selected);
+                    let active_peer = selected_peer.get();
+                    let source_candidates: Vec<(VerifyingKeyId, String)> = providers
+                        .iter()
+                        .filter(|(id, _)| Some(*id) != active_provider)
+                        .cloned()
+                        .collect();
 
-            // Provider picker (when admin can edit remote ACL and > 1 devices)
-            if status.can_edit_remote_acl && providers.len() > 1 {
-                let mut prov_chips = view().flex_row().flex_wrap().gap(px(6.0));
-                for (pid, plabel) in &providers {
-                    let active = active_provider == Some(*pid);
-                    let pid_val = *pid;
-                    prov_chips = prov_chips.child(action_button_xs(
-                        plabel,
-                        if active {
-                            ButtonVariant::Primary
-                        } else {
-                            ButtonVariant::Secondary
-                        },
-                        p,
-                        move || {
-                            error_msg.set(None);
-                            provider_sig.set(Some(pid_val));
-                            if selected_peer.get_untracked() == Some(pid_val) {
-                                selected_peer.set(None);
-                            }
-                            ui.send(Action::RefreshVirtualNetworkAcl {
-                                provider: Some(pid_val),
-                            });
-                        },
-                    ));
-                }
-                card = card.child(
-                    apple_list_row(p, has_prev_row)
-                        .flex_col()
-                        .items_stretch()
+                    let mut col = view().flex_col();
+                    let mut has_prev_row = false;
+
+                    if can_edit_remote && providers.len() > 1 {
+                        let mut prov_chips = view().flex_row().flex_wrap().gap(px(6.0));
+                        for (pid, plabel) in &providers {
+                            let active = active_provider == Some(*pid);
+                            let pid_val = *pid;
+                            prov_chips = prov_chips.child(mesh_chip_btn(
+                                plabel,
+                                if active {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Secondary
+                                },
+                                skin,
+                                p,
+                                move || {
+                                    error_msg.set(None);
+                                    provider_sig.set(Some(pid_val));
+                                    if selected_peer.get_untracked() == Some(pid_val) {
+                                        selected_peer.set(None);
+                                    }
+                                    ui.send(Action::RefreshVirtualNetworkAcl {
+                                        provider: Some(pid_val),
+                                    });
+                                },
+                            ));
+                        }
+                        col = col.child(
+                            apple_list_row(p, has_prev_row)
+                                .flex_col()
+                                .items_stretch()
+                                .gap(px(6.0))
+                                .child(
+                                    text("提供方（规则生效设备）")
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_1),
+                                )
+                                .child(prov_chips),
+                        );
+                        has_prev_row = true;
+                    }
+
+                    let mut src_chips = view()
+                        .flex_row()
+                        .flex_wrap()
                         .gap(px(6.0))
-                        .child(
-                            text("提供方（规则生效设备）")
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_1),
-                        )
-                        .child(prov_chips),
-                );
-                has_prev_row = true;
-            }
-
-            // Source member chip picker
-            let mut src_chips = view()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(6.0))
-                .child(action_button_xs(
-                    "全部其他成员",
-                    if active_peer.is_none() {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Secondary
-                    },
-                    p,
-                    move || {
-                        error_msg.set(None);
-                        selected_peer.set(None);
-                    },
-                ));
-            for (cid, clabel) in &source_candidates {
-                let active = active_peer == Some(*cid);
-                let cid_val = *cid;
-                src_chips = src_chips.child(action_button_xs(
-                    clabel,
-                    if active {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Secondary
-                    },
-                    p,
-                    move || {
-                        error_msg.set(None);
-                        selected_peer.set(Some(cid_val));
-                    },
-                ));
-            }
-            card = card.child(
-                apple_list_row(p, has_prev_row)
-                    .flex_col()
-                    .items_stretch()
-                    .gap(px(6.0))
-                    .child(
-                        text("来源成员")
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_1),
+                        .child(mesh_chip_btn(
+                            "全部其他成员",
+                            if active_peer.is_none() {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            },
+                            skin,
+                            p,
+                            move || {
+                                error_msg.set(None);
+                                selected_peer.set(None);
+                            },
+                        ));
+                    for (cid, clabel) in &source_candidates {
+                        let active = active_peer == Some(*cid);
+                        let cid_val = *cid;
+                        src_chips = src_chips.child(mesh_chip_btn(
+                            clabel,
+                            if active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            },
+                            skin,
+                            p,
+                            move || {
+                                error_msg.set(None);
+                                selected_peer.set(Some(cid_val));
+                            },
+                        ));
+                    }
+                    col.child(
+                        apple_list_row(p, has_prev_row)
+                            .flex_col()
+                            .items_stretch()
+                            .gap(px(6.0))
+                            .child(
+                                text("来源成员")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_1),
+                            )
+                            .child(src_chips),
                     )
-                    .child(src_chips),
-            );
+                });
 
-            // Target chip picker (Local VIP vs Specific Subnet Route)
-            let mut dst_chips = view()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(6.0))
-                .child(action_button_xs(
-                    "设备虚拟 IP",
-                    if active_route.is_none() {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Secondary
-                    },
-                    p,
-                    move || {
-                        error_msg.set(None);
-                        target_route.set(None);
-                    },
-                ));
-            for route in &status.routes {
-                let active = active_route.as_deref() == Some(route.route_id.as_str());
-                let rid = route.route_id.clone();
-                let lbl = format!("{} ({})", site_display_name(route), route.prefix);
-                dst_chips = dst_chips.child(action_button_xs(
-                    lbl,
-                    if active {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Secondary
-                    },
-                    p,
-                    move || {
-                        error_msg.set(None);
-                        target_route.set(Some(rid.clone()));
-                    },
-                ));
-            }
-            card = card.child(
-                apple_list_row(p, true)
+                // Target chip picker + hoisted sub_prefix input (zero ui.state subscription around input)
+                let target_row = apple_list_row(p, true)
                     .flex_col()
                     .items_stretch()
                     .gap(px(6.0))
@@ -5848,53 +6534,64 @@ pub(crate) fn render_add_rule_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_1),
                     )
-                    .child(dst_chips)
-                    .child(active_route.is_some().then(|| {
-                        styled_input(p)
-                            .label("目标子网 CIDR（可选）")
-                            .placeholder("可选：限定子网 CIDR，留空表示整个站点网段")
-                            .value(move || sub_prefix.get())
-                            .on_change(move |v: &str| {
-                                if error_msg.with_untracked(Option::is_some) {
+                    .child(dynamic(move || {
+                        let active_route = target_route.get();
+                        let routes = routes_memo.get();
+                        let mut dst_chips = view()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .child(mesh_chip_btn(
+                                "设备虚拟 IP",
+                                if active_route.is_none() {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Secondary
+                                },
+                                skin,
+                                p,
+                                move || {
                                     error_msg.set(None);
-                                }
-                                sub_prefix.set(v.to_owned());
-                            })
-                    })),
-            );
-
-            // Protocol chip picker
-            let mut proto_chips = view().flex_row().flex_wrap().gap(px(6.0));
-            for (proto_opt, lbl) in [
-                (None, "全部"),
-                (Some(VirtualNetworkProto::Tcp), "TCP"),
-                (Some(VirtualNetworkProto::Udp), "UDP"),
-                (Some(VirtualNetworkProto::Icmp), "ICMP"),
-            ] {
-                let active = active_proto == proto_opt;
-                proto_chips = proto_chips.child(action_button_xs(
-                    lbl,
-                    if active {
-                        ButtonVariant::Primary
-                    } else {
-                        ButtonVariant::Secondary
-                    },
-                    p,
-                    move || {
-                        error_msg.set(None);
-                        selected_tpl.set(None);
-                        proto_sig.set(proto_opt);
-                        if !matches!(
-                            proto_opt,
-                            Some(VirtualNetworkProto::Tcp | VirtualNetworkProto::Udp)
-                        ) {
-                            ports_sig.set(String::new());
+                                    target_route.set(None);
+                                },
+                            ));
+                        for (rid, site_name, prefix) in routes {
+                            let active = active_route.as_deref() == Some(rid.as_str());
+                            let lbl = format!("{site_name} ({prefix})");
+                            dst_chips = dst_chips.child(mesh_chip_btn(
+                                lbl,
+                                if active {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Secondary
+                                },
+                                skin,
+                                p,
+                                move || {
+                                    error_msg.set(None);
+                                    target_route.set(Some(rid.clone()));
+                                },
+                            ));
                         }
-                    },
-                ));
-            }
-            card = card.child(
-                apple_list_row(p, true)
+                        dst_chips
+                    }))
+                    .child(when(
+                        move || target_route.with(Option::is_some),
+                        move || {
+                            styled_input(skin, p)
+                                .label("目标子网 CIDR（可选）")
+                                .placeholder("可选：限定子网 CIDR，留空表示整个站点网段")
+                                .value(move || sub_prefix.get())
+                                .on_change(move |v: &str| {
+                                    if error_msg.with_untracked(Option::is_some) {
+                                        error_msg.set(None);
+                                    }
+                                    sub_prefix.set(v.to_owned());
+                                })
+                        },
+                    ));
+
+                let proto_row = apple_list_row(p, true)
                     .flex_col()
                     .items_stretch()
                     .gap(px(6.0))
@@ -5904,148 +6601,220 @@ pub(crate) fn render_add_rule_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text_1),
                     )
-                    .child(proto_chips),
-            );
-
-            // Ports input (shown for TCP / UDP)
-            if matches!(
-                active_proto,
-                Some(VirtualNetworkProto::Tcp | VirtualNetworkProto::Udp)
-            ) {
-                let mut port_presets = view().flex_row().flex_wrap().gap(px(5.0));
-                for (lbl, spec) in [
-                    ("全部端口", ""),
-                    (":22", "22"),
-                    (":80, :443", "80, 443"),
-                    (":3000-9000", "3000-9000"),
-                ] {
-                    port_presets = port_presets.child(action_button_xs(
-                        lbl,
-                        ButtonVariant::Ghost,
-                        p,
-                        move || {
-                            error_msg.set(None);
-                            selected_tpl.set(None);
-                            ports_sig.set(spec.to_owned());
-                        },
-                    ));
-                }
-                card = card.child(
-                    apple_list_row(p, true)
-                        .flex_col()
-                        .items_stretch()
-                        .gap(px(6.0))
-                        .child(
-                            text("端口或区间（留空为全部端口）")
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text_1),
-                        )
-                        .child(port_presets)
-                        .child(
-                            styled_input(p)
-                                .label("端口或区间")
-                                .placeholder("如 22、8000-8100 或 22, 3000-9000")
-                                .value(move || ports_sig.get())
-                                .on_change(move |v: &str| {
-                                    if error_msg.with_untracked(Option::is_some) {
-                                        error_msg.set(None);
+                    .child(dynamic(move || {
+                        let active_proto = proto_sig.get();
+                        let mut proto_chips = view().flex_row().flex_wrap().gap(px(6.0));
+                        for (proto_opt, lbl) in [
+                            (None, "全部"),
+                            (Some(VirtualNetworkProto::Tcp), "TCP"),
+                            (Some(VirtualNetworkProto::Udp), "UDP"),
+                            (Some(VirtualNetworkProto::Icmp), "ICMP"),
+                        ] {
+                            let active = active_proto == proto_opt;
+                            proto_chips = proto_chips.child(mesh_chip_btn(
+                                lbl,
+                                if active {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Secondary
+                                },
+                                skin,
+                                p,
+                                move || {
+                                    error_msg.set(None);
+                                    selected_tpl.set(None);
+                                    proto_sig.set(proto_opt);
+                                    if !matches!(
+                                        proto_opt,
+                                        Some(VirtualNetworkProto::Tcp | VirtualNetworkProto::Udp)
+                                    ) {
+                                        ports_sig.set(String::new());
                                     }
-                                    if selected_tpl.with_untracked(Option::is_some) {
-                                        selected_tpl.set(None);
-                                    }
-                                    ports_sig.set(v.to_owned());
-                                }),
-                        ),
-                );
-            }
+                                },
+                            ));
+                        }
+                        proto_chips
+                    }));
 
-            body = body.child(card).child(dynamic(move || {
-                error_msg.get().map(|err| inline_note(err, Tone::Red, p))
-            }));
-
-            let all_candidate_ids: Vec<VerifyingKeyId> =
-                source_candidates.iter().map(|(id, _)| *id).collect();
-            let can_submit = active_provider.is_some()
-                && !all_candidate_ids.is_empty()
-                && !snapshot.virtual_network_stale;
-
-            body = body.child(
-                action_button(
-                    "保存并生效",
-                    ButtonVariant::Primary,
-                    can_submit,
+                // Hoisted ports_sig input (zero ui.state subscription)
+                let ports_row = when(
                     move || {
-                        let Some(provider_id) = active_provider else {
-                            error_msg.set(Some("未找到有效的目标设备。".to_owned()));
-                            return;
-                        };
-                        let peers = match selected_peer.get_untracked() {
-                            Some(peer) => vec![peer],
-                            None => all_candidate_ids.clone(),
-                        };
-                        if peers.is_empty() {
-                            error_msg.set(Some("当前没有其他网络成员可应用此规则。".to_owned()));
-                            return;
-                        }
-                        let selectors = match parse_ports_spec(
-                            proto_sig.get_untracked(),
-                            &ports_sig.get_untracked(),
-                        ) {
-                            Ok(list) => list,
-                            Err(msg) => {
-                                error_msg.set(Some(msg.to_owned()));
-                                return;
-                            }
-                        };
-                        let route_opt = target_route.get_untracked();
-                        let sub_opt = if route_opt.is_some() {
-                            let s = sub_prefix.get_untracked().trim().to_owned();
-                            if !s.is_empty() && !valid_ipv4_cidr(&s) {
-                                error_msg.set(Some(
-                                    "目标子网 CIDR 格式无效，请填写如 192.168.1.0/25 或留空。"
-                                        .to_owned(),
-                                ));
-                                return;
-                            }
-                            (!s.is_empty()).then_some(s)
-                        } else {
-                            None
-                        };
-
-                        let effect = Some(effect_sig.get_untracked());
-                        let rule_count = selectors.len();
-                        for selector in selectors {
-                            if let Some(route_id) = &route_opt {
-                                ui.send(Action::SetSubnetRule {
-                                    provider: Some(provider_id),
-                                    route_id: route_id.clone(),
-                                    peers: peers.clone(),
-                                    sub_prefix: sub_opt.clone(),
-                                    selector,
-                                    effect,
-                                });
-                            } else {
-                                ui.send(Action::SetVirtualIpRule {
-                                    provider: Some(provider_id),
-                                    peers: peers.clone(),
-                                    selector,
-                                    effect,
-                                });
-                            }
-                        }
-                        error_msg.set(None);
-                        ui.show_toast(format!("已提交 {rule_count} 条访问规则"));
-                        ui.close_overlay();
+                        matches!(
+                            proto_sig.get(),
+                            Some(VirtualNetworkProto::Tcp | VirtualNetworkProto::Udp)
+                        )
                     },
-                    p,
-                )
-                .w_full(),
-            );
+                    move || {
+                        let mut port_presets = view().flex_row().flex_wrap().gap(px(5.0));
+                        for (lbl, spec) in [
+                            ("全部端口", ""),
+                            (":22", "22"),
+                            (":80, :443", "80, 443"),
+                            (":3000-9000", "3000-9000"),
+                        ] {
+                            port_presets = port_presets.child(mesh_chip_btn(
+                                lbl,
+                                ButtonVariant::Ghost,
+                                skin,
+                                p,
+                                move || {
+                                    error_msg.set(None);
+                                    selected_tpl.set(None);
+                                    ports_sig.set(spec.to_owned());
+                                },
+                            ));
+                        }
+                        apple_list_row(p, true)
+                            .flex_col()
+                            .items_stretch()
+                            .gap(px(6.0))
+                            .child(
+                                text("端口或区间（留空为全部端口）")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_1),
+                            )
+                            .child(port_presets)
+                            .child(
+                                styled_input(skin, p)
+                                    .label("端口或区间")
+                                    .placeholder("如 22、8000-8100 或 22, 3000-9000")
+                                    .value(move || ports_sig.get())
+                                    .on_change(move |v: &str| {
+                                        if error_msg.with_untracked(Option::is_some) {
+                                            error_msg.set(None);
+                                        }
+                                        if selected_tpl.with_untracked(Option::is_some) {
+                                            selected_tpl.set(None);
+                                        }
+                                        ports_sig.set(v.to_owned());
+                                    }),
+                            )
+                    },
+                );
 
-            body.into_element()
-        }))
-        .into_element()
+                let card = apple_group_card(p)
+                    .child(provider_and_source_rows)
+                    .child(target_row)
+                    .child(proto_row)
+                    .child(ports_row);
+
+                let submit_btn = dynamic(move || {
+                    let (_, default_selected, providers) = providers_memo.get();
+                    let active_provider = provider_sig.get().or(default_selected);
+                    let has_candidates = providers
+                        .iter()
+                        .any(|(id, _)| Some(*id) != active_provider);
+                    let can_submit =
+                        active_provider.is_some() && has_candidates && !stale_memo.get();
+
+                    action_button(
+                        "保存并生效",
+                        ButtonVariant::Primary,
+                        can_submit,
+                        move || {
+                            let (provider_opt, all_candidate_ids) = ui.state.with_untracked(|s| {
+                                let acl_view = s.acl_view();
+                                let active_p = provider_sig
+                                    .get_untracked()
+                                    .or_else(|| acl_view.selected())
+                                    .or_else(|| local_provider_key(s));
+                                let candidates = acl_view
+                                    .providers()
+                                    .map(|(id, _)| id)
+                                    .filter(|id| Some(*id) != active_p)
+                                    .collect::<Vec<_>>();
+                                (active_p, candidates)
+                            });
+                            let Some(provider_id) = provider_opt else {
+                                error_msg.set(Some("未找到有效的目标设备。".to_owned()));
+                                return;
+                            };
+                            let peers = match selected_peer.get_untracked() {
+                                Some(peer) => vec![peer],
+                                None => all_candidate_ids,
+                            };
+                            if peers.is_empty() {
+                                error_msg
+                                    .set(Some("当前没有其他网络成员可应用此规则。".to_owned()));
+                                return;
+                            }
+                            let selectors = match parse_ports_spec(
+                                proto_sig.get_untracked(),
+                                &ports_sig.get_untracked(),
+                            ) {
+                                Ok(list) => list,
+                                Err(msg) => {
+                                    error_msg.set(Some(msg.to_owned()));
+                                    return;
+                                }
+                            };
+                            let route_opt = target_route.get_untracked();
+                            let sub_opt = if route_opt.is_some() {
+                                let s = sub_prefix.get_untracked().trim().to_owned();
+                                if !s.is_empty() && !valid_ipv4_cidr(&s) {
+                                    error_msg.set(Some(
+                                        "目标子网 CIDR 格式无效，请填写如 192.168.1.0/25 或留空。"
+                                            .to_owned(),
+                                    ));
+                                    return;
+                                }
+                                (!s.is_empty()).then_some(s)
+                            } else {
+                                None
+                            };
+
+                            let effect = Some(effect_sig.get_untracked());
+                            let rule_count = selectors.len();
+                            for selector in selectors {
+                                if let Some(route_id) = &route_opt {
+                                    ui.send(Action::SetSubnetRule {
+                                        provider: Some(provider_id),
+                                        route_id: route_id.clone(),
+                                        peers: peers.clone(),
+                                        sub_prefix: sub_opt.clone(),
+                                        selector,
+                                        effect,
+                                    });
+                                } else {
+                                    ui.send(Action::SetVirtualIpRule {
+                                        provider: Some(provider_id),
+                                        peers: peers.clone(),
+                                        selector,
+                                        effect,
+                                    });
+                                }
+                            }
+                            error_msg.set(None);
+                            ui.show_toast(format!("已提交 {rule_count} 条访问规则"));
+                            ui.close_overlay();
+                        },
+                        p,
+                    )
+                    .w_full()
+                });
+
+                view()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(templates_section)
+                    .child(effect_bar)
+                    .child(card)
+                    .child(dynamic(move || {
+                        error_msg.get().map(|err| inline_note(err, Tone::Red, p))
+                    }))
+                    .child(submit_btn)
+            },
+        ));
+
+    mesh_sheet(
+        skin,
+        "添加访问规则",
+        480.0,
+        body.into_element(),
+        move || ui.close_overlay(),
+        p,
+    )
 }
 
 #[cfg(test)]
@@ -6201,5 +6970,48 @@ mod tests {
             port_end: None,
         };
         assert!(!selector_matches_tcp_port(&icmp, 22));
+    }
+
+    #[test]
+    fn backup_route_conflict_blocks_local_primary_site_and_cidr() {
+        use miocube_types::virtual_network::SubnetRoutePreflightDto;
+
+        let local = VerifyingKeyId::from_bytes([1u8; 32]);
+        let remote = VerifyingKeyId::from_bytes([2u8; 32]);
+
+        let make_route = |route_id: &str, label: &str, prefix: &str, primary: VerifyingKeyId| {
+            SubnetRouteViewDto {
+                route_id: route_id.to_owned(),
+                site_id: 1,
+                label: Some(label.to_owned()),
+                prefix: prefix.to_owned(),
+                via6_prefix: String::new(),
+                primary_provider: Some(primary),
+                active_provider: Some(primary),
+                preferred_provider: None,
+                offers: Vec::new(),
+                local_accepted: false,
+                accept_mode: None,
+                installed: false,
+                blocked_reason: None,
+                overlapping_local_subnets: Vec::new(),
+                bare_ipv4_preflight: SubnetRoutePreflightDto::Available,
+                via6_preflight: SubnetRoutePreflightDto::Available,
+            }
+        };
+
+        let own_primary = make_route("home", "Home", "192.168.1.0/24", local);
+        let remote_same_cidr = make_route("branch", "Branch", "192.168.1.0/24", remote);
+        let remote_other_cidr = make_route("office", "Office", "10.20.0.0/24", remote);
+
+        let routes = vec![
+            own_primary.clone(),
+            remote_same_cidr.clone(),
+            remote_other_cidr.clone(),
+        ];
+        let own_cidrs = local_primary_cidrs(&routes, Some(local));
+        assert!(is_backup_route_conflict(&own_primary, Some(local), &own_cidrs));
+        assert!(is_backup_route_conflict(&remote_same_cidr, Some(local), &own_cidrs));
+        assert!(!is_backup_route_conflict(&remote_other_cidr, Some(local), &own_cidrs));
     }
 }

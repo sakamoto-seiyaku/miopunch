@@ -1,5 +1,5 @@
 //! Windows 11 Fluent 2 full-page Settings (`Route::SettingsPage(page)`):
-//! 28px BreadcrumbBar header + unified 820px SettingsCard stack +
+//! 28px BreadcrumbBar header + unified 980px SettingsCard stack +
 //! shared Fluent ToggleSwitch, opaque `ui_kit::fluent_content_dialog` modals,
 //! Sticky Commit Bar with `ui.net_policy_dirty` leave guard, terminal environment /
 //! WSL & secondary launcher configuration, and complete NetworkAccessPolicy (`接入策略`)
@@ -82,7 +82,7 @@ pub(crate) fn render_page(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> AnyE
                 .child(
                     view()
                         .w_full()
-                        .max_w(px(820.0))
+                        .max_w(px(980.0))
                         .px(px(32.0))
                         .pt(px(24.0))
                         .pb(px(32.0))
@@ -189,14 +189,7 @@ fn fluent_breadcrumb_bar(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> View 
             bar = bar
                 .child(crumb_link(
                     "连接体检",
-                    Rc::new(move || {
-                        if ui.net_policy_dirty.get_untracked() {
-                            ui.navigate(Route::SettingsPage(SettingsSheetPage::Root));
-                        } else {
-                            ui.navigate(Route::SettingsPage(SettingsSheetPage::Root));
-                            ui.open_diag(None);
-                        }
-                    }),
+                    Rc::new(move || ui.leave_relay_from_diag()),
                 ))
                 .child(sep())
                 .child(current("接入策略"));
@@ -248,8 +241,7 @@ fn fluent_card(p: UiPalette) -> View {
         .rounded(px(4.0))
         .bg(p.bg_card)
         .border_1()
-        .border_color(p.border)
-        .overflow_hidden();
+        .border_color(p.border);
     if let Some(sheen) = fluent_card_inset_shadow(p) {
         card = card.shadow([sheen]);
     }
@@ -398,10 +390,10 @@ fn fluent_expander_subrow(border_top: bool, p: UiPalette) -> View {
 
 fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
     let state = ui.state;
-    let editing_name = signal(false);
-    let name_draft = signal(String::new());
-    let appearance_expanded = signal(false);
-    let runtime_expanded = signal(false);
+    let editing_name = ui.settings_editing_name;
+    let name_draft = ui.settings_name_draft;
+    let appearance_expanded = ui.settings_appearance_expanded;
+    let runtime_expanded = ui.settings_runtime_expanded;
     let display_name = display_name_memo(state);
     let has_alias = computed(move || state.with(|s| s.has_device_alias));
     let advanced_summary = advanced_summary_memo(ui);
@@ -447,24 +439,12 @@ fn root_page(ui: Ui, p: UiPalette) -> AnyElement {
                         .rounded(px(4.0))
                         .into_element()
                     } else {
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(has_alias.get().then(|| {
-                                action_button_sm("恢复默认", ButtonVariant::Ghost, p, move || {
-                                    ui.send(Action::UseSystemName);
-                                })
-                                .rounded(px(4.0))
-                            }))
-                            .child(
-                                action_button_sm("编辑", ButtonVariant::Secondary, p, move || {
-                                    name_draft.set(display_name.get_untracked());
-                                    editing_name.set(true);
-                                })
-                                .rounded(px(4.0)),
-                            )
-                            .into_element()
+                        action_button_sm("编辑", ButtonVariant::Secondary, p, move || {
+                            name_draft.set(display_name.get_untracked());
+                            editing_name.set(true);
+                        })
+                        .rounded(px(4.0))
+                        .into_element()
                     }
                 })),
         )
@@ -745,7 +725,13 @@ fn fluent_appearance_card(ui: Ui, expanded: Signal<bool>, p: UiPalette) -> View 
                                                 })
                                                 .on_press(move || switch_theme_accent(ui, preset))
                                                 .child(selected.then(|| {
-                                                    fluent_icon(UiIcon::Check, 13.0, p.on_accent)
+                                                    fluent_icon(
+                                                        UiIcon::Check,
+                                                        13.0,
+                                                        crate::theme_v4::swatch_check_color(
+                                                            preset.preview_rgb(),
+                                                        ),
+                                                    )
                                                 })),
                                         )
                                     },
@@ -2204,7 +2190,7 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
     let editable_by_local = computed(move || committed_dto.with(|d| d.editable_by_local));
     let draft = signal(state.with_untracked(|s| s.editable_network_policy()));
     let last_synced_dto = signal(state.with_untracked(|s| s.effective_network_policy()));
-    let save_in_flight = signal(false);
+    let save_guard = signal(crate::PolicySaveGuard::default());
     let saved_token_ids: Signal<BTreeSet<String>> = signal(state.with_untracked(|s| {
         s.effective_network_policy()
             .custom_nodes
@@ -2233,8 +2219,12 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
         if next != last_synced_dto.get_untracked() {
             last_synced_dto.set(next.clone());
             // Sync when clean or right after our explicit save commits (which updates revision/redacts token).
-            if save_in_flight.get_untracked() || !is_dirty.get_untracked() {
-                save_in_flight.set(false);
+            let mut guard = save_guard.get_untracked();
+            let committed = guard.committed(next.revision);
+            if committed {
+                save_guard.set(guard);
+            }
+            if committed || !is_dirty.get_untracked() {
                 saved_token_ids.set(
                     next.custom_nodes
                         .iter()
@@ -2249,9 +2239,15 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
     });
 
     effect(move || {
-        let has_err = state.with(|s| s.last_error.is_some());
-        if has_err && save_in_flight.get_untracked() {
-            save_in_flight.set(false);
+        let next_err = state.with(|s| {
+            s.last_error
+                .as_ref()
+                .or(s.service_last_error.as_ref())
+                .map(|e| format!("{}:{}", e.seq, e.text))
+        });
+        let mut guard = save_guard.get_untracked();
+        if guard.failed(next_err.as_deref()) {
+            save_guard.set(guard);
         }
     });
 
@@ -3298,7 +3294,7 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
                                     style_input(input(), p)
                                         .rounded(px(4.0))
                                         .label("本机固定监听端口")
-                                        .placeholder("1–65535，留空或填 0 自动分配")
+                                        .placeholder("1024–65535，留空或填 0 自动分配")
                                         .value(move || port_draft.get())
                                         .on_change(move |v: &str| {
                                             port_draft.set(v.to_owned());
@@ -3313,7 +3309,10 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
                                     let parsed = if trimmed.is_empty() || trimmed == "0" {
                                         Ok(None)
                                     } else {
-                                        trimmed.parse::<u16>().map(Some).map_err(|_| ())
+                                        match trimmed.parse::<u16>() {
+                                            Ok(port) if port >= 1024 => Ok(Some(port)),
+                                            _ => Err(()),
+                                        }
                                     };
                                     match parsed {
                                         Ok(listen_port) => {
@@ -3322,12 +3321,12 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
                                             });
                                             prefs.listen_port = listen_port;
                                             port_error.set(None);
-                                            editing_port.set(false);
                                             ui.send(Action::SaveLocalNetworkPrefs(prefs));
+                                            editing_port.set(false);
                                         }
                                         Err(()) => {
                                             port_error.set(Some(
-                                                "请输入 1–65535 之间的有效端口号，留空或填 0 表示自动分配。"
+                                                "请输入 1024–65535 之间的有效端口号，留空或填 0 表示自动分配。"
                                                     .to_owned(),
                                             ));
                                         }
@@ -3560,7 +3559,7 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
                             .gap(px(8.0))
                             .p(px(12.0))
                             .rounded(px(4.0))
-                            .bg(p.bg_subtle)
+                            .bg(p.bg_well)
                             .border_1()
                             .border_color(p.border)
                             .child(caps_preview)
@@ -3596,7 +3595,7 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
                             .gap(px(8.0))
                             .p(px(12.0))
                             .rounded(px(4.0))
-                            .bg(p.bg_subtle)
+                            .bg(p.bg_well)
                             .border_1()
                             .border_color(p.border)
                             .child(
@@ -3621,7 +3620,7 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
                                                     .rounded_full()
                                                     .border_1()
                                                     .border_color(p.border)
-                                                    .bg(p.bg_card)
+                                                    .bg(p.bg_elevated)
                                                     .child(
                                                         tabular_text(format!("{rtt} ms"))
                                                             .text_size(px(11.0))
@@ -3768,6 +3767,13 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
                                 !probing && has_url,
                                 move || {
                                     let raw = node_url_input.get_untracked();
+                                    if raw.trim().is_empty() {
+                                        node_modal_notice.set(Some((
+                                            Tone::Red,
+                                            "请先输入服务器地址。".to_owned(),
+                                        )));
+                                        return;
+                                    }
                                     match split_url_and_token(&raw) {
                                         Ok((clean_url, url_tok)) => {
                                             if let Some(tok) = url_tok {
@@ -3891,6 +3897,19 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
                                         (!trimmed.is_empty()).then_some(trimmed)
                                     };
                                     let editing_id = node_editing_id.get_untracked();
+                                    let duplicate_url = draft.with_untracked(|pol| {
+                                        pol.custom_nodes.iter().any(|n| {
+                                            editing_id.as_deref() != Some(n.id.as_str())
+                                                && url_eq_canonical(&n.url, &clean_url)
+                                        })
+                                    });
+                                    if duplicate_url {
+                                        node_modal_notice.set(Some((
+                                            Tone::Red,
+                                            "该服务器地址已存在，请勿重复添加。".to_owned(),
+                                        )));
+                                        return;
+                                    }
                                     let has_new_token = auth_token.is_some();
 
                                     let mut saved_id = String::new();
@@ -3991,8 +4010,16 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
                         let key = cand.key;
                         let is_selected = selected_peers.contains(&key);
                         let a11y = format!("指定 {} 为优先中继节点", cand.name);
-                        list = list.child(fluent_card(p).child(
-                            fluent_card_header_row()
+                        list = list.child(
+                            view()
+                                .flex_col()
+                                .w_full()
+                                .rounded(px(4.0))
+                                .bg(p.bg_well)
+                                .border_1()
+                                .border_color(p.border)
+                                .child(
+                                    fluent_card_header_row()
                                 .child(
                                     view()
                                         .flex_col()
@@ -4110,7 +4137,7 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
                 .child(
                     view()
                         .w_full()
-                        .max_w(px(820.0))
+                        .max_w(px(980.0))
                         .px(px(32.0))
                         .py(px(12.0))
                         .flex_row()
@@ -4155,7 +4182,7 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
                                         ButtonVariant::Secondary,
                                         p,
                                         move || {
-                                            save_in_flight.set(false);
+                                            save_guard.set(crate::PolicySaveGuard::default());
                                             let base = state.with_untracked(|s| {
                                                 let dto = s.effective_network_policy();
                                                 saved_token_ids.set(
@@ -4174,15 +4201,25 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
                                     .rounded(px(4.0)),
                                 )
                                 .child(dynamic(move || {
-                                    let can_save = validation.get().is_ok();
+                                    let saving = save_guard.with(|g| g.in_flight);
+                                    let can_save = !saving && validation.get().is_ok();
                                     action_button(
-                                        "保存并生效",
+                                        if saving { "正在保存…" } else { "保存并生效" },
                                         ButtonVariant::Primary,
                                         can_save,
                                         move || {
                                             let current = draft.get_untracked();
                                             if current.validate().is_ok() {
-                                                save_in_flight.set(true);
+                                                let committed_rev =
+                                                    committed_dto.with_untracked(|d| d.revision);
+                                                let current_err = state.with_untracked(|s| {
+                                                    s.last_error
+                                                        .as_ref()
+                                                        .or(s.service_last_error.as_ref())
+                                                        .map(|e| format!("{}:{}", e.seq, e.text))
+                                                });
+                                                save_guard
+                                                    .update(|g| g.begin(committed_rev, current_err));
                                                 ui.send(Action::SaveNetworkPolicy {
                                                     policy: current,
                                                     confirmation: None,
@@ -4217,7 +4254,7 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
                         .child(
                             view()
                                 .w_full()
-                                .max_w(px(820.0))
+                                .max_w(px(980.0))
                                 .px(px(32.0))
                                 .pt(px(24.0))
                                 .pb(px(32.0))

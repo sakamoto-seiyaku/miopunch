@@ -555,436 +555,442 @@ pub(crate) fn render_desk_mat_sheet(ui: Ui, p: UiPalette) -> AnyElement {
                     ),
             );
 
-        // Main 348px Desk Mat Canvas
+        // Main 348px Desk Mat Canvas: keep the outer pan responder mounted stably and apply
+        // `pan.get()` reactively inside child `.left(...)` / `.top(...)` bindings so panning
+        // never tears down the active touch responder.
         let dark = ui.is_dark();
-        let desk_canvas = dynamic(move || {
-            let current = draft.get();
-            let lid = local_id.get();
-            let width = canvas_width.get().max(240.0);
-            let height = 348.0_f32;
-            let [pan_x, pan_y] = pan.get();
+        let height = 348.0_f32;
+        let desk_canvas = view()
+            .relative()
+            .w_full()
+            .h(px(height))
+            .rounded(px(18.0))
+            .bg(p.bg_subtle)
+            .border_1()
+            .border_color(p.border)
+            .shadow([BoxShadow {
+                inset: true,
+                offset_y: px(2.0),
+                blur: px(8.0),
+                color: if dark {
+                    Color::rgba(0, 0, 0, 56)
+                } else {
+                    Color::rgba(15, 23, 42, 18)
+                },
+                ..BoxShadow::default()
+            }])
+            .overflow_hidden()
+            .on_layout(move |bounds: &Bounds<Points>| {
+                if bounds.size.width.0 >= 120.0
+                    && (canvas_width.get_untracked() - bounds.size.width.0).abs() > 1.0
+                {
+                    canvas_width.set(bounds.size.width.0);
+                }
+            })
+            // Drag blank mat to pan the entire layout
+            .claim_touches(TouchClaim::on_move().ask(|req: &ClaimRequest| {
+                if req
+                    .event
+                    .gesture
+                    .delta
+                    .x
+                    .0
+                    .hypot(req.event.gesture.delta.y.0)
+                    >= 3.0
+                {
+                    req.claim();
+                }
+            }))
+            .on_responder_grant(move |ev: &ResponderEvent| {
+                if drag.get_untracked().is_none() {
+                    pan_drag.set(Some(PanDrag {
+                        start: [ev.page.x.0, ev.page.y.0],
+                        origin: pan.get_untracked(),
+                    }));
+                }
+            })
+            .on_responder_move(move |ev: &ResponderEvent| {
+                if let Some(pd) = pan_drag.get_untracked() {
+                    let nx = (pd.origin[0] + ev.page.x.0 - pd.start[0]).clamp(-260.0, 260.0);
+                    let ny = (pd.origin[1] + ev.page.y.0 - pd.start[1]).clamp(-140.0, 140.0);
+                    pan.set([nx, ny]);
+                }
+            })
+            .on_responder_release(move |_: &ResponderEvent| {
+                pan_drag.set(None);
+            })
+            .on_responder_terminate(move |_: &ResponderEvent| {
+                pan_drag.set(None);
+            })
+            .child(dynamic(move || {
+                let current = draft.get();
+                let lid = local_id.get();
+                let width = canvas_width.get().max(240.0);
 
-            let tiles: Vec<_> = current.placements.iter().filter_map(placement_rect).collect();
-            let mut canvas = view()
-                .relative()
-                .w_full()
-                .h(px(height))
-                .rounded(px(18.0))
-                .bg(p.bg_subtle)
-                .border_1()
-                .border_color(p.border)
-                .shadow([BoxShadow {
-                    inset: true,
-                    offset_y: px(2.0),
-                    blur: px(8.0),
-                    color: if dark {
-                        Color::rgba(0, 0, 0, 56)
-                    } else {
-                        Color::rgba(15, 23, 42, 18)
-                    },
-                    ..BoxShadow::default()
-                }])
-                .overflow_hidden()
-                .on_layout(move |bounds: &Bounds<Points>| {
-                    if bounds.size.width.0 >= 120.0
-                        && (canvas_width.get_untracked() - bounds.size.width.0).abs() > 1.0
-                    {
-                        canvas_width.set(bounds.size.width.0);
-                    }
-                })
-                // Drag blank mat to pan the entire layout
-                .claim_touches(TouchClaim::on_move().ask(|req: &ClaimRequest| {
-                    if req
-                        .event
-                        .gesture
-                        .delta
-                        .x
-                        .0
-                        .hypot(req.event.gesture.delta.y.0)
-                        >= 3.0
-                    {
-                        req.claim();
-                    }
-                }))
-                .on_responder_grant(move |ev: &ResponderEvent| {
-                    if drag.get_untracked().is_none() {
-                        pan_drag.set(Some(PanDrag {
-                            start: [ev.page.x.0, ev.page.y.0],
-                            origin: pan.get_untracked(),
-                        }));
-                    }
-                })
-                .on_responder_move(move |ev: &ResponderEvent| {
-                    if let Some(pd) = pan_drag.get_untracked() {
-                        let nx = (pd.origin[0] + ev.page.x.0 - pd.start[0]).clamp(-260.0, 260.0);
-                        let ny = (pd.origin[1] + ev.page.y.0 - pd.start[1]).clamp(-140.0, 140.0);
-                        pan.set([nx, ny]);
-                    }
-                })
-                .on_responder_release(move |_: &ResponderEvent| {
-                    pan_drag.set(None);
-                })
-                .on_responder_terminate(move |_: &ResponderEvent| {
-                    pan_drag.set(None);
-                });
+                let tiles: Vec<_> = current.placements.iter().filter_map(placement_rect).collect();
+                let mut layer = view().absolute().inset_0();
 
-            let Some(bounds) = DeskRect::bounds(&tiles) else {
-                return canvas
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        text("尚未读取到本机屏幕尺寸，请从下方托盘读取或等待同步。")
-                            .text_size(px(13.0))
-                            .text_color(p.text_2),
-                    )
-                    .into_element();
-            };
-
-            let bw = (bounds.right - bounds.left).max(1) as f32;
-            let bh = (bounds.bottom - bounds.top).max(1) as f32;
-            let scale = ((width - 84.0) / bw).min((height - 96.0) / bh).min(0.18);
-            let origin_x = (width - bw * scale) * 0.5 + pan_x;
-            let origin_y = (height - bh * scale) * 0.5 + 10.0 + pan_y;
-
-            // Render each rigid host group
-            for (index, placement) in current.placements.iter().enumerate() {
-                let Some(tile_rect) = placement_rect(placement) else {
-                    continue;
+                let Some(bounds) = DeskRect::bounds(&tiles) else {
+                    return layer
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text("尚未读取到本机屏幕尺寸，请从下方托盘读取或等待同步。")
+                                .text_size(px(13.0))
+                                .text_color(p.text_2),
+                        )
+                        .into_element();
                 };
-                let Some(local_bounds) = DeskRect::bounds(&placement.monitors) else {
-                    continue;
-                };
-                let host_id = placement.node.to_string();
-                let is_local = lid.as_deref() == Some(host_id.as_str());
-                let peer_key = placement.node;
-                let node_bytes = *placement.node.as_bytes();
-                let host_label = ui
-                    .state
-                    .with_untracked(|s| crate::peer_label(&s.devices, &host_id));
-                let (c1, c2, c3) = wallpaper_palette(&host_id);
-                let paused_stream = ui.state.with_untracked(|s| {
-                    s.desktop_input
-                        .status()
-                        .suspended_for_stream
-                        .contains(&peer_key)
-                });
 
-                let gx = origin_x + (tile_rect.left - bounds.left) as f32 * scale;
-                let gy = origin_y + (tile_rect.top - bounds.top) as f32 * scale;
-                let gw = ((tile_rect.right - tile_rect.left) as f32 * scale).max(60.0);
-                let gh = ((tile_rect.bottom - tile_rect.top) as f32 * scale).max(40.0);
+                let bw = (bounds.right - bounds.left).max(1) as f32;
+                let bh = (bounds.bottom - bounds.top).max(1) as f32;
+                let scale = ((width - 84.0) / bw).min((height - 96.0) / bh).min(0.18);
+                let origin_x = (width - bw * scale) * 0.5;
+                let origin_y = (height - bh * scale) * 0.5 + 10.0;
 
-                let mut group = view()
-                    .absolute()
-                    .w(px(gw + 12.0))
-                    .h(px(gh + 12.0))
-                    .left(move || {
-                        px(gx - 6.0
-                            + drag
-                                .get()
-                                .filter(|d| d.index == index && d.node == node_bytes)
-                                .map_or(0.0, |d| d.delta[0]))
-                    })
-                    .top(move || {
-                        px(gy - 6.0
-                            + drag
-                                .get()
-                                .filter(|d| d.index == index && d.node == node_bytes)
-                                .map_or(0.0, |d| d.delta[1]))
-                    })
-                    .rounded(px(14.0))
-                    .bg(if is_local {
-                        p.accent_soft
-                    } else if paused_stream {
-                        p.amber_soft
-                    } else {
-                        p.bg_card
-                    })
-                    .border_1()
-                    .border_color(if is_local {
-                        p.accent_border_strong
-                    } else if paused_stream {
-                        p.amber_border
-                    } else {
-                        p.border_strong
-                    })
-                    .claim_touches(TouchClaim::on_move().ask(|req: &ClaimRequest| {
-                        if req
-                            .event
-                            .gesture
-                            .delta
-                            .x
-                            .0
-                            .hypot(req.event.gesture.delta.y.0)
-                            >= 2.0
-                        {
-                            req.claim();
-                        }
-                    }))
-                    .keep_touches(true)
-                    .on_responder_grant(move |ev: &ResponderEvent| {
-                        pan_drag.set(None);
-                        drag.set(Some(DeskDrag {
-                            index,
-                            node: node_bytes,
-                            start: [ev.page.x.0, ev.page.y.0],
-                            delta: [0.0, 0.0],
-                        }));
-                    })
-                    .on_responder_move(move |ev: &ResponderEvent| {
-                        drag.update(|d| {
-                            if let Some(d) = d
-                                .as_mut()
-                                .filter(|d| d.index == index && d.node == node_bytes)
-                            {
-                                d.delta = [ev.page.x.0 - d.start[0], ev.page.y.0 - d.start[1]];
-                            }
-                        });
-                    })
-                    .on_responder_release(move |ev: &ResponderEvent| {
-                        let Some(active_drag) = drag
-                            .get_untracked()
-                            .filter(|d| d.index == index && d.node == node_bytes)
-                        else {
-                            return;
-                        };
-                        let dx = ((ev.page.x.0 - active_drag.start[0]) / scale).round() as i32;
-                        let dy = ((ev.page.y.0 - active_drag.start[1]) / scale).round() as i32;
-                        spawn(async move {
-                            if drag.get_untracked() != Some(active_drag) {
-                                return;
-                            }
-                            drag.set(None);
-                            draft.update(|d| {
-                                let Some(pl) = d
-                                    .placements
-                                    .get_mut(active_drag.index)
-                                    .filter(|p| p.node.as_bytes() == &active_drag.node)
-                                else {
-                                    return;
-                                };
-                                pl.offset.x = pl.offset.x.saturating_add(dx).clamp(-1_000_000, 1_000_000);
-                                pl.offset.y = pl.offset.y.saturating_add(dy).clamp(-1_000_000, 1_000_000);
-                                snap_placements(
-                                    &mut d.placements,
-                                    active_drag.index,
-                                    (14.0 / scale) as i32,
-                                );
-                            });
-                            notice.set(None);
-                        });
-                    })
-                    .on_responder_terminate(move |_: &ResponderEvent| {
-                        if drag
-                            .get_untracked()
-                            .is_some_and(|d| d.index == index && d.node == node_bytes)
-                        {
-                            drag.set(None);
-                        }
+                // Render each rigid host group
+                for (index, placement) in current.placements.iter().enumerate() {
+                    let Some(tile_rect) = placement_rect(placement) else {
+                        continue;
+                    };
+                    let Some(local_bounds) = DeskRect::bounds(&placement.monitors) else {
+                        continue;
+                    };
+                    let host_id = placement.node.to_string();
+                    let is_local = lid.as_deref() == Some(host_id.as_str());
+                    let peer_key = placement.node;
+                    let node_bytes = *placement.node.as_bytes();
+                    let host_label = ui
+                        .state
+                        .with_untracked(|s| crate::peer_label(&s.devices, &host_id));
+                    let (c1, c2, c3) = wallpaper_palette(&host_id);
+                    let paused_stream = ui.state.with_untracked(|s| {
+                        s.desktop_input
+                            .status()
+                            .suspended_for_stream
+                            .contains(&peer_key)
                     });
 
-                // Render monitors inside rigid host group
-                for (mi, mon) in placement.monitors.iter().enumerate() {
-                    let mx = 6.0 + (mon.left - local_bounds.left) as f32 * scale;
-                    let my = 6.0 + (mon.top - local_bounds.top) as f32 * scale;
-                    let mw = ((mon.right - mon.left) as f32 * scale).max(36.0);
-                    let mh = ((mon.bottom - mon.top) as f32 * scale).max(28.0);
-                    let res = format!("{}×{}", mon.right - mon.left, mon.bottom - mon.top);
+                    let gx = origin_x + (tile_rect.left - bounds.left) as f32 * scale;
+                    let gy = origin_y + (tile_rect.top - bounds.top) as f32 * scale;
+                    let gw = ((tile_rect.right - tile_rect.left) as f32 * scale).max(60.0);
+                    let gh = ((tile_rect.bottom - tile_rect.top) as f32 * scale).max(40.0);
 
-                    group = group.child(
-                        view()
-                            .absolute()
-                            .left(px(mx))
-                            .top(px(my))
-                            .w(px(mw))
-                            .h(px(mh))
-                            .p(px(5.0))
-                            .rounded(px(9.0))
-                            .border(px(2.5))
-                            .border_color(if is_local {
-                                p.accent
-                            } else if dark {
-                                p.border_strong
-                            } else {
-                                p.terminal_border
-                            })
-                            .bg_linear_to_br()
-                            .gradient_from(c1)
-                            .gradient_via(c2)
-                            .gradient_to(c3)
-                            .flex_col()
-                            .justify_between()
-                            .overflow_hidden()
-                            .pointer_events(PointerEvents::None)
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        view()
-                                            .px(px(5.0))
-                                            .py(px(1.0))
-                                            .rounded(px(4.0))
-                                            .bg(Color::rgba(15, 23, 42, 174))
-                                            .child(
-                                                text(format!("{}", mi + 1))
-                                                    .text_size(px(9.5))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(p.stream_text),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                (mh >= 48.0).then(|| {
-                                    view()
-                                        .w(relative(0.66))
-                                        .h(px(14.0))
-                                        .rounded(px(3.0))
-                                        .bg(Color::rgba(255, 255, 255, 38))
-                                        .self_center()
-                                }),
-                            )
-                            .child(
-                                (mw >= 74.0 && mh >= 42.0).then(|| {
-                                    text(res)
-                                        .text_size(px(9.0))
-                                        .text_color(p.stream_text)
-                                        .self_end()
-                                }),
-                            ),
-                    );
-                }
-
-                // Floating top host capsule tag + undock `×` for remote hosts
-                let mut tag = view()
-                    .absolute()
-                    .top(px(-26.0))
-                    .left(px(4.0))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(5.0))
-                    .px(px(9.0))
-                    .py(px(3.0))
-                    .rounded_full()
-                    .bg(if is_local { p.accent } else { p.bg_card })
-                    .border_1()
-                    .border_color(if is_local { p.accent } else { p.border_strong })
-                    .shadow([BoxShadow {
-                        offset_y: px(2.0),
-                        blur: px(6.0),
-                        color: if dark {
-                            Color::rgba(0, 0, 0, 72)
-                        } else {
-                            Color::rgba(15, 23, 42, 24)
-                        },
-                        ..BoxShadow::default()
-                    }])
-                    .child(
-                        text(if is_local {
-                            format!("{host_label} · 本机")
-                        } else {
-                            host_label
+                    let mut group = view()
+                        .absolute()
+                        .w(px(gw + 12.0))
+                        .h(px(gh + 12.0))
+                        .left(move || {
+                            let [pan_x, _] = pan.get();
+                            px(gx + pan_x - 6.0
+                                + drag
+                                    .get()
+                                    .filter(|d| d.index == index && d.node == node_bytes)
+                                    .map_or(0.0, |d| d.delta[0]))
                         })
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if is_local { p.on_accent } else { p.text_1 }),
-                    );
-
-                if !is_local {
-                    tag = tag.child(
-                        button()
-                            .accessibility_label(Some(SharedString::from("移出桌垫")))
-                            .size(px(16.0))
-                            .rounded_full()
-                            .bg(p.bg_subtle)
-                            .hover(|s| s.bg(p.red_soft))
-                            .items_center()
-                            .justify_center()
-                            .on_press(move || {
+                        .top(move || {
+                            let [_, pan_y] = pan.get();
+                            px(gy + pan_y - 6.0
+                                + drag
+                                    .get()
+                                    .filter(|d| d.index == index && d.node == node_bytes)
+                                    .map_or(0.0, |d| d.delta[1]))
+                        })
+                        .rounded(px(14.0))
+                        .bg(if is_local {
+                            p.accent_soft
+                        } else if paused_stream {
+                            p.amber_soft
+                        } else {
+                            p.bg_card
+                        })
+                        .border_1()
+                        .border_color(if is_local {
+                            p.accent_border_strong
+                        } else if paused_stream {
+                            p.amber_border
+                        } else {
+                            p.border_strong
+                        })
+                        .claim_touches(TouchClaim::on_move().ask(|req: &ClaimRequest| {
+                            if req
+                                .event
+                                .gesture
+                                .delta
+                                .x
+                                .0
+                                .hypot(req.event.gesture.delta.y.0)
+                                >= 2.0
+                            {
+                                req.claim();
+                            }
+                        }))
+                        .keep_touches(true)
+                        .on_responder_grant(move |ev: &ResponderEvent| {
+                            pan_drag.set(None);
+                            drag.set(Some(DeskDrag {
+                                index,
+                                node: node_bytes,
+                                start: [ev.page.x.0, ev.page.y.0],
+                                delta: [0.0, 0.0],
+                            }));
+                        })
+                        .on_responder_move(move |ev: &ResponderEvent| {
+                            drag.update(|d| {
+                                if let Some(d) = d
+                                    .as_mut()
+                                    .filter(|d| d.index == index && d.node == node_bytes)
+                                {
+                                    d.delta = [ev.page.x.0 - d.start[0], ev.page.y.0 - d.start[1]];
+                                }
+                            });
+                        })
+                        .on_responder_release(move |ev: &ResponderEvent| {
+                            let Some(active_drag) = drag
+                                .get_untracked()
+                                .filter(|d| d.index == index && d.node == node_bytes)
+                            else {
+                                return;
+                            };
+                            let dx = ((ev.page.x.0 - active_drag.start[0]) / scale).round() as i32;
+                            let dy = ((ev.page.y.0 - active_drag.start[1]) / scale).round() as i32;
+                            spawn(async move {
+                                if drag.get_untracked() != Some(active_drag) {
+                                    return;
+                                }
+                                drag.set(None);
                                 draft.update(|d| {
-                                    d.placements.retain(|pl| pl.node != peer_key);
+                                    let Some(pl) = d
+                                        .placements
+                                        .get_mut(active_drag.index)
+                                        .filter(|p| p.node.as_bytes() == &active_drag.node)
+                                    else {
+                                        return;
+                                    };
+                                    pl.offset.x =
+                                        pl.offset.x.saturating_add(dx).clamp(-1_000_000, 1_000_000);
+                                    pl.offset.y =
+                                        pl.offset.y.saturating_add(dy).clamp(-1_000_000, 1_000_000);
+                                    snap_placements(
+                                        &mut d.placements,
+                                        active_drag.index,
+                                        (14.0 / scale) as i32,
+                                    );
                                 });
                                 notice.set(None);
-                            })
-                            .child(
-                                text("×")
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text_2),
-                            ),
-                    );
-                }
-
-                group = group.child(tag);
-                canvas = canvas.child(group);
-            }
-
-            // Shared-edge glowing blue seam lines
-            for (i, a) in current.placements.iter().enumerate() {
-                for b in &current.placements[i + 1..] {
-                    let from = a.node;
-                    let to = b.node;
-                    for seam in a.shared_edges(b) {
-                        let sx = origin_x + (seam.left - bounds.left) as f32 * scale;
-                        let sy = origin_y + (seam.top - bounds.top) as f32 * scale;
-                        let sw = ((seam.right - seam.left) as f32 * scale).max(3.0);
-                        let sh = ((seam.bottom - seam.top) as f32 * scale).max(3.0);
-                        let seam_color = ui.state.with_untracked(|s| {
-                            let st = s.desktop_input.status();
-                            if st.suspended_for_stream.contains(&from)
-                                || st.suspended_for_stream.contains(&to)
+                            });
+                        })
+                        .on_responder_terminate(move |_: &ResponderEvent| {
+                            if drag
+                                .get_untracked()
+                                .is_some_and(|d| d.index == index && d.node == node_bytes)
                             {
-                                p.amber
-                            } else if st.enabled {
-                                p.accent
-                            } else {
-                                p.dot_offline
+                                drag.set(None);
                             }
                         });
-                        canvas = canvas
-                            .child(
-                                view()
-                                    .absolute()
-                                    .left(px(sx - 3.5))
-                                    .top(px(sy - 3.5))
-                                    .w(px(sw + 7.0))
-                                    .h(px(sh + 7.0))
-                                    .rounded_full()
-                                    .bg(p.accent_border)
-                                    .opacity(move || {
-                                        if drag.get().is_some() {
-                                            0.0_f32
-                                        } else {
-                                            1.0_f32
-                                        }
-                                    })
-                                    .pointer_events(PointerEvents::None),
-                            )
-                            .child(
-                                view()
-                                    .absolute()
-                                    .left(px(sx - 1.5))
-                                    .top(px(sy - 1.5))
-                                    .w(px(sw + 3.0))
-                                    .h(px(sh + 3.0))
-                                    .rounded_full()
-                                    .bg(seam_color)
-                                    .opacity(move || {
-                                        if drag.get().is_some() {
-                                            0.0_f32
-                                        } else {
-                                            1.0_f32
-                                        }
-                                    })
-                                    .pointer_events(PointerEvents::None),
-                            );
+
+                    // Render monitors inside rigid host group
+                    for (mi, mon) in placement.monitors.iter().enumerate() {
+                        let mx = 6.0 + (mon.left - local_bounds.left) as f32 * scale;
+                        let my = 6.0 + (mon.top - local_bounds.top) as f32 * scale;
+                        let mw = ((mon.right - mon.left) as f32 * scale).max(36.0);
+                        let mh = ((mon.bottom - mon.top) as f32 * scale).max(28.0);
+                        let res = format!("{}×{}", mon.right - mon.left, mon.bottom - mon.top);
+
+                        group = group.child(
+                            view()
+                                .absolute()
+                                .left(px(mx))
+                                .top(px(my))
+                                .w(px(mw))
+                                .h(px(mh))
+                                .p(px(5.0))
+                                .rounded(px(9.0))
+                                .border(px(2.5))
+                                .border_color(if is_local {
+                                    p.accent
+                                } else if dark {
+                                    p.border_strong
+                                } else {
+                                    p.terminal_border
+                                })
+                                .bg_linear_to_br()
+                                .gradient_from(c1)
+                                .gradient_via(c2)
+                                .gradient_to(c3)
+                                .flex_col()
+                                .justify_between()
+                                .overflow_hidden()
+                                .pointer_events(PointerEvents::None)
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            view()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(Color::rgba(15, 23, 42, 174))
+                                                .child(
+                                                    text(format!("{}", mi + 1))
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(p.stream_text),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    (mh >= 48.0).then(|| {
+                                        view()
+                                            .w(relative(0.66))
+                                            .h(px(14.0))
+                                            .rounded(px(3.0))
+                                            .bg(Color::rgba(255, 255, 255, 38))
+                                            .self_center()
+                                    }),
+                                )
+                                .child(
+                                    (mw >= 74.0 && mh >= 42.0).then(|| {
+                                        text(res)
+                                            .text_size(px(9.0))
+                                            .text_color(p.stream_text)
+                                            .self_end()
+                                    }),
+                                ),
+                        );
+                    }
+
+                    // Floating top host capsule tag + undock `×` for remote hosts
+                    let mut tag = view()
+                        .absolute()
+                        .top(px(-26.0))
+                        .left(px(4.0))
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .px(px(9.0))
+                        .py(px(3.0))
+                        .rounded_full()
+                        .bg(if is_local { p.accent } else { p.bg_card })
+                        .border_1()
+                        .border_color(if is_local { p.accent } else { p.border_strong })
+                        .shadow([BoxShadow {
+                            offset_y: px(2.0),
+                            blur: px(6.0),
+                            color: if dark {
+                                Color::rgba(0, 0, 0, 72)
+                            } else {
+                                Color::rgba(15, 23, 42, 24)
+                            },
+                            ..BoxShadow::default()
+                        }])
+                        .child(
+                            text(if is_local {
+                                format!("{host_label} · 本机")
+                            } else {
+                                host_label
+                            })
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_local { p.on_accent } else { p.text_1 }),
+                        );
+
+                    if !is_local {
+                        tag = tag.child(
+                            button()
+                                .accessibility_label(Some(SharedString::from("移出桌垫")))
+                                .size(px(16.0))
+                                .rounded_full()
+                                .bg(p.bg_subtle)
+                                .hover(|s| s.bg(p.red_soft))
+                                .items_center()
+                                .justify_center()
+                                .on_press(move || {
+                                    draft.update(|d| {
+                                        d.placements.retain(|pl| pl.node != peer_key);
+                                    });
+                                    notice.set(None);
+                                })
+                                .child(
+                                    text("×")
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.text_2),
+                                ),
+                        );
+                    }
+
+                    group = group.child(tag);
+                    layer = layer.child(group);
+                }
+
+                // Shared-edge glowing blue seam lines
+                for (i, a) in current.placements.iter().enumerate() {
+                    for b in &current.placements[i + 1..] {
+                        let from = a.node;
+                        let to = b.node;
+                        for seam in a.shared_edges(b) {
+                            let sx = origin_x + (seam.left - bounds.left) as f32 * scale;
+                            let sy = origin_y + (seam.top - bounds.top) as f32 * scale;
+                            let sw = ((seam.right - seam.left) as f32 * scale).max(3.0);
+                            let sh = ((seam.bottom - seam.top) as f32 * scale).max(3.0);
+                            let seam_color = ui.state.with_untracked(|s| {
+                                let st = s.desktop_input.status();
+                                if st.suspended_for_stream.contains(&from)
+                                    || st.suspended_for_stream.contains(&to)
+                                {
+                                    p.amber
+                                } else if st.enabled {
+                                    p.accent
+                                } else {
+                                    p.dot_offline
+                                }
+                            });
+                            layer = layer
+                                .child(
+                                    view()
+                                        .absolute()
+                                        .left(move || px(sx + pan.get()[0] - 3.5))
+                                        .top(move || px(sy + pan.get()[1] - 3.5))
+                                        .w(px(sw + 7.0))
+                                        .h(px(sh + 7.0))
+                                        .rounded_full()
+                                        .bg(p.accent_border)
+                                        .opacity(move || {
+                                            if drag.get().is_some() {
+                                                0.0_f32
+                                            } else {
+                                                1.0_f32
+                                            }
+                                        })
+                                        .pointer_events(PointerEvents::None),
+                                )
+                                .child(
+                                    view()
+                                        .absolute()
+                                        .left(move || px(sx + pan.get()[0] - 1.5))
+                                        .top(move || px(sy + pan.get()[1] - 1.5))
+                                        .w(px(sw + 3.0))
+                                        .h(px(sh + 3.0))
+                                        .rounded_full()
+                                        .bg(seam_color)
+                                        .opacity(move || {
+                                            if drag.get().is_some() {
+                                                0.0_f32
+                                            } else {
+                                                1.0_f32
+                                            }
+                                        })
+                                        .pointer_events(PointerEvents::None),
+                                );
+                        }
                     }
                 }
-            }
 
-            canvas.into_element()
-        });
+                layer.into_element()
+            }));
 
         // Bottom Undocked Devices Tray
         let undocked_tray = dynamic(move || {
@@ -2957,17 +2963,32 @@ fn dispatch_inbound_daily_batch(
         ));
     }
 
-    #[cfg(any(windows, test, not(feature = "host-runtime")))]
     if !is_headless {
-        ui.send(Action::DesktopInput(
-            crate::desktop_input::Action::Permit {
-                peer: peer_id.to_owned(),
+        let has_local_acl = ui.state.with_untracked(|s| {
+            s.host_features
+                .as_ref()
+                .and_then(|f| f.local_acl.as_ref())
+                .is_some()
+        });
+        if let Some(nid) = peer_node_id {
+            ui.send(Action::SetLocalServicePeerRule {
+                service: AclService::DesktopInput,
+                peer: nid,
                 allowed,
-            },
-        ));
+            });
+        }
+        #[cfg(any(windows, test, not(feature = "host-runtime")))]
+        if !has_local_acl || peer_node_id.is_none() {
+            ui.send(Action::DesktopInput(
+                crate::desktop_input::Action::Permit {
+                    peer: peer_id.to_owned(),
+                    allowed,
+                },
+            ));
+        }
+        #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+        let _ = has_local_acl;
     }
-    #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
-    let _ = is_headless;
 
     ui.send(Action::ClipboardAccess(peer_id.to_owned(), allowed));
 
@@ -3594,12 +3615,27 @@ fn render_device_inbound_subpage(
                         !supported || !local_enabled,
                         false,
                         move |next| {
-                            ui.send(Action::DesktopInput(
-                                crate::desktop_input::Action::Permit {
-                                    peer: peer_for_toggle.clone(),
+                            let has_local_acl = ui.state.with_untracked(|s| {
+                                s.host_features
+                                    .as_ref()
+                                    .and_then(|f| f.local_acl.as_ref())
+                                    .is_some()
+                            });
+                            if let Some(nid) = peer_node_id {
+                                ui.send(Action::SetLocalServicePeerRule {
+                                    service: AclService::DesktopInput,
+                                    peer: nid,
                                     allowed: next,
-                                },
-                            ));
+                                });
+                            }
+                            if !has_local_acl || peer_node_id.is_none() {
+                                ui.send(Action::DesktopInput(
+                                    crate::desktop_input::Action::Permit {
+                                        peer: peer_for_toggle.clone(),
+                                        allowed: next,
+                                    },
+                                ));
+                            }
                         },
                         p,
                     )

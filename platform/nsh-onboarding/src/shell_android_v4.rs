@@ -29,7 +29,7 @@ use crate::{
     AddDeviceSheetPage, NotifSheetPage, Overlay, Route, SettingsSheetPage, Ui,
     diag_slots::{
         DiagStepTone, PeerHealthTone, capability_fault_hint, evaluate_topbar_health,
-        peer_health_badge, render_global_fault_banner,
+        peer_health_badge,
     },
     node::{Action, Snapshot},
     settings_sheet_v4::acl_peer_allowed,
@@ -150,6 +150,40 @@ pub(crate) fn render_screen(ui: Ui, p: UiPalette) -> AnyElement {
         )
     });
     let show_fab = computed(move || ui.route.get() == Route::Devices);
+    let fault_banner_kind = computed(move || {
+        let summary = evaluate_topbar_health(ui);
+        if !summary.has_blocking_fault {
+            return None;
+        }
+        match summary.pill_label.as_str() {
+            "后台服务未运行" => {
+                let service_attached = ui.state.with(|s| s.runtime_mode.is_service_attached());
+                Some(AndroidFaultBanner::ServiceDown { service_attached })
+            }
+            "未连接网络" => {
+                let dismissed = ui
+                    .dismissed_global_banners
+                    .with(|set| set.contains("banner:no_interface"));
+                (!dismissed).then_some(AndroidFaultBanner::NoInterface)
+            }
+            "需网络认证" => {
+                let dismissed = ui
+                    .dismissed_global_banners
+                    .with(|set| set.contains("banner:captive_portal"));
+                (!dismissed).then_some(AndroidFaultBanner::CaptivePortal)
+            }
+            _ => None,
+        }
+    });
+    let home_relay_strip_state = computed(move || {
+        if ui.route.get() != Route::Devices {
+            return None;
+        }
+        home_relay_status_target(ui)
+    });
+    let home_relay_peer = computed(move || {
+        home_relay_strip_state.with(|opt| opt.as_ref().map(|(id, _, _)| id.clone()))
+    });
 
     let main_stage = view()
         .relative()
@@ -159,14 +193,14 @@ pub(crate) fn render_screen(ui: Ui, p: UiPalette) -> AnyElement {
         .min_h(px(0.0))
         .overflow_hidden()
         .child(dynamic(move || {
-            render_global_fault_banner(ui, ui.skin(), p)
+            fault_banner_kind
+                .get()
+                .map(|kind| render_android_fault_banner(ui, kind, p))
         }))
         .child(dynamic(move || {
-            if ui.route.get() == Route::Devices {
-                home_relay_status_strip(ui, p)
-            } else {
-                None
-            }
+            home_relay_peer.get().map(|peer_id| {
+                render_home_relay_status_strip(ui, peer_id, home_relay_strip_state, p)
+            })
         }))
         .child(
             view()
@@ -264,7 +298,18 @@ fn pending_leave_confirm_sheet(ui: Ui, target: Route, p: UiPalette) -> AnyElemen
                         .active(|s| s.opacity(0.86))
                         .items_center()
                         .justify_center()
-                        .on_press(move || ui.force_navigate(discard_target.clone()))
+                        .on_press(move || {
+                            let reopen_diag = ui.route.get_untracked()
+                                == Route::SettingsPage(SettingsSheetPage::RelayFromDiag)
+                                && ui.settings_relay_return_route.get_untracked().as_ref()
+                                    == Some(&discard_target);
+                            ui.net_policy_dirty.set(false);
+                            ui.settings_relay_return_route.set(None);
+                            ui.force_navigate(discard_target.clone());
+                            if reopen_diag {
+                                ui.open_diag(None);
+                            }
+                        })
                         .child(
                             text("放弃并离开")
                                 .text_size(px(13.5))
@@ -283,7 +328,182 @@ fn pending_leave_confirm_sheet(ui: Ui, target: Route, p: UiPalette) -> AnyElemen
     )
 }
 
-fn home_relay_status_strip(ui: Ui, p: UiPalette) -> Option<View> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AndroidFaultBanner {
+    ServiceDown { service_attached: bool },
+    NoInterface,
+    CaptivePortal,
+}
+
+fn render_android_fault_banner(ui: Ui, kind: AndroidFaultBanner, p: UiPalette) -> View {
+    let (is_red, title, detail, primary_label, dismiss_key): (
+        bool,
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+    ) = match kind {
+        AndroidFaultBanner::ServiceDown { .. } => (
+            true,
+            "后台服务未运行",
+            "无法连接到 MioCube 后台服务，跨设备同步暂不可用。",
+            {
+                #[cfg(windows)]
+                {
+                    "启动服务"
+                }
+                #[cfg(not(windows))]
+                {
+                    "立即重连"
+                }
+            },
+            None,
+        ),
+        AndroidFaultBanner::NoInterface => (
+            true,
+            "未检测到 Wi-Fi 或有线网络",
+            "请连接 Wi-Fi 或网线，恢复后自动重连设备。",
+            "重新检测",
+            Some("banner:no_interface"),
+        ),
+        AndroidFaultBanner::CaptivePortal => (
+            false,
+            "当前 Wi-Fi 需要网页登录认证",
+            "请先在浏览器完成认证登录，再点击重新检测。",
+            "重新检测",
+            Some("banner:captive_portal"),
+        ),
+    };
+
+    let (bg, border, ink, btn_bg, btn_fg) = if is_red {
+        (p.red_soft, p.red_border, p.red_ink, p.red, p.on_red)
+    } else {
+        (
+            p.amber_soft,
+            p.amber_border,
+            p.amber_ink,
+            p.bg_elevated,
+            p.amber_ink,
+        )
+    };
+
+    let mut action_btn = button()
+        .accessibility_label(Some(SharedString::from(primary_label)))
+        .flex_shrink_0()
+        .min_h(px(48.0))
+        .min_w(px(48.0))
+        .px(px(16.0))
+        .rounded_full()
+        .bg(btn_bg)
+        .items_center()
+        .justify_center()
+        .active(|s| s.opacity(0.84))
+        .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+        .on_press(move || match kind {
+            AndroidFaultBanner::ServiceDown {
+                #[cfg(windows)]
+                service_attached,
+                #[cfg(not(windows))]
+                service_attached: _,
+            } => {
+                #[cfg(windows)]
+                if service_attached {
+                    ui.send(Action::ControlBackgroundService(true));
+                } else {
+                    ui.send(Action::Retry);
+                }
+                #[cfg(not(windows))]
+                ui.send(Action::Retry);
+            }
+            AndroidFaultBanner::NoInterface | AndroidFaultBanner::CaptivePortal => {
+                ui.send(Action::RunNetcheck);
+            }
+        })
+        .child(
+            text(primary_label)
+                .tabular_nums()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(btn_fg),
+        );
+    if !is_red {
+        action_btn = action_btn.border_1().border_color(p.amber_border);
+    }
+
+    let mut controls = view()
+        .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(6.0))
+        .child(action_btn);
+
+    if let Some(key) = dismiss_key {
+        controls = controls.child(
+            button()
+                .accessibility_label(Some(SharedString::from("关闭此提示")))
+                .size(px(48.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(Color::TRANSPARENT)
+                .hover(move |s| s.bg(if is_red { p.red_border } else { p.amber_border }))
+                .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+                .items_center()
+                .justify_center()
+                .on_press(move || ui.dismiss_global_banner(key.to_owned()))
+                .child(icon_view(UiIcon::Close, 16.0, ink)),
+        );
+    }
+
+    view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .mx(px(16.0))
+        .mt(px(6.0))
+        .mb(px(4.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(px(20.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(9.0))
+                .flex_1()
+                .min_w(px(180.0))
+                .child(icon_view(UiIcon::Warning, 16.0, ink))
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(1.0))
+                        .child(
+                            text(title)
+                                .tabular_nums()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ink)
+                                .truncate(),
+                        )
+                        .child(
+                            text(detail)
+                                .tabular_nums()
+                                .text_size(px(11.5))
+                                .text_color(ink)
+                                .truncate(),
+                        ),
+                ),
+        )
+        .child(controls)
+}
+
+fn home_relay_status_target(ui: Ui) -> Option<(String, String, String)> {
     let (paused, non_own_peers) = ui.state.with(|s| {
         if s.network_paused {
             return (true, Vec::new());
@@ -307,7 +527,7 @@ fn home_relay_status_strip(ui: Ui, p: UiPalette) -> Option<View> {
         return None;
     }
 
-    let (peer_id, peer_name, path_text) = non_own_peers.into_iter().find_map(|(id, name)| {
+    non_own_peers.into_iter().find_map(|(id, name)| {
         let badge = peer_health_badge(ui, &id);
         let route_label = ui.snapshot_peer_route_label(&id);
         let is_relay = badge.tone == PeerHealthTone::SlowRelay
@@ -330,92 +550,102 @@ fn home_relay_status_strip(ui: Ui, p: UiPalette) -> Option<View> {
         } else {
             None
         }
-    })?;
+    })
+}
 
-    let status_text = format!("{peer_name} · {path_text}");
+fn render_home_relay_status_strip(
+    ui: Ui,
+    peer_id: String,
+    strip_state: Memo<Option<(String, String, String)>>,
+    p: UiPalette,
+) -> View {
     let diag_peer = peer_id.clone();
     let reprobe_peer = peer_id;
 
-    Some(
-        view()
-            .flex_row()
-            .flex_shrink_0()
-            .items_center()
-            .justify_between()
-            .gap(px(6.0))
-            .mx(px(16.0))
-            .mt(px(4.0))
-            .mb(px(2.0))
-            .px(px(6.0))
-            .min_h(px(52.0))
-            .rounded(px(18.0))
-            .bg(p.amber_soft)
-            .border_1()
-            .border_color(p.amber_border)
-            .child(
-                button()
-                    .accessibility_label(Some(SharedString::from("查看此设备连接诊断与中继状态")))
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
+    view()
+        .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .mx(px(16.0))
+        .mt(px(4.0))
+        .mb(px(2.0))
+        .px(px(6.0))
+        .min_h(px(52.0))
+        .rounded(px(18.0))
+        .bg(p.amber_soft)
+        .border_1()
+        .border_color(p.amber_border)
+        .child(
+            button()
+                .accessibility_label(Some(SharedString::from("查看此设备连接诊断与中继状态")))
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(48.0))
+                .px(px(8.0))
+                .rounded(px(14.0))
+                .bg(Color::TRANSPARENT)
+                .active(|s| s.opacity(0.8))
+                .on_press(move || {
+                    ui.open_diag(Some(diag_peer.clone()));
+                })
+                .child(view().size(px(8.0)).flex_shrink_0().rounded_full().bg(p.amber))
+                .child(
+                    text(move || {
+                        strip_state.with(|opt| {
+                            opt.as_ref()
+                                .map(|(_, name, path)| format!("{name} · {path}"))
+                                .unwrap_or_default()
+                        })
+                    })
+                    .tabular_nums()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.amber_ink)
+                    .truncate()
                     .flex_1()
-                    .min_w(px(0.0))
-                    .min_h(px(48.0))
-                    .px(px(8.0))
-                    .rounded(px(14.0))
-                    .bg(Color::TRANSPARENT)
-                    .active(|s| s.opacity(0.8))
-                    .on_press(move || {
-                        ui.open_diag(Some(diag_peer.clone()));
-                    })
-                    .child(view().size(px(8.0)).flex_shrink_0().rounded_full().bg(p.amber))
-                    .child(
-                        text(status_text)
-                            .tabular_nums()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.amber_ink)
-                            .truncate()
-                            .flex_1()
-                            .min_w(px(0.0)),
-                    ),
-            )
-            .child(
-                button()
-                    .accessibility_label(Some(SharedString::from("重新探测直连")))
-                    .flex_shrink_0()
-                    .min_h(px(48.0))
-                    .min_w(px(48.0))
-                    .px(px(6.0))
-                    .rounded_full()
-                    .bg(Color::TRANSPARENT)
-                    .active(|s| s.opacity(0.84))
-                    .items_center()
-                    .justify_center()
-                    .on_press(move || {
-                        ui.send(Action::ReprobeMemberDirect {
-                            peer_id: reprobe_peer.clone(),
-                        });
-                    })
-                    .child(
-                        view()
-                            .h(px(34.0))
-                            .px(px(12.0))
-                            .rounded_full()
-                            .bg(p.bg_card)
-                            .border_1()
-                            .border_color(p.amber_border)
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                text("重测直连")
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.amber_ink),
-                            ),
-                    ),
-            ),
-    )
+                    .min_w(px(0.0)),
+                ),
+        )
+        .child(
+            button()
+                .accessibility_label(Some(SharedString::from("重新探测直连")))
+                .flex_shrink_0()
+                .min_h(px(48.0))
+                .min_w(px(48.0))
+                .px(px(6.0))
+                .rounded_full()
+                .bg(Color::TRANSPARENT)
+                .active(|s| s.opacity(0.84))
+                .items_center()
+                .justify_center()
+                .on_press(move || {
+                    ui.send(Action::ReprobeMemberDirect {
+                        peer_id: reprobe_peer.clone(),
+                    });
+                })
+                .child(
+                    view()
+                        .h(px(34.0))
+                        .px(px(12.0))
+                        .rounded_full()
+                        .bg(p.bg_card)
+                        .border_1()
+                        .border_color(p.amber_border)
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text("重测直连")
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.amber_ink),
+                        ),
+                ),
+        )
 }
 
 fn top_app_bar(ui: Ui, p: UiPalette) -> View {

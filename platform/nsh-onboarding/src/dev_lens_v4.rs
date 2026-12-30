@@ -18,7 +18,7 @@ use std::{
 use miocube_types::{
     NodeId,
     host_ipc::{
-        AclService, ForwardProtocol, ForwardRuleSummary, GuestSummary, ServeRuleProtocol,
+        AclService, ForwardProtocol, ForwardRuleSummary, ServeRuleProtocol,
         TerminalEnvironmentsDto, TerminalProviderConfigDto,
     },
 };
@@ -184,39 +184,7 @@ fn parse_remote_loopback_target(raw: &str) -> Option<(String, u16)> {
 }
 
 fn normalize_web_url(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    if let Some(port) = parse_port_strict(s.strip_prefix(':').unwrap_or(s)) {
-        return Some(format!("http://127.0.0.1:{port}"));
-    }
-    let candidate = if s.starts_with("http://") || s.starts_with("https://") {
-        s.to_owned()
-    } else if s.starts_with("HTTP://") || s.starts_with("HTTPS://") {
-        let lower_scheme = if s.len() >= 8 && s[..8].eq_ignore_ascii_case("https://") {
-            format!("https://{}", &s[8..])
-        } else {
-            format!("http://{}", &s[7..])
-        };
-        lower_scheme
-    } else {
-        format!("http://{s}")
-    };
-    let rest = candidate
-        .strip_prefix("http://")
-        .or_else(|| candidate.strip_prefix("https://"))?;
-    if rest.is_empty()
-        || rest.starts_with('/')
-        || rest.starts_with('?')
-        || rest.starts_with('#')
-        || candidate
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\' | '`'))
-    {
-        return None;
-    }
-    Some(candidate.trim_end_matches('/').to_owned())
+    terminal_launch::normalize_http_service_url(raw).ok()
 }
 
 fn short_web_display(url: &str) -> String {
@@ -522,6 +490,38 @@ fn local_web_origins(snapshot: &Snapshot) -> Vec<String> {
         .as_ref()
         .map(|f| f.web_origins.clone())
         .unwrap_or_default()
+}
+
+fn local_web_trust_roots_pem(snapshot: &Snapshot) -> Vec<String> {
+    if !snapshot.web_trust_roots_pem.is_empty() {
+        snapshot.web_trust_roots_pem.clone()
+    } else {
+        snapshot
+            .host_features
+            .as_ref()
+            .map(|f| f.web_trust_roots_pem.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn local_is_admin(snapshot: &Snapshot) -> bool {
+    snapshot.administrator || snapshot.devices.iter().any(|d| d.own && d.administrator)
+}
+
+fn local_guest_service_enabled(snapshot: &Snapshot, service: AclService) -> bool {
+    match service {
+        AclService::Terminal => local_terminal_enabled(snapshot),
+        AclService::TcpForward => serve_master_state(snapshot).tcp_enabled,
+        AclService::UdpForward => serve_master_state(snapshot).udp_enabled,
+        AclService::Web => local_web_enabled(snapshot),
+        _ => snapshot
+            .host_features
+            .as_ref()
+            .and_then(|f| f.local_acl.as_ref())
+            .and_then(|acl| acl.services.iter().find(|s| s.service == service))
+            .map(|s| s.enabled)
+            .unwrap_or(false),
+    }
 }
 
 fn local_peer_acl_allowed(snapshot: &Snapshot, service: AclService, peer: &NodeId) -> bool {
@@ -1637,6 +1637,12 @@ fn render_l1_inbound_strip(ui: Ui, skin: PlatformSkin, p: UiPalette) -> AnyEleme
                                 ui.send(Action::SetLocalServiceEnabled {
                                     service: AclService::UdpForward,
                                     enabled: next,
+                                });
+                            }
+                            if !next && web_on {
+                                ui.send(Action::SetLocalServiceEnabled {
+                                    service: AclService::Web,
+                                    enabled: false,
                                 });
                             }
                         },
@@ -3449,6 +3455,13 @@ fn render_launcher_picker_modal(
         .justify_end()
         .gap(px(8.0))
         .child(action_button(
+            "取消",
+            ButtonVariant::Secondary,
+            true,
+            move || open.set(false),
+            p,
+        ))
+        .child(action_button(
             "完成",
             ButtonVariant::Primary,
             true,
@@ -3779,20 +3792,34 @@ fn render_peer_drawer(ui: Ui, peer_id: String, skin: PlatformSkin, p: UiPalette)
     let ws_err = signal(Option::<String>::None);
     let confirm_kill = signal(Option::<String>::None);
 
-    dynamic(move || {
-        let pid = peer_id.clone();
-        let peer_info = ui.state.with(|s| {
-            let dev = s.devices.iter().find(|d| d.id == pid)?;
+    let pid_caps = peer_id.clone();
+    let peer_caps_memo = computed(move || {
+        ui.state.with(|s| {
+            let dev = s.devices.iter().find(|d| d.id == pid_caps)?;
             let name = peer_display_name(dev);
             let (raw_route, connected, _) = crate::devices_v3::device_connection(s, dev);
             let online = connected || raw_route == "链路状态未报告";
             let caps = peer_dev_caps(s, dev);
-            let workspaces = s
-                .terminal_workspaces
-                .get(&pid)
-                .cloned()
-                .unwrap_or_default();
-            let nid = pid.parse::<NodeId>().ok();
+            Some((name, online, caps.term, caps.tcp))
+        })
+    });
+
+    let pid_ws = peer_id.clone();
+    let workspaces_memo = computed(move || {
+        ui.state.with(|s| {
+            s.terminal_workspaces
+                .get(&pid_ws)
+                .map(|w| w.workspaces.clone())
+                .unwrap_or_default()
+        })
+    });
+
+    let pid_acl = peer_id.clone();
+    let acl_states_memo = computed(move || {
+        ui.state.with(|s| {
+            let dev = s.devices.iter().find(|d| d.id == pid_acl)?;
+            let name = peer_display_name(dev);
+            let nid = pid_acl.parse::<NodeId>().ok();
             let acl_states: Vec<(AclService, &'static str, bool)> = DEV_ACL_SERVICES
                 .iter()
                 .map(|&(svc, lbl)| {
@@ -3802,296 +3829,604 @@ fn render_peer_drawer(ui: Ui, peer_id: String, skin: PlatformSkin, p: UiPalette)
                     (svc, lbl, allowed)
                 })
                 .collect();
-            Some((name, online, caps, workspaces, nid, acl_states))
+            Some((name, nid, acl_states))
+        })
+    });
+
+    let peer_missing_memo = computed(move || peer_caps_memo.with(Option::is_none));
+    let show_acl_memo = computed(move || acl_subpage.get() && peer_caps_memo.with(Option::is_some));
+    let show_main_memo =
+        computed(move || !acl_subpage.get() && peer_caps_memo.with(Option::is_some));
+    let show_sessions_memo = computed(move || {
+        peer_caps_memo.with(|c| matches!(c, Some((_, true, true, _))))
+    });
+    let show_secondary_memo = computed(move || {
+        peer_caps_memo.with(|c| matches!(c, Some((_, true, _, true))))
+    });
+
+    let pid_create = peer_id.clone();
+    let create_session: Rc<dyn Fn()> = Rc::new(move || {
+        let existing_ws = ui.state.with_untracked(|s| {
+            s.terminal_workspaces
+                .get(&pid_create)
+                .map(|w| w.workspaces.clone())
+                .unwrap_or_default()
         });
-
-        let Some((name, online, caps, workspaces, nid, acl_states)) = peer_info else {
-            return inline_note("该设备当前不在成员列表中。", Tone::Neutral, p).into_element();
+        if existing_ws.len() >= MAX_WORKSPACES_PER_PEER {
+            ws_err.set(Some("已达单机 16 个会话上限。".into()));
+            return;
+        }
+        let raw = ws_draft.get_untracked();
+        let trimmed = raw.trim();
+        let chosen = if trimmed.is_empty() {
+            None
+        } else {
+            if let Err(err) = validate_workspace_name(trimmed) {
+                ws_err.set(Some(err.to_owned()));
+                return;
+            }
+            if existing_ws.iter().any(|w| w == trimmed) {
+                ws_err.set(Some(format!("会话「{trimmed}」已存在。")));
+                return;
+            }
+            Some(trimmed.to_owned())
         };
+        ws_err.set(None);
+        ws_draft.set(String::new());
+        ui.send(Action::CreateTerminalWorkspace {
+            peer: pid_create.clone(),
+            workspace: chosen.clone(),
+        });
+        if let Some(ws_name) = chosen {
+            ui.show_toast(format!("已请求新建会话「{ws_name}」"));
+        } else {
+            ui.show_toast("已请求新建远端 tmux 会话".into());
+        }
+    });
 
-        // Inbound ACL subpage
-        if acl_subpage.get() {
-            let any_allowed = acl_states.iter().any(|(_, _, on)| *on);
-            let mut col = view()
-                .flex_col()
-                .gap(px(10.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(dev_hd_action_btn("← 返回", false, skin, p, move || {
-                            acl_subpage.set(false)
-                        }))
-                        .child(dev_hd_action_btn(
-                            if any_allowed {
-                                "全部禁止"
-                            } else {
-                                "恢复全部允许"
-                            },
-                            nid.is_none(),
-                            skin,
-                            p,
-                            move || {
-                                if let Some(node_id) = nid {
-                                    let target = !any_allowed;
-                                    for &(svc, _) in &DEV_ACL_SERVICES {
+    let missing_view = when(
+        move || peer_missing_memo.get(),
+        move || inline_note("该设备当前不在成员列表中。", Tone::Neutral, p),
+    );
+
+    let acl_subpage_view = when(
+        move || show_acl_memo.get(),
+        move || {
+            dynamic(move || {
+                let Some((name, nid, acl_states)) = acl_states_memo.get() else {
+                    return view().into_element();
+                };
+                let any_allowed = acl_states.iter().any(|(_, _, on)| *on);
+                let mut col = view()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(dev_hd_action_btn("← 返回", false, skin, p, move || {
+                                acl_subpage.set(false)
+                            }))
+                            .child(dev_hd_action_btn(
+                                if any_allowed {
+                                    "全部禁止"
+                                } else {
+                                    "恢复全部允许"
+                                },
+                                nid.is_none(),
+                                skin,
+                                p,
+                                move || {
+                                    if let Some(node_id) = nid {
+                                        let target = !any_allowed;
+                                        for &(svc, _) in &DEV_ACL_SERVICES {
+                                            ui.send(Action::SetLocalServicePeerRule {
+                                                service: svc,
+                                                peer: node_id,
+                                                allowed: target,
+                                            });
+                                        }
+                                        ui.show_toast(if target {
+                                            format!("已恢复允许 {name} 访问本机开发能力")
+                                        } else {
+                                            format!("已禁止 {name} 访问本机全部开发能力")
+                                        });
+                                    }
+                                },
+                            )),
+                    );
+
+                let mut card = dev_card_surface(skin, p).flex_col().overflow_hidden();
+                for (idx, (svc, label, allowed)) in acl_states.into_iter().enumerate() {
+                    card = card.child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .when(idx > 0, |v| v.border_t_1().border_t_color(p.border))
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .child(
+                                        text(label)
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_1),
+                                    )
+                                    .child(
+                                        text(if allowed { "允许访问" } else { "已禁止" })
+                                            .text_size(px(11.0))
+                                            .text_color(p.text_3),
+                                    ),
+                            )
+                            .child(dev_switch(
+                                label,
+                                move || allowed,
+                                nid.is_none(),
+                                skin,
+                                p,
+                                move |next| {
+                                    if let Some(node_id) = nid {
                                         ui.send(Action::SetLocalServicePeerRule {
                                             service: svc,
                                             peer: node_id,
-                                            allowed: target,
+                                            allowed: next,
                                         });
                                     }
-                                    ui.show_toast(if target {
-                                        format!("已恢复允许 {name} 访问本机开发能力")
-                                    } else {
-                                        format!("已禁止 {name} 访问本机全部开发能力")
-                                    });
-                                }
-                            },
-                        )),
-                );
+                                },
+                            )),
+                    );
+                }
+                col = col.child(card);
+                col.into_element()
+            })
+        },
+    );
 
-            let mut card = dev_card_surface(skin, p).flex_col().overflow_hidden();
-            for (idx, (svc, label, allowed)) in acl_states.into_iter().enumerate() {
-                card = card.child(
+    let pid_list = peer_id.clone();
+    let pid_sec = peer_id.clone();
+    let create_for_main = create_session.clone();
+    let main_view = when(
+        move || show_main_memo.get(),
+        move || {
+            let pid_list_s = pid_list.clone();
+            let create_for_sessions = create_for_main.clone();
+            let sessions_section = when(
+                move || show_sessions_memo.get(),
+                move || {
+                    let create_enter = create_for_sessions.clone();
+                    let create_btn = create_for_sessions.clone();
+                    let pid_ws_list = pid_list_s.clone();
+
                     view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
+                        .flex_col()
                         .gap(px(10.0))
-                        .px(px(12.0))
-                        .py(px(10.0))
-                        .when(idx > 0, |v| v.border_t_1().border_t_color(p.border))
-                        .child(
-                            view()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(
-                                    text(label)
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text_1),
-                                )
-                                .child(
-                                    text(if allowed { "允许访问" } else { "已禁止" })
-                                        .text_size(px(11.0))
-                                        .text_color(p.text_3),
-                                ),
-                        )
-                        .child(dev_switch(
-                            label,
-                            move || allowed,
-                            nid.is_none(),
-                            skin,
-                            p,
-                            move |next| {
-                                if let Some(node_id) = nid {
-                                    ui.send(Action::SetLocalServicePeerRule {
-                                        service: svc,
-                                        peer: node_id,
-                                        allowed: next,
-                                    });
-                                }
-                            },
-                        )),
-                );
-            }
-            col = col.child(card);
-            return col.into_element();
-        }
-
-        // Main Peer Drawer
-        let mut col = view().flex_col().gap(px(12.0));
-
-        // 1. Sessions (N/16)
-        if online && caps.term {
-            let ws_count = workspaces.workspaces.len();
-            let at_cap = ws_count >= MAX_WORKSPACES_PER_PEER;
-            let pid_create = pid.clone();
-            let existing_ws = workspaces.workspaces.clone();
-            let create_session: Rc<dyn Fn()> = Rc::new(move || {
-                if existing_ws.len() >= MAX_WORKSPACES_PER_PEER {
-                    ws_err.set(Some("已达单机 16 个会话上限。".into()));
-                    return;
-                }
-                let raw = ws_draft.get_untracked();
-                let trimmed = raw.trim();
-                let chosen = if trimmed.is_empty() {
-                    None
-                } else {
-                    if let Err(err) = validate_workspace_name(trimmed) {
-                        ws_err.set(Some(err.to_owned()));
-                        return;
-                    }
-                    if existing_ws.iter().any(|w| w == trimmed) {
-                        ws_err.set(Some(format!("会话「{trimmed}」已存在。")));
-                        return;
-                    }
-                    Some(trimmed.to_owned())
-                };
-                ws_err.set(None);
-                ws_draft.set(String::new());
-                ui.send(Action::CreateTerminalWorkspace {
-                    peer: pid_create.clone(),
-                    workspace: chosen.clone(),
-                });
-                if let Some(ws_name) = chosen {
-                    ui.show_toast(format!("已请求新建会话「{ws_name}」"));
-                } else {
-                    ui.show_toast("已请求新建远端 tmux 会话".into());
-                }
-            });
-
-            let create_enter = create_session.clone();
-            let create_btn = create_session.clone();
-
-            col = col
-                .child(drawer_section_label(
-                    format!(
-                        "会话 ({ws_count}/{MAX_WORKSPACES_PER_PEER}){}",
-                        if at_cap { " · 已满" } else { "" }
-                    ),
-                    p,
-                ))
-                .child(
-                    drawer_card(skin, p)
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    dev_drawer_input(
-                                        "新会话名",
-                                        if at_cap {
-                                            "已达 16/16 上限"
-                                        } else {
-                                            "新会话名（留空自动命名）"
-                                        },
-                                        ws_draft,
-                                        false,
-                                        Some(create_enter),
-                                        skin,
-                                        p,
-                                    )
-                                    .flex_1()
-                                    .min_w(px(0.0)),
-                                )
-                                .child(action_button_sm(
-                                    "新建",
-                                    ButtonVariant::Primary,
-                                    p,
-                                    move || create_btn(),
-                                ).disabled(at_cap)),
-                        )
                         .child(dynamic(move || {
-                            ws_err.get().map(|err| inline_note(err, Tone::Red, p))
-                        })),
-                );
-
-            if !workspaces.workspaces.is_empty() {
-                let mut list_card = dev_card_surface(skin, p).flex_col().overflow_hidden();
-                let current_cf = confirm_kill.get();
-                for (idx, ws) in workspaces.workspaces.iter().enumerate() {
-                    let is_cf = current_cf.as_deref() == Some(ws.as_str());
-                    if is_cf {
-                        let pid_kill = pid.clone();
-                        let ws_kill = ws.clone();
-                        list_card = list_card.child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .px(px(12.0))
-                                .py(px(9.0))
-                                .bg(p.red_soft)
-                                .when(idx > 0, |v| v.border_t_1().border_t_color(p.red_border))
-                                .child(
-                                    view()
-                                        .flex_col()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .child(
-                                            text(format!("结束「{ws}」？"))
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(p.red_ink),
-                                        )
-                                        .child(
-                                            text("将销毁远端 tmux 会话")
-                                                .text_size(px(11.0))
-                                                .text_color(p.red_ink),
-                                        ),
-                                )
+                            let ws_count = workspaces_memo.with(Vec::len);
+                            let at_cap = ws_count >= MAX_WORKSPACES_PER_PEER;
+                            drawer_section_label(
+                                format!(
+                                    "会话 ({ws_count}/{MAX_WORKSPACES_PER_PEER}){}",
+                                    if at_cap { " · 已满" } else { "" }
+                                ),
+                                p,
+                            )
+                        }))
+                        .child(
+                            drawer_card(skin, p)
                                 .child(
                                     view()
                                         .flex_row()
-                                        .flex_shrink_0()
-                                        .gap(px(4.0))
-                                        .child(action_button_xs(
-                                            "取消",
-                                            ButtonVariant::Secondary,
-                                            p,
-                                            move || confirm_kill.set(None),
-                                        ))
-                                        .child(action_button_xs(
-                                            "确认结束",
-                                            ButtonVariant::Danger,
-                                            p,
-                                            move || {
-                                                ui.send(Action::EndTerminalWorkspace {
-                                                    peer: pid_kill.clone(),
-                                                    workspace: ws_kill.clone(),
-                                                });
-                                                ui.show_toast(format!("已请求结束会话「{ws_kill}」"));
-                                                confirm_kill.set(None);
-                                            },
-                                        )),
-                                ),
-                        );
-                    } else {
-                        let attach_name = name.clone();
-                        let attach_ws = ws.clone();
-                        let copy_name = name.clone();
-                        let copy_ws = ws.clone();
-                        let ask_ws = ws.clone();
-                        list_card = list_card.child(
-                            view()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            dev_drawer_input(
+                                                "新会话名",
+                                                "新会话名（留空自动命名）",
+                                                ws_draft,
+                                                false,
+                                                Some(create_enter),
+                                                skin,
+                                                p,
+                                            )
+                                            .flex_1()
+                                            .min_w(px(0.0)),
+                                        )
+                                        .child(dynamic(move || {
+                                            let at_cap = workspaces_memo
+                                                .with(|w| w.len() >= MAX_WORKSPACES_PER_PEER);
+                                            let create_btn_c = create_btn.clone();
+                                            action_button_sm(
+                                                "新建",
+                                                ButtonVariant::Primary,
+                                                p,
+                                                move || create_btn_c(),
+                                            )
+                                            .disabled(at_cap)
+                                        })),
+                                )
+                                .child(dynamic(move || {
+                                    ws_err.get().map(|err| inline_note(err, Tone::Red, p))
+                                })),
+                        )
+                        .child(dynamic(move || {
+                            let workspaces = workspaces_memo.get();
+                            if workspaces.is_empty() {
+                                return None;
+                            }
+                            let name = peer_caps_memo
+                                .with(|c| c.as_ref().map(|(n, _, _, _)| n.clone()))
+                                .unwrap_or_default();
+                            let mut list_card =
+                                dev_card_surface(skin, p).flex_col().overflow_hidden();
+                            let current_cf = confirm_kill.get();
+                            for (idx, ws) in workspaces.iter().enumerate() {
+                                let is_cf = current_cf.as_deref() == Some(ws.as_str());
+                                if is_cf {
+                                    let pid_kill = pid_ws_list.clone();
+                                    let ws_kill = ws.clone();
+                                    list_card = list_card.child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .px(px(12.0))
+                                            .py(px(9.0))
+                                            .bg(p.red_soft)
+                                            .when(idx > 0, |v| {
+                                                v.border_t_1().border_t_color(p.red_border)
+                                            })
+                                            .child(
+                                                view()
+                                                    .flex_col()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .child(
+                                                        text(format!("结束「{ws}」？"))
+                                                            .text_size(px(12.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(p.red_ink),
+                                                    )
+                                                    .child(
+                                                        text("将销毁远端 tmux 会话")
+                                                            .text_size(px(11.0))
+                                                            .text_color(p.red_ink),
+                                                    ),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .flex_shrink_0()
+                                                    .gap(px(4.0))
+                                                    .child(action_button_xs(
+                                                        "取消",
+                                                        ButtonVariant::Secondary,
+                                                        p,
+                                                        move || confirm_kill.set(None),
+                                                    ))
+                                                    .child(action_button_xs(
+                                                        "确认结束",
+                                                        ButtonVariant::Danger,
+                                                        p,
+                                                        move || {
+                                                            ui.send(Action::EndTerminalWorkspace {
+                                                                peer: pid_kill.clone(),
+                                                                workspace: ws_kill.clone(),
+                                                            });
+                                                            ui.show_toast(format!(
+                                                                "已请求结束会话「{ws_kill}」"
+                                                            ));
+                                                            confirm_kill.set(None);
+                                                        },
+                                                    )),
+                                            ),
+                                    );
+                                } else {
+                                    let attach_name = name.clone();
+                                    let attach_ws = ws.clone();
+                                    let copy_name = name.clone();
+                                    let copy_ws = ws.clone();
+                                    let ask_ws = ws.clone();
+                                    list_card = list_card.child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .px(px(12.0))
+                                            .py(px(9.0))
+                                            .when(idx > 0, |v| {
+                                                v.border_t_1().border_t_color(p.border)
+                                            })
+                                            .hover(move |s| s.bg(p.bg_subtle))
+                                            .child(
+                                                button()
+                                                    .accessibility_label(Some(SharedString::from(
+                                                        format!("接回会话 {ws}"),
+                                                    )))
+                                                    .flex_col()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .items_start()
+                                                    .bg(Color::TRANSPARENT)
+                                                    .on_press(move || {
+                                                        launch_terminal_action(
+                                                            ui,
+                                                            &attach_name,
+                                                            Some(&attach_ws),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        tabular_text(ws.clone())
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(p.text_1)
+                                                            .truncate(),
+                                                    )
+                                                    .child(
+                                                        text("后台保留 · 点击接回")
+                                                            .text_size(px(11.0))
+                                                            .text_color(p.text_3),
+                                                    ),
+                                            )
+                                            .child(
+                                                view()
+                                                    .flex_row()
+                                                    .flex_shrink_0()
+                                                    .gap(px(4.0))
+                                                    .child(action_button_xs(
+                                                        "复制",
+                                                        ButtonVariant::Secondary,
+                                                        p,
+                                                        move || {
+                                                            let cmd =
+                                                                terminal_launch::ssh_command_string(
+                                                                    &copy_name,
+                                                                    Some(&copy_ws),
+                                                                );
+                                                            let _ = set_clipboard_text(cmd.clone());
+                                                            ui.show_toast(format!("已复制：{cmd}"));
+                                                        },
+                                                    ))
+                                                    .child(action_button_xs(
+                                                        "结束",
+                                                        ButtonVariant::Danger,
+                                                        p,
+                                                        move || {
+                                                            confirm_kill.set(Some(ask_ws.clone()))
+                                                        },
+                                                    )),
+                                            ),
+                                    );
+                                }
+                            }
+                            Some(list_card)
+                        }))
+                },
+            );
+
+            let pid_sec_c = pid_sec.clone();
+            let secondary_section = when(
+                move || show_secondary_memo.get(),
+                move || {
+                    let pid_s = pid_sec_c.clone();
+                    dynamic(move || {
+                        let name = peer_caps_memo
+                            .with(|c| c.as_ref().map(|(n, _, _, _)| n.clone()))
+                            .unwrap_or_default();
+                        let launcher = ui.dev_secondary_launcher.get();
+                        let tool_btn_label = if launcher.is_hidden() {
+                            "用 VS Code 打开".to_owned()
+                        } else {
+                            format!("用 {} 打开", launcher.label())
+                        };
+                        let pid_tool = pid_s.clone();
+                        let name_tool = name.clone();
+                        let pid_ssh = pid_s.clone();
+                        let name_ssh = name.clone();
+
+                        view()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(drawer_section_label("快捷启动入口与外部 SSH", p))
+                                    .child(dev_hd_action_btn(
+                                        if inline_launcher_edit.get() {
+                                            "收起"
+                                        } else {
+                                            "更换入口"
+                                        },
+                                        false,
+                                        skin,
+                                        p,
+                                        move || inline_launcher_edit.update(|v| *v = !*v),
+                                    )),
+                            )
+                            .child(
+                                drawer_card(skin, p)
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .gap(px(8.0))
+                                            .child(
+                                                action_button_sm(
+                                                    tool_btn_label,
+                                                    ButtonVariant::Secondary,
+                                                    p,
+                                                    move || {
+                                                        if ui
+                                                            .dev_secondary_launcher
+                                                            .get_untracked()
+                                                            .is_hidden()
+                                                        {
+                                                            let (port, mesh_ip) =
+                                                                ui.state.with_untracked(|s| {
+                                                                    let fwds = s
+                                                                        .host_features
+                                                                        .as_ref()
+                                                                        .and_then(|f| {
+                                                                            f.forward_rules
+                                                                                .as_deref()
+                                                                        })
+                                                                        .unwrap_or(&[]);
+                                                                    (
+                                                                        find_active_ssh_forward_port(
+                                                                            fwds, &pid_tool,
+                                                                        ),
+                                                                        peer_mesh_ipv4(
+                                                                            s, &pid_tool,
+                                                                        ),
+                                                                    )
+                                                                });
+                                                            let target_host = if port.is_some() {
+                                                                name_tool.as_str()
+                                                            } else {
+                                                                mesh_ip
+                                                                    .as_deref()
+                                                                    .unwrap_or(&name_tool)
+                                                            };
+                                                            match terminal_launch::launch_secondary_tool(
+                                                                &DevSecondaryLauncher::VsCode,
+                                                                target_host,
+                                                                port,
+                                                            ) {
+                                                                LaunchOutcome::Launched(c)
+                                                                | LaunchOutcome::Copied(c) => {
+                                                                    ui.show_toast(format!(
+                                                                        "VS Code：{c}"
+                                                                    ))
+                                                                }
+                                                                LaunchOutcome::Failed(e) => {
+                                                                    ui.show_toast(e)
+                                                                }
+                                                            }
+                                                        } else {
+                                                            launch_secondary_action(
+                                                                ui, &pid_tool, &name_tool,
+                                                            );
+                                                        }
+                                                    },
+                                                )
+                                                .flex_1(),
+                                            )
+                                            .child(
+                                                action_button_sm(
+                                                    "复制 SSH 命令",
+                                                    ButtonVariant::Secondary,
+                                                    p,
+                                                    move || {
+                                                        copy_ssh_tunnel_command(
+                                                            ui, &pid_ssh, &name_ssh,
+                                                        )
+                                                    },
+                                                )
+                                                .flex_1(),
+                                            ),
+                                    )
+                                    .child(when(inline_launcher_edit, move || {
+                                        dynamic(move || {
+                                            let cur = ui.dev_secondary_launcher.get();
+                                            let presets: [(&str, DevSecondaryLauncher); 5] = [
+                                                ("VS Code", DevSecondaryLauncher::VsCode),
+                                                ("Cursor", DevSecondaryLauncher::Cursor),
+                                                ("Zed", DevSecondaryLauncher::Zed),
+                                                ("Windsurf", DevSecondaryLauncher::Windsurf),
+                                                ("隐藏", DevSecondaryLauncher::Hidden),
+                                            ];
+                                            presets.into_iter().fold(
+                                                view().flex_row().flex_wrap().gap(px(5.0)),
+                                                |row, (lbl, preset)| {
+                                                    let sel = cur == preset;
+                                                    row.child(dev_chip_btn(
+                                                        lbl,
+                                                        sel,
+                                                        false,
+                                                        p,
+                                                        move || {
+                                                            ui.set_dev_secondary_launcher(
+                                                                preset.clone(),
+                                                            );
+                                                            ui.show_toast(format!(
+                                                                "已切换第二快捷入口：{}",
+                                                                preset.label()
+                                                            ));
+                                                        },
+                                                    ))
+                                                },
+                                            )
+                                        })
+                                    }))
+                                    .child(
+                                        text("自动复用或建立本机 → 对端 :22 TCP 映射（计入全局 8/8 配额）。")
+                                            .text_size(px(11.0))
+                                            .text_color(p.text_3),
+                                    ),
+                            )
+                    })
+                },
+            );
+
+            let acl_entry_section = dynamic(move || {
+                let Some((name, _nid, acl_states)) = acl_states_memo.get() else {
+                    return view().into_element();
+                };
+                let allowed_cnt = acl_states.iter().filter(|(_, _, on)| *on).count();
+                let acl_summary = if allowed_cnt == DEV_ACL_SERVICES.len() {
+                    "全部允许".to_owned()
+                } else if allowed_cnt == 0 {
+                    "已全部禁止".to_owned()
+                } else {
+                    format!("已允许 {allowed_cnt}/{}", DEV_ACL_SERVICES.len())
+                };
+
+                view()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(drawer_section_label("本机入站权限（减法控制）", p))
+                    .child(
+                        dev_card_surface(skin, p).overflow_hidden().child(
+                            button()
+                                .accessibility_label(Some(SharedString::from(format!(
+                                    "管理 {name} 访问本机开发权限"
+                                ))))
+                                .w_full()
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(8.0))
                                 .px(px(12.0))
-                                .py(px(9.0))
-                                .when(idx > 0, |v| v.border_t_1().border_t_color(p.border))
+                                .py(px(10.0))
+                                .bg(Color::TRANSPARENT)
                                 .hover(move |s| s.bg(p.bg_subtle))
+                                .on_press(move || acl_subpage.set(true))
                                 .child(
-                                    button()
-                                        .accessibility_label(Some(SharedString::from(format!(
-                                            "接回会话 {ws}"
-                                        ))))
+                                    view()
                                         .flex_col()
+                                        .items_start()
+                                        .gap(px(2.0))
                                         .flex_1()
                                         .min_w(px(0.0))
-                                        .items_start()
-                                        .bg(Color::TRANSPARENT)
-                                        .on_press(move || {
-                                            launch_terminal_action(ui, &attach_name, Some(&attach_ws))
-                                        })
                                         .child(
-                                            tabular_text(ws.clone())
+                                            text(format!("允许「{name}」访问本机"))
                                                 .text_size(px(12.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(p.text_1)
-                                                .truncate(),
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_1),
                                         )
                                         .child(
-                                            text("后台保留 · 点击接回")
+                                            text("终端、TCP/UDP 转发与内网网页")
                                                 .text_size(px(11.0))
                                                 .text_color(p.text_3),
                                         ),
@@ -4099,215 +4434,41 @@ fn render_peer_drawer(ui: Ui, peer_id: String, skin: PlatformSkin, p: UiPalette)
                                 .child(
                                     view()
                                         .flex_row()
-                                        .flex_shrink_0()
+                                        .items_center()
                                         .gap(px(4.0))
-                                        .child(action_button_xs(
-                                            "复制",
-                                            ButtonVariant::Secondary,
-                                            p,
-                                            move || {
-                                                let cmd = terminal_launch::ssh_command_string(
-                                                    &copy_name,
-                                                    Some(&copy_ws),
-                                                );
-                                                let _ = set_clipboard_text(cmd.clone());
-                                                ui.show_toast(format!("已复制：{cmd}"));
-                                            },
-                                        ))
-                                        .child(action_button_xs(
-                                            "结束",
-                                            ButtonVariant::Danger,
-                                            p,
-                                            move || confirm_kill.set(Some(ask_ws.clone())),
+                                        .child(
+                                            text(acl_summary)
+                                                .text_size(px(11.5))
+                                                .text_color(p.text_2),
+                                        )
+                                        .child(dev_icon(
+                                            UiIcon::ChevronRight,
+                                            12.0,
+                                            p.text_3,
+                                            skin,
                                         )),
                                 ),
-                        );
-                    }
-                }
-                col = col.child(list_card);
-            }
-        }
-
-        // 2. Quick Secondary Launcher & External SSH
-        if online && caps.tcp {
-            let launcher = ui.dev_secondary_launcher.get();
-            let tool_btn_label = if launcher.is_hidden() {
-                "用 VS Code 打开".to_owned()
-            } else {
-                format!("用 {} 打开", launcher.label())
-            };
-            let pid_tool = pid.clone();
-            let name_tool = name.clone();
-            let pid_ssh = pid.clone();
-            let name_ssh = name.clone();
-
-            col = col
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(drawer_section_label("快捷启动入口与外部 SSH", p))
-                        .child(dev_hd_action_btn(
-                            if inline_launcher_edit.get() {
-                                "收起"
-                            } else {
-                                "更换入口"
-                            },
-                            false,
-                            skin,
-                            p,
-                            move || inline_launcher_edit.update(|v| *v = !*v),
-                        )),
-                )
-                .child(
-                    drawer_card(skin, p)
-                        .child(
-                            view()
-                                .flex_row()
-                                .gap(px(8.0))
-                                .child(
-                                    action_button_sm(
-                                        tool_btn_label,
-                                        ButtonVariant::Secondary,
-                                        p,
-                                        move || {
-                                            if ui.dev_secondary_launcher.get_untracked().is_hidden()
-                                            {
-                                                let port = ui.state.with_untracked(|s| {
-                                                    let fwds = s
-                                                        .host_features
-                                                        .as_ref()
-                                                        .and_then(|f| f.forward_rules.as_deref())
-                                                        .unwrap_or(&[]);
-                                                    find_active_ssh_forward_port(fwds, &pid_tool)
-                                                });
-                                                match terminal_launch::launch_secondary_tool(
-                                                    &DevSecondaryLauncher::VsCode,
-                                                    &name_tool,
-                                                    port,
-                                                ) {
-                                                    LaunchOutcome::Launched(c)
-                                                    | LaunchOutcome::Copied(c) => {
-                                                        ui.show_toast(format!("VS Code：{c}"))
-                                                    }
-                                                    LaunchOutcome::Failed(e) => ui.show_toast(e),
-                                                }
-                                            } else {
-                                                launch_secondary_action(ui, &pid_tool, &name_tool);
-                                            }
-                                        },
-                                    )
-                                    .flex_1(),
-                                )
-                                .child(
-                                    action_button_sm(
-                                        "复制 SSH 命令",
-                                        ButtonVariant::Secondary,
-                                        p,
-                                        move || copy_ssh_tunnel_command(ui, &pid_ssh, &name_ssh),
-                                    )
-                                    .flex_1(),
-                                ),
-                        )
-                        .child(when(inline_launcher_edit, move || {
-                            dynamic(move || {
-                                let cur = ui.dev_secondary_launcher.get();
-                                let presets: [(&str, DevSecondaryLauncher); 5] = [
-                                    ("VS Code", DevSecondaryLauncher::VsCode),
-                                    ("Cursor", DevSecondaryLauncher::Cursor),
-                                    ("Zed", DevSecondaryLauncher::Zed),
-                                    ("Windsurf", DevSecondaryLauncher::Windsurf),
-                                    ("隐藏", DevSecondaryLauncher::Hidden),
-                                ];
-                                presets.into_iter().fold(
-                                    view().flex_row().flex_wrap().gap(px(5.0)),
-                                    |row, (lbl, preset)| {
-                                        let sel = cur == preset;
-                                        row.child(dev_chip_btn(lbl, sel, false, p, move || {
-                                            ui.set_dev_secondary_launcher(preset.clone());
-                                            ui.show_toast(format!(
-                                                "已切换第二快捷入口：{}",
-                                                preset.label()
-                                            ));
-                                        }))
-                                    },
-                                )
-                            })
-                        }))
-                        .child(
-                            text("自动复用或建立本机 → 对端 :22 TCP 映射（计入全局 8/8 配额）。")
-                                .text_size(px(11.0))
-                                .text_color(p.text_3),
                         ),
-                );
-        }
+                    )
+                    .into_element()
+            });
 
-        // 3. Local Inbound ACL entry row
-        let allowed_cnt = acl_states.iter().filter(|(_, _, on)| *on).count();
-        let acl_summary = if allowed_cnt == DEV_ACL_SERVICES.len() {
-            "全部允许".to_owned()
-        } else if allowed_cnt == 0 {
-            "已全部禁止".to_owned()
-        } else {
-            format!("已允许 {allowed_cnt}/{}", DEV_ACL_SERVICES.len())
-        };
+            view()
+                .flex_col()
+                .gap(px(12.0))
+                .child(sessions_section)
+                .child(secondary_section)
+                .child(acl_entry_section)
+        },
+    );
 
-        col = col
-            .child(drawer_section_label("本机入站权限（减法控制）", p))
-            .child(
-                dev_card_surface(skin, p).overflow_hidden().child(
-                    button()
-                        .accessibility_label(Some(SharedString::from(format!(
-                            "管理 {name} 访问本机开发权限"
-                        ))))
-                        .w_full()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .px(px(12.0))
-                        .py(px(10.0))
-                        .bg(Color::TRANSPARENT)
-                        .hover(move |s| s.bg(p.bg_subtle))
-                        .on_press(move || acl_subpage.set(true))
-                        .child(
-                            view()
-                                .flex_col()
-                                .items_start()
-                                .gap(px(2.0))
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(
-                                    text(format!("允许「{name}」访问本机"))
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(p.text_1),
-                                )
-                                .child(
-                                    text("终端、TCP/UDP 转发与内网网页")
-                                        .text_size(px(11.0))
-                                        .text_color(p.text_3),
-                                ),
-                        )
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(
-                                    text(acl_summary)
-                                        .text_size(px(11.5))
-                                        .text_color(p.text_2),
-                                )
-                                .child(dev_icon(UiIcon::ChevronRight, 12.0, p.text_3, skin)),
-                        ),
-                ),
-            );
-
-        col.into_element()
-    })
-    .into_element()
+    view()
+        .flex_col()
+        .gap(px(10.0))
+        .child(missing_view)
+        .child(acl_subpage_view)
+        .child(main_view)
+        .into_element()
 }
 
 fn render_new_session_drawer(
@@ -5151,11 +5312,16 @@ fn render_local_ports_drawer(ui: Ui, skin: PlatformSkin, p: UiPalette) -> AnyEle
 
     let add_origin: Rc<dyn Fn()> = Rc::new(move || {
         let raw = origin_draft.get_untracked();
-        let Some(norm) = normalize_web_url(&raw) else {
-            origin_err.set(Some("请输入有效的 HTTP(S) 内网源站（如 :3000 或 http://192.168.1.1）。".into()));
-            return;
+        let norm = match terminal_launch::normalize_http_service_url(&raw) {
+            Ok(url) => url,
+            Err(err) => {
+                origin_err.set(Some(err.to_owned()));
+                return;
+            }
         };
-        let mut origins = ui.state.with_untracked(local_web_origins);
+        let (mut origins, trust_roots_pem) = ui
+            .state
+            .with_untracked(|s| (local_web_origins(s), local_web_trust_roots_pem(s)));
         if origins.iter().any(|o| o == &norm) {
             origin_err.set(Some("该源站已在允许列表中。".into()));
             return;
@@ -5163,225 +5329,238 @@ fn render_local_ports_drawer(ui: Ui, skin: PlatformSkin, p: UiPalette) -> AnyEle
         origins.push(norm.clone());
         ui.send(Action::ConfigureWebOrigins {
             origins,
-            trust_roots_pem: Vec::new(),
+            trust_roots_pem,
         });
         origin_draft.set(String::new());
         origin_err.set(None);
         ui.show_toast(format!("已添加内网网页源站：{norm}"));
     });
 
+    let master_memo = computed(move || ui.state.with(serve_master_state));
+    let serve_rules_memo = computed(move || {
+        ui.state.with(|s| {
+            s.host_features
+                .as_ref()
+                .and_then(|f| f.serve_rules.clone())
+                .unwrap_or_default()
+        })
+    });
+    let members_memo = computed(move || {
+        ui.state.with(|s| {
+            s.devices
+                .iter()
+                .filter(|d| !d.own)
+                .filter_map(|d| Some((d.id.parse::<NodeId>().ok()?, peer_display_name(d))))
+                .collect::<Vec<_>>()
+        })
+    });
+    let web_on_memo = computed(move || ui.state.with(local_web_enabled));
+    let web_origins_memo = computed(move || ui.state.with(local_web_origins));
+
     let add_serve_enter = add_serve.clone();
     let add_serve_btn = add_serve.clone();
     let add_origin_enter = add_origin.clone();
     let add_origin_btn = add_origin.clone();
 
-    dynamic(move || {
-        let (master, serve_rules, web_on, web_origins, members) = ui.state.with(|s| {
-            let m = serve_master_state(s);
-            let rules = s
-                .host_features
-                .as_ref()
-                .and_then(|f| f.serve_rules.clone())
-                .unwrap_or_default();
-            let won = local_web_enabled(s);
-            let origins = local_web_origins(s);
-            let mems = s
-                .devices
-                .iter()
-                .filter(|d| !d.own)
-                .filter_map(|d| Some((d.id.parse::<NodeId>().ok()?, peer_display_name(d))))
-                .collect::<Vec<_>>();
-            (m, rules, won, origins, mems)
-        });
-
-        let tcp_cnt = serve_rules
-            .iter()
-            .filter(|r| r.protocol != ServeRuleProtocol::Udp)
-            .count();
-        let udp_cnt = serve_rules
-            .iter()
-            .filter(|r| r.protocol == ServeRuleProtocol::Udp)
-            .count();
-        let master_on = master.effective_enabled();
-        let chosen_peers = serve_peers.get();
-        let all_ids: Vec<NodeId> = members.iter().map(|(id, _)| *id).collect();
-        let all_selected = !all_ids.is_empty() && all_ids.iter().all(|id| chosen_peers.contains(id));
-
-        let peer_chips = members.iter().fold(
-            view().flex_row().flex_wrap().gap(px(5.0)),
-            |row, (id, name)| {
-                let id_copy = *id;
-                let sel = chosen_peers.contains(&id_copy);
-                row.child(dev_chip_btn(name.clone(), sel, false, p, move || {
-                    serve_peers.update(|set| {
-                        if !set.remove(&id_copy) {
-                            set.insert(id_copy);
-                        }
-                    });
-                    serve_err.set(None);
-                }))
-            },
-        );
-
-        let cur_proto = serve_proto.get();
-        let add_serve_enter_c = add_serve_enter.clone();
-        let add_serve_btn_c = add_serve_btn.clone();
-        let add_origin_enter_c = add_origin_enter.clone();
-        let add_origin_btn_c = add_origin_btn.clone();
-
-        let mut col = view()
-            .flex_col()
-            .gap(px(10.0))
-            // ---- Section 1: TCP/UDP Serve Whitelist ----
-            .child(
-                dev_card_surface(skin, p).overflow_hidden().child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .px(px(12.0))
-                        .py(px(10.0))
-                        .child(
-                            view()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(
-                                    text("允许远端映射本机端口")
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text_1),
-                                )
-                                .child(
-                                    text("仅精确回环白名单内的 TCP/UDP 目标可被转发（每协议上限 32）")
-                                        .text_size(px(11.0))
-                                        .text_color(p.text_3),
-                                ),
-                        )
-                        .child(dev_switch(
-                            "允许远端映射本机端口",
-                            move || master_on,
-                            false,
-                            skin,
-                            p,
-                            move |next| {
-                                ui.send(Action::SetLocalServiceEnabled {
-                                    service: AclService::TcpForward,
-                                    enabled: next,
-                                });
-                                if master.has_udp_rules {
-                                    ui.send(Action::SetLocalServiceEnabled {
-                                        service: AclService::UdpForward,
-                                        enabled: next,
-                                    });
-                                }
-                            },
-                        )),
-                ),
-            )
-            .child(drawer_section_label(
-                format!("TCP / UDP 回环白名单（TCP {tcp_cnt}/{MAX_SERVE_PER_PROTO} · UDP {udp_cnt}/{MAX_SERVE_PER_PROTO}）"),
-                p,
-            ))
-            .child(
-                drawer_card(skin, p)
-                    .child(
-                        apple_seg_bar(p)
-                            .child(apple_seg_item(
-                                "TCP",
-                                cur_proto == ForwardProtocol::Tcp,
-                                move || serve_proto.set(ForwardProtocol::Tcp),
-                                p,
-                            ))
-                            .child(apple_seg_item(
-                                "UDP",
-                                cur_proto == ForwardProtocol::Udp,
-                                move || serve_proto.set(ForwardProtocol::Udp),
-                                p,
-                            )),
-                    )
+    view()
+        .flex_col()
+        .gap(px(10.0))
+        // ---- Section 1: TCP/UDP Serve Whitelist ----
+        .child(dynamic(move || {
+            let master = master_memo.get();
+            let master_on = master.effective_enabled();
+            dev_card_surface(skin, p).overflow_hidden().child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
                     .child(
                         view()
-                            .flex_row()
-                            .gap(px(6.0))
+                            .flex_col()
+                            .gap(px(2.0))
+                            .flex_1()
+                            .min_w(px(0.0))
                             .child(
-                                dev_drawer_input(
-                                    "本机端口",
-                                    "端口如 3000",
-                                    serve_port,
-                                    false,
-                                    Some(add_serve_enter_c),
-                                    skin,
-                                    p,
-                                )
-                                .w(px(108.0)),
+                                text("允许远端映射本机端口")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_1),
                             )
                             .child(
-                                dev_drawer_input(
-                                    "备注",
-                                    "服务备注",
-                                    serve_note,
-                                    false,
-                                    None,
-                                    skin,
-                                    p,
-                                )
-                                .flex_1()
-                                .min_w(px(0.0)),
+                                text("仅精确回环白名单内的 TCP/UDP 目标可被转发（每协议上限 32）")
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_3),
                             ),
                     )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                text("允许访问的设备")
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_2),
-                            )
-                            .child((!all_ids.is_empty()).then(|| {
-                                let ids_toggle = all_ids.clone();
-                                dev_hd_action_btn(
-                                    if all_selected { "清空" } else { "全选成员" },
-                                    false,
-                                    skin,
-                                    p,
-                                    move || {
-                                        serve_peers.update(|set| {
-                                            if all_selected {
-                                                set.clear();
-                                            } else {
-                                                set.extend(ids_toggle.iter().copied());
-                                            }
-                                        });
-                                    },
-                                )
-                            })),
-                    )
-                    .child(peer_chips)
-                    .child(dynamic(move || {
-                        serve_err.get().map(|err| inline_note(err, Tone::Red, p))
-                    }))
-                    .child(
-                        view()
-                            .flex_row()
-                            .justify_end()
-                            .child(action_button_sm(
-                                "添加白名单",
-                                ButtonVariant::Primary,
+                    .child(dev_switch(
+                        "允许远端映射本机端口",
+                        move || master_on,
+                        false,
+                        skin,
+                        p,
+                        move |next| {
+                            ui.send(Action::SetLocalServiceEnabled {
+                                service: AclService::TcpForward,
+                                enabled: next,
+                            });
+                            if master.has_udp_rules {
+                                ui.send(Action::SetLocalServiceEnabled {
+                                    service: AclService::UdpForward,
+                                    enabled: next,
+                                });
+                            }
+                        },
+                    )),
+            )
+        }))
+        .child(dynamic(move || {
+            let (tcp_cnt, udp_cnt) = serve_rules_memo.with(|rules| {
+                let tcp = rules
+                    .iter()
+                    .filter(|r| r.protocol != ServeRuleProtocol::Udp)
+                    .count();
+                let udp = rules
+                    .iter()
+                    .filter(|r| r.protocol == ServeRuleProtocol::Udp)
+                    .count();
+                (tcp, udp)
+            });
+            drawer_section_label(
+                format!(
+                    "TCP / UDP 回环白名单（TCP {tcp_cnt}/{MAX_SERVE_PER_PROTO} · UDP {udp_cnt}/{MAX_SERVE_PER_PROTO}）"
+                ),
+                p,
+            )
+        }))
+        .child(
+            drawer_card(skin, p)
+                .child(dynamic(move || {
+                    let cur_proto = serve_proto.get();
+                    apple_seg_bar(p)
+                        .child(apple_seg_item(
+                            "TCP",
+                            cur_proto == ForwardProtocol::Tcp,
+                            move || serve_proto.set(ForwardProtocol::Tcp),
+                            p,
+                        ))
+                        .child(apple_seg_item(
+                            "UDP",
+                            cur_proto == ForwardProtocol::Udp,
+                            move || serve_proto.set(ForwardProtocol::Udp),
+                            p,
+                        ))
+                }))
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(
+                            dev_drawer_input(
+                                "本机端口",
+                                "端口如 3000",
+                                serve_port,
+                                false,
+                                Some(add_serve_enter),
+                                skin,
                                 p,
-                                move || add_serve_btn_c(),
-                            )),
-                    ),
-            );
+                            )
+                            .w(px(108.0)),
+                        )
+                        .child(
+                            dev_drawer_input(
+                                "备注",
+                                "服务备注",
+                                serve_note,
+                                false,
+                                None,
+                                skin,
+                                p,
+                            )
+                            .flex_1()
+                            .min_w(px(0.0)),
+                        ),
+                )
+                .child(dynamic(move || {
+                    let members = members_memo.get();
+                    let chosen_peers = serve_peers.get();
+                    let all_ids: Vec<NodeId> = members.iter().map(|(id, _)| *id).collect();
+                    let all_selected =
+                        !all_ids.is_empty() && all_ids.iter().all(|id| chosen_peers.contains(id));
 
-        if serve_rules.is_empty() {
-            col = col.child(inline_note("尚未添加回环端口白名单目标。", Tone::Neutral, p));
-        } else {
+                    let peer_chips = members.iter().fold(
+                        view().flex_row().flex_wrap().gap(px(5.0)),
+                        |row, (id, name)| {
+                            let id_copy = *id;
+                            let sel = chosen_peers.contains(&id_copy);
+                            row.child(dev_chip_btn(name.clone(), sel, false, p, move || {
+                                serve_peers.update(|set| {
+                                    if !set.remove(&id_copy) {
+                                        set.insert(id_copy);
+                                    }
+                                });
+                                serve_err.set(None);
+                            }))
+                        },
+                    );
+
+                    view()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    text("允许访问的设备")
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_2),
+                                )
+                                .child((!all_ids.is_empty()).then(|| {
+                                    let ids_toggle = all_ids.clone();
+                                    dev_hd_action_btn(
+                                        if all_selected { "清空" } else { "全选成员" },
+                                        false,
+                                        skin,
+                                        p,
+                                        move || {
+                                            serve_peers.update(|set| {
+                                                if all_selected {
+                                                    set.clear();
+                                                } else {
+                                                    set.extend(ids_toggle.iter().copied());
+                                                }
+                                            });
+                                        },
+                                    )
+                                })),
+                        )
+                        .child(peer_chips)
+                }))
+                .child(dynamic(move || {
+                    serve_err.get().map(|err| inline_note(err, Tone::Red, p))
+                }))
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_end()
+                        .child(action_button_sm(
+                            "添加白名单",
+                            ButtonVariant::Primary,
+                            p,
+                            move || add_serve_btn(),
+                        )),
+                ),
+        )
+        .child(dynamic(move || {
+            let serve_rules = serve_rules_memo.get();
+            if serve_rules.is_empty() {
+                return inline_note("尚未添加回环端口白名单目标。", Tone::Neutral, p).into_element();
+            }
             let mut rules_card = dev_card_surface(skin, p).flex_col().overflow_hidden();
             for (idx, rule) in serve_rules.into_iter().enumerate() {
                 let id_t = rule.id.clone();
@@ -5455,99 +5634,98 @@ fn render_local_ports_drawer(ui: Ui, skin: PlatformSkin, p: UiPalette) -> AnyEle
                         ),
                 );
             }
-            col = col.child(rules_card);
-        }
-
+            rules_card.into_element()
+        }))
         // ---- Section 2: HTTP(S) Web Origins (Strictly Separated from TCP/UDP Serve) ----
-        col = col
-            .child(drawer_section_label(
-                format!("本机内网网页源站（HTTP/HTTPS Origin · {} 项）", web_origins.len()),
+        .child(dynamic(move || {
+            let cnt = web_origins_memo.with(Vec::len);
+            drawer_section_label(
+                format!("本机内网网页源站（HTTP/HTTPS Origin · {cnt} 项）"),
                 p,
-            ))
-            .child(
-                dev_card_surface(skin, p).overflow_hidden().child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .px(px(12.0))
-                        .py(px(10.0))
-                        .child(
-                            view()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .child(
-                                    text("允许远端经本机访问内网网页")
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.text_1),
-                                )
-                                .child(
-                                    text("按 Origin 独立授权，不占 TCP/UDP 端口转发配额")
-                                        .text_size(px(11.0))
-                                        .text_color(p.text_3),
-                                ),
-                        )
-                        .child(dev_switch(
-                            "允许远端经本机访问内网网页",
-                            move || web_on,
-                            false,
-                            skin,
-                            p,
-                            move |next| {
-                                ui.send(Action::SetLocalServiceEnabled {
-                                    service: AclService::Web,
-                                    enabled: next,
-                                });
-                            },
-                        )),
-                ),
             )
-            .child(
-                drawer_card(skin, p)
+        }))
+        .child(dynamic(move || {
+            let web_on = web_on_memo.get();
+            dev_card_surface(skin, p).overflow_hidden().child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
                     .child(
                         view()
-                            .flex_row()
-                            .gap(px(6.0))
+                            .flex_col()
+                            .gap(px(2.0))
+                            .flex_1()
+                            .min_w(px(0.0))
                             .child(
-                                dev_drawer_input(
-                                    "允许代理的源站",
-                                    ":3000 或 http://192.168.1.1",
-                                    origin_draft,
-                                    false,
-                                    Some(add_origin_enter_c),
-                                    skin,
-                                    p,
-                                )
-                                .flex_1()
-                                .min_w(px(0.0)),
+                                text("允许远端经本机访问内网网页")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_1),
                             )
-                            .child(action_button_sm(
-                                "添加",
-                                ButtonVariant::Primary,
-                                p,
-                                move || add_origin_btn_c(),
-                            )),
+                            .child(
+                                text("按 Origin 独立授权，不占 TCP/UDP 端口转发配额")
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_3),
+                            ),
                     )
-                    .child(dynamic(move || {
-                        origin_err.get().map(|err| inline_note(err, Tone::Red, p))
-                    })),
-            );
-
-        if web_origins.is_empty() {
-            col = col.child(inline_note(
-                "尚未配置允许代理的 HTTP(S) 内网源站。",
-                Tone::Neutral,
-                p,
-            ));
-        } else {
+                    .child(dev_switch(
+                        "允许远端经本机访问内网网页",
+                        move || web_on,
+                        false,
+                        skin,
+                        p,
+                        move |next| {
+                            ui.send(Action::SetLocalServiceEnabled {
+                                service: AclService::Web,
+                                enabled: next,
+                            });
+                        },
+                    )),
+            )
+        }))
+        .child(
+            drawer_card(skin, p)
+                .child(
+                    view()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(
+                            dev_drawer_input(
+                                "允许代理的源站",
+                                ":3000 或 http://192.168.1.1",
+                                origin_draft,
+                                false,
+                                Some(add_origin_enter),
+                                skin,
+                                p,
+                            )
+                            .flex_1()
+                            .min_w(px(0.0)),
+                        )
+                        .child(action_button_sm(
+                            "添加",
+                            ButtonVariant::Primary,
+                            p,
+                            move || add_origin_btn(),
+                        )),
+                )
+                .child(dynamic(move || {
+                    origin_err.get().map(|err| inline_note(err, Tone::Red, p))
+                })),
+        )
+        .child(dynamic(move || {
+            let web_origins = web_origins_memo.get();
+            if web_origins.is_empty() {
+                return inline_note("尚未配置允许代理的 HTTP(S) 内网源站。", Tone::Neutral, p)
+                    .into_element();
+            }
             let mut origins_card = dev_card_surface(skin, p).flex_col().overflow_hidden();
             for (idx, origin) in web_origins.iter().enumerate() {
                 let origin_remove = origin.clone();
-                let all_origins_snapshot = web_origins.clone();
                 origins_card = origins_card.child(
                     view()
                         .flex_row()
@@ -5570,26 +5748,27 @@ fn render_local_ports_drawer(ui: Ui, skin: PlatformSkin, p: UiPalette) -> AnyEle
                             ButtonVariant::Danger,
                             p,
                             move || {
-                                let next: Vec<String> = all_origins_snapshot
-                                    .iter()
-                                    .filter(|o| **o != origin_remove)
-                                    .cloned()
+                                let (current_origins, trust_roots_pem) = ui
+                                    .state
+                                    .with_untracked(|s| {
+                                        (local_web_origins(s), local_web_trust_roots_pem(s))
+                                    });
+                                let next: Vec<String> = current_origins
+                                    .into_iter()
+                                    .filter(|o| o != &origin_remove)
                                     .collect();
                                 ui.send(Action::ConfigureWebOrigins {
                                     origins: next,
-                                    trust_roots_pem: Vec::new(),
+                                    trust_roots_pem,
                                 });
                                 ui.show_toast(format!("已移除网页源站：{origin_remove}"));
                             },
                         )),
                 );
             }
-            col = col.child(origins_card);
-        }
-
-        col.into_element()
-    })
-    .into_element()
+            origins_card.into_element()
+        }))
+        .into_element()
 }
 
 fn guest_service_label(service: AclService) -> &'static str {
@@ -5607,14 +5786,12 @@ fn render_local_guests_drawer(ui: Ui, skin: PlatformSkin, p: UiPalette) -> AnyEl
     let alias_draft = signal(String::new());
     let service_choice = signal(AclService::Terminal);
     let ttl_choice = signal(7_200u64);
+    let copied_digest = signal(Option::<miocube_types::DigestId>::None);
 
     let receipt_banner = dynamic(move || {
-        let receipt = ui.state.with(|s| s.one_shot_secret.clone())?;
-        if receipt.kind != OneShotSecretKind::Guest {
-            return None;
-        }
-        let secret = Rc::new(RefCell::new(receipt.take()));
-        let copied = signal(Option::<Result<(), &'static str>>::None);
+        let (digest_id, _kind, secret) =
+            ui.cached_one_shot_secret(Some(OneShotSecretKind::Guest))?;
+        let secret = Rc::new(secret);
         let secret_copy = secret.clone();
         Some(
             view()
@@ -5637,8 +5814,9 @@ fn render_local_guests_drawer(ui: Ui, skin: PlatformSkin, p: UiPalette) -> AnyEl
                         .gap(px(6.0))
                         .child(dynamic(move || {
                             let sref = secret_copy.clone();
+                            let is_copied = copied_digest.get() == Some(digest_id);
                             action_button_xs(
-                                if copied.get() == Some(Ok(())) {
+                                if is_copied {
                                     "已复制 · 再次复制"
                                 } else {
                                     "复制访客链接"
@@ -5646,12 +5824,12 @@ fn render_local_guests_drawer(ui: Ui, skin: PlatformSkin, p: UiPalette) -> AnyEl
                                 ButtonVariant::Primary,
                                 p,
                                 move || {
-                                    if let Some(sec) = sref.borrow().as_ref() {
-                                        let res = copy_local_only_secret(sec.as_str());
-                                        copied.set(Some(res));
-                                        if res.is_ok() {
-                                            ui.show_toast("已安全复制访客链接到本机剪贴板".into());
-                                        }
+                                    let res = copy_local_only_secret(sref.as_str());
+                                    if res.is_ok() {
+                                        copied_digest.set(Some(digest_id));
+                                        ui.show_toast("已安全复制访客链接到本机剪贴板".into());
+                                    } else if let Err(err) = res {
+                                        ui.show_toast(err.to_owned());
                                     }
                                 },
                             )
@@ -5660,104 +5838,165 @@ fn render_local_guests_drawer(ui: Ui, skin: PlatformSkin, p: UiPalette) -> AnyEl
                             "关闭提示",
                             ButtonVariant::Secondary,
                             p,
-                            move || ui.send(Action::ClearOneShotSecret),
+                            move || {
+                                copied_digest.set(None);
+                                ui.clear_one_shot_secret();
+                            },
                         )),
                 ),
         )
     });
 
-    let guests_body = dynamic(move || {
-        let now = now_ms();
-        let guests: Vec<GuestSummary> = ui.state.with(|s| {
+    let gate_memo = computed(move || {
+        let chosen_svc = service_choice.get();
+        ui.state.with(|s| {
+            let is_admin = local_is_admin(s);
+            let svc_enabled = local_guest_service_enabled(s, chosen_svc);
+            (is_admin, svc_enabled)
+        })
+    });
+
+    let guests_memo = computed(move || {
+        ui.state.with(|s| {
             s.host_features
                 .as_ref()
                 .and_then(|f| f.guests.clone())
                 .unwrap_or_default()
-        });
-        let cur_svc = service_choice.get();
-        let cur_ttl = ttl_choice.get();
+        })
+    });
+
+    let issue_section = view()
+        .flex_col()
+        .gap(px(10.0))
+        .child(drawer_section_label("签发限时访客链接", p))
+        .child(
+            drawer_card(skin, p)
+                .child(dev_drawer_input(
+                    "访客备注",
+                    "访客备注（如 合作方临时调试）",
+                    alias_draft,
+                    false,
+                    None,
+                    skin,
+                    p,
+                ))
+                .child(dynamic(move || {
+                    let cur_svc = service_choice.get();
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(5.0))
+                        .child(dev_chip_btn(
+                            "仅远程终端",
+                            cur_svc == AclService::Terminal,
+                            false,
+                            p,
+                            move || service_choice.set(AclService::Terminal),
+                        ))
+                        .child(dev_chip_btn(
+                            "仅 TCP 转发",
+                            cur_svc == AclService::TcpForward,
+                            false,
+                            p,
+                            move || service_choice.set(AclService::TcpForward),
+                        ))
+                        .child(dev_chip_btn(
+                            "仅内网网页",
+                            cur_svc == AclService::Web,
+                            false,
+                            p,
+                            move || service_choice.set(AclService::Web),
+                        ))
+                }))
+                .child(dynamic(move || {
+                    let cur_ttl = ttl_choice.get();
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(5.0))
+                        .child(dev_chip_btn("1 小时", cur_ttl == 3_600, false, p, move || {
+                            ttl_choice.set(3_600)
+                        }))
+                        .child(dev_chip_btn("2 小时", cur_ttl == 7_200, false, p, move || {
+                            ttl_choice.set(7_200)
+                        }))
+                        .child(dev_chip_btn(
+                            "24 小时",
+                            cur_ttl == 86_400,
+                            false,
+                            p,
+                            move || ttl_choice.set(86_400),
+                        ))
+                }))
+                .child(dynamic(move || {
+                    let (is_admin, svc_enabled) = gate_memo.get();
+                    let can_issue = is_admin && svc_enabled;
+                    let gate_note = if !is_admin {
+                        Some("仅网络管理员可签发或吊销访客链接。")
+                    } else if !svc_enabled {
+                        Some("所选本机服务尚未开启，请先启用对应本机入站服务后再签发访客链接。")
+                    } else {
+                        None
+                    };
+                    view()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(gate_note.map(|msg| inline_note(msg, Tone::Amber, p)))
+                        .child(
+                            view()
+                                .flex_row()
+                                .justify_end()
+                                .child(
+                                    action_button_sm(
+                                        "生成访客链接",
+                                        ButtonVariant::Primary,
+                                        p,
+                                        move || {
+                                            let svc = service_choice.get_untracked();
+                                            let (admin_ok, enabled_ok) =
+                                                ui.state.with_untracked(|s| {
+                                                    (
+                                                        local_is_admin(s),
+                                                        local_guest_service_enabled(s, svc),
+                                                    )
+                                                });
+                                            if !admin_ok {
+                                                ui.show_toast(
+                                                    "仅网络管理员可签发访客链接".into(),
+                                                );
+                                                return;
+                                            }
+                                            if !enabled_ok {
+                                                ui.show_toast(
+                                                    "请先开启所选本机入站服务后再签发访客链接"
+                                                        .into(),
+                                                );
+                                                return;
+                                            }
+                                            let alias =
+                                                alias_draft.get_untracked().trim().to_owned();
+                                            ui.send(Action::CreateGuest {
+                                                alias: (!alias.is_empty()).then_some(alias),
+                                                service: svc,
+                                                ttl_secs: ttl_choice.get_untracked(),
+                                            });
+                                            alias_draft.set(String::new());
+                                        },
+                                    )
+                                    .disabled(!can_issue),
+                                ),
+                        )
+                })),
+        );
+
+    let guests_list = dynamic(move || {
+        let now = now_ms();
+        let guests = guests_memo.get();
+        let is_admin = gate_memo.with(|(a, _)| *a);
 
         let mut col = view()
             .flex_col()
             .gap(px(10.0))
-            .child(drawer_section_label("签发限时访客链接", p))
-            .child(
-                drawer_card(skin, p)
-                    .child(dev_drawer_input(
-                        "访客备注",
-                        "访客备注（如 合作方临时调试）",
-                        alias_draft,
-                        false,
-                        None,
-                        skin,
-                        p,
-                    ))
-                    .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(5.0))
-                            .child(dev_chip_btn(
-                                "仅远程终端",
-                                cur_svc == AclService::Terminal,
-                                false,
-                                p,
-                                move || service_choice.set(AclService::Terminal),
-                            ))
-                            .child(dev_chip_btn(
-                                "仅 TCP 转发",
-                                cur_svc == AclService::TcpForward,
-                                false,
-                                p,
-                                move || service_choice.set(AclService::TcpForward),
-                            ))
-                            .child(dev_chip_btn(
-                                "仅内网网页",
-                                cur_svc == AclService::Web,
-                                false,
-                                p,
-                                move || service_choice.set(AclService::Web),
-                            )),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(5.0))
-                            .child(dev_chip_btn("1 小时", cur_ttl == 3_600, false, p, move || {
-                                ttl_choice.set(3_600)
-                            }))
-                            .child(dev_chip_btn("2 小时", cur_ttl == 7_200, false, p, move || {
-                                ttl_choice.set(7_200)
-                            }))
-                            .child(dev_chip_btn(
-                                "24 小时",
-                                cur_ttl == 86_400,
-                                false,
-                                p,
-                                move || ttl_choice.set(86_400),
-                            )),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .justify_end()
-                            .child(action_button_sm(
-                                "生成访客链接",
-                                ButtonVariant::Primary,
-                                p,
-                                move || {
-                                    let alias = alias_draft.get_untracked().trim().to_owned();
-                                    ui.send(Action::CreateGuest {
-                                        alias: (!alias.is_empty()).then_some(alias),
-                                        service: service_choice.get_untracked(),
-                                        ttl_secs: ttl_choice.get_untracked(),
-                                    });
-                                    alias_draft.set(String::new());
-                                },
-                            )),
-                    ),
-            )
             .child(drawer_section_label(
                 format!("当前访客链接 ({})", guests.len()),
                 p,
@@ -5819,7 +6058,7 @@ fn render_local_guests_drawer(ui: Ui, skin: PlatformSkin, p: UiPalette) -> AnyEl
                                     .text_color(p.text_3),
                                 ),
                         )
-                        .child((!expired && !g.ended).then(|| {
+                        .child((is_admin && !expired && !g.ended).then(|| {
                             action_button_xs("吊销", ButtonVariant::Danger, p, move || {
                                 ui.send(Action::RevokeGuest { id });
                                 ui.show_toast("已吊销访客链接".into());
@@ -5837,7 +6076,8 @@ fn render_local_guests_drawer(ui: Ui, skin: PlatformSkin, p: UiPalette) -> AnyEl
         .flex_col()
         .gap(px(10.0))
         .child(receipt_banner)
-        .child(guests_body)
+        .child(issue_section)
+        .child(guests_list)
         .into_element()
 }
 

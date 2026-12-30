@@ -16,7 +16,10 @@
 //! Strictly excludes desktop port-forward tables, local tmux spawn/attach controls, and
 //! cross-panel global selection linkage.
 
-use std::rc::Rc;
+use std::{
+    rc::Rc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use miocube_types::{
     NodeId,
@@ -160,38 +163,15 @@ fn collect_dev_peers(ui: Ui) -> Vec<AndroidDevPeer> {
         .collect()
 }
 
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn normalize_web_url(raw: &str) -> Result<String, &'static str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("请输入端口（如 :3000）或 http(s):// 地址");
-    }
-    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("地址中不能包含空白或控制字符");
-    }
-    if let Some(rest) = trimmed.strip_prefix(':') {
-        let port_str = rest.split(['/', '?', '#']).next().unwrap_or("");
-        if port_str.parse::<u16>().is_ok() {
-            return Ok(format!("http://127.0.0.1:{rest}"));
-        }
-        return Err("端口格式无效，例如 :3000 或 :8080/ui");
-    }
-    if trimmed.parse::<u16>().is_ok() {
-        return Ok(format!("http://127.0.0.1:{trimmed}"));
-    }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let after_scheme = trimmed
-            .strip_prefix("http://")
-            .or_else(|| trimmed.strip_prefix("https://"))
-            .unwrap_or("");
-        if after_scheme.is_empty() {
-            return Err("请输入完整的内网服务主机地址");
-        }
-        return Ok(trimmed.to_owned());
-    }
-    if trimmed.contains("://") {
-        return Err("仅支持 http:// 或 https:// 内网服务地址");
-    }
-    Ok(format!("http://{trimmed}"))
+    terminal_launch::normalize_http_service_url(raw)
 }
 
 fn short_web_host_display(raw: &str) -> String {
@@ -417,13 +397,14 @@ pub(crate) fn render(ui: Ui) -> AnyElement {
         })
     });
     let active_guests = computed(move || {
+        let now = now_ms();
         ui.state.with(|s| {
             s.host_features
                 .as_ref()
                 .and_then(|f| f.guests.as_deref())
                 .unwrap_or(&[])
                 .iter()
-                .filter(|g| g.active && !g.ended)
+                .filter(|g| !g.ended && g.expires_at_unix_ms > now)
                 .cloned()
                 .collect::<Vec<GuestSummary>>()
         })
@@ -1962,6 +1943,7 @@ fn render_guests_sheet(
                 .unwrap_or("临时访客")
                 .to_owned();
             let svc_label = guest_service_label(guest.service);
+            let status_label = if guest.active { "生效中" } else { "待绑定" };
             let revoke_id = guest.id;
             group = group.child(
                 m3_expressive_card(idx, total, p).child(
@@ -1987,7 +1969,7 @@ fn render_guests_sheet(
                                         .truncate(),
                                 )
                                 .child(
-                                    text(format!("授权服务：{svc_label}"))
+                                    text(format!("授权服务：{svc_label} · {status_label}"))
                                         .text_size(px(12.0))
                                         .text_color(p.text_2),
                                 ),

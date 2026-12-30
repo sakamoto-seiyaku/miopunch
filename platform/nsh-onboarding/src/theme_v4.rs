@@ -299,6 +299,21 @@ pub fn choose_on_accent(accent: Color, skin: PlatformSkin) -> Color {
     }
 }
 
+/// Picks dark `#111827` for light swatches or `#FFFFFF` for dark swatches using WCAG 2.1
+/// relative luminance / contrast ratio so accent swatch checkmarks satisfy WCAG AA (>= 4.5:1)
+/// in both Light and Dark mode.
+#[allow(dead_code)]
+pub fn swatch_check_color(rgb: u32) -> Color {
+    let swatch = hex_color(rgb);
+    let dark = hex_color(0x111827);
+    let white = hex_color(0xffffff);
+    if contrast_ratio(swatch, dark) >= contrast_ratio(swatch, white) {
+        dark
+    } else {
+        white
+    }
+}
+
 fn rgb_to_hsl(rgb: u32) -> (f32, f32, f32) {
     let (r8, g8, b8) = unpack_rgb(rgb);
     let r = r8 as f32 / 255.0;
@@ -1482,6 +1497,31 @@ mod tests {
                 let g6 = screen_thumb_gradient(&p, 6);
                 assert_ne!(g0, g1);
                 assert_eq!(g0, g6);
+            }
+        }
+    }
+
+    #[test]
+    fn swatch_check_color_meets_wcag_aa_across_all_accent_presets_and_modes() {
+        assert_eq!(swatch_check_color(0xffffff), hex_color(0x111827));
+        assert_eq!(swatch_check_color(0x000000), hex_color(0xffffff));
+
+        let skins = [
+            PlatformSkin::FluentWin11,
+            PlatformSkin::Material3Android,
+            PlatformSkin::AppleDesktop,
+        ];
+        for skin in skins {
+            for dark in [false, true] {
+                for preset in AccentPreset::ALL {
+                    let rgb = preset.resolved_rgb(skin, dark);
+                    let fg = swatch_check_color(rgb);
+                    let ratio = contrast_ratio(hex_color(rgb), fg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{skin:?} dark={dark} {preset:?} (#{rgb:06x}): swatch check contrast {ratio:.2} < 4.5"
+                    );
+                }
             }
         }
     }

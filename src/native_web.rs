@@ -43,6 +43,7 @@ struct RequestSlot {
 struct State {
     access: Option<Arc<ServiceAccess>>,
     origins: BTreeSet<String>,
+    trust_roots_pem: Vec<String>,
     client: Option<reqwest::Client>,
     tls: Option<Arc<rustls::ClientConfig>>,
     sockets: BTreeMap<u64, Arc<socket::SocketSlot>>,
@@ -111,6 +112,7 @@ fn origin(value: &str) -> Result<String, ClientError> {
 }
 struct ProviderConfig {
     origins: BTreeSet<String>,
+    trust_roots_pem: Vec<String>,
     client: reqwest::Client,
     tls: Arc<rustls::ClientConfig>,
 }
@@ -476,7 +478,7 @@ impl NativeWeb {
         // global provider or change the crypto defaults of existing SDK users.
         let mut certificates =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        for root in roots {
+        for root in &roots {
             if root.len() > 64 * 1024 {
                 return Err("Web trust root too large".into());
             }
@@ -504,6 +506,7 @@ impl NativeWeb {
         let client = client.build()?;
         Ok(ProviderConfig {
             origins,
+            trust_roots_pem: roots,
             client,
             tls: Arc::new(tls),
         })
@@ -519,6 +522,7 @@ impl NativeWeb {
             return Err("Web host closed".into());
         }
         state.origins = config.origins;
+        state.trust_roots_pem = config.trust_roots_pem;
         state.client = Some(config.client);
         state.tls = Some(config.tls);
         Ok(())
@@ -663,6 +667,7 @@ impl NativeClient {
             state.client = None;
             state.tls = None;
             state.origins.clear();
+            state.trust_roots_pem.clear();
         }
         client_runtime.web.cancel_provider();
         client_runtime.web.wait_provider_flows_stopped().await;
@@ -683,9 +688,28 @@ impl NativeClient {
     /// or an empty list when the local Web provider is disabled or closed.
     pub fn web_origins(&self) -> Vec<String> {
         let client_runtime = self.runtime();
-        let state = client_runtime.web.state.lock().unwrap();
+        let state = client_runtime
+            .web
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if state.client.is_some() && !state.closed {
             state.origins.iter().cloned().collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Return the currently configured PEM trust roots for the local Web provider.
+    pub fn web_trust_roots_pem(&self) -> Vec<String> {
+        let client_runtime = self.runtime();
+        let state = client_runtime
+            .web
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.client.is_some() && !state.closed {
+            state.trust_roots_pem.clone()
         } else {
             Vec::new()
         }

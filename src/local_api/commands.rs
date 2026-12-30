@@ -2062,6 +2062,7 @@ pub async fn read_host_features(
         local_network_prefs,
         daily_subprefs,
         web_origins: client.web_origins(),
+        web_trust_roots_pem: client.web_trust_roots_pem(),
         terminal_provider: Some(client.terminal_provider_config()),
     }
 }

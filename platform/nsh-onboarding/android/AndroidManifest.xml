@@ -38,7 +38,7 @@
         <activity android:name=".MioCubeAppActivity" android:exported="true"
             android:enableOnBackInvokedCallback="true"
             android:launchMode="singleTop" android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|colorMode|grammaticalGender|mcc|mnc">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

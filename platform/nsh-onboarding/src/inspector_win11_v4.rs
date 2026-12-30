@@ -68,6 +68,17 @@ const INBOUND_SERVICES: [(AclService, &str, &str); 5] = [
     ),
 ];
 
+fn inbound_services_for_platform() -> &'static [(AclService, &'static str, &'static str)] {
+    #[cfg(target_os = "android")]
+    {
+        &INBOUND_SERVICES[1..]
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        &INBOUND_SERVICES
+    }
+}
+
 pub(crate) fn inbound_service_state(
     s: &Snapshot,
     peer_id: &str,
@@ -202,14 +213,12 @@ pub(crate) fn dispatch_peer_acl(
 ) {
     match service {
         AclService::DesktopInput => {
-            #[cfg(any(windows, test, not(feature = "host-runtime")))]
-            {
-                ui.send(Action::DesktopInput(crate::desktop_input::Action::Permit {
-                    peer: peer_id.to_owned(),
-                    allowed,
-                }));
-            }
-            #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+            let has_local_acl = ui.state.with_untracked(|s| {
+                s.host_features
+                    .as_ref()
+                    .and_then(|f| f.local_acl.as_ref())
+                    .is_some()
+            });
             if let Some(nid) = peer_node_id {
                 ui.send(Action::SetLocalServicePeerRule {
                     service: AclService::DesktopInput,
@@ -217,6 +226,15 @@ pub(crate) fn dispatch_peer_acl(
                     allowed,
                 });
             }
+            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            if !has_local_acl || peer_node_id.is_none() {
+                ui.send(Action::DesktopInput(crate::desktop_input::Action::Permit {
+                    peer: peer_id.to_owned(),
+                    allowed,
+                }));
+            }
+            #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+            let _ = has_local_acl;
         }
         AclService::DesktopStream => {
             let has_local_acl = ui.state.with_untracked(|s| {
@@ -367,7 +385,7 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
             let name = crate::peer_label(&s.devices, &id_meta);
             let online = dev.is_some_and(|d| crate::devices_v3::device_connection(s, d).1);
             let is_admin = dev.is_some_and(|d| d.administrator);
-            let allowed_count = INBOUND_SERVICES
+            let allowed_count = inbound_services_for_platform()
                 .iter()
                 .filter(|(svc, _, _)| inbound_service_state(s, &id_meta, peer_node_id, *svc).2)
                 .count();
@@ -799,7 +817,6 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                 .bg(p.bg_card)
                 .border_1()
                 .border_color(p.border)
-                .overflow_hidden()
                 .child(fps_block)
                 .child(bitrate_block),
         )
@@ -816,7 +833,6 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
         .bg(p.bg_card)
         .border_1()
         .border_color(p.border)
-        .overflow_hidden()
         .child(
             button()
                 .accessibility_label(Some(SharedString::from("此设备对本机的权限")))
@@ -862,7 +878,11 @@ fn render_main_view(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
                         .gap(px(4.0))
                         .child(
                             tabular_text(move || {
-                                format!("已允许 {}/5", peer_meta.with(|m| m.allowed_count))
+                                format!(
+                                    "已允许 {}/{}",
+                                    peer_meta.with(|m| m.allowed_count),
+                                    inbound_services_for_platform().len()
+                                )
                             })
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
@@ -1044,7 +1064,7 @@ fn render_inbound_subpage(ui: Ui, peer_id: String, p: UiPalette) -> AnyElement {
         );
 
     let mut list = view().flex_col().gap(px(4.0));
-    for (service, title, desc) in INBOUND_SERVICES {
+    for &(service, title, desc) in inbound_services_for_platform() {
         let id_check = peer_id.clone();
         let id_toggle = peer_id.clone();
         let svc_state = computed(move || {
@@ -1317,7 +1337,6 @@ fn render_governance_subpage(ui: Ui, peer_id: String, p: UiPalette) -> AnyElemen
         .bg(p.bg_card)
         .border_1()
         .border_color(p.border)
-        .overflow_hidden()
         .child(
             view()
                 .flex_row()
@@ -1446,7 +1465,6 @@ fn render_governance_subpage(ui: Ui, peer_id: String, p: UiPalette) -> AnyElemen
                 .bg(p.bg_card)
                 .border_1()
                 .border_color(p.border)
-                .overflow_hidden()
                 .child(
                     button()
                         .accessibility_label(Some(SharedString::from("撤销访问并移除此设备")))

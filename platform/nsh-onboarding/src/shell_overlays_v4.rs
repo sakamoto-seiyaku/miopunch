@@ -5,7 +5,6 @@
 //! - `render_live_pill`: floating dark-charcoal bottom activity capsule + expandable queue drawer
 
 use std::{
-    cell::RefCell,
     collections::BTreeSet,
     net::IpAddr,
     rc::Rc,
@@ -45,7 +44,7 @@ use crate::{
         ButtonVariant, Tone, UiPalette, action_button, action_button_sm, action_button_xs,
         apple_group_card, apple_list_row, apple_seg_bar, apple_seg_item, apple_sheet, badge,
         copy_local_only_secret, fluent_content_dialog, inline_note, m3_bottom_sheet,
-        section_block_header, short_node_id, status_dot,
+        m3_bottom_sheet_with_cancel, section_block_header, short_node_id, status_dot,
     },
 };
 #[cfg(windows)]
@@ -691,11 +690,16 @@ fn execute_diag_action(ui: Ui, summary: Memo<Summary>, kind: DiagActionKind) {
             }
         }
         DiagActionKind::EnableDataRelay => {
-            #[cfg(any(windows, test, not(feature = "host-runtime")))]
+            #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
             {
                 ui.send(Action::MemberDataRelayEnabled(true));
             }
-            #[cfg(not(any(windows, test, not(feature = "host-runtime"))))]
+            #[cfg(not(any(
+                windows,
+                target_os = "android",
+                test,
+                not(feature = "host-runtime")
+            )))]
             {
                 ui.send(Action::RunNetcheck);
             }
@@ -1248,6 +1252,8 @@ fn diag_details_section(
                         skin,
                         PlatformSkin::FluentWin11 | PlatformSkin::Material3Android
                     ) {
+                        ui.settings_relay_return_route
+                            .set(Some(ui.route.get_untracked()));
                         ui.overlay.set(None);
                         ui.navigate(Route::SettingsPage(SettingsSheetPage::RelayFromDiag));
                     } else {
@@ -1948,14 +1954,33 @@ pub(crate) fn render_add_device_sheet(
             } else {
                 body
             };
-            m3_bottom_sheet(&p, Some(title.to_owned()), content, move || {
-                if page != AddDeviceSheetPage::Root {
-                    ui.overlay
-                        .set(Some(Overlay::AddDevice(AddDeviceSheetPage::Root)));
-                } else {
-                    ui.close_overlay();
-                }
-            })
+            m3_bottom_sheet_with_cancel(
+                &p,
+                Some(title.to_owned()),
+                content,
+                move || {
+                    if ui
+                        .overlay
+                        .with_untracked(|o| *o == Some(Overlay::AddDevice(page)))
+                    {
+                        ui.close_overlay();
+                    }
+                },
+                move || {
+                    if !ui
+                        .overlay
+                        .with_untracked(|o| *o == Some(Overlay::AddDevice(page)))
+                    {
+                        return;
+                    }
+                    if page != AddDeviceSheetPage::Root {
+                        ui.overlay
+                            .set(Some(Overlay::AddDevice(AddDeviceSheetPage::Root)));
+                    } else {
+                        ui.close_overlay();
+                    }
+                },
+            )
         }
         PlatformSkin::AppleDesktop => {
             let back: Option<(String, Rc<dyn Fn()>)> = match page {
@@ -2008,26 +2033,12 @@ fn add_device_root(ui: Ui, skin: PlatformSkin, qr: QrCallbacks, p: UiPalette) ->
 
     // Inline collapsible one-time precode (15 min, 1 use)
     let precode_open = signal(false);
-    let active_precode: Signal<Option<Rc<RefCell<Option<LocalApiSecret>>>>> =
-        signal_with(None, SignalEquals::Never);
-    let copied_precode = signal(None::<Result<(), &'static str>>);
-
-    effect(move || {
+    let copied_precode = signal(None::<(miocube_types::DigestId, Result<(), &'static str>)>);
+    let active_precode = computed(move || {
         if !precode_open.get() {
-            return;
+            return None;
         }
-        let secret = state.with(|s| {
-            s.one_shot_secret
-                .as_ref()
-                .filter(|r| r.kind == OneShotSecretKind::Precode)
-                .cloned()
-        });
-        if let Some(receipt) = secret
-            && let Some(value) = receipt.take()
-        {
-            active_precode.set(Some(Rc::new(RefCell::new(Some(value)))));
-            copied_precode.set(None);
-        }
+        ui.cached_one_shot_secret(Some(OneShotSecretKind::Precode))
     });
 
     let active_counts = computed(move || {
@@ -2281,18 +2292,16 @@ fn add_device_root(ui: Ui, skin: PlatformSkin, qr: QrCallbacks, p: UiPalette) ->
                             .on_press(move || {
                                 let next = !precode_open.get_untracked();
                                 precode_open.set(next);
+                                copied_precode.set(None);
                                 if next {
-                                    active_precode.set(None);
-                                    copied_precode.set(None);
+                                    ui.clear_one_shot_secret();
                                     ui.send(Action::CreatePrecode {
                                         note: None,
                                         ttl_secs: 900,
                                         max_uses: 1,
                                     });
                                 } else {
-                                    active_precode.set(None);
-                                    copied_precode.set(None);
-                                    ui.send(Action::ClearOneShotSecret);
+                                    ui.clear_one_shot_secret();
                                 }
                             })
                             .child(
@@ -2323,14 +2332,17 @@ fn add_device_root(ui: Ui, skin: PlatformSkin, qr: QrCallbacks, p: UiPalette) ->
                                         .text_size(px(12.0))
                                         .text_color(p.text_3)
                                         .into_element(),
-                                    Some(holder) => {
-                                        let copy_holder = holder.clone();
+                                    Some((id, _, secret)) => {
+                                        let copy_secret = secret.clone();
                                         button_row()
                                             .child(dynamic(move || {
-                                                let copy_holder = copy_holder.clone();
+                                                let copy_secret = copy_secret.clone();
+                                                let is_copied = copied_precode.with(|c| {
+                                                    matches!(c, Some((cid, Ok(()))) if *cid == id)
+                                                });
                                                 skin_btn_xs(
                                                     skin,
-                                                    if copied_precode.get() == Some(Ok(())) {
+                                                    if is_copied {
                                                         "已复制"
                                                     } else {
                                                         "复制入网码"
@@ -2338,19 +2350,15 @@ fn add_device_root(ui: Ui, skin: PlatformSkin, qr: QrCallbacks, p: UiPalette) ->
                                                     ButtonVariant::Primary,
                                                     p,
                                                     move || {
-                                                        if let Some(secret) =
-                                                            copy_holder.borrow().as_ref()
-                                                        {
-                                                            let res = copy_local_only_secret(
-                                                                secret.as_str(),
+                                                        let res = copy_local_only_secret(
+                                                            copy_secret.as_str(),
+                                                        );
+                                                        if res.is_ok() {
+                                                            ui.show_toast(
+                                                                "已复制一次性入网码".to_owned(),
                                                             );
-                                                            if res.is_ok() {
-                                                                ui.show_toast(
-                                                                    "已复制一次性入网码".to_owned(),
-                                                                );
-                                                            }
-                                                            copied_precode.set(Some(res));
                                                         }
+                                                        copied_precode.set(Some((id, res)));
                                                     },
                                                 )
                                             }))
@@ -2360,9 +2368,8 @@ fn add_device_root(ui: Ui, skin: PlatformSkin, qr: QrCallbacks, p: UiPalette) ->
                                                 ButtonVariant::Secondary,
                                                 p,
                                                 move || {
-                                                    active_precode.set(None);
                                                     copied_precode.set(None);
-                                                    ui.send(Action::ClearOneShotSecret);
+                                                    ui.clear_one_shot_secret();
                                                     ui.send(Action::CreatePrecode {
                                                         note: None,
                                                         ttl_secs: 900,
@@ -2374,10 +2381,12 @@ fn add_device_root(ui: Ui, skin: PlatformSkin, qr: QrCallbacks, p: UiPalette) ->
                                     }
                                 }))
                                 .child(dynamic(move || {
-                                    copied_precode
-                                        .get()
-                                        .and_then(Result::err)
-                                        .map(|err| inline_note(err, Tone::Red, p))
+                                    let current_id = active_precode.with(|v| v.as_ref().map(|e| e.0));
+                                    copied_precode.get().and_then(|(cid, res)| {
+                                        (current_id == Some(cid))
+                                            .then(|| res.err().map(|err| inline_note(err, Tone::Red, p)))
+                                            .flatten()
+                                    })
                                 }))
                         },
                     ))
@@ -2485,22 +2494,61 @@ fn add_device_root(ui: Ui, skin: PlatformSkin, qr: QrCallbacks, p: UiPalette) ->
 }
 
 fn add_device_deliver(ui: Ui, skin: PlatformSkin, qr: QrCallbacks, p: UiPalette) -> AnyElement {
+    const DELIVER_SUCCESS_MSG: &str = "已把邀请发给该设备，等待加入申请。";
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum DeliverState {
+        Idle,
+        Sending {
+            saw_clear: bool,
+            base_error: Option<String>,
+        },
+        Delivered,
+    }
+
     let draft = signal(String::new());
     let error = signal(String::new());
-    let delivered = signal(false);
+    let deliver_state = signal(DeliverState::Idle);
 
     effect(move || {
         draft.with(|_| ());
         error.set(String::new());
     });
 
-    let host_error = computed(move || {
-        ui.state.with(|s| {
-            s.last_error
+    // Observe async delivery completion/failure instead of assuming success on submit.
+    effect(move || {
+        let local_msg = ui.message.get();
+        let (snap_msg, snap_err) = ui.state.with(|s| {
+            let err = s
+                .last_error
                 .as_ref()
                 .or(s.service_last_error.as_ref())
-                .map(|e| crate::sanitize_diagnostic_text(&e.text))
-        })
+                .map(|e| e.text.clone());
+            (s.message.clone(), err)
+        });
+        let current = deliver_state.get_untracked();
+        if let DeliverState::Sending {
+            saw_clear,
+            base_error,
+        } = current
+        {
+            if !local_msg.is_empty() {
+                error.set(local_msg);
+                deliver_state.set(DeliverState::Idle);
+            } else if snap_err.is_some() && snap_err != base_error {
+                if let Some(err_text) = snap_err {
+                    error.set(crate::sanitize_diagnostic_text(&err_text));
+                }
+                deliver_state.set(DeliverState::Idle);
+            } else if snap_msg == DELIVER_SUCCESS_MSG && saw_clear {
+                deliver_state.set(DeliverState::Delivered);
+            } else if snap_msg != DELIVER_SUCCESS_MSG && !saw_clear {
+                deliver_state.set(DeliverState::Sending {
+                    saw_clear: true,
+                    base_error,
+                });
+            }
+        }
     });
 
     let input_h = match skin {
@@ -2515,7 +2563,8 @@ fn add_device_deliver(ui: Ui, skin: PlatformSkin, qr: QrCallbacks, p: UiPalette)
     };
 
     dynamic(move || {
-        if delivered.get() {
+        let current_state = deliver_state.get();
+        if current_state == DeliverState::Delivered {
             return skin_card(skin, p)
                 .child(
                     view()
@@ -2543,12 +2592,6 @@ fn add_device_deliver(ui: Ui, skin: PlatformSkin, qr: QrCallbacks, p: UiPalette)
                                 .text_size(px(12.5))
                                 .text_color(p.text_2),
                         )
-                        .child(dynamic(move || {
-                            host_error
-                                .get()
-                                .filter(|m| !m.is_empty())
-                                .map(|msg| inline_note(msg, Tone::Red, p))
-                        }))
                         .child(
                             button_row()
                                 .child(skin_btn_sm(
@@ -2558,7 +2601,8 @@ fn add_device_deliver(ui: Ui, skin: PlatformSkin, qr: QrCallbacks, p: UiPalette)
                                     p,
                                     move || {
                                         draft.set(String::new());
-                                        delivered.set(false);
+                                        error.set(String::new());
+                                        deliver_state.set(DeliverState::Idle);
                                     },
                                 ))
                                 .child(skin_btn_sm(
@@ -2629,19 +2673,38 @@ fn add_device_deliver(ui: Ui, skin: PlatformSkin, qr: QrCallbacks, p: UiPalette)
                         (!msg.is_empty()).then(|| inline_note(msg, Tone::Red, p))
                     }))
                     .child(dynamic(move || {
-                        let ready = !draft.with(|v| v.trim().is_empty());
+                        let sending = matches!(deliver_state.get(), DeliverState::Sending { .. });
+                        let ready = !sending && !draft.with(|v| v.trim().is_empty());
                         skin_btn_primary(
                             skin,
-                            "发送邀请",
+                            if sending { "正在发送邀请…" } else { "发送邀请" },
                             ButtonVariant::Primary,
                             ready,
                             move || {
                                 let code = received_link(&draft.get_untracked());
-                                if code.is_empty() {
+                                let valid_pair = code
+                                    .strip_prefix("miocube://pair/")
+                                    .is_some_and(|payload| !payload.trim().is_empty());
+                                if !valid_pair {
+                                    error.set(
+                                        "请粘贴以 miocube://pair/ 开头的有效配对链接。".to_owned(),
+                                    );
                                     return;
                                 }
+                                let (saw_clear, base_error) = ui.state.with_untracked(|s| {
+                                    let err = s
+                                        .last_error
+                                        .as_ref()
+                                        .or(s.service_last_error.as_ref())
+                                        .map(|e| e.text.clone());
+                                    (s.message != DELIVER_SUCCESS_MSG, err)
+                                });
+                                error.set(String::new());
+                                deliver_state.set(DeliverState::Sending {
+                                    saw_clear,
+                                    base_error,
+                                });
                                 ui.send(Action::Deliver(code));
-                                delivered.set(true);
                             },
                             p,
                         )
@@ -2924,6 +2987,7 @@ fn add_device_more_invites(ui: Ui, skin: PlatformSkin, p: UiPalette) -> AnyEleme
                 .unwrap_or_default()
         })
     });
+    let can_create_guest = computed(move || state.with(can_approve));
     let guests = computed(move || {
         state.with(|s| {
             s.host_features
@@ -2943,142 +3007,155 @@ fn add_device_more_invites(ui: Ui, skin: PlatformSkin, p: UiPalette) -> AnyEleme
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.text_3),
         )
-        // Inline top form (no nested modal, only real supported `guest_services()`)
-        .child(skin_card(skin, p).child(
-            view()
-                .flex_col()
-                .gap(px(10.0))
-                .p(px(14.0))
-                .child(dynamic(move || {
-                    let choices = available_guest_services.get();
-                    if choices.is_empty() {
-                        let dev_on = ui.dev_lens_enabled.get();
-                        let empty_hint = if dev_on {
-                            "当前没有已开启且支持临时访客的单向服务（文件 / 剪贴板 / 端口转发 / Web / 终端）。"
-                        } else {
-                            "当前没有已开启且支持临时访客的单向服务（接收文件 / 通用剪贴板）。"
-                        };
-                        let action_label = if dev_on {
-                            "前往开启本机服务"
-                        } else {
-                            "返回首页开启服务"
-                        };
-                        return view()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(inline_note(empty_hint, Tone::Neutral, p))
-                            .child(
-                                skin_btn_xs(
-                                    skin,
-                                    action_label,
-                                    ButtonVariant::Secondary,
-                                    p,
-                                    move || {
-                                        if dev_on {
-                                            if matches!(
-                                                skin,
-                                                PlatformSkin::FluentWin11
-                                                    | PlatformSkin::Material3Android
-                                            ) {
-                                                ui.overlay.set(None);
-                                                ui.navigate(Route::SettingsPage(
-                                                    SettingsSheetPage::LocalServices,
-                                                ));
-                                            } else {
-                                                ui.overlay.set(Some(Overlay::Settings(
-                                                    SettingsSheetPage::LocalServices,
-                                                )));
-                                            }
-                                        } else {
-                                            ui.overlay.set(None);
-                                            ui.navigate(Route::Devices);
-                                        }
-                                    },
-                                )
-                                .self_start(),
-                            )
-                            .into_element();
-                    }
-                    let current = guest_service
-                        .get()
-                        .filter(|s| choices.contains(s))
-                        .or_else(|| choices.first().copied());
-                    let mut bar = skin_seg_bar(skin, p);
-                    for svc in choices {
-                        bar = bar.child(skin_seg_item(
-                            skin,
-                            guest_service_label(svc),
-                            current == Some(svc),
-                            move || guest_service.set(Some(svc)),
-                            p,
-                        ));
-                    }
-                    bar.into_element()
-                }))
-                .child(
-                    input()
-                        .w_full()
-                        .h(px(input_h))
-                        .px(px(10.0))
-                        .rounded(px(input_radius))
-                        .border_1()
-                        .border_color(p.border_strong)
-                        .bg(p.bg_well)
-                        .text_color(p.text_1)
-                        .label("访客备注")
-                        .placeholder("备注（可选，例如：临时传文件）")
-                        .value(move || guest_alias.get())
-                        .on_change(move |v: &str| guest_alias.set(v.to_owned())),
-                )
-                .child(dynamic(move || {
-                    skin_seg_bar(skin, p)
-                        .child(skin_seg_item(
-                            skin,
-                            "1 小时",
-                            guest_ttl.get() == 3_600,
-                            move || guest_ttl.set(3_600),
-                            p,
-                        ))
-                        .child(skin_seg_item(
-                            skin,
-                            "24 小时",
-                            guest_ttl.get() == 86_400,
-                            move || guest_ttl.set(86_400),
-                            p,
-                        ))
-                }))
-                .child(dynamic(move || {
-                    let choices = available_guest_services.get();
-                    let chosen = guest_service
-                        .get()
-                        .filter(|s| choices.contains(s))
-                        .or_else(|| choices.first().copied());
-                    let ttl_label = if guest_ttl.get() == 3_600 {
-                        "生成 1 小时访客码"
-                    } else {
-                        "生成 24 小时访客码"
-                    };
-                    skin_btn_primary(
-                        skin,
-                        ttl_label,
-                        ButtonVariant::Primary,
-                        chosen.is_some(),
-                        move || {
-                            if let Some(service) = chosen {
-                                let alias = guest_alias.get_untracked().trim().to_owned();
-                                ui.send(Action::CreateGuest {
-                                    alias: (!alias.is_empty()).then_some(alias),
-                                    service,
-                                    ttl_secs: guest_ttl.get_untracked(),
-                                });
-                                guest_alias.set(String::new());
+        // Inline top form (admins only; no nested modal, only real supported `guest_services()`)
+        .child(
+            when(can_create_guest, move || {
+                skin_card(skin, p).child(
+                    view()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .p(px(14.0))
+                        .child(dynamic(move || {
+                            let choices = available_guest_services.get();
+                            if choices.is_empty() {
+                                let dev_on = ui.dev_lens_enabled.get();
+                                let empty_hint = if dev_on {
+                                    "当前没有已开启且支持临时访客的单向服务（文件 / 剪贴板 / 端口转发 / Web / 终端）。"
+                                } else {
+                                    "当前没有已开启且支持临时访客的单向服务（接收文件 / 通用剪贴板）。"
+                                };
+                                let action_label = if dev_on {
+                                    "前往开启本机服务"
+                                } else {
+                                    "返回首页开启服务"
+                                };
+                                return view()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(inline_note(empty_hint, Tone::Neutral, p))
+                                    .child(
+                                        skin_btn_xs(
+                                            skin,
+                                            action_label,
+                                            ButtonVariant::Secondary,
+                                            p,
+                                            move || {
+                                                if dev_on {
+                                                    if matches!(
+                                                        skin,
+                                                        PlatformSkin::FluentWin11
+                                                            | PlatformSkin::Material3Android
+                                                    ) {
+                                                        ui.overlay.set(None);
+                                                        ui.navigate(Route::SettingsPage(
+                                                            SettingsSheetPage::LocalServices,
+                                                        ));
+                                                    } else {
+                                                        ui.overlay.set(Some(Overlay::Settings(
+                                                            SettingsSheetPage::LocalServices,
+                                                        )));
+                                                    }
+                                                } else {
+                                                    ui.overlay.set(None);
+                                                    ui.navigate(Route::Devices);
+                                                }
+                                            },
+                                        )
+                                        .self_start(),
+                                    )
+                                    .into_element();
                             }
-                        },
-                        p,
-                    )
-                    .w_full()
-                })),
-        ))
+                            let current = guest_service
+                                .get()
+                                .filter(|s| choices.contains(s))
+                                .or_else(|| choices.first().copied());
+                            let mut bar = skin_seg_bar(skin, p);
+                            for svc in choices {
+                                bar = bar.child(skin_seg_item(
+                                    skin,
+                                    guest_service_label(svc),
+                                    current == Some(svc),
+                                    move || guest_service.set(Some(svc)),
+                                    p,
+                                ));
+                            }
+                            bar.into_element()
+                        }))
+                        .child(
+                            input()
+                                .w_full()
+                                .h(px(input_h))
+                                .px(px(10.0))
+                                .rounded(px(input_radius))
+                                .border_1()
+                                .border_color(p.border_strong)
+                                .bg(p.bg_well)
+                                .text_color(p.text_1)
+                                .label("访客备注")
+                                .placeholder("备注（可选，例如：临时传文件）")
+                                .value(move || guest_alias.get())
+                                .on_change(move |v: &str| guest_alias.set(v.to_owned())),
+                        )
+                        .child(dynamic(move || {
+                            skin_seg_bar(skin, p)
+                                .child(skin_seg_item(
+                                    skin,
+                                    "1 小时",
+                                    guest_ttl.get() == 3_600,
+                                    move || guest_ttl.set(3_600),
+                                    p,
+                                ))
+                                .child(skin_seg_item(
+                                    skin,
+                                    "24 小时",
+                                    guest_ttl.get() == 86_400,
+                                    move || guest_ttl.set(86_400),
+                                    p,
+                                ))
+                        }))
+                        .child(dynamic(move || {
+                            let choices = available_guest_services.get();
+                            let chosen = guest_service
+                                .get()
+                                .filter(|s| choices.contains(s))
+                                .or_else(|| choices.first().copied());
+                            let ttl_label = if guest_ttl.get() == 3_600 {
+                                "生成 1 小时访客码"
+                            } else {
+                                "生成 24 小时访客码"
+                            };
+                            skin_btn_primary(
+                                skin,
+                                ttl_label,
+                                ButtonVariant::Primary,
+                                chosen.is_some(),
+                                move || {
+                                    if let Some(service) = chosen {
+                                        let alias = guest_alias.get_untracked().trim().to_owned();
+                                        ui.send(Action::CreateGuest {
+                                            alias: (!alias.is_empty()).then_some(alias),
+                                            service,
+                                            ttl_secs: guest_ttl.get_untracked(),
+                                        });
+                                        guest_alias.set(String::new());
+                                    }
+                                },
+                                p,
+                            )
+                            .w_full()
+                        })),
+                )
+            })
+            .otherwise(move || {
+                skin_card(skin, p).child(
+                    view().p(px(14.0)).child(
+                        text("仅网络管理员可创建临时访客凭证。")
+                            .text_size(px(12.5))
+                            .text_color(p.text_3),
+                    ),
+                )
+            }),
+        )
         .child(when(
             move || !guests.with(Vec::is_empty),
             move || {
@@ -3139,7 +3216,7 @@ fn add_device_more_invites(ui: Ui, skin: PlatformSkin, p: UiPalette) -> AnyEleme
                                             .text_color(p.text_2),
                                         ),
                                 )
-                                .child((!expired && !g.ended).then(|| {
+                                .child((!expired && !g.ended && state.with(can_approve)).then(|| {
                                     skin_btn_xs(
                                         skin,
                                         "撤销",
@@ -3168,88 +3245,83 @@ fn add_device_more_invites(ui: Ui, skin: PlatformSkin, p: UiPalette) -> AnyEleme
 }
 
 fn one_shot_inline_banner(ui: Ui, skin: PlatformSkin, p: UiPalette) -> AnyElement {
-    let receipt = computed(move || ui.state.with(|s| s.one_shot_secret.clone()));
+    let cached = computed(move || ui.cached_one_shot_secret(None));
+    let dismissed_id = signal(None::<miocube_types::DigestId>);
+    let copied = signal(None::<(miocube_types::DigestId, Result<(), &'static str>)>);
     dynamic(move || {
-        let receipt = receipt.get()?;
-        let secret = Rc::new(RefCell::new(Some(receipt.take()?)));
-        let open = signal(true);
-        let copied = signal(None::<Result<(), &'static str>>);
-        let (title, copy_label) = match receipt.kind {
+        let (id, kind, secret) = cached.get()?;
+        if dismissed_id.get() == Some(id) {
+            return None;
+        }
+        let (title, copy_label) = match kind {
             OneShotSecretKind::Precode => ("新入网码已生成", "复制入网码"),
             OneShotSecretKind::Guest => ("临时访客链接已生成", "复制访客链接"),
         };
-        Some(when(
-            move || open.get(),
-            move || {
-                let copy_ref = secret.clone();
-                let dismiss_ref = secret.clone();
-                view()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .p(px(14.0))
-                    .rounded(px(match skin {
-                        PlatformSkin::FluentWin11 => 6.0,
-                        PlatformSkin::Material3Android => 18.0,
-                        PlatformSkin::AppleDesktop => 14.0,
-                    }))
-                    .border_1()
-                    .border_color(p.accent_border)
-                    .bg(p.accent_soft)
-                    .child(
-                        text(title)
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_1),
-                    )
-                    .child(
-                        text("完整凭证仅显示一次，请立即复制发送给对应设备。")
-                            .text_size(px(12.0))
-                            .text_color(p.text_2),
-                    )
-                    .child(
-                        button_row()
-                            .child(dynamic(move || {
-                                let copy_ref = copy_ref.clone();
-                                skin_btn_xs(
-                                    skin,
-                                    if copied.get() == Some(Ok(())) {
-                                        "已复制"
-                                    } else {
-                                        copy_label
-                                    },
-                                    ButtonVariant::Primary,
-                                    p,
-                                    move || {
-                                        if let Some(s) = copy_ref.borrow().as_ref() {
-                                            let res = copy_local_only_secret(s.as_str());
-                                            if res.is_ok() {
-                                                ui.show_toast("已复制到剪贴板".to_owned());
-                                            }
-                                            copied.set(Some(res));
-                                        }
-                                    },
-                                )
-                            }))
-                            .child(skin_btn_xs(
+        let copy_secret = secret.clone();
+        Some(
+            view()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(14.0))
+                .rounded(px(match skin {
+                    PlatformSkin::FluentWin11 => 6.0,
+                    PlatformSkin::Material3Android => 18.0,
+                    PlatformSkin::AppleDesktop => 14.0,
+                }))
+                .border_1()
+                .border_color(p.accent_border)
+                .bg(p.accent_soft)
+                .child(
+                    text(title)
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_1),
+                )
+                .child(
+                    text("完整凭证仅显示一次，请立即复制发送给对应设备。")
+                        .text_size(px(12.0))
+                        .text_color(p.text_2),
+                )
+                .child(
+                    button_row()
+                        .child(dynamic(move || {
+                            let copy_secret = copy_secret.clone();
+                            let is_copied = copied
+                                .with(|c| matches!(c, Some((cid, Ok(()))) if *cid == id));
+                            skin_btn_xs(
                                 skin,
-                                "收起",
-                                ButtonVariant::Ghost,
+                                if is_copied { "已复制" } else { copy_label },
+                                ButtonVariant::Primary,
                                 p,
                                 move || {
-                                    drop(dismiss_ref.borrow_mut().take());
-                                    open.set(false);
-                                    ui.send(Action::ClearOneShotSecret);
+                                    let res = copy_local_only_secret(copy_secret.as_str());
+                                    if res.is_ok() {
+                                        ui.show_toast("已复制到剪贴板".to_owned());
+                                    }
+                                    copied.set(Some((id, res)));
                                 },
-                            )),
-                    )
-                    .child(dynamic(move || {
-                        copied
-                            .get()
-                            .and_then(Result::err)
-                            .map(|err| inline_note(err, Tone::Red, p))
-                    }))
-            },
-        ))
+                            )
+                        }))
+                        .child(skin_btn_xs(
+                            skin,
+                            "收起",
+                            ButtonVariant::Ghost,
+                            p,
+                            move || {
+                                dismissed_id.set(Some(id));
+                                copied.set(None);
+                                ui.clear_one_shot_secret();
+                            },
+                        )),
+                )
+                .child(dynamic(move || {
+                    copied.get().and_then(|(cid, res)| {
+                        (cid == id)
+                            .then(|| res.err().map(|err| inline_note(err, Tone::Red, p)))
+                            .flatten()
+                    })
+                })),
+        )
     })
 }
 
@@ -3315,7 +3387,7 @@ fn remaining_label(until: u64, now: u64) -> String {
 /// Whether the bottom-center floating live-activity capsule is currently
 /// occupying the lower edge of the window (minimized stream keepalive or
 /// active/pending/failed file transfers).
-pub(crate) fn live_pill_active(ui: Ui) -> bool {
+pub(crate) fn live_pill_active(#[allow(unused_variables)] ui: Ui) -> bool {
     #[cfg(any(windows, test, not(feature = "host-runtime")))]
     let viewing = ui.route.get() != crate::Route::Stream
         && ui.state.with(|s| s.desktop_stream.viewing_peer().is_some());

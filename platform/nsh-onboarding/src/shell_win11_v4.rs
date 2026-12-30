@@ -16,17 +16,308 @@ use nsh_core::{
 
 use crate::{
     InspectorSubpage, NotifSheetPage, Overlay, Route, SettingsSheetPage, Ui,
-    diag_slots::{
-        DiagStepTone, capability_fault_hint, evaluate_topbar_health, render_global_fault_banner,
-    },
-    node::{Action, Snapshot},
+    diag_slots::{DiagStepTone, capability_fault_hint, evaluate_topbar_health},
+    node::{Action, NetcheckState, RuntimeMode, Snapshot, Stage},
     theme_v4::{
-        fluent_card_inset_shadow, fluent_divider_color, fluent_inspector_pane_bg,
+        PlatformSkin, fluent_card_inset_shadow, fluent_divider_color, fluent_inspector_pane_bg,
         fluent_mica_ambient_stops, tabular_text,
     },
     ui_icons::{FLUENT_ICON_STROKE, UiIcon, icon_view, icon_with_stroke},
     ui_kit::{UiPalette, fluent_content_dialog},
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GlobalFaultBannerKey {
+    None,
+    ServiceDown {
+        #[cfg(windows)]
+        service_attached: bool,
+    },
+    NoInterface,
+    CaptivePortal,
+}
+
+const BANNER_NO_INTERFACE_KEY: &str = "banner:no_interface";
+const BANNER_CAPTIVE_PORTAL_KEY: &str = "banner:captive_portal";
+
+fn evaluate_global_fault_banner_key(ui: Ui) -> (PlatformSkin, GlobalFaultBannerKey) {
+    let skin = ui.skin();
+    let raw_key = ui.state.with(|s| {
+        #[cfg(all(target_arch = "wasm32", feature = "web-host"))]
+        if s.web["offline"] == true {
+            return GlobalFaultBannerKey::ServiceDown {
+                #[cfg(windows)]
+                service_attached: false,
+            };
+        }
+        let n0_disconnected = matches!(
+            s.runtime_mode,
+            RuntimeMode::ServiceAttached {
+                pipe_connected: false,
+                ..
+            }
+        ) || (!s.network_paused
+            && matches!(s.stage, Stage::Down | Stage::Unavailable));
+        if n0_disconnected {
+            return GlobalFaultBannerKey::ServiceDown {
+                #[cfg(windows)]
+                service_attached: s.runtime_mode.is_service_attached(),
+            };
+        }
+        let n0_ok = !s.network_paused
+            && !matches!(s.stage, Stage::Down | Stage::Unavailable | Stage::Starting);
+        if !n0_ok {
+            return GlobalFaultBannerKey::None;
+        }
+
+        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+        let (connected_peers, wan_or_relay_peers) = {
+            let raw = s.links.fleet_link_facts();
+            (raw.connected_peers, raw.wan_or_relay_peers)
+        };
+        #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
+        let (connected_peers, wan_or_relay_peers) = (0usize, 0usize);
+
+        let no_interface = connected_peers == 0
+            && matches!(
+                &s.netcheck,
+                NetcheckState::Ready(report)
+                    if report.local_ipv4 == Some(false) && report.local_ipv6 == Some(false)
+            );
+        if no_interface {
+            return GlobalFaultBannerKey::NoInterface;
+        }
+
+        let online_count = connected_peers.max(
+            s.devices
+                .iter()
+                .filter(|d| !d.own && crate::devices_v3::device_connection(s, d).1)
+                .count(),
+        );
+        let captive_portal = online_count == 0
+            && wan_or_relay_peers == 0
+            && matches!(
+                &s.netcheck,
+                NetcheckState::Ready(report) if report.captive_portal_suspected == Some(true)
+            );
+        if captive_portal {
+            return GlobalFaultBannerKey::CaptivePortal;
+        }
+        GlobalFaultBannerKey::None
+    });
+
+    let key = match raw_key {
+        GlobalFaultBannerKey::NoInterface
+            if ui.is_global_banner_dismissed(BANNER_NO_INTERFACE_KEY) =>
+        {
+            GlobalFaultBannerKey::None
+        }
+        GlobalFaultBannerKey::CaptivePortal
+            if ui.is_global_banner_dismissed(BANNER_CAPTIVE_PORTAL_KEY) =>
+        {
+            GlobalFaultBannerKey::None
+        }
+        other => other,
+    };
+
+    (skin, key)
+}
+
+fn render_memoized_global_fault_banner(
+    ui: Ui,
+    skin: PlatformSkin,
+    key: GlobalFaultBannerKey,
+    p: UiPalette,
+) -> Option<View> {
+    let (is_red, title, detail, primary_label, dismiss_key): (
+        bool,
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+    ) = match key {
+        GlobalFaultBannerKey::None => return None,
+        GlobalFaultBannerKey::ServiceDown { .. } => (
+            true,
+            "后台服务未运行",
+            "无法连接到 MioCube 后台服务，跨设备同步暂不可用。",
+            {
+                #[cfg(windows)]
+                {
+                    "启动服务"
+                }
+                #[cfg(not(windows))]
+                {
+                    "立即重连"
+                }
+            },
+            None,
+        ),
+        GlobalFaultBannerKey::NoInterface => (
+            true,
+            "未检测到 Wi-Fi 或有线网络",
+            "请连接 Wi-Fi 或网线，恢复后自动重连设备。",
+            "重新检测",
+            Some(BANNER_NO_INTERFACE_KEY),
+        ),
+        GlobalFaultBannerKey::CaptivePortal => (
+            false,
+            "当前 Wi-Fi 需要网页登录认证",
+            "请先在浏览器完成认证登录，再点击重新检测。",
+            "重新检测",
+            Some(BANNER_CAPTIVE_PORTAL_KEY),
+        ),
+    };
+
+    let (bg, border, ink, btn_bg, btn_fg) = if is_red {
+        (p.red_soft, p.red_border, p.red_ink, p.red, p.on_red)
+    } else {
+        (
+            p.amber_soft,
+            p.amber_border,
+            p.amber_ink,
+            p.bg_elevated,
+            p.amber_ink,
+        )
+    };
+
+    let (radius, btn_radius, btn_h, btn_px, close_size) = match skin {
+        PlatformSkin::FluentWin11 => (6.0, 4.0, 32.0, 12.0, 32.0),
+        PlatformSkin::AppleDesktop => (14.0, 8.0, 28.0, 10.0, 28.0),
+        PlatformSkin::Material3Android => (20.0, 999.0, 48.0, 16.0, 48.0),
+    };
+
+    let mut action_btn = button()
+        .accessibility_label(Some(SharedString::from(primary_label)))
+        .flex_shrink_0()
+        .h(px(btn_h))
+        .px(px(btn_px))
+        .rounded(px(btn_radius))
+        .bg(btn_bg)
+        .items_center()
+        .justify_center()
+        .active(|s| s.opacity(0.84))
+        .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+        .on_press(move || match key {
+            GlobalFaultBannerKey::ServiceDown {
+                #[cfg(windows)]
+                service_attached,
+            } => {
+                #[cfg(windows)]
+                if service_attached {
+                    ui.send(Action::ControlBackgroundService(true));
+                } else {
+                    ui.send(Action::Retry);
+                }
+                #[cfg(not(windows))]
+                ui.send(Action::Retry);
+            }
+            GlobalFaultBannerKey::NoInterface | GlobalFaultBannerKey::CaptivePortal => {
+                ui.send(Action::RunNetcheck);
+            }
+            GlobalFaultBannerKey::None => {}
+        })
+        .child(
+            tabular_text(primary_label)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(btn_fg),
+        );
+    if !is_red {
+        action_btn = action_btn.border_1().border_color(p.amber_border);
+    }
+
+    let mut controls = view()
+        .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(6.0))
+        .child(action_btn);
+
+    if let Some(dkey) = dismiss_key {
+        controls = controls.child(
+            button()
+                .accessibility_label(Some(SharedString::from("关闭此提示")))
+                .size(px(close_size))
+                .flex_shrink_0()
+                .rounded(px(btn_radius))
+                .bg(Color::TRANSPARENT)
+                .hover(move |s| s.bg(if is_red { p.red_border } else { p.amber_border }))
+                .focus_visible(move |s| s.outline(px(2.0)).outline_color(p.accent))
+                .items_center()
+                .justify_center()
+                .on_press(move || ui.dismiss_global_banner(dkey.to_owned()))
+                .child(icon_view(
+                    UiIcon::Close,
+                    if skin == PlatformSkin::Material3Android {
+                        16.0
+                    } else {
+                        13.0
+                    },
+                    ink,
+                )),
+        );
+    }
+
+    let mut banner = view()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .px(px(14.0))
+        .py(px(if skin == PlatformSkin::Material3Android {
+            10.0
+        } else {
+            9.0
+        }))
+        .rounded(px(radius))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(9.0))
+                .flex_1()
+                .min_w(px(180.0))
+                .child(icon_view(UiIcon::Warning, 16.0, ink))
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(1.0))
+                        .child(
+                            tabular_text(title)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ink)
+                                .truncate(),
+                        )
+                        .child(
+                            tabular_text(detail)
+                                .text_size(px(11.5))
+                                .text_color(ink)
+                                .truncate(),
+                        ),
+                ),
+        )
+        .child(controls);
+
+    match skin {
+        PlatformSkin::FluentWin11 => {
+            banner = banner.mx(px(16.0)).mt(px(10.0));
+        }
+        PlatformSkin::Material3Android => {
+            banner = banner.mx(px(16.0)).mt(px(6.0)).mb(px(4.0));
+        }
+        PlatformSkin::AppleDesktop => {}
+    }
+
+    Some(banner)
+}
 
 /// Fluent 2 ToggleSwitch (40x20 outlined capsule with optional leading `开` / `关` label).
 pub(crate) fn fluent_toggle_switch(
@@ -259,6 +550,8 @@ pub(crate) fn render_screen(ui: Ui, p: UiPalette) -> AnyElement {
         None
     });
 
+    let fault_banner_key = computed(move || evaluate_global_fault_banner_key(ui));
+
     let main_stage = view()
         .flex_row()
         .flex_1()
@@ -277,7 +570,10 @@ pub(crate) fn render_screen(ui: Ui, p: UiPalette) -> AnyElement {
                 .min_w(px(0.0))
                 .min_h(px(0.0))
                 .overflow_hidden()
-                .child(dynamic(move || render_global_fault_banner(ui, ui.skin(), p)))
+                .child(dynamic(move || {
+                    let (skin, key) = fault_banner_key.get();
+                    render_memoized_global_fault_banner(ui, skin, key, p)
+                }))
                 .child(
                     view()
                         .flex_col()
@@ -328,8 +624,16 @@ pub(crate) fn render_screen(ui: Ui, p: UiPalette) -> AnyElement {
                         true,
                         p,
                         move || {
+                            let reopen_diag = ui.route.get_untracked()
+                                == Route::SettingsPage(SettingsSheetPage::RelayFromDiag)
+                                && ui.settings_relay_return_route.get_untracked().as_ref()
+                                    == Some(&target_discard);
                             ui.net_policy_dirty.set(false);
+                            ui.settings_relay_return_route.set(None);
                             ui.force_navigate(target_discard.clone());
+                            if reopen_diag {
+                                ui.open_diag(None);
+                            }
                         },
                     ))
                     .into_element(),
@@ -464,12 +768,16 @@ fn render_titlebar(ui: Ui, p: UiPalette) -> View {
         }
 
         let (label, kind, is_fault) = status_info.get();
-        // On Devices home, the page header already hosts the authoritative status dropdown;
-        // keep the Win11 titlebar serene unless actively controlling KVM or reporting a fault.
-        if ui.route.with(Route::root) == Route::Devices
-            && !is_fault
-            && matches!(kind, TitleStatusKind::Green | TitleStatusKind::Muted | TitleStatusKind::BlueInfo)
-        {
+        // Keep the Win11 titlebar serene on all pages: only surface active KVM control
+        // or critical red fault pills (active screen-viewer red pill is handled above).
+        // Routine Green / Muted / BlueInfo and slow-relay Amber pills belong on page headers/cards.
+        if matches!(
+            kind,
+            TitleStatusKind::Green
+                | TitleStatusKind::Muted
+                | TitleStatusKind::BlueInfo
+                | TitleStatusKind::Amber
+        ) {
             return view().into_element();
         }
         let (dot, bg, border, ink) = match kind {
@@ -690,13 +998,30 @@ fn nav_item(
 // ============================================================================
 
 fn local_service_denied_count(snapshot: &Snapshot, service: AclService) -> usize {
-    snapshot
+    if cfg!(target_os = "android") && service == AclService::DesktopInput {
+        return 0;
+    }
+    let Some(row) = snapshot
         .host_features
         .as_ref()
         .and_then(|f| f.local_acl.as_ref())
         .and_then(|acl| acl.services.iter().find(|s| s.service == service))
-        .map(|row| row.peer_rules.values().filter(|&&allowed| !allowed).count())
-        .unwrap_or(0)
+    else {
+        return 0;
+    };
+    snapshot
+        .devices
+        .iter()
+        .filter(|d| !d.own)
+        .filter_map(|d| d.id.parse::<NodeId>().ok())
+        .filter(|nid| {
+            !crate::settings_sheet_v4::acl_peer_allowed(
+                row.members_default_allow,
+                &row.peer_rules,
+                nid,
+            )
+        })
+        .count()
 }
 
 fn preview_policy_label(policy: Preview) -> &'static str {
@@ -1237,8 +1562,7 @@ fn settings_expander_card(
         .rounded(px(4.0))
         .bg(p.bg_card)
         .border_1()
-        .border_color(p.border)
-        .overflow_hidden();
+        .border_color(p.border);
     if let Some(sheen) = fluent_card_inset_shadow(p) {
         card = card.shadow([sheen]);
     }

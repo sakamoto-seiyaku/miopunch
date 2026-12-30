@@ -1068,6 +1068,8 @@ pub struct HostFeaturesSnapshot {
     pub daily_subprefs: Option<crate::network_policy::DailyServiceSubprefsDto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub web_origins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub web_trust_roots_pem: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_provider: Option<TerminalProviderConfigDto>,
 }
