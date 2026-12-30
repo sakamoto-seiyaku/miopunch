@@ -880,13 +880,44 @@ impl MemberUdpProbes {
                 let is_private_lan = update.is_private_lan(addr);
                 let private_lan_followup = is_private_lan && !update.direct.good_private_lan_udp;
                 let candidate_scope = scope_with_state(None, addr.ip(), update.interfaces);
+                let inferior_udp_scope = !update.direct.only_hairpin_public
+                    && !balancing
+                    && match (candidate_scope, update.direct.best_healthy_udp_scope) {
+                        // Overlay can never beat PrivateLan or Public, and never splits streams.
+                        // Filter on BOTH client and server (the server never calls
+                        // `secondary_closed`, yet `explicit` retains peer overlay addrs).
+                        (
+                            Some(AddressScope::Overlay),
+                            Some(AddressScope::PrivateLan | AddressScope::Public),
+                        ) => true,
+                        // Once an Overlay UDP path is already healthy and not refreshing,
+                        // do not re-probe closed/secondary Overlay candidates either.
+                        (Some(AddressScope::Overlay), Some(AddressScope::Overlay)) => {
+                            !update.refresh[family]
+                        }
+                        // When a same-family PrivateLan UDP path is already verified & healthy,
+                        // a same-family Public candidate is strictly inferior and cannot balance.
+                        (Some(AddressScope::Public), Some(AddressScope::PrivateLan)) => {
+                            !update.refresh[family]
+                                && update.direct.verified.iter().any(|v| {
+                                    v.is_ipv6() == addr.is_ipv6() && update.is_private_lan(v)
+                                })
+                        }
+                        _ => false,
+                    };
+                if inferior_udp_scope {
+                    return false;
+                }
                 let public_upgrade_followup = candidate_scope == Some(AddressScope::Public)
                     && update.direct.needs_public_upgrade();
                 let overlay_followup = update.direct.only_hairpin_public
                     && candidate_scope == Some(AddressScope::Overlay);
                 let direct_scope_followup = !update.direct.good_udp
                     && match candidate_scope {
-                        Some(AddressScope::Public) => true,
+                        Some(AddressScope::Public) => {
+                            update.direct.best_healthy_udp_scope != Some(AddressScope::PrivateLan)
+                                || addr.is_ipv6()
+                        }
                         Some(AddressScope::Overlay) => {
                             update.direct.best_healthy_udp_scope.is_none()
                                 || update.direct.only_overlay_healthy_udp()
@@ -910,23 +941,28 @@ impl MemberUdpProbes {
                 // a missed unpunched first probe or late peer punch still upgrades to LAN.
                 // Likewise, allow bounded periodic retries for Overlay -> Public upgrades
                 // capped by `UPGRADE_MAX_ATTEMPTS` and independent `public_upgrade_attempts`.
-                // Overlay and same-scope TCP->UDP follow-ups stay one-shot.
+                // Once any non-hairpin UDP path is healthy (even with RTT > 10ms where
+                // `good_udp == false`), non-upgrade `explicit` / secondary candidates must
+                // NOT retry indefinitely on `may_retry` (especially on the server, which
+                // never records `secondary_closed`).
                 let known_attempts = self.known_probe_attempts.get(addr).copied().unwrap_or(0);
                 let private_lan_upgrade_retry =
                     private_lan_followup && known_attempts < PRIVATE_LAN_UPGRADE_MAX_ATTEMPTS;
                 let public_upgrade_retry = public_upgrade_followup
                     && known_attempts < UPGRADE_MAX_ATTEMPTS
                     && self.families[family].public_upgrade_attempts < UPGRADE_MAX_ATTEMPTS;
+                let has_healthy_non_hairpin_udp = update.direct.best_healthy_udp_scope.is_some()
+                    && !update.direct.only_hairpin_public;
                 let allow_retry_for_addr = if private_lan_upgrade_retry || public_upgrade_retry {
                     true
-                } else if (private_lan_followup
-                    || public_upgrade_followup
-                    || overlay_followup
-                    || direct_scope_followup)
-                    && (update.direct.good_udp
-                        || update.direct.healthy_tcp
-                        || update.direct.best_healthy_udp_scope.is_some())
+                } else if !balancing
                     && !update.refresh[family]
+                    && (has_healthy_non_hairpin_udp
+                        || ((private_lan_followup
+                            || public_upgrade_followup
+                            || overlay_followup
+                            || direct_scope_followup)
+                            && (update.direct.good_udp || update.direct.healthy_tcp)))
                 {
                     false
                 } else {
@@ -2768,6 +2804,148 @@ mod tests {
                 .known_targets(&known_unverified, &BTreeSet::new(), false, &cond_later)
                 .is_empty(),
             "WAN Public primary must keep Overlay suppressed after cooldown"
+        );
+    }
+
+    #[cfg(not(wasm_browser))]
+    #[test]
+    fn server_known_targets_suppresses_inferior_overlay_and_public_under_gt10ms_primary() {
+        use netwatch::interfaces::{
+            Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net, State as InterfaceState,
+        };
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        use super::*;
+
+        let wifi_ip = Ipv4Addr::new(192, 168, 1, 6);
+        let vpn_ip = Ipv4Addr::new(172, 29, 211, 72);
+        let state = InterfaceState::from_interfaces(
+            vec![
+                Interface::from_spec(InterfaceSpec {
+                    name: "Wi-Fi".to_string(),
+                    index: 1,
+                    is_up: true,
+                    addrs: vec![IpNet::V4(Ipv4Net::new(wifi_ip, 24).unwrap())],
+                    kind: InterfaceKind::Regular,
+                    is_default_route: true,
+                    ..Default::default()
+                }),
+                Interface::from_spec(InterfaceSpec {
+                    name: "Ethernet 2".to_string(),
+                    index: 2,
+                    is_up: true,
+                    addrs: vec![IpNet::V4(Ipv4Net::new(vpn_ip, 16).unwrap())],
+                    kind: InterfaceKind::Tunnel,
+                    is_default_route: false,
+                    ..Default::default()
+                }),
+            ],
+            None,
+        );
+
+        let lan_primary = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 70, 213, 22)), 34704);
+        let overlay_remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 29, 195, 110)), 52347);
+        let public_v4_remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(124, 64, 22, 116)), 28503);
+        let public_v4_second = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(124, 64, 22, 117)), 28504);
+        let public_v6_remote = SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::new(0x2409, 0x8a00, 1, 2, 3, 4, 5, 6)),
+            28505,
+        );
+        let no_bypass = BTreeSet::new();
+
+        // Case 1: Server has a healthy 12.3ms PrivateLan IPv4 primary (`good_udp == false`,
+        // `secondary_closed` is EMPTY because only the client closes secondary paths).
+        // `explicit` retains both peer Overlay and Public IPv4 after client PATH_ABANDON.
+        let mut server_probes = MemberUdpProbes::default();
+        let t0 = Instant::now();
+        let direct_lan_12ms = DirectPaths {
+            ready: vec![PathId::ZERO],
+            primary_scope: Some(AddressScope::PrivateLan),
+            best_healthy_udp_scope: Some(AddressScope::PrivateLan),
+            good_udp: false,
+            good_private_lan_udp: false,
+            only_hairpin_public: false,
+            healthy_tcp: false,
+            best_tcp_scope: None,
+            verified: BTreeSet::from([lan_primary]),
+        };
+        let explicit_all =
+            BTreeSet::from([overlay_remote, public_v4_remote, public_v6_remote]);
+        let cond_lan = ProbeConditions {
+            direct: &direct_lan_12ms,
+            interfaces: Some(&state),
+            peer_ip: Some(lan_primary.ip()),
+            physical_bypass_locals: &no_bypass,
+            refresh: [false, false],
+            adding_direct: false,
+            paused: [false, false],
+            public_upgrade_budget_remaining: server_probes.public_upgrade_budget_remaining(),
+            now: t0,
+        };
+        // Even with empty `known_probes` and empty `secondary_closed`, server MUST NOT
+        // probe Overlay or same-family IPv4 Public; dual-stack IPv6 Public stays eligible once.
+        let targets_lan =
+            server_probes.known_targets(&explicit_all, &explicit_all, false, &cond_lan);
+        assert_eq!(
+            targets_lan,
+            vec![public_v6_remote],
+            "server under 12ms PrivateLan IPv4 must suppress Overlay and IPv4 Public, keeping IPv6"
+        );
+        // After probing IPv6 Public once and waiting past HOLEPUNCH_ATTEMPTS_INTERVAL,
+        // it must not retry endlessly while PrivateLan UDP is healthy and not refreshing.
+        server_probes.probe_started(public_v6_remote, t0, false);
+        let cond_lan_later = ProbeConditions {
+            now: t0 + HOLEPUNCH_ATTEMPTS_INTERVAL + Duration::from_secs(1),
+            ..cond_lan
+        };
+        assert!(
+            server_probes
+                .known_targets(&explicit_all, &explicit_all, false, &cond_lan_later)
+                .is_empty(),
+            "non-upgrade explicit candidate must not retry after initial probe when UDP is healthy"
+        );
+
+        // Case 2: Server has a healthy 45ms Public IPv4 primary (`good_udp == false`,
+        // `secondary_closed` EMPTY). Peer Overlay in `explicit` must never be probed;
+        // a second Public IPv4 candidate may be probed at most once, then must not retry.
+        let mut server_pub_probes = MemberUdpProbes::default();
+        let direct_pub_45ms = DirectPaths {
+            ready: vec![PathId::ZERO],
+            primary_scope: Some(AddressScope::Public),
+            best_healthy_udp_scope: Some(AddressScope::Public),
+            good_udp: false,
+            good_private_lan_udp: false,
+            only_hairpin_public: false,
+            healthy_tcp: false,
+            best_tcp_scope: None,
+            verified: BTreeSet::from([public_v4_remote]),
+        };
+        let explicit_pub = BTreeSet::from([overlay_remote, public_v4_second]);
+        let cond_pub = ProbeConditions {
+            direct: &direct_pub_45ms,
+            interfaces: Some(&state),
+            peer_ip: Some(public_v4_remote.ip()),
+            physical_bypass_locals: &no_bypass,
+            refresh: [false, false],
+            adding_direct: false,
+            paused: [false, false],
+            public_upgrade_budget_remaining: server_pub_probes.public_upgrade_budget_remaining(),
+            now: t0,
+        };
+        assert_eq!(
+            server_pub_probes.known_targets(&explicit_pub, &explicit_pub, false, &cond_pub),
+            vec![public_v4_second],
+            "server under 45ms Public primary must never probe Overlay in explicit"
+        );
+        server_pub_probes.probe_started(public_v4_second, t0, false);
+        let cond_pub_later = ProbeConditions {
+            now: t0 + HOLEPUNCH_ATTEMPTS_INTERVAL + Duration::from_secs(1),
+            ..cond_pub
+        };
+        assert!(
+            server_pub_probes
+                .known_targets(&explicit_pub, &explicit_pub, false, &cond_pub_later)
+                .is_empty(),
+            "server under 45ms Public primary must not endlessly retry secondary Public candidate"
         );
     }
 
