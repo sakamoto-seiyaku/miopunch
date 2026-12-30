@@ -13,6 +13,7 @@ pub(crate) struct MemberStandby {
     tasks: JoinSet<()>,
     pending: HashMap<EndpointId, AbortHandle>,
     next: Option<Instant>,
+    last_wake_generation: u64,
 }
 
 impl MemberStandby {
@@ -25,6 +26,7 @@ impl MemberStandby {
                 .as_ref()
                 .filter(|_| resources.maintenance_policy().standby_member_limit != Some(0))
                 .map(|_| Instant::now()),
+            last_wake_generation: resources.wake_generation(),
         }
     }
 
@@ -35,6 +37,16 @@ impl MemberStandby {
     pub(crate) fn eligibility_changed(&mut self) {
         if let Some(next) = &mut self.next {
             *next = Instant::now();
+        }
+    }
+
+    /// Re-arm standby immediately when inbound session mount, fresh side-channel
+    /// wakeup, interactive dial, or network generation switch resets backoff.
+    pub(crate) fn sync_wake_generation(&mut self, resources: &ResourceEndpoint) {
+        let current = resources.wake_generation();
+        if current != self.last_wake_generation {
+            self.last_wake_generation = current;
+            self.eligibility_changed();
         }
     }
 
@@ -124,6 +136,7 @@ mod tests {
             tasks: JoinSet::new(),
             pending: HashMap::new(),
             next: None,
+            last_wake_generation: 0,
         };
         let peer_a = iroh::SecretKey::from_bytes(&[1; 32]).public();
         let peer_b = iroh::SecretKey::from_bytes(&[2; 32]).public();

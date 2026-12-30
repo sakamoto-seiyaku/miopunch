@@ -158,6 +158,20 @@ pub type ProbeTargetFn = Arc<
     dyn Fn(String, SocketAddr) -> BoxObservationFuture<'static, ObservedExternalAddr> + Send + Sync,
 >;
 
+/// Custom HTTP/3 probe hook that executes an HTTP/3 request over a live endpoint's
+/// primary UDP socket and returns the raw HTTP/3 response stream bytes.
+pub type MainSocketH3ProbeFn = Arc<
+    dyn Fn(
+            SocketAddr,
+            String,
+            Vec<u8>,
+            Arc<rustls::ClientConfig>,
+            Duration,
+        ) -> Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Configuration for [`run_ordered_observation`].
 #[derive(Clone)]
 pub struct OrderedObservationConfig {
@@ -178,6 +192,11 @@ pub struct OrderedObservationConfig {
     pub max_ips_per_rule: usize,
     /// Optional custom resolver (defaults to system DNS via `tokio::net::lookup_host`).
     pub resolver: Option<ResolveFn>,
+    /// Optional primary UDP socket HTTP/3 probe closure (e.g. wired to
+    /// `RestrictedEndpoint::exchange_main_socket_h3`). When `Some` and
+    /// `use_udp_http3 == true`, HTTPS probes execute serially on the primary UDP
+    /// socket instead of creating an ephemeral `shared_udp`.
+    pub main_socket_h3: Option<MainSocketH3ProbeFn>,
     /// Optional custom QAD probe closure (when `None`, `IrohQad` rules are skipped).
     pub qad_probe: Option<ProbeTargetFn>,
     /// Optional custom STUN probe closure (when `None`, direct RFC 8489 UDP STUN is used).
@@ -195,6 +214,7 @@ impl Default for OrderedObservationConfig {
             sample_target: OBSERVATION_SAMPLE_TARGET,
             max_ips_per_rule: MAX_ANYCAST_IPS_PER_RULE,
             resolver: None,
+            main_socket_h3: None,
             qad_probe: None,
             stun_probe: None,
         }
@@ -312,8 +332,8 @@ fn normalize_path(path: &str) -> Result<String, HttpsObservationError> {
             reason: "path contains forbidden control or whitespace bytes".to_owned(),
         });
     }
-    if trimmed.is_empty() {
-        Ok("/".to_owned())
+    if trimmed.is_empty() || trimmed == "/" {
+        Ok(miocube_types::network_policy::OFFICIAL_HTTPS_OBSERVER_DEFAULT_PATH.to_owned())
     } else if trimmed.starts_with('/') {
         Ok(trimmed.to_owned())
     } else {
@@ -354,10 +374,7 @@ fn parse_observer_url(
             reason: "port must be non-zero".to_owned(),
         });
     }
-    let mut path = normalize_path(parsed.path())?;
-    if host.eq_ignore_ascii_case("observe.jasper1024.com") && path == "/" {
-        path = miocube_types::network_policy::OFFICIAL_HTTPS_OBSERVER_DEFAULT_PATH.to_owned();
-    }
+    let path = normalize_path(parsed.path())?;
     Ok(ParsedObserverTarget { host, port, path })
 }
 
@@ -438,6 +455,109 @@ pub fn classify_observed_nat(
 // ---------------------------------------------------------------------------
 // HTTP/3 over UDP observer (using workspace `noq_proto` + `rustls`)
 // ---------------------------------------------------------------------------
+
+fn map_main_socket_h3_io_err(err: io::Error) -> HttpsObservationError {
+    if err.kind() == io::ErrorKind::TimedOut {
+        HttpsObservationError::Timeout
+    } else {
+        HttpsObservationError::Io(err)
+    }
+}
+
+/// Builds a [`MainSocketH3ProbeFn`] bound to `endpoint`'s primary UDP socket via
+/// [`iroh::endpoint::RestrictedEndpoint::exchange_main_socket_h3`].
+pub fn main_socket_h3_probe_for_endpoint(
+    endpoint: iroh::endpoint::RestrictedEndpoint,
+) -> MainSocketH3ProbeFn {
+    Arc::new(move |remote, server_name, request_frame, tls_config, timeout| {
+        let endpoint = endpoint.clone();
+        Box::pin(async move {
+            let resp = endpoint
+                .exchange_main_socket_h3(
+                    remote,
+                    &server_name,
+                    &request_frame,
+                    tls_config,
+                    timeout,
+                )
+                .await?;
+            Ok(resp.raw_h3_stream)
+        })
+    })
+}
+
+async fn exchange_and_extract_main_socket_h3<F, Fut>(
+    remote: SocketAddr,
+    server_name: &str,
+    path: &str,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+    exchange: F,
+) -> Result<ObservedExternalAddr, HttpsObservationError>
+where
+    F: FnOnce(Vec<u8>, Arc<rustls::ClientConfig>) -> Fut,
+    Fut: Future<Output = io::Result<Vec<u8>>>,
+{
+    let rustls_cfg = prepare_tls_config(tls_config, b"h3")?;
+    let authority = format_authority(server_name, remote.port());
+    let normalized_path = normalize_path(path)?;
+    let request_frame = encode_h3_get_request_frame(&authority, &normalized_path);
+    let raw_h3_stream = exchange(request_frame, rustls_cfg)
+        .await
+        .map_err(map_main_socket_h3_io_err)?;
+    try_extract_h3_response(&raw_h3_stream, remote)?
+        .ok_or(HttpsObservationError::MissingObservedHeaders)
+}
+
+/// Performs a single HTTP/3 (`h3`) HTTPS GET observation directly over the live
+/// `iroh` [`iroh::endpoint::RestrictedEndpoint`]'s primary UDP socket.
+pub async fn observe_https_udp_h3_on_endpoint(
+    endpoint: &iroh::endpoint::RestrictedEndpoint,
+    remote: SocketAddr,
+    server_name: &str,
+    path: &str,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+    timeout: Duration,
+) -> Result<ObservedExternalAddr, HttpsObservationError> {
+    exchange_and_extract_main_socket_h3(
+        remote,
+        server_name,
+        path,
+        tls_config,
+        |request_frame, rustls_cfg| async move {
+            endpoint
+                .exchange_main_socket_h3(remote, server_name, &request_frame, rustls_cfg, timeout)
+                .await
+                .map(|resp| resp.raw_h3_stream)
+        },
+    )
+    .await
+}
+
+async fn observe_https_udp_h3_via_probe(
+    probe: &MainSocketH3ProbeFn,
+    remote: SocketAddr,
+    server_name: &str,
+    path: &str,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+    timeout: Duration,
+) -> Result<ObservedExternalAddr, HttpsObservationError> {
+    exchange_and_extract_main_socket_h3(
+        remote,
+        server_name,
+        path,
+        tls_config,
+        |request_frame, rustls_cfg| {
+            (probe)(
+                remote,
+                server_name.to_owned(),
+                request_frame,
+                rustls_cfg,
+                timeout,
+            )
+        },
+    )
+    .await
+}
 
 /// Performs a single HTTP/3 (`h3`) HTTPS GET observation over UDP using a caller-supplied
 /// or ephemeral `std::net::UdpSocket`.
@@ -744,6 +864,103 @@ pub async fn observe_https_udp_h3_on_socket(
 // HTTP/1.1 over TCP observer (using `tokio::net::TcpSocket` + `tokio_rustls`)
 // ---------------------------------------------------------------------------
 
+struct PreparedHttp1Request {
+    rustls_cfg: Arc<rustls::ClientConfig>,
+    tls_server_name: ServerName<'static>,
+    request: String,
+}
+
+fn prepare_http1_request(
+    remote: SocketAddr,
+    server_name: &str,
+    path: &str,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+) -> Result<PreparedHttp1Request, HttpsObservationError> {
+    let rustls_cfg = prepare_tls_config(tls_config, b"http/1.1")?;
+    let tls_server_name = ServerName::try_from(server_name.to_owned())
+        .map_err(|_| HttpsObservationError::InvalidServerName(server_name.to_owned()))?;
+    let authority = format_authority(server_name, remote.port());
+    let normalized_path = normalize_path(path)?;
+    let request = format!(
+        "GET {normalized_path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: miocube-observer/1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    );
+    Ok(PreparedHttp1Request {
+        rustls_cfg,
+        tls_server_name,
+        request,
+    })
+}
+
+async fn exchange_http1_on_stream(
+    tcp: tokio::net::TcpStream,
+    remote: SocketAddr,
+    prepared: PreparedHttp1Request,
+) -> Result<(ObservedExternalAddr, tokio::net::TcpStream), HttpsObservationError> {
+    let connector = TlsConnector::from(prepared.rustls_cfg);
+    let mut tls = connector.connect(prepared.tls_server_name, tcp).await?;
+
+    tls.write_all(prepared.request.as_bytes()).await?;
+    tls.flush().await?;
+
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = tls.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        if buf.len().saturating_add(n) > MAX_HTTP1_HEADER_BYTES {
+            buf.extend_from_slice(&tmp[..MAX_HTTP1_HEADER_BYTES - buf.len()]);
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if find_http1_header_end(&buf).is_some() {
+            break;
+        }
+    }
+    let _ = tls.shutdown().await;
+    let observed = parse_http1_observation_response(&buf, remote)?;
+    let (tcp, _conn) = tls.into_inner();
+    Ok((observed, tcp))
+}
+
+/// Performs a single HTTP/1.1 (`http/1.1`) HTTPS GET observation over an already-connected
+/// [`tokio::net::TcpStream`], reusing TLS handshake, `GET {normalized_path} HTTP/1.1`
+/// request framing, and response header parsing.
+pub async fn observe_https_tcp_http1_on_stream(
+    tcp: tokio::net::TcpStream,
+    remote: SocketAddr,
+    server_name: &str,
+    path: &str,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+    timeout: Duration,
+) -> Result<ObservedExternalAddr, HttpsObservationError> {
+    let (observed, _stream) = observe_https_tcp_http1_on_stream_retaining(
+        tcp,
+        remote,
+        server_name,
+        path,
+        tls_config,
+        timeout,
+    )
+    .await?;
+    Ok(observed)
+}
+
+pub(crate) async fn observe_https_tcp_http1_on_stream_retaining(
+    tcp: tokio::net::TcpStream,
+    remote: SocketAddr,
+    server_name: &str,
+    path: &str,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+    timeout: Duration,
+) -> Result<(ObservedExternalAddr, tokio::net::TcpStream), HttpsObservationError> {
+    let prepared = prepare_http1_request(remote, server_name, path, tls_config)?;
+    time::timeout(timeout, exchange_http1_on_stream(tcp, remote, prepared))
+        .await
+        .map_err(|_| HttpsObservationError::Timeout)?
+}
+
 /// Performs a single HTTP/1.1 (`http/1.1`) HTTPS GET observation over TCP.
 ///
 /// When `local_bind` is provided, binds the outbound `TcpSocket` with `SO_REUSEADDR`
@@ -757,11 +974,7 @@ pub async fn observe_https_tcp_http1(
     tls_config: Option<Arc<rustls::ClientConfig>>,
     timeout: Duration,
 ) -> Result<ObservedExternalAddr, HttpsObservationError> {
-    let rustls_cfg = prepare_tls_config(tls_config, b"http/1.1")?;
-    let tls_server_name = ServerName::try_from(server_name.to_owned())
-        .map_err(|_| HttpsObservationError::InvalidServerName(server_name.to_owned()))?;
-    let authority = format_authority(server_name, remote.port());
-    let normalized_path = normalize_path(path)?;
+    let prepared = prepare_http1_request(remote, server_name, path, tls_config)?;
 
     let operation = async {
         let socket = if remote.is_ipv4() {
@@ -781,33 +994,8 @@ pub async fn observe_https_tcp_http1(
             socket.bind(local)?;
         }
         let tcp = socket.connect(remote).await?;
-        let connector = TlsConnector::from(rustls_cfg);
-        let mut tls = connector.connect(tls_server_name, tcp).await?;
-
-        let request = format!(
-            "GET {normalized_path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: miocube-observer/1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-        );
-        tls.write_all(request.as_bytes()).await?;
-        tls.flush().await?;
-
-        let mut buf = Vec::with_capacity(1024);
-        let mut tmp = [0u8; 1024];
-        loop {
-            let n = tls.read(&mut tmp).await?;
-            if n == 0 {
-                break;
-            }
-            if buf.len().saturating_add(n) > MAX_HTTP1_HEADER_BYTES {
-                buf.extend_from_slice(&tmp[..MAX_HTTP1_HEADER_BYTES - buf.len()]);
-                break;
-            }
-            buf.extend_from_slice(&tmp[..n]);
-            if find_http1_header_end(&buf).is_some() {
-                break;
-            }
-        }
-        let _ = tls.shutdown().await;
-        parse_http1_observation_response(&buf, remote)
+        let (observed, _stream) = exchange_http1_on_stream(tcp, remote, prepared).await?;
+        Ok(observed)
     };
 
     time::timeout(timeout, operation)
@@ -1094,47 +1282,54 @@ pub async fn run_ordered_observation(
                 let probe_result = match rule.kind {
                     ObservationTransportKind::HttpsObserve => {
                         if config.use_udp_http3 {
-                            let udp = match &shared_udp {
-                                Some(sock) => sock,
-                                None => {
-                                    let bind_addr = config.local_bind.unwrap_or_else(|| {
-                                        match config.family {
-                                            ObservationAddressFamily::Ipv4 => {
-                                                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-                                            }
-                                            ObservationAddressFamily::Ipv6 => {
-                                                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-                                            }
-                                        }
-                                    });
-                                    let bound = UdpSocket::bind(bind_addr).await?;
-                                    shared_udp.insert(bound)
-                                }
-                            };
-                            let first = observe_https_udp_h3_on_socket(
-                                udp,
-                                remote,
-                                &parsed.host,
-                                &parsed.path,
-                                config.tls_config.clone(),
-                                config.probe_timeout,
-                            )
-                            .await;
-                            if first.is_err() && parsed.path == "/" {
-                                observe_https_udp_h3_on_socket(
-                                    udp,
+                            if let Some(probe) = &config.main_socket_h3 {
+                                // Strictly serial across `distinct_candidates` so
+                                // dual-Anycast symmetric NAT port delta remains accurate.
+                                observe_https_udp_h3_via_probe(
+                                    probe,
                                     remote,
                                     &parsed.host,
-                                    miocube_types::network_policy::OFFICIAL_HTTPS_OBSERVER_DEFAULT_PATH,
+                                    &parsed.path,
                                     config.tls_config.clone(),
                                     config.probe_timeout,
                                 )
                                 .await
                             } else {
-                                first
+                                let udp = match &shared_udp {
+                                    Some(sock) => sock,
+                                    None => {
+                                        let bind_addr = config.local_bind.unwrap_or_else(|| {
+                                            match config.family {
+                                                ObservationAddressFamily::Ipv4 => {
+                                                    SocketAddr::new(
+                                                        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                                                        0,
+                                                    )
+                                                }
+                                                ObservationAddressFamily::Ipv6 => {
+                                                    SocketAddr::new(
+                                                        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                                                        0,
+                                                    )
+                                                }
+                                            }
+                                        });
+                                        let bound = UdpSocket::bind(bind_addr).await?;
+                                        shared_udp.insert(bound)
+                                    }
+                                };
+                                observe_https_udp_h3_on_socket(
+                                    udp,
+                                    remote,
+                                    &parsed.host,
+                                    &parsed.path,
+                                    config.tls_config.clone(),
+                                    config.probe_timeout,
+                                )
+                                .await
                             }
                         } else {
-                            let first = observe_https_tcp_http1(
+                            observe_https_tcp_http1(
                                 remote,
                                 &parsed.host,
                                 &parsed.path,
@@ -1142,20 +1337,7 @@ pub async fn run_ordered_observation(
                                 config.tls_config.clone(),
                                 config.probe_timeout,
                             )
-                            .await;
-                            if first.is_err() && parsed.path == "/" {
-                                observe_https_tcp_http1(
-                                    remote,
-                                    &parsed.host,
-                                    miocube_types::network_policy::OFFICIAL_HTTPS_OBSERVER_DEFAULT_PATH,
-                                    config.local_bind,
-                                    config.tls_config.clone(),
-                                    config.probe_timeout,
-                                )
-                                .await
-                            } else {
-                                first
-                            }
+                            .await
                         }
                     }
                     ObservationTransportKind::IrohQad => match &config.qad_probe {
@@ -1920,5 +2102,42 @@ mod tests {
         let sym = classify_observed_nat(&distinct_symmetric, &[]).unwrap();
         assert_eq!(sym.nat_type, crate::nat_selector::NatType::Hard);
         assert_eq!(sym.ports_difference, 2);
+    }
+
+    #[test]
+    fn root_and_empty_paths_normalize_to_observe_txt_while_custom_paths_preserved() {
+        assert_eq!(normalize_path("").unwrap(), "/observe.txt");
+        assert_eq!(normalize_path("   ").unwrap(), "/observe.txt");
+        assert_eq!(normalize_path("/").unwrap(), "/observe.txt");
+        assert_eq!(normalize_path("/observe.txt").unwrap(), "/observe.txt");
+        assert_eq!(normalize_path("/custom/obs").unwrap(), "/custom/obs");
+        assert_eq!(normalize_path("custom/obs").unwrap(), "/custom/obs");
+        assert!(normalize_path("/bad\r\npath").is_err());
+
+        let official_bare = parse_observer_url("https://observe.jasper1024.com", 443).unwrap();
+        assert_eq!(official_bare.host, "observe.jasper1024.com");
+        assert_eq!(official_bare.port, 443);
+        assert_eq!(official_bare.path, "/observe.txt");
+
+        let official_slash = parse_observer_url("https://observe.jasper1024.com/", 443).unwrap();
+        assert_eq!(official_slash.path, "/observe.txt");
+
+        let custom_bare = parse_observer_url("https://obs.custom.example", 443).unwrap();
+        assert_eq!(custom_bare.host, "obs.custom.example");
+        assert_eq!(custom_bare.port, 443);
+        assert_eq!(custom_bare.path, "/observe.txt");
+
+        let custom_slash = parse_observer_url("https://obs.custom.example/", 443).unwrap();
+        assert_eq!(custom_slash.path, "/observe.txt");
+
+        let custom_explicit =
+            parse_observer_url("https://obs.custom.example:8443/custom/obs", 443).unwrap();
+        assert_eq!(custom_explicit.host, "obs.custom.example");
+        assert_eq!(custom_explicit.port, 8443);
+        assert_eq!(custom_explicit.path, "/custom/obs");
+
+        let official_custom =
+            parse_observer_url("https://observe.jasper1024.com/custom/obs", 443).unwrap();
+        assert_eq!(official_custom.path, "/custom/obs");
     }
 }

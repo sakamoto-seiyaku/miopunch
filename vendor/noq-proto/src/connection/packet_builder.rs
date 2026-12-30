@@ -357,8 +357,8 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             false => 0,
         };
 
-        let is_mtud_probe =
-            conn.path_data(path_id).mtud.in_flight_mtu_probe() == Some(packet_number);
+        let is_mtud_probe = space_id == SpaceId::Data
+            && conn.path_data(path_id).mtud.in_flight_mtu_probe() == Some(packet_number);
         {
             let path_stats = conn.path_stats.get_mut(path_id);
             path_stats.sent_packets += 1;
@@ -374,12 +374,13 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
             time_sent: now,
             size,
             ack_eliciting,
+            is_mtud_probe,
             retransmits: sent.retransmits,
             path_retransmits: sent.path_retransmits,
             stream_frames: sent.stream_frames,
         };
 
-        if ack_eliciting && path.in_flight.ack_eliciting == 0 {
+        if ack_eliciting && !is_mtud_probe && path.in_flight.non_probe_ack_eliciting() == 0 {
             path.ack_pending_since = Some(now);
         }
         path.sent(

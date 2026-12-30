@@ -219,6 +219,12 @@ pub struct ResourceConfig {
     /// UDP QAD ports by observation origin. Independent of the URL's HTTP port.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub observation_quic_ports: BTreeMap<String, NonZeroU16>,
+    /// Ordered HTTPS observation URLs projected from network access policy
+    /// (e.g. `https://observe.jasper1024.com`). Kept separate from QAD
+    /// `relay_map(ResourceUse::Observation)` so port-7842 QAD probes are never
+    /// sent to port-443 HTTPS observers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub https_observers: Vec<String>,
     #[serde(default)]
     pub udp_direct_disabled: bool,
     /// Direct peer TCP is independent of auxiliary relay permission.
@@ -284,6 +290,10 @@ pub struct LiveResourceOverride {
 impl LiveResourceOverride {
     fn read_snapshot(&self) -> std::sync::RwLockReadGuard<'_, Option<LiveResourceSnapshot>> {
         self.snapshot.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.read_snapshot().is_some()
     }
 
     pub(crate) fn relay_priority_handle(
@@ -397,6 +407,64 @@ impl ResourceConfig {
         self.stun_resources("stun+tcp")
     }
 
+    /// Permitted encrypted HTTPS observers projected from network policy.
+    /// Kept separate from `relay_map(ResourceUse::Observation)` so port-7842
+    /// QAD probes are never sent to port-443 HTTPS endpoints.
+    pub fn https_observer_resources(&self) -> Vec<iroh::RelayUrl> {
+        if let Some(snapshot) = self.live_override.read_snapshot().as_ref() {
+            return snapshot.config.https_observer_resources_direct();
+        }
+        self.https_observer_resources_direct()
+    }
+
+    fn https_observer_resources_direct(&self) -> Vec<iroh::RelayUrl> {
+        if self.disabled_uses.contains(&ResourceUse::Observation) {
+            return Vec::new();
+        }
+        let mut seen = BTreeSet::new();
+        let mut urls = Vec::new();
+        for raw in &self.https_observers {
+            let trimmed = raw.trim();
+            let Ok(url) = trimmed.parse::<iroh::RelayUrl>() else {
+                continue;
+            };
+            if !crate::tcp_observation::is_https_observer_url(&url) {
+                continue;
+            }
+            let Some(origin) = ResourceOrigin::native(url.as_str()) else {
+                continue;
+            };
+            if self.permits_use(&origin, ResourceUse::Observation)
+                && seen.insert(origin.to_string())
+            {
+                urls.push(url);
+            }
+        }
+        urls
+    }
+
+    /// Permitted TCP observation facilities in encrypted-first order:
+    /// `https_observer_resources()` followed by plaintext `tcp_stun_resources()`.
+    pub fn tcp_observation_resources(&self) -> Vec<iroh::RelayUrl> {
+        let mut urls = self.https_observer_resources();
+        let mut seen: BTreeSet<String> = urls
+            .iter()
+            .filter_map(|url| resource_origin(url.as_str()))
+            .collect();
+        for stun in self.tcp_stun_resources() {
+            if let Some(origin) = resource_origin(stun.as_str())
+                && seen.insert(origin)
+            {
+                urls.push(stun);
+            }
+        }
+        urls
+    }
+
+    pub(crate) fn has_live_override(&self) -> bool {
+        self.live_override.is_active()
+    }
+
     fn stun_resources(&self, scheme: &str) -> Vec<iroh::RelayUrl> {
         if let Some(snapshot) = self.live_override.read_snapshot().as_ref() {
             return snapshot.config.stun_resources_direct(scheme);
@@ -450,6 +518,7 @@ impl ResourceConfig {
             live_override: LiveResourceOverride::default(),
             observation_addresses: BTreeMap::new(),
             observation_quic_ports: BTreeMap::new(),
+            https_observers: Vec::new(),
             udp_direct_disabled: false,
             tcp_direct_disabled: false,
             direct_ip_family: DirectIpFamily::Dual,
@@ -934,7 +1003,7 @@ impl ResourceConfig {
                 ),
             };
             transport = transport.with_port_mapping(self.port_mapping);
-            if !self.tcp_stun_resources().is_empty() {
+            if !self.tcp_observation_resources().is_empty() {
                 transport = transport.with_punching();
             }
             transport
@@ -1075,6 +1144,10 @@ fn same_contact_origin(left: &str, right: &str) -> bool {
     })
 }
 
+const CONTACT_BACKOFF_CAP_SECS: u64 = 300;
+const CONTACT_BACKOFF_JITTER_PERCENT: u8 = 20;
+const CONTACT_SWEEP_IDLE_WINDOW: Duration = Duration::from_secs(900);
+
 #[derive(Default)]
 struct ContactBackoff {
     failures: u32,
@@ -1100,6 +1173,9 @@ struct ContactBudget {
     contacts: BTreeMap<(iroh::EndpointId, ContactClass), ContactBackoff>,
     next_sweep: Instant,
     changes: tokio::sync::watch::Sender<()>,
+    wake_events: tokio::sync::watch::Sender<u64>,
+    pending_sync_peers: BTreeSet<iroh::EndpointId>,
+    sync_all_generation: u64,
     standby: Schedule<iroh::EndpointId>,
     started: tokio::time::Instant,
 }
@@ -1110,6 +1186,9 @@ impl ContactBudget {
             contacts: BTreeMap::new(),
             next_sweep: Instant::now(),
             changes: tokio::sync::watch::channel(()).0,
+            wake_events: tokio::sync::watch::channel(0).0,
+            pending_sync_peers: BTreeSet::new(),
+            sync_all_generation: 0,
             standby: Schedule::new(limit, MEMBER_BUILD_LIMIT, RetryPolicy::NATIVE),
             started: tokio::time::Instant::now(),
         }
@@ -1121,10 +1200,15 @@ impl ContactBudget {
             self.contacts.retain(|_, state| {
                 state.in_flight
                     || state.retry_at.is_some_and(|at| {
-                        now.saturating_duration_since(at) < Duration::from_secs(300)
+                        now.saturating_duration_since(at) < CONTACT_SWEEP_IDLE_WINDOW
                     })
             });
         }
+    }
+
+    fn notify_wake(&mut self) {
+        let next = self.wake_events.borrow().wrapping_add(1);
+        self.wake_events.send_replace(next);
     }
 
     fn reset(&mut self, id: iroh::EndpointId, class: ContactClass) {
@@ -1137,6 +1221,29 @@ impl ContactBudget {
             }
             self.changes.send_replace(());
         }
+    }
+
+    fn wake_peer_background(&mut self, id: iroh::EndpointId) {
+        self.reset(id, ContactClass::Background);
+        self.standby.reset_retry(id);
+        self.pending_sync_peers.insert(id);
+        self.changes.send_replace(());
+        self.notify_wake();
+    }
+
+    fn wake_all_background(&mut self) {
+        let bg_peers: Vec<_> = self
+            .contacts
+            .keys()
+            .filter_map(|&(id, class)| (class == ContactClass::Background).then_some(id))
+            .collect();
+        for id in bg_peers {
+            self.reset(id, ContactClass::Background);
+        }
+        self.standby.reset_all_retries();
+        self.sync_all_generation = self.sync_all_generation.wrapping_add(1);
+        self.changes.send_replace(());
+        self.notify_wake();
     }
 
     fn succeeded(&mut self, id: iroh::EndpointId) {
@@ -1165,11 +1272,16 @@ impl StandbyAttempt {
     }
 
     fn finish(&self, connected: bool) {
-        let mut budget = self.states.lock().expect("contact budget");
+        let mut budget = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let now = budget.started.elapsed();
         if budget.standby.finished(self.dial, connected, now) && connected {
             budget.succeeded(self.peer());
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_for_test(&self, connected: bool) {
+        self.finish(connected);
     }
 }
 
@@ -1177,7 +1289,7 @@ impl Drop for StandbyAttempt {
     fn drop(&mut self) {
         self.states
             .lock()
-            .expect("contact budget")
+            .unwrap_or_else(|e| e.into_inner())
             .standby
             .cancelled(self.dial);
     }
@@ -1203,8 +1315,11 @@ impl ContactAttempt {
                 cause: Some("contact caller deadline expired".into()),
             });
         }
-        let mut backoff = states.lock().expect("contact budget");
+        let mut backoff = states.lock().unwrap_or_else(|e| e.into_inner());
         backoff.sweep(Instant::now());
+        if class == ContactClass::Foreground {
+            backoff.wake_peer_background(id);
+        }
         let state = backoff.contacts.entry((id, class)).or_default();
         if state.in_flight {
             return Err(ResourceContactError::TemporarilyUnreachable {
@@ -1234,17 +1349,21 @@ impl ContactAttempt {
         self.deadline
     }
 
+    pub(crate) fn class(&self) -> ContactClass {
+        self.class
+    }
+
     pub(crate) fn succeeded(&self) {
         self.states
             .lock()
-            .expect("contact budget")
+            .unwrap_or_else(|e| e.into_inner())
             .succeeded(self.id);
     }
 
     pub(crate) fn failed(&self, cause: String) -> ResourceContactError {
         self.states
             .lock()
-            .expect("contact budget")
+            .unwrap_or_else(|e| e.into_inner())
             .contacts
             .entry((self.id, self.class))
             .or_default()
@@ -1253,7 +1372,7 @@ impl ContactAttempt {
 }
 impl Drop for ContactAttempt {
     fn drop(&mut self) {
-        let mut budget = self.states.lock().expect("contact budget");
+        let mut budget = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let key = (self.id, self.class);
         if let Some(state) = budget.contacts.get_mut(&key) {
             state.in_flight = false;
@@ -1273,9 +1392,12 @@ impl ContactBackoff {
     }
 
     fn failed(&mut self, cause: String) -> ResourceContactError {
-        let seconds = 1u64 << self.failures.min(5);
+        let base_secs = (1u64 << self.failures.min(9)).min(CONTACT_BACKOFF_CAP_SECS);
         self.failures = self.failures.saturating_add(1);
-        let retry_after = Duration::from_secs(seconds);
+        let retry_after = miocube_core::maintenance_policy::jittered_delay(
+            Duration::from_secs(base_secs),
+            CONTACT_BACKOFF_JITTER_PERCENT,
+        );
         self.retry_at = Some(Instant::now() + retry_after);
         self.cause = Some(cause);
         ResourceContactError::TemporarilyUnreachable {
@@ -1283,6 +1405,31 @@ impl ContactBackoff {
             cause: self.cause.clone(),
         }
     }
+}
+
+enum ContactDeliveryError {
+    PathBudget(crate::connection_coordinator::ConnectError),
+    AdmissionDeadline(crate::connection_coordinator::ConnectError),
+    Failed(String),
+    Configuration(std::io::Error),
+}
+
+fn remember_has_new_addrs(
+    existing: Option<&iroh::EndpointAddr>,
+    incoming: &iroh::EndpointAddr,
+) -> (bool, bool) {
+    let mut has_new_any = false;
+    let mut has_new_direct = false;
+    for addr in &incoming.addrs {
+        let already_known = existing.is_some_and(|prev| prev.addrs.contains(addr));
+        if !already_known {
+            has_new_any = true;
+            if !matches!(addr, iroh::TransportAddr::Relay(_)) {
+                has_new_direct = true;
+            }
+        }
+    }
+    (has_new_any, has_new_direct)
 }
 
 #[derive(Debug, Error)]
@@ -1329,7 +1476,7 @@ impl<T: Send + 'static> ContactObservationQueue<T> {
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         let start_worker = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.latest.contains_key(&peer) {
                 state.latest.insert(peer, item);
             } else {
@@ -1354,7 +1501,7 @@ impl<T: Send + 'static> ContactObservationQueue<T> {
             tokio::spawn(async move {
                 loop {
                     let next = {
-                        let mut state = queue.state.lock().unwrap();
+                        let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
                         let mut picked = None;
                         while let Some(peer) = state.order.pop_front() {
                             if let Some(item) = state.latest.remove(&peer) {
@@ -2022,7 +2169,7 @@ impl ResourceEndpoint {
         live: &BTreeSet<iroh::EndpointId>,
         idle_occupancy: usize,
     ) -> (Vec<iroh::EndpointId>, Vec<StandbyAttempt>) {
-        let mut budget = self.backoff.lock().expect("contact budget");
+        let mut budget = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
         let now = budget.started.elapsed();
         let cancel = budget.standby.reconcile(eligible, live, now);
         let ready = budget.standby.start_ready(eligible, idle_occupancy, now);
@@ -2053,7 +2200,7 @@ impl ResourceEndpoint {
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
         let dial = {
-            let mut budget = self.backoff.lock().expect("contact budget");
+            let mut budget = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
             let now = budget.started.elapsed();
             budget
                 .standby
@@ -2089,15 +2236,25 @@ impl ResourceEndpoint {
         &self,
         handler: impl Fn(&iroh::endpoint::MemberConnection) + Send + Sync + 'static,
     ) {
-        *self.member_session_installer.lock().unwrap() = Some(std::sync::Arc::new(handler));
+        *self
+            .member_session_installer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(handler));
     }
 
     pub(crate) fn clear_member_session_handler(&self) {
-        *self.member_session_installer.lock().unwrap() = None;
+        *self
+            .member_session_installer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     fn ensure_member_session_mounted(&self, connection: &iroh::endpoint::MemberConnection) {
-        let installer = self.member_session_installer.lock().unwrap().clone();
+        let installer = self
+            .member_session_installer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(installer) = installer {
             installer(connection);
         }
@@ -2131,6 +2288,9 @@ impl ResourceEndpoint {
         class: ContactClass,
         observe: Option<&mut (dyn FnMut(iroh::endpoint::MemberAcquisition) + Send)>,
     ) -> std::io::Result<iroh::endpoint::MemberConnection> {
+        if class == ContactClass::Foreground {
+            self.wake_peer_background_backoff(target.id);
+        }
         let deadline = deadline.min(self.contact_deadline());
         if crate::connection_budget::remaining_at(deadline, tokio::time::Instant::now()).is_none() {
             return Err(std::io::ErrorKind::TimedOut.into());
@@ -2177,7 +2337,7 @@ impl ResourceEndpoint {
         }
         use iroh::endpoint::MemberDialSource;
         let peer = target.id;
-        let mut candidates = self.contact_candidates(target).await?;
+        let mut candidates = self.contact_candidates(target, class).await?;
         let restricted =
             self.restricted_member_contacts(candidates.iter().map(|(address, _)| address));
         candidates.retain(|(address, _)| match address {
@@ -2400,9 +2560,51 @@ impl ResourceEndpoint {
             .collect()
     }
 
+    pub(crate) fn has_healthy_relay(&self) -> bool {
+        use n0_watcher::Watcher;
+        self.endpoint
+            .home_relay_status()
+            .get()
+            .iter()
+            .any(|status| {
+                status.is_connected() && self.config.allows_relay_transport(status.url().as_str())
+            })
+            || self
+                .endpoint
+                .relay_statuses()
+                .get()
+                .into_iter()
+                .any(|(url, status)| {
+                    status.is_connected() && self.config.allows_relay_transport(url.as_str())
+                })
+    }
+
+    pub(crate) fn offline_failure_count(&self, id: iroh::EndpointId) -> u32 {
+        let budget = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        let bg = budget
+            .contacts
+            .get(&(id, ContactClass::Background))
+            .map_or(0, |state| state.failures);
+        let standby = budget.standby.consecutive_failures(id);
+        bg.max(standby)
+    }
+
+    fn saved_candidate_policy(
+        &self,
+        peer: iroh::EndpointId,
+        class: ContactClass,
+    ) -> crate::member_contacts::SavedCandidatePolicy {
+        crate::member_contacts::SavedCandidatePolicy {
+            background: matches!(class, ContactClass::Standby | ContactClass::Background),
+            consecutive_failures: self.offline_failure_count(peer),
+            healthy_relay_reachable: self.has_healthy_relay(),
+        }
+    }
+
     async fn contact_candidates(
         &self,
         mut target: iroh::EndpointAddr,
+        class: ContactClass,
     ) -> std::io::Result<Vec<(iroh::TransportAddr, iroh::endpoint::MemberDialSource)>> {
         if let Some(known) = self.contacts.get_endpoint_info(target.id) {
             target.addrs.extend(known.into_endpoint_addr().addrs);
@@ -2413,7 +2615,8 @@ impl ResourceEndpoint {
             .map(|address| (address, iroh::endpoint::MemberDialSource::Hint))
             .collect();
         if let Some(contacts) = &self.member_contacts {
-            candidates.extend(contacts.candidates(target.id).await?);
+            let policy = self.saved_candidate_policy(target.id, class);
+            candidates.extend(contacts.candidates_with_policy(target.id, policy).await?);
         }
         Ok(candidates)
     }
@@ -2496,6 +2699,44 @@ impl ResourceEndpoint {
             .control()
             .map_err(|error| attempt.failed(error.to_string()))?;
         Ok((control, attempt))
+    }
+
+    /// Connect a control-only protocol reusing an already-reserved `ContactAttempt`
+    /// without recording backoff on failure, so multi-ALPN fallback (such as
+    /// `POLICY_SYNC_ALPN` -> `POLICY_RESCUE_ALPN`) shares one attempt budget.
+    pub(crate) async fn connect_control_on_attempt_until(
+        &self,
+        target: iroh::EndpointAddr,
+        alpn: &[u8],
+        attempt: &ContactAttempt,
+        deadline: n0_future::time::Instant,
+    ) -> Result<crate::control_protocol::ControlOwner, ResourceContactError> {
+        let effective_deadline = deadline.min(attempt.deadline());
+        let delivery = match self
+            .connect_delivery_inner(target, alpn, attempt.class(), true, effective_deadline, None)
+            .await
+        {
+            Ok(delivery) => delivery,
+            Err(ContactDeliveryError::PathBudget(error))
+            | Err(ContactDeliveryError::AdmissionDeadline(error)) => {
+                return Err(ResourceContactError::PathBudget(error));
+            }
+            Err(ContactDeliveryError::Failed(cause)) => {
+                return Err(ResourceContactError::TemporarilyUnreachable {
+                    retry_after: Duration::ZERO,
+                    cause: Some(cause),
+                });
+            }
+            Err(ContactDeliveryError::Configuration(error)) => {
+                return Err(ResourceContactError::Configuration(error));
+            }
+        };
+        delivery
+            .control()
+            .map_err(|error| ResourceContactError::TemporarilyUnreachable {
+                retry_after: Duration::ZERO,
+                cause: Some(error.to_string()),
+            })
     }
 
     pub(crate) async fn connect_migration(
@@ -2583,24 +2824,51 @@ impl ResourceEndpoint {
         ),
         ResourceContactError,
     > {
+        let attempt = self.begin_contact_attempt_until(target.id, class, deadline)?;
+        match self
+            .connect_delivery_inner(target, alpn, class, control_only, deadline, migration)
+            .await
+        {
+            Ok(connection) => Ok((connection, attempt)),
+            Err(ContactDeliveryError::PathBudget(error)) => {
+                Err(ResourceContactError::PathBudget(error))
+            }
+            Err(ContactDeliveryError::AdmissionDeadline(error)) => {
+                attempt.failed(error.to_string());
+                Err(ResourceContactError::PathBudget(error))
+            }
+            Err(ContactDeliveryError::Failed(cause)) => Err(attempt.failed(cause)),
+            Err(ContactDeliveryError::Configuration(error)) => {
+                Err(ResourceContactError::Configuration(error))
+            }
+        }
+    }
+
+    async fn connect_delivery_inner(
+        &self,
+        target: iroh::EndpointAddr,
+        alpn: &[u8],
+        class: ContactClass,
+        control_only: bool,
+        deadline: n0_future::time::Instant,
+        migration: Option<std::sync::Arc<crate::connection_coordinator::MigrationWireContext>>,
+    ) -> Result<crate::connection_coordinator::ConnectionDelivery, ContactDeliveryError> {
         use crate::connection_coordinator::{AttemptContext, ConnectError, SessionPurpose};
         let purpose = SessionPurpose::from_alpn(alpn);
-        let attempt = self.begin_contact_attempt_until(target.id, class, deadline)?;
         let peer = target.id;
         let candidates = tokio::time::timeout(
             deadline.saturating_duration_since(n0_future::time::Instant::now()),
-            self.contact_candidates(target),
+            self.contact_candidates(target, class),
         )
         .await
         .map_err(|_| {
-            let failure = attempt.failed("bounded contact attempt timed out".into());
             if purpose == Some(SessionPurpose::AdmissionRequest) {
-                ResourceContactError::PathBudget(ConnectError::DeadlineExceeded)
+                ContactDeliveryError::AdmissionDeadline(ConnectError::DeadlineExceeded)
             } else {
-                failure
+                ContactDeliveryError::Failed("bounded contact attempt timed out".into())
             }
         })?
-        .map_err(|error| attempt.failed(error.to_string()))?;
+        .map_err(|error| ContactDeliveryError::Failed(error.to_string()))?;
         let mut target = iroh::EndpointAddr::new(peer)
             .with_addrs(candidates.into_iter().map(|(address, _)| address));
         target.addrs.retain(|addr| match addr {
@@ -2612,7 +2880,8 @@ impl ResourceEndpoint {
         // The member business coordinator gives the peer's addresses a head
         // start over locally configured rendezvous hints.
         if !race_relays {
-            self.add_configured_relays(&mut target)?;
+            self.add_configured_relays(&mut target)
+                .map_err(ContactDeliveryError::Configuration)?;
         }
         if purpose.is_some() {
             // An active UDP binding learned on another connection normally races
@@ -2635,7 +2904,11 @@ impl ResourceEndpoint {
             if race_relays {
                 use n0_watcher::Watcher;
                 let current = self.endpoint.home_relay_status().get();
-                let mut fallbacks: Vec<_> = self.config.relay_map_for_transport()?.urls();
+                let mut fallbacks: Vec<_> = self
+                    .config
+                    .relay_map_for_transport()
+                    .map_err(ContactDeliveryError::Configuration)?
+                    .urls();
                 fallbacks.sort_by_key(|url| {
                     (
                         !current
@@ -2660,17 +2933,16 @@ impl ResourceEndpoint {
                 )
                 .await;
             return match result {
-                Ok(connection) => Ok((connection, attempt)),
+                Ok(connection) => Ok(connection),
                 Err(
                     error @ (ConnectError::PathDeferred { .. } | ConnectError::LocalNatBudget(_)),
-                ) => Err(ResourceContactError::PathBudget(error)),
+                ) => Err(ContactDeliveryError::PathBudget(error)),
                 Err(error @ ConnectError::DeadlineExceeded)
                     if purpose == Some(SessionPurpose::AdmissionRequest) =>
                 {
-                    attempt.failed(error.to_string());
-                    Err(ResourceContactError::PathBudget(error))
+                    Err(ContactDeliveryError::AdmissionDeadline(error))
                 }
-                Err(error) => Err(attempt.failed(error.to_string())),
+                Err(error) => Err(ContactDeliveryError::Failed(error.to_string())),
             };
         }
         // Candidate reads may have spent the remainder. timeout(0, ...) can
@@ -2678,7 +2950,9 @@ impl ResourceEndpoint {
         if crate::connection_budget::remaining_at(deadline, n0_future::time::Instant::now())
             .is_none()
         {
-            return Err(attempt.failed("bounded contact attempt timed out".into()));
+            return Err(ContactDeliveryError::Failed(
+                "bounded contact attempt timed out".into(),
+            ));
         }
         let mut options = iroh::endpoint::ConnectOptions::new().with_caller_deadline(deadline);
         if alpn == crate::clipboard::CLIPBOARD_ALPNS[0] {
@@ -2720,11 +2994,11 @@ impl ResourceEndpoint {
         )
         .await
         {
-            Ok(Ok(connection)) => return Ok((connection, attempt)),
+            Ok(Ok(connection)) => return Ok(connection),
             Ok(Err(error)) => error,
             Err(_) => "bounded contact attempt timed out".to_owned(),
         };
-        Err(attempt.failed(cause))
+        Err(ContactDeliveryError::Failed(cause))
     }
 
     pub(crate) fn recovery_udp_allowed(&self) -> bool {
@@ -2770,21 +3044,26 @@ impl ResourceEndpoint {
     }
 
     pub(crate) fn remember(&self, target: iroh::EndpointAddr, class: ContactClass) {
-        if self
+        let existing = self
             .contacts
             .get_endpoint_info(target.id)
-            .map(|info| info.into_endpoint_addr())
-            .as_ref()
-            != Some(&target)
-        {
+            .map(|info| info.into_endpoint_addr());
+        let (has_new_any, has_new_direct) = remember_has_new_addrs(existing.as_ref(), &target);
+        if has_new_direct {
             self.reset_contact(target.id, class);
-            self.reset_contact(target.id, ContactClass::Standby);
+            if class != ContactClass::Standby {
+                self.reset_contact(target.id, ContactClass::Standby);
+            }
+        } else if has_new_any && class != ContactClass::Standby {
+            self.reset_contact(target.id, class);
         }
-        self.contacts.set_endpoint_info(target);
+        if existing.as_ref() != Some(&target) {
+            self.contacts.set_endpoint_info(target);
+        }
     }
 
     pub(crate) fn reset_contact(&self, id: iroh::EndpointId, class: ContactClass) {
-        let mut budget = self.backoff.lock().expect("contact budget");
+        let mut budget = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
         if class == ContactClass::Standby {
             budget.standby.reset_retry(id);
         } else {
@@ -2792,8 +3071,83 @@ impl ResourceEndpoint {
         }
     }
 
+    /// Immediately clear offline `Background`/`Standby` backoff for `id` and
+    /// request immediate management reconciliation (e.g. inbound session mount,
+    /// fresh side-channel Query/Offer, or interactive foreground dial).
+    pub(crate) fn wake_peer_background_backoff(&self, id: iroh::EndpointId) {
+        self.backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wake_peer_background(id);
+    }
+
+    /// Immediately clear offline `Background`/`Standby` backoff for every peer
+    /// and schedule reconciliation after a local network generation switch.
+    pub(crate) fn wake_all_background_backoff(&self) {
+        self.backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wake_all_background();
+    }
+
+    pub(crate) fn notify_member_session_closed(&self) {
+        self.backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .notify_wake();
+    }
+
+    pub(crate) fn subscribe_background_wake(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wake_events
+            .subscribe()
+    }
+
+    pub(crate) fn wake_generation(&self) -> u64 {
+        *self
+            .backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wake_events
+            .borrow()
+    }
+
+    pub(crate) fn take_sync_wake_state(&self) -> (BTreeSet<iroh::EndpointId>, u64) {
+        let mut budget = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        let peers = std::mem::take(&mut budget.pending_sync_peers);
+        let generation = budget.sync_all_generation;
+        (peers, generation)
+    }
+
+    pub(crate) fn offline_backed_off(&self, id: iroh::EndpointId) -> bool {
+        let mut budget = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        budget.sweep(now);
+        let bg_waiting = budget
+            .contacts
+            .get(&(id, ContactClass::Background))
+            .is_some_and(|state| state.in_flight || state.retry_at.is_some_and(|at| at > now));
+        let standby_backing_off = budget.standby.is_backing_off(id, budget.started.elapsed());
+        bg_waiting || standby_backing_off
+    }
+
+    pub(crate) fn last_contact_cause(
+        &self,
+        id: iroh::EndpointId,
+        class: ContactClass,
+    ) -> Option<String> {
+        self.backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contacts
+            .get(&(id, class))
+            .and_then(|state| state.cause.clone())
+    }
+
     pub(crate) fn member_retry_after(&self, id: iroh::EndpointId, cause: String) -> Duration {
-        let mut states = self.backoff.lock().expect("contact budget");
+        let mut states = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         states.sweep(now);
         // A recovery deadline can expire without a failed foreground dial.
@@ -2825,7 +3179,7 @@ impl ResourceEndpoint {
         BTreeMap<iroh::EndpointId, Option<Instant>>,
         tokio::sync::watch::Receiver<()>,
     ) {
-        let mut budget = self.backoff.lock().expect("contact budget");
+        let mut budget = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         budget.sweep(now);
         let mut waiting = BTreeMap::new();
@@ -2842,7 +3196,7 @@ impl ResourceEndpoint {
     }
 
     pub(crate) fn contact_ready(&self, id: iroh::EndpointId, class: ContactClass) -> bool {
-        let budget = self.backoff.lock().expect("contact budget");
+        let budget = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
         if class == ContactClass::Standby {
             return budget.standby.contact_ready(id, budget.started.elapsed());
         }
@@ -2897,14 +3251,161 @@ mod tests {
             begin(id).unwrap().succeeded();
         }
         assert_eq!(states.lock().unwrap().contacts.len(), 2);
+        // Active backoff must NOT be prematurely swept within 600s (>= 2 * 300s cap).
         states
             .lock()
             .unwrap()
-            .sweep(Instant::now() + Duration::from_secs(360));
+            .sweep(Instant::now() + Duration::from_secs(600));
+        assert_eq!(states.lock().unwrap().contacts.len(), 2);
+        // Idle failures expire only after the 900s sweep window elapses.
+        states
+            .lock()
+            .unwrap()
+            .sweep(Instant::now() + Duration::from_secs(960));
         assert_eq!(states.lock().unwrap().contacts.len(), 1);
         assert!(begin(1).is_err());
         drop(live);
         assert!(states.lock().unwrap().contacts.is_empty());
+    }
+
+    #[test]
+    fn contact_backoff_caps_at_300s_with_jitter_and_sweep_retains_active_ladder() {
+        use super::{CONTACT_BACKOFF_CAP_SECS, ContactBackoff, ContactBudget, ContactClass};
+
+        let mut backoff = ContactBackoff::default();
+        let expected_base = [1u64, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300];
+        for base_secs in expected_base {
+            let err = backoff.failed("offline".into());
+            let super::ResourceContactError::TemporarilyUnreachable { retry_after, .. } = err
+            else {
+                panic!("expected TemporarilyUnreachable");
+            };
+            let min_ms = base_secs * 1_000 * 80 / 100;
+            let max_ms = base_secs * 1_000 * 120 / 100;
+            assert!(
+                retry_after >= Duration::from_millis(min_ms)
+                    && retry_after <= Duration::from_millis(max_ms),
+                "base={base_secs}s retry_after={retry_after:?} outside ±20% jitter"
+            );
+        }
+        assert_eq!(CONTACT_BACKOFF_CAP_SECS, 300);
+
+        let mut budget = ContactBudget::new(None);
+        let peer = iroh::SecretKey::from_bytes(&[9; 32]).public();
+        let _ = budget
+            .contacts
+            .entry((peer, ContactClass::Background))
+            .or_default()
+            .failed("offline".into());
+        let retry_at = budget.contacts[&(peer, ContactClass::Background)]
+            .retry_at
+            .unwrap();
+        budget.sweep(retry_at + Duration::from_secs(600));
+        assert!(
+            budget
+                .contacts
+                .contains_key(&(peer, ContactClass::Background)),
+            "600s sweep must not clear active backoff"
+        );
+        budget.sweep(retry_at + Duration::from_secs(901));
+        assert!(
+            !budget
+                .contacts
+                .contains_key(&(peer, ContactClass::Background)),
+            "idle backoff should expire after 900s"
+        );
+    }
+
+    #[tokio::test]
+    async fn idempotent_remember_preserves_standby_backoff_while_wakeups_clear_it() {
+        use super::{ContactAttempt, ContactClass, LanDiscovery};
+        use crate::native_network::NativeNetwork;
+        use std::net::Ipv4Addr;
+
+        let dir = tempfile::tempdir().unwrap();
+        let node = NativeNetwork::create(dir.path().join("node"))
+            .await
+            .unwrap();
+        let mut config = node.resource_configuration().unwrap();
+        config.replacement = Some(vec![]);
+        config.tcp_direct_disabled = true;
+        config.lan_discovery = LanDiscovery::Disabled;
+        config.port_mapping = PortMapping::disabled();
+        node.save_resource_configuration(&config).unwrap();
+        let resources = node
+            .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        let peer = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let addr = iroh::EndpointAddr::new(peer)
+            .with_ip_addr("198.51.100.20:41000".parse().unwrap());
+        resources.remember(addr.clone(), ContactClass::Background);
+
+        // Put both Background and Standby into backoff.
+        let bg_attempt = ContactAttempt::begin(
+            &resources.backoff,
+            peer,
+            ContactClass::Background,
+            n0_future::time::Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        let _ = bg_attempt.failed("offline".into());
+        drop(bg_attempt);
+        let (_, ready) = resources.reserve_standby(&[peer].into(), &Default::default(), 0);
+        assert_eq!(ready.len(), 1);
+        ready[0].finish(false);
+        assert!(!resources.contact_ready(peer, ContactClass::Standby));
+        assert!(!resources.contact_ready(peer, ContactClass::Background));
+        assert!(resources.offline_backed_off(peer));
+
+        // Idempotent replay of the exact same address must NOT reset Standby or Background backoff.
+        resources.remember(addr.clone(), ContactClass::Background);
+        resources.remember(addr.clone(), ContactClass::Standby);
+        assert!(!resources.contact_ready(peer, ContactClass::Standby));
+        assert!(!resources.contact_ready(peer, ContactClass::Background));
+
+        // Relay-only observation with no new direct address must NOT reset Standby backoff.
+        let relay_only = iroh::EndpointAddr::new(peer)
+            .with_relay_url("https://relay.example.test/".parse().unwrap());
+        resources.remember(relay_only, ContactClass::Background);
+        assert!(!resources.contact_ready(peer, ContactClass::Standby));
+
+        // Inbound / side-channel wakeup immediately clears both Background & Standby backoff
+        // and schedules immediate reconciliation.
+        resources.wake_peer_background_backoff(peer);
+        assert!(resources.contact_ready(peer, ContactClass::Standby));
+        assert!(resources.contact_ready(peer, ContactClass::Background));
+        assert!(!resources.offline_backed_off(peer));
+        let (pending, _) = resources.take_sync_wake_state();
+        assert!(pending.contains(&peer));
+
+        // Foreground (interactive) attempt also clears Background & Standby backoff immediately.
+        let bg2 = ContactAttempt::begin(
+            &resources.backoff,
+            peer,
+            ContactClass::Background,
+            n0_future::time::Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        let _ = bg2.failed("offline".into());
+        drop(bg2);
+        let (_, ready2) = resources.reserve_standby(&[peer].into(), &Default::default(), 0);
+        ready2[0].finish(false);
+        assert!(!resources.contact_ready(peer, ContactClass::Standby));
+        assert!(!resources.contact_ready(peer, ContactClass::Background));
+        let fg = ContactAttempt::begin(
+            &resources.backoff,
+            peer,
+            ContactClass::Foreground,
+            n0_future::time::Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        drop(fg);
+        assert!(resources.contact_ready(peer, ContactClass::Standby));
+        assert!(resources.contact_ready(peer, ContactClass::Background));
+
+        resources.close().await;
+        node.close().await;
     }
 
     #[tokio::test]

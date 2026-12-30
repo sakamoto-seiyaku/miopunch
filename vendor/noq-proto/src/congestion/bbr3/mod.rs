@@ -1801,10 +1801,12 @@ impl Bbr3 {
         }
     }
 
-    /// Marks a discarded packet (e.g. lost PLPMTUD probe or discarded Initial/Handshake
-    /// space) reclaimed without triggering any congestion penalty, and immediately pops
-    /// any newly unblocked acknowledged/discarded prefix from `self.packets`.
-    fn on_packet_discarded(&mut self, packet_number: u64, space: SpaceKind) {
+    /// Marks a discarded packet (e.g. lost PLPMTUD probe, `EMSGSIZE`-retracted pure MTU probe,
+    /// or discarded Initial/Handshake space) reclaimed without triggering any congestion
+    /// penalty, subtracts `bytes` from `self.inflight`, and immediately pops any newly
+    /// unblocked acknowledged/discarded prefix from `self.packets`.
+    fn on_packet_discarded(&mut self, packet_number: u64, bytes: u16, space: SpaceKind) {
+        self.inflight = self.inflight.saturating_sub(bytes as u64);
         let packets = &mut self.packets[space as usize];
         let idx = match packets.binary_search_by_key(&packet_number, |p| p.packet_number) {
             Ok(mut idx) => {
@@ -2151,12 +2153,17 @@ impl Controller for Bbr3 {
         self.packets[SpaceKind::Data as usize].len()
     }
 
+    #[cfg(test)]
+    fn tracked_inflight_bytes(&self) -> u64 {
+        self.inflight
+    }
+
     fn on_packet_lost(&mut self, lost_bytes: u16, pn: u64, now: Instant) {
         Self::on_packet_lost(self, lost_bytes, pn, SpaceKind::Data, now);
     }
 
-    fn on_packet_discarded(&mut self, packet_number: u64) {
-        Self::on_packet_discarded(self, packet_number, SpaceKind::Data);
+    fn on_packet_discarded(&mut self, packet_number: u64, bytes: u16) {
+        Self::on_packet_discarded(self, packet_number, bytes, SpaceKind::Data);
     }
 
     fn on_spurious_congestion_event(&mut self) {
@@ -7775,13 +7782,14 @@ mod test {
         assert_eq!(bbr.packets[SpaceKind::Data as usize].len(), 4);
 
         // Discarding the abandoned MTU probe unblocks and pops packet 0 plus packets 1..=3
-        // without triggering any congestion penalty.
-        bbr.on_packet_discarded(0, SpaceKind::Data);
+        // without triggering any congestion penalty, and reclaims its inflight bytes.
+        bbr.on_packet_discarded(0, 1452, SpaceKind::Data);
         assert_eq!(
             bbr.packets[SpaceKind::Data as usize].len(),
             0,
             "discarding head packet must unblock pruning of subsequent acknowledged entries"
         );
+        assert_eq!(bbr.inflight, 0);
         assert_eq!(bbr.lost, lost_before);
         assert_eq!(bbr.cwnd, cwnd_before);
         assert_eq!(bbr.in_recovery, in_recovery_before);

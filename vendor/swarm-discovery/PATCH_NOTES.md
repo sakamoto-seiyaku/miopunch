@@ -11,8 +11,8 @@ upstream examples and simulation suite are not vendored.
   TTL. The service-type PTR points to the existing instance name. Emit it
   only when the instance has addresses, so an addressless or TXT-only peer
   does not add an unresolvable browse entry. The receiver still accepts
-  legacy responses with no PTR and TTL zero, and retains advertised
-  unspecified addresses. Swarm peer expiry remains cadence-based.
+  live responses with no PTR (`TTL > 0`) and retains advertised unspecified
+  addresses.
 - **IPv4 without a default route.** Failure to join via `Ipv4Addr::UNSPECIFIED`
   no longer prevents creating the wildcard socket. Explicit interface
   joins still work. Also adopted the upstream platform guards for
@@ -40,6 +40,24 @@ upstream examples and simulation suite are not vendored.
   receiver is gone. MioCube already fixes the leak with an actor-owned
   deadline; retaining it also lets expiration run while the mailbox is full.
   Expiry callbacks still carry empty addresses and clear TXT data and scope.
+- **RFC 6762 §10.1 Goodbye (`TTL = 0`) & atomic address replacement (`MIO-75`).**
+  - `receiver::handle_msg` recognizes `TTL = 0` `SRV` / `TXT` answers for the
+    service as Goodbye records and emits an expiry `Peer` (`is_expiry() == true`)
+    whenever the same packet carries no live (`TTL > 0`) address announcement
+    for that peer; `TTL = 0` additional records are ignored.
+  - `updater` immediately removes an expired `(peer_id, receive_scope)` link,
+    invokes the callback, and updates swarm-size subscribers when the peer's
+    last link disappears, while suppressing duplicate Goodbyes for absent links.
+    Cadence-based GC remains as a fallback for ungraceful departures.
+  - `AdvertisementUpdate::ReplaceAddrs` / `DropGuard::replace_addrs` atomically
+    replaces local port/address pairs without emitting a Goodbye packet,
+    preventing peer flicker on address or interface changes.
+  - `AdvertisementUpdate::RemoveAllAck` / `DropGuard::shutdown` broadcasts a
+    `TTL = 0` Goodbye on all multicast sockets and awaits delivery (up to
+    250 ms) before aborting the actor task; `DropGuard::drop` safely guards
+    `Option::take()`.
+  - `sender` shares `handle_advertisement_update` across both `select!` loops
+    and excludes expiry-only responses from live responder suppression.
 
 ## Verification
 
@@ -51,6 +69,7 @@ reference `vendor/swarm-discovery/tests/discovery.rs` as a runnable test target.
 Active verification entrypoints:
 
 - `rtk proxy python3 scripts/verify.py l1`: runs `swarm-discovery --lib` unit
-  tests across `src/guardian.rs`, `src/lib.rs`, `src/sender.rs`,
-  `src/socket.rs`, and `src/socket/ipv6_interfaces.rs`, along with
-  `miocube-mdns --lib` and `p2panda-net --lib` mDNS tests.
+  tests across `src/guardian.rs`, `src/lib.rs`, `src/receiver.rs`,
+  `src/sender.rs`, `src/socket.rs`, `src/socket/ipv6_interfaces.rs`, and
+  `src/updater.rs`, along with `miocube-mdns --lib` and `p2panda-net --lib`
+  mDNS tests.

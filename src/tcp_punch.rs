@@ -822,7 +822,16 @@ impl TcpPunch {
         // platforms or absent families neither query observers nor prime a
         // circuit, and report unavailable so both peers stay synchronized.
         if self.transport.supports_punching() && has_family_listener {
-            for (index, observer) in self.observers.iter().enumerate() {
+            let dynamic = self.resources.tcp_observation_resources();
+            let observers: std::borrow::Cow<'_, [iroh::RelayUrl]> =
+                if self.resources.has_live_override()
+                    || !self.resources.https_observer_resources().is_empty()
+                {
+                    std::borrow::Cow::Owned(dynamic)
+                } else {
+                    std::borrow::Cow::Borrowed(&self.observers)
+                };
+            for (index, observer) in observers.iter().enumerate() {
                 if let Err(err) = check() {
                     return TcpExchangeOutcome::UnsynchronizedFailure(err);
                 }
@@ -835,8 +844,9 @@ impl TcpPunch {
                     }),
                 );
                 let sample = async {
+                    let default_port = crate::tcp_observation::default_observation_port(observer);
                     let destination = connection
-                        .resolve_observation_addr(observer, family, 3478)
+                        .resolve_observation_addr(observer, family, default_port)
                         .await?;
                     let round_listener = self.transport.bind_punch_listener(destination)?;
                     let listener = round_listener.local_addr();

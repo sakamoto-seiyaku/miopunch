@@ -62,6 +62,11 @@ use self::windows as platform;
 /// Matches the POSIX `IFF_UP` value. On platforms that do not expose BSD-style
 /// interface flags it is derived from the platform's notion of "up".
 const IFF_UP: u32 = 0x1;
+/// POSIX `IFF_RUNNING` flag indicating carrier / operational readiness.
+const IFF_RUNNING: u32 = 0x40;
+/// Internal flag bit outside OS `IFF_*` ranges recording that the OS reported
+/// a real (non-tunnel, non-loopback, non-excluded) LAN gateway on this interface.
+const MIOCUBE_IFF_LAN_GATEWAY: u32 = 1 << 31;
 
 /// State flags for a single IPv6 address.
 ///
@@ -246,7 +251,7 @@ impl Interface {
             friendly_name: spec.friendly_name,
             description: spec.description,
             index: spec.index,
-            flags: if spec.is_up { IFF_UP } else { 0 },
+            flags: if spec.is_up { IFF_UP | IFF_RUNNING } else { 0 },
             mac_addr: spec.mac_addr,
             addrs: spec.addrs,
             kind,
@@ -269,7 +274,6 @@ impl Interface {
     pub fn is_running(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            const IFF_RUNNING: u32 = 0x40;
             self.is_up() && self.flags & IFF_RUNNING != 0
         }
         #[cfg(not(target_os = "linux"))]
@@ -309,6 +313,21 @@ impl Interface {
     /// Returns `true` if the OS reported a default gateway on this interface.
     pub fn is_default_route(&self) -> bool {
         self.is_default_route
+    }
+
+    /// Returns `true` if the OS reported a real (non-tunnel, non-loopback) LAN gateway on this interface.
+    pub fn has_lan_gateway(&self) -> bool {
+        self.flags & MIOCUBE_IFF_LAN_GATEWAY != 0
+    }
+
+    /// Marks whether this interface carries a real (non-tunnel, non-loopback) LAN gateway.
+    pub fn with_lan_gateway(mut self, has_lan_gateway: bool) -> Self {
+        if has_lan_gateway {
+            self.flags |= MIOCUBE_IFF_LAN_GATEWAY;
+        } else {
+            self.flags &= !MIOCUBE_IFF_LAN_GATEWAY;
+        }
+        self
     }
 
     /// A list of all ip addresses of this interface.

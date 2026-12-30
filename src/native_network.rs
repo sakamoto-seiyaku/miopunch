@@ -1325,7 +1325,7 @@ impl NativeNetwork {
         let tcp_punch = tcp.clone().map(|transport| {
             crate::tcp_punch::TcpPunch::new(
                 transport,
-                resources.tcp_stun_resources(),
+                resources.tcp_observation_resources(),
                 resources.clone(),
             )
         });

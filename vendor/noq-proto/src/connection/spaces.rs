@@ -580,6 +580,9 @@ pub(super) struct SentPacket {
     pub(super) size: u16,
     /// Whether an acknowledgement is expected directly in response to this packet.
     pub(super) ack_eliciting: bool,
+    /// Whether this packet is a pure DPLPMTUD MTU probe (isolated from business stall tracking
+    /// and eligible for leak-free retraction on synchronous local `EMSGSIZE`).
+    pub(super) is_mtud_probe: bool,
     /// The largest packet number acknowledged by this packet
     pub(super) largest_acked: FxHashMap<PathId, u64>,
     /// Data which needs to be retransmitted in case the packet is lost.

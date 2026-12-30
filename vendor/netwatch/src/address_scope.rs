@@ -753,24 +753,46 @@ impl State {
     pub fn from_interfaces(raw: Vec<Interface>, default_route_interface: Option<String>) -> Self {
         let local_addresses = build_local_addresses(&raw, default_route_interface.as_deref());
         let mut interfaces = HashMap::new();
-        let mut have_v6 = false;
-        let mut have_v4 = false;
+        let mut non_tunnel_have_v4 = false;
+        let mut non_tunnel_have_v6 = false;
+        let mut default_tunnel_global_v4 = false;
+        let mut default_tunnel_global_v6 = false;
 
         for iface in raw {
-            if iface.is_up() {
+            if iface.is_up() && !is_excluded_virtual_interface(&iface) {
+                let is_tunnel = iface.is_tunnel();
+                let is_default_tunnel = is_tunnel
+                    && is_default_route_match(&iface, default_route_interface.as_deref());
                 for pfx in iface.addrs() {
+                    if let IpNet::V6 { flags, .. } = &pfx
+                        && (flags.tentative || flags.duplicated)
+                    {
+                        continue;
+                    }
                     let addr = pfx.addr().to_canonical();
                     if !is_advertisable_ip(addr) {
                         continue;
                     }
-                    match addr {
-                        IpAddr::V4(_) => have_v4 = true,
-                        IpAddr::V6(_) => have_v6 = true,
+                    if !is_tunnel {
+                        match addr {
+                            IpAddr::V4(_) => non_tunnel_have_v4 = true,
+                            IpAddr::V6(_) => non_tunnel_have_v6 = true,
+                        }
+                    } else if is_default_tunnel
+                        && classify_ip_scope(addr) == Some(AddressScope::Public)
+                    {
+                        match addr {
+                            IpAddr::V4(_) => default_tunnel_global_v4 = true,
+                            IpAddr::V6(_) => default_tunnel_global_v6 = true,
+                        }
                     }
                 }
             }
             interfaces.insert(iface.name().to_string(), iface);
         }
+
+        let have_v4 = non_tunnel_have_v4 || default_tunnel_global_v4;
+        let have_v6 = non_tunnel_have_v6 || default_tunnel_global_v6;
 
         Self {
             interfaces,
@@ -786,6 +808,23 @@ impl State {
     /// Returns `true` if `iface` carries the system default route.
     pub fn is_default_route_interface(&self, iface: &Interface) -> bool {
         is_default_route_match(iface, self.default_route_interface.as_deref())
+    }
+
+    /// Returns whether `iface` is eligible for LAN mDNS multicast:
+    /// running, non-excluded virtual, non-tunnel, and if [`InterfaceKind::VirtualBridge`]
+    /// then either the default-route interface or carrying a real (non-tunnel, non-loopback)
+    /// LAN gateway.
+    pub fn lan_multicast_interface_eligible(&self, iface: &crate::interfaces::Interface) -> bool {
+        if !iface.is_running()
+            || is_excluded_virtual_interface(iface)
+            || iface.kind() == InterfaceKind::Tunnel
+        {
+            return false;
+        }
+        if iface.kind() == InterfaceKind::VirtualBridge {
+            return self.is_default_route_interface(iface) || iface.has_lan_gateway();
+        }
+        true
     }
 
     /// Classifies a local IP address using this snapshot's interface metadata.
@@ -1405,11 +1444,13 @@ impl State {
     }
 
     /// Returns advertisable local IP addresses residing on up, non-excluded
-    /// physical regular interfaces (`InterfaceKind::Regular`), ordered by
-    /// canonical address-scope priority.
+    /// physical regular interfaces (`InterfaceKind::Regular`) and external
+    /// [`InterfaceKind::VirtualBridge`] interfaces that either carry the default
+    /// route or have a real LAN gateway (e.g. Hyper-V external switch
+    /// `vEthernet (bridge)`), ordered by canonical address-scope priority.
     ///
-    /// Excludes virtual bridges (WSL2/Hyper-V/Docker/VMware/etc.), virtual
-    /// tunnels (Tailscale/WireGuard/Clash/MioCube/etc.), loopback, APIPA
+    /// Excludes non-default/no-gateway virtual bridges (WSL2/Docker/VMware/etc.),
+    /// virtual tunnels (Tailscale/WireGuard/Clash/MioCube/etc.), loopback, APIPA
     /// (`169.254.0.0/16`), link-local (`fe80::/10`), and Fake-IP (`198.18.0.0/15`).
     pub fn physical_regular_ips(&self) -> Vec<IpAddr> {
         let regular_ifaces: Vec<&Interface> = self
@@ -1417,8 +1458,10 @@ impl State {
             .values()
             .filter(|i| {
                 i.is_up()
-                    && i.kind() == InterfaceKind::Regular
                     && !is_excluded_virtual_interface(i)
+                    && (i.kind() == InterfaceKind::Regular
+                        || (i.kind() == InterfaceKind::VirtualBridge
+                            && (self.is_default_route_interface(i) || i.has_lan_gateway())))
             })
             .collect();
         order_interface_candidates(
@@ -2855,5 +2898,246 @@ mod tests {
                 IpAddr::V6("2408:8409:1823:b0c::5".parse::<Ipv6Addr>().unwrap()),
             ]
         );
+    }
+
+    #[test]
+    fn have_v4_and_have_v6_ignore_excluded_and_ula_overlay_tunnels_but_allow_default_global_tunnel()
+    {
+        let make_iface = |name: &str,
+                          friendly: Option<&str>,
+                          desc: Option<&str>,
+                          index: u32,
+                          kind: InterfaceKind,
+                          is_default_route: bool,
+                          addrs: Vec<IpNet>| {
+            Interface::from_spec(InterfaceSpec {
+                name: name.to_string(),
+                friendly_name: friendly.map(str::to_string),
+                description: desc.map(str::to_string),
+                index,
+                is_up: true,
+                mac_addr: None,
+                addrs,
+                kind,
+                is_default_route,
+            })
+        };
+
+        let wifi_v4_only = make_iface(
+            "{GUID-WIFI}",
+            Some("Wi-Fi"),
+            Some("Intel(R) Wi-Fi 6E AX211"),
+            11,
+            InterfaceKind::Regular,
+            true,
+            vec![
+                IpNet::V4(Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 20), 24).unwrap()),
+                IpNet::V6 {
+                    net: Ipv6Net::new("fe80::1".parse::<Ipv6Addr>().unwrap(), 64).unwrap(),
+                    scope_id: 11,
+                    flags: Ipv6AddrFlags::default(),
+                },
+            ],
+        );
+        let miocube_wintun = make_iface(
+            "{GUID-MIOCUBE}",
+            Some("MioCube"),
+            Some("MioCube Wintun Tunnel"),
+            77,
+            InterfaceKind::Tunnel,
+            false,
+            vec![IpNet::V6 {
+                net: Ipv6Net::new("fd39:1234:5678::1".parse::<Ipv6Addr>().unwrap(), 64).unwrap(),
+                scope_id: 0,
+                flags: Ipv6AddrFlags::default(),
+            }],
+        );
+        let tailscale = make_iface(
+            "{GUID-TS}",
+            Some("Tailscale"),
+            Some("Tailscale Tunnel"),
+            20,
+            InterfaceKind::Tunnel,
+            false,
+            vec![
+                IpNet::V4(Ipv4Net::new(Ipv4Addr::new(100, 64, 0, 10), 32).unwrap()),
+                IpNet::V6 {
+                    net: Ipv6Net::new("fd7a:115c:a1e0::1".parse::<Ipv6Addr>().unwrap(), 128)
+                        .unwrap(),
+                    scope_id: 0,
+                    flags: Ipv6AddrFlags::default(),
+                },
+            ],
+        );
+
+        let ipv4_host = State::from_interfaces(
+            vec![wifi_v4_only, miocube_wintun.clone(), tailscale],
+            Some("{GUID-WIFI}".to_string()),
+        );
+        assert!(ipv4_host.have_v4);
+        assert!(
+            !ipv4_host.have_v6,
+            "MioCube fd39:: and Tailscale fd7a:: must not pollute have_v6 on IPv4-only hosts"
+        );
+        assert!(
+            !ipv4_host.lan_multicast_interface_eligible(&miocube_wintun),
+            "MioCube Wintun must never be eligible for LAN multicast"
+        );
+
+        // Even if only MioCube Wintun exists, have_v4/have_v6 stay false and mDNS rejects it.
+        let miocube_only = State::from_interfaces(
+            vec![miocube_wintun.clone()],
+            Some("{GUID-MIOCUBE}".to_string()),
+        );
+        assert!(!miocube_only.have_v4);
+        assert!(!miocube_only.have_v6);
+        assert!(!miocube_only.lan_multicast_interface_eligible(&miocube_wintun));
+
+        // Non-default tunnel carrying a global unicast IPv6 does not set have_v6.
+        let global_tunnel = make_iface(
+            "wg0",
+            Some("WireGuard"),
+            Some("WireGuard Tunnel"),
+            30,
+            InterfaceKind::Tunnel,
+            false,
+            vec![IpNet::V6 {
+                net: Ipv6Net::new("2606:4700::1".parse::<Ipv6Addr>().unwrap(), 128).unwrap(),
+                scope_id: 0,
+                flags: Ipv6AddrFlags::default(),
+            }],
+        );
+        let non_default_tunnel_state = State::from_interfaces(vec![global_tunnel.clone()], None);
+        assert!(!non_default_tunnel_state.have_v6);
+
+        // When no non-tunnel IPv6 exists and the default-route tunnel carries a global
+        // routable IPv6 address, have_v6 becomes true.
+        let default_tunnel_state =
+            State::from_interfaces(vec![global_tunnel], Some("wg0".to_string()));
+        assert!(!default_tunnel_state.have_v4);
+        assert!(default_tunnel_state.have_v6);
+    }
+
+    #[test]
+    fn virtual_bridge_default_or_lan_gateway_eligible_for_physical_regular_ips_and_lan_multicast() {
+        let make_iface = |name: &str,
+                          friendly: Option<&str>,
+                          desc: Option<&str>,
+                          index: u32,
+                          kind: InterfaceKind,
+                          is_up: bool,
+                          is_default_route: bool,
+                          addrs: Vec<IpNet>| {
+            Interface::from_spec(InterfaceSpec {
+                name: name.to_string(),
+                friendly_name: friendly.map(str::to_string),
+                description: desc.map(str::to_string),
+                index,
+                is_up,
+                mac_addr: None,
+                addrs,
+                kind,
+                is_default_route,
+            })
+        };
+
+        let bridge_v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 5, 165));
+        let bridge_v6: IpAddr = "2408:8409:1823:b0c::5".parse().unwrap();
+        let bridge_addrs = vec![
+            IpNet::V4(Ipv4Net::new(Ipv4Addr::new(192, 168, 5, 165), 24).unwrap()),
+            IpNet::V6 {
+                net: Ipv6Net::new("2408:8409:1823:b0c::5".parse::<Ipv6Addr>().unwrap(), 64)
+                    .unwrap(),
+                scope_id: 0,
+                flags: Ipv6AddrFlags::default(),
+            },
+        ];
+
+        let wsl_bridge = make_iface(
+            "{GUID-WSL}",
+            Some("vEthernet (WSL)"),
+            Some("Hyper-V Virtual Ethernet Adapter"),
+            15,
+            InterfaceKind::VirtualBridge,
+            true,
+            false,
+            vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(172, 24, 16, 1), 20).unwrap(),
+            )],
+        );
+        let vpn_tunnel = make_iface(
+            "{GUID-VPN}",
+            Some("WireGuard"),
+            Some("WireGuard Tunnel"),
+            25,
+            InterfaceKind::Tunnel,
+            true,
+            true,
+            vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(10, 8, 0, 2), 24).unwrap(),
+            )],
+        );
+        let down_nic = make_iface(
+            "eth-down",
+            None,
+            None,
+            30,
+            InterfaceKind::Regular,
+            false,
+            false,
+            vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(192, 168, 99, 10), 24).unwrap(),
+            )],
+        );
+
+        // Case 1: MAIN `vEthernet (bridge)` is the default-route interface.
+        let default_bridge = make_iface(
+            "{GUID-BRIDGE}",
+            Some("vEthernet (bridge)"),
+            Some("Hyper-V Virtual Ethernet Adapter"),
+            12,
+            InterfaceKind::VirtualBridge,
+            true,
+            true,
+            bridge_addrs.clone(),
+        );
+        let default_state = State::from_interfaces(
+            vec![
+                default_bridge.clone(),
+                wsl_bridge.clone(),
+                down_nic.clone(),
+            ],
+            Some("{GUID-BRIDGE}".to_string()),
+        );
+        assert_eq!(default_state.physical_regular_ips(), vec![bridge_v4, bridge_v6]);
+        assert!(default_state.lan_multicast_interface_eligible(&default_bridge));
+        assert!(!default_state.lan_multicast_interface_eligible(&wsl_bridge));
+        assert!(!default_state.lan_multicast_interface_eligible(&down_nic));
+
+        // Case 2: Full-tunnel VPN takes over the default route, while `vEthernet (bridge)`
+        // still carries a real LAN gateway (`has_lan_gateway() == true`).
+        let gateway_bridge = make_iface(
+            "{GUID-BRIDGE}",
+            Some("vEthernet (bridge)"),
+            Some("Hyper-V Virtual Ethernet Adapter"),
+            12,
+            InterfaceKind::VirtualBridge,
+            true,
+            false,
+            bridge_addrs,
+        )
+        .with_lan_gateway(true);
+        let vpn_state = State::from_interfaces(
+            vec![
+                gateway_bridge.clone(),
+                wsl_bridge.clone(),
+                vpn_tunnel.clone(),
+            ],
+            Some("{GUID-VPN}".to_string()),
+        );
+        assert_eq!(vpn_state.physical_regular_ips(), vec![bridge_v4, bridge_v6]);
+        assert!(vpn_state.lan_multicast_interface_eligible(&gateway_bridge));
+        assert!(!vpn_state.lan_multicast_interface_eligible(&wsl_bridge));
+        assert!(!vpn_state.lan_multicast_interface_eligible(&vpn_tunnel));
     }
 }

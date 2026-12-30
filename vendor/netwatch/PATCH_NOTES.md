@@ -27,6 +27,15 @@ Address candidates are ordered `PrivateLan` → `Public` → `Overlay`. Scope al
 | `src/udp/traversal.rs` | Sends on the existing socket. Linux/Android can attach per-packet TTL or hop limit and source-address metadata; the default/degraded path uses Noq's source-aware send. The socket-wide default TTL is unchanged. | `UdpSocket::{poll_send_datagram, poll_send_datagram_from}` and, with the fixture enabled, `UdpSocket::test_force_ttl_unavailable`. |
 | `Cargo.toml` | Keeps the opt-in TTL fixture feature forwarded by iroh into the NAT lab. | `miocube-test-hooks` |
 
+## Multi-VPN routing, Windows default route, and egress checks
+
+| File | MioCube hook | API available to iroh and MioCube |
+| --- | --- | --- |
+| `src/interfaces.rs` | Stores `IFF_RUNNING` and `MIOCUBE_IFF_LAN_GATEWAY` on `Interface` so LAN gateway eligibility and link state survive snapshot normalization. | `Interface::{is_running, has_lan_gateway, with_lan_gateway}` |
+| `src/address_scope.rs` | Purifies `State::from_interfaces` `have_v4`/`have_v6` flags; includes default-route or LAN-gateway `VirtualBridge` interfaces in physical LAN and multicast eligibility; adds routed path scope and tunnel-hijacked private-LAN physical bypass selection. | `State::{physical_regular_ips, lan_multicast_interface_eligible, classify_routed_path_scope, physical_bypass_for_tunnel_routed_private}` |
+| `src/interfaces/windows.rs`, `src/interfaces/netdev_impl.rs` | Replaces WMI default-route lookup with `GetIpForwardTable2` (`WindowsDefaultRouteCandidate`) joined by `interface_index` in `select_windows_default_route_interface` (active → non-tunnel → IPv4/global-IPv6 source → lowest effective metric → IPv4 preference, returning GUID names and skipping source-less VPN `::/0` blackholes); `select_home_router_from_interfaces` falls back to physical or LAN-gateway bridges when the default interface is a tunnel or lacks an IPv4 gateway. | `interfaces::default_route`, `interfaces::home_router` |
+| `src/udp/egress.rs`, `src/udp.rs` | Adds interface-pinned UDP binding (`BindOptions::bind_interface`, `pinned_interface_index`), live OS route/exclusion verification, per-interface UDP payload MTU caps, and an 8-slot 2 s `RouteVerdictCache` invalidated on `virtual_network_exclusion_epoch()` changes. | `BindOptions::bind_interface`, `UdpEgressRoute`, `UdpEgressVerdict`, `resolve_udp_egress`, `resolve_udp_egress_verdict`, `egress_udp_payload_cap_for_interface` |
+
 ## Upgrade boundary
 
 Keep upstream platform and socket changes, including `BindOptions`/`bind_with`, while retaining the fork's native address policy. Upstream's simplified `is_usable_v4` still belongs to the superseded netdev address path and is not carried as a second policy. The workspace lockfile owns dependency resolution; do not retain a lockfile in this vendored crate. [Historical TTL patch notes](MIOPUNCH-PATCHES.md) describe the original 0.19.3 change and packet evidence.

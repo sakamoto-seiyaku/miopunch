@@ -488,12 +488,8 @@ impl Coordinator {
                 }
             }
             Command::NetworkChanged => {
-                for id in self.candidates.keys() {
-                    self.resources.reset_contact(*id, ContactClass::Background);
-                }
-                for id in self.node.gate.member_contact_peers() {
-                    self.resources.reset_contact(id, ContactClass::Standby);
-                }
+                self.resources.wake_all_background_backoff();
+                self.standby.sync_wake_generation(&self.resources);
                 self.wake();
             }
         }
@@ -846,6 +842,9 @@ impl Coordinator {
         cancel: CancellationToken,
         router: Router,
     ) {
+        let endpoint = self.resources.endpoint().clone();
+        let mut net_gen = endpoint.udp_network_generation();
+        let mut background_wake = self.resources.subscribe_background_wake();
         loop {
             let activity = self.activity.clone();
             let step_at = (!activity.is_active())
@@ -862,6 +861,17 @@ impl Coordinator {
                 biased;
                 _ = cancel.cancelled() => break,
                 _ = self.standby.completed(), if self.standby.len() > 0 => {},
+                _ = endpoint.wait_network_generation_change(&net_gen) => {
+                    net_gen = endpoint.udp_network_generation();
+                    self.resources.wake_all_background_backoff();
+                    self.standby.sync_wake_generation(&self.resources);
+                    self.wake();
+                }
+                changed = background_wake.changed() => {
+                    if changed.is_ok() {
+                        self.standby.sync_wake_generation(&self.resources);
+                    }
+                }
                 command = commands.recv() => {
                     let Some(command) = command else { break; };
                     if let Err(error) = self.command(command).await { self.status.cause = Some(error.to_string()); }

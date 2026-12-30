@@ -5,7 +5,7 @@ use hickory_proto::{
     rr::{DNSClass, Name, RData, RecordType},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, SocketAddr},
     str::FromStr,
     sync::Arc,
@@ -100,6 +100,7 @@ pub(super) fn handle_msg(buf: &[u8], service_name: &Name, addr: SocketAddr) -> O
 
     let mut peer_ports: BTreeMap<Name, Vec<(u16, String)>> = BTreeMap::new();
     let mut peer_txt: BTreeMap<String, TxtData> = BTreeMap::new();
+    let mut goodbye_peers: BTreeSet<String> = BTreeSet::new();
     for response in &packet.answers {
         if response.dns_class != DNSClass::IN {
             tracing::trace!(
@@ -125,6 +126,9 @@ pub(super) fn handle_msg(buf: &[u8], service_name: &Name, addr: SocketAddr) -> O
             continue;
         };
         match &response.data {
+            RData::SRV(_) | RData::TXT(_) if response.ttl == 0 => {
+                goodbye_peers.insert(peer_id.to_string());
+            }
             RData::SRV(srv) => {
                 peer_ports
                     .entry(srv.target.clone())
@@ -161,6 +165,13 @@ pub(super) fn handle_msg(buf: &[u8], service_name: &Name, addr: SocketAddr) -> O
             tracing::trace!(
                 "received mDNS additional with wrong class {:?}",
                 additional.dns_class
+            );
+            continue;
+        }
+        if additional.ttl == 0 {
+            tracing::trace!(
+                "ignoring zero-TTL mDNS additional for {}",
+                additional.name
             );
             continue;
         }
@@ -206,5 +217,86 @@ pub(super) fn handle_msg(buf: &[u8], service_name: &Name, addr: SocketAddr) -> O
         };
         ret.insert(peer_id, peer);
     }
+    for peer_id in goodbye_peers {
+        ret.entry(peer_id).or_insert_with(|| Peer {
+            receive_scope,
+            addrs: Vec::new(),
+            last_seen: Instant::now(),
+            txt: BTreeMap::new(),
+        });
+    }
     Some(MdnsMsg::Response(ret))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::{
+        op::{MessageType, OpCode},
+        rr::{
+            Record,
+            rdata::{self, TXT},
+        },
+    };
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn zero_ttl_txt_emits_expiry_unless_packet_has_live_address() {
+        let service = Name::from_ascii("_test._udp.local.").unwrap();
+        let instance = Name::from_ascii("peer._test._udp.local.").unwrap();
+        let target = Name::from_ascii("peer-8000.local.").unwrap();
+        let source: SocketAddr = "127.0.0.1:5353".parse().unwrap();
+
+        let mut txt_goodbye = Message::new(0, MessageType::Response, OpCode::Query);
+        txt_goodbye.add_answer(Record::from_rdata(
+            instance.clone(),
+            0,
+            RData::TXT(TXT::new(vec!["user-data=bye".to_string()])),
+        ));
+        let Some(MdnsMsg::Response(peers)) =
+            handle_msg(&txt_goodbye.to_vec().unwrap(), &service, source)
+        else {
+            panic!("expected response");
+        };
+        let expired = &peers["peer"];
+        assert!(expired.is_expiry());
+        assert!(expired.addrs().is_empty());
+        assert_eq!(expired.txt_attribute("user-data"), None);
+        assert_eq!(expired.receive_scope, 0);
+
+        // Mixed packet: zero-TTL SRV withdrawal plus live SRV + A for the same peer
+        // keeps the live address instead of overwriting it with an expiry.
+        let mut mixed = Message::new(0, MessageType::Response, OpCode::Query);
+        mixed.add_answer(Record::from_rdata(
+            instance.clone(),
+            0,
+            RData::SRV(rdata::SRV::new(
+                0,
+                0,
+                7000,
+                Name::from_ascii("peer-7000.local.").unwrap(),
+            )),
+        ));
+        mixed.add_answer(Record::from_rdata(
+            instance,
+            120,
+            RData::SRV(rdata::SRV::new(0, 0, 8000, target.clone())),
+        ));
+        mixed.add_additional(Record::from_rdata(
+            target,
+            120,
+            RData::A(rdata::A::from(Ipv4Addr::new(192, 168, 1, 20))),
+        ));
+        let Some(MdnsMsg::Response(peers)) =
+            handle_msg(&mixed.to_vec().unwrap(), &service, source)
+        else {
+            panic!("expected response");
+        };
+        let live = &peers["peer"];
+        assert!(!live.is_expiry());
+        assert_eq!(
+            live.addrs(),
+            &[(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)), 8000)]
+        );
+    }
 }

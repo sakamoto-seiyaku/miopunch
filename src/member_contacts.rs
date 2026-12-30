@@ -18,6 +18,17 @@ const RECENT_SECONDS: u64 = 300;
 const MAX_PEERS: usize = 64;
 const MAX_SNAPSHOT_BYTES: usize = 64 * 1024;
 const MAX_ROUTES: usize = 8;
+const STALE_DIRECT_DOWNSAMPLE_FAILURES: u32 = 3;
+const STALE_DIRECT_SAMPLE_STRIDE: u32 = 4;
+
+/// Controls whether historical direct IP candidates are downsampled during
+/// repeated offline background retries. Persisted records are never deleted.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SavedCandidatePolicy {
+    pub background: bool,
+    pub consecutive_failures: u32,
+    pub healthy_relay_reachable: bool,
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct SavedContact {
     id: EndpointId,
@@ -88,6 +99,15 @@ impl MemberContacts {
         self: &Arc<Self>,
         peer: EndpointId,
     ) -> io::Result<Vec<(TransportAddr, MemberDialSource)>> {
+        self.candidates_with_policy(peer, SavedCandidatePolicy::default())
+            .await
+    }
+
+    pub(crate) async fn candidates_with_policy(
+        self: &Arc<Self>,
+        peer: EndpointId,
+        policy: SavedCandidatePolicy,
+    ) -> io::Result<Vec<(TransportAddr, MemberDialSource)>> {
         // A contended publication must remain cancellable on a current-thread runtime.
         let entry = match self.saved.try_lock() {
             Ok(saved) => Some(saved.get(&peer).cloned()),
@@ -101,7 +121,7 @@ impl MemberContacts {
             }
         };
         Ok(if self.gate.member_contact_allowed(peer) {
-            self.routes_for(entry.as_ref())
+            self.routes_for_with_policy(entry.as_ref(), policy)
         } else {
             Vec::new()
         })
@@ -440,11 +460,28 @@ impl MemberContacts {
     }
 
     fn saved_candidates(&self, peer: EndpointId) -> Vec<(TransportAddr, MemberDialSource)> {
-        let entry = self.saved.lock().unwrap().get(&peer).cloned();
-        self.routes_for(entry.as_ref())
+        self.saved_candidates_with_policy(peer, SavedCandidatePolicy::default())
     }
 
-    fn routes_for(&self, entry: Option<&SavedContact>) -> Vec<(TransportAddr, MemberDialSource)> {
+    pub(crate) fn saved_candidates_with_policy(
+        &self,
+        peer: EndpointId,
+        policy: SavedCandidatePolicy,
+    ) -> Vec<(TransportAddr, MemberDialSource)> {
+        let entry = self
+            .saved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&peer)
+            .cloned();
+        self.routes_for_with_policy(entry.as_ref(), policy)
+    }
+
+    fn routes_for_with_policy(
+        &self,
+        entry: Option<&SavedContact>,
+        policy: SavedCandidatePolicy,
+    ) -> Vec<(TransportAddr, MemberDialSource)> {
         let Some(entry) = entry else {
             return Vec::new();
         };
@@ -460,8 +497,29 @@ impl MemberContacts {
                 std::cmp::Reverse(r.observed_at),
             )
         });
+        let downsample_stale_direct = policy.background
+            && policy.healthy_relay_reachable
+            && policy.consecutive_failures >= STALE_DIRECT_DOWNSAMPLE_FAILURES;
+        let mut direct_budget = if !downsample_stale_direct {
+            usize::MAX
+        } else if policy.consecutive_failures % STALE_DIRECT_SAMPLE_STRIDE == 0 {
+            1
+        } else {
+            0
+        };
         routes
             .into_iter()
+            .filter(|route| {
+                if matches!(route.address, TransportAddr::Relay(_)) {
+                    return true;
+                }
+                if direct_budget > 0 {
+                    direct_budget -= 1;
+                    true
+                } else {
+                    false
+                }
+            })
             .map(|route| {
                 let source = if route.is_recent(now)
                     && (route.verified || matches!(route.address, TransportAddr::Relay(_)))
@@ -811,4 +869,132 @@ fn long_relay_hints_fit_on_reopen_without_losing_verified_peers() {
     assert_eq!(reopened.len(), MAX_PEERS);
     assert!(reopened.iter().all(|entry| entry.routes[0].verified));
     assert_eq!(MemberContacts::snapshot(reopened, 20).unwrap(), bytes);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn saved_candidates_downsamples_stale_direct_ips_only_with_healthy_relay_and_background_failures()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let mut node = crate::native_network::NativeNetwork::create(dir.path().join("node"))
+        .await
+        .unwrap();
+    let peer_key = p2panda_core::SigningKey::generate().verifying_key();
+    let mut management = node.begin_management_session();
+    node.manage(
+        &mut management,
+        crate::daily_management::ManagementAction::AddMember(peer_key),
+    )
+    .await
+    .unwrap();
+    let peer = EndpointId::from_bytes(peer_key.as_bytes()).unwrap();
+    let relay_url: iroh::RelayUrl = "https://relay.example.test/".parse().unwrap();
+    let mut config = ResourceConfig::with_defaults(crate::resources::ResourceTable {
+        revision: 1,
+        resources: vec![crate::resources::Resource {
+            url: relay_url.to_string(),
+            uses: [crate::resources::ResourceUse::DataRelay].into(),
+            limitation: String::new(),
+        }],
+    });
+    config.tcp_direct_disabled = false;
+    let cache_dir = dir.path().join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let contacts = MemberContacts::open(cache_dir, node.admission_gate().clone(), config).unwrap();
+    let now = crate::service_policy::now();
+    let ip_a = TransportAddr::Ip("198.51.100.10:41001".parse().unwrap());
+    let ip_b = TransportAddr::Ip("198.51.100.11:41002".parse().unwrap());
+    let tcp_a = TransportAddr::Custom(crate::tcp_transport::TcpTransport::address(
+        "198.51.100.12:41003".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let relay = TransportAddr::Relay(relay_url);
+    contacts
+        .record_observations([(
+            peer,
+            vec![
+                SavedRoute {
+                    address: ip_a.clone(),
+                    observed_at: now,
+                    verified: true,
+                },
+                SavedRoute {
+                    address: ip_b.clone(),
+                    observed_at: now.saturating_sub(10),
+                    verified: true,
+                },
+                SavedRoute {
+                    address: tcp_a.clone(),
+                    observed_at: now.saturating_sub(20),
+                    verified: false,
+                },
+                SavedRoute {
+                    address: relay.clone(),
+                    observed_at: now,
+                    verified: true,
+                },
+            ],
+        )])
+        .unwrap();
+
+    // Fewer than 3 consecutive failures retains all saved candidates.
+    let early = contacts.saved_candidates_with_policy(
+        peer,
+        SavedCandidatePolicy {
+            background: true,
+            consecutive_failures: 2,
+            healthy_relay_reachable: true,
+        },
+    );
+    assert_eq!(early.len(), 4);
+
+    // >= 3 failures with healthy relay on background dial skips stale direct IPs on non-sample rounds.
+    let skipped = contacts.saved_candidates_with_policy(
+        peer,
+        SavedCandidatePolicy {
+            background: true,
+            consecutive_failures: 3,
+            healthy_relay_reachable: true,
+        },
+    );
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].0, relay);
+
+    // Sample round (failures % 4 == 0) keeps relays and samples at most 1 top direct route.
+    let sampled = contacts.saved_candidates_with_policy(
+        peer,
+        SavedCandidatePolicy {
+            background: true,
+            consecutive_failures: 4,
+            healthy_relay_reachable: true,
+        },
+    );
+    assert_eq!(sampled.len(), 2);
+    assert!(sampled.iter().any(|(addr, _)| addr == &relay));
+    assert!(sampled.iter().any(|(addr, _)| addr == &ip_a));
+
+    // Without a healthy relay, ALL direct routes remain available to avoid self-lock.
+    let no_relay = contacts.saved_candidates_with_policy(
+        peer,
+        SavedCandidatePolicy {
+            background: true,
+            consecutive_failures: 6,
+            healthy_relay_reachable: false,
+        },
+    );
+    assert_eq!(no_relay.len(), 4);
+
+    // Interactive/Foreground dials always keep all saved candidates.
+    let interactive = contacts.saved_candidates_with_policy(
+        peer,
+        SavedCandidatePolicy {
+            background: false,
+            consecutive_failures: 6,
+            healthy_relay_reachable: true,
+        },
+    );
+    assert_eq!(interactive.len(), 4);
+
+    // Persisted records are never deleted by downsampling.
+    assert_eq!(contacts.saved.lock().unwrap()[&peer].routes.len(), 4);
+    node.close().await;
 }

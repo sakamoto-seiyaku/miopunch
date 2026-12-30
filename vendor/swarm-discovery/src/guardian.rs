@@ -21,6 +21,8 @@ pub enum Input {
 
 pub enum AdvertisementUpdate {
     RemoveAll,
+    RemoveAllAck(tokio::sync::oneshot::Sender<()>),
+    ReplaceAddrs(Vec<(u16, Vec<IpAddr>)>),
     RemovePort(u16),
     RemoveAddr(IpAddr),
     AddAddr(u16, Vec<IpAddr>),
@@ -43,10 +45,13 @@ pub async fn guardian(
 ) {
     let callback = replace(&mut discoverer.callback, Box::new(|_, _| {}));
     let tau = discoverer.tau;
+    let steady_max_interval = discoverer.effective_steady_max_interval();
     let phi = discoverer.phi;
     let upd_ref = ctx.supervise(
-        ctx.spawn("updater", move |ctx| updater(ctx, tau, phi, callback))
-            .map_handle(Ok),
+        ctx.spawn("updater", move |ctx| {
+            updater(ctx, tau, steady_max_interval, phi, callback)
+        })
+        .map_handle(Ok),
     );
 
     let sockets2 = sockets.clone();

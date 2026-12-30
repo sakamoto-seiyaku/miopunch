@@ -101,6 +101,7 @@ pub struct Discoverer {
     peers: BTreeMap<String, Peer>,
     callback: Callback,
     tau: Duration,
+    steady_max_interval: Option<Duration>,
     phi: f32,
     class: IpClass,
     multicast_interfaces: Vec<Ipv4Addr>,
@@ -240,6 +241,7 @@ impl Discoverer {
             peers: BTreeMap::new(),
             callback: Box::new(|_, _| {}),
             tau: Duration::from_secs(10),
+            steady_max_interval: None,
             phi: 1.0,
             class: IpClass::default(),
             multicast_interfaces: Vec::new(),
@@ -248,11 +250,12 @@ impl Discoverer {
 
     /// Creates a new builder with default cadence and response rate for human interactive applications.
     ///
-    /// This sets τ=0.7sec and φ=2.5, see [Discoverer::new] for the `name` and `peer_id` arguments.
+    /// This sets τ=0.7sec, φ=2.5, and a 30s steady-state query cap, see [Discoverer::new] for the `name` and `peer_id` arguments.
     pub fn new_interactive(name: String, peer_id: String) -> Self {
         Self::new(name, peer_id)
             .with_cadence(Duration::from_millis(700))
             .with_response_rate(2.5)
+            .with_steady_max_interval(Duration::from_secs(30))
     }
 
     /// Set the protocol suffix to use for the service name.
@@ -335,6 +338,23 @@ impl Discoverer {
     pub fn with_cadence(mut self, tau: Duration) -> Self {
         self.tau = tau;
         self
+    }
+
+    /// Set the maximum query interval used once discovery enters steady state.
+    ///
+    /// After four fast rounds at `tau`, queries back off exponentially up to
+    /// `max_interval` (clamped to at least `tau`), regardless of swarm size.
+    /// Peer expiry grace periods scale with this cap so steady-state peers are
+    /// not prematurely expired.
+    ///
+    /// [`Discoverer::new_interactive`] defaults this to 30 seconds.
+    pub fn with_steady_max_interval(mut self, max_interval: Duration) -> Self {
+        self.steady_max_interval = Some(max_interval);
+        self
+    }
+
+    pub(crate) fn effective_steady_max_interval(&self) -> Duration {
+        self.steady_max_interval.unwrap_or(self.tau).max(self.tau)
     }
 
     /// Set the response frequency target in Hz.
@@ -438,6 +458,26 @@ impl DropGuard {
             .send(Input::Advertisement(AdvertisementUpdate::RemoveAll));
     }
 
+    /// Atomically replace all local port/address pairs without sending a Goodbye packet.
+    pub fn replace_addrs(&self, addrs: Vec<(u16, Vec<IpAddr>)>) {
+        self.aref
+            .send(Input::Advertisement(AdvertisementUpdate::ReplaceAddrs(
+                addrs,
+            )));
+    }
+
+    /// Withdraw the local advertisement with a `TTL = 0` Goodbye packet, wait briefly
+    /// for it to be sent on all multicast sockets, and then stop the discovery task.
+    pub async fn shutdown(mut self) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.aref
+            .send(Input::Advertisement(AdvertisementUpdate::RemoveAllAck(tx)));
+        let _ = tokio::time::timeout(Duration::from_millis(250), rx).await;
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+
     /// Remove a specific port from the local addresses.
     pub fn remove_port(&self, port: u16) {
         self.aref
@@ -527,7 +567,9 @@ impl DropGuard {
 
 impl Drop for DropGuard {
     fn drop(&mut self) {
-        self.task.take().unwrap().abort();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -626,5 +668,89 @@ mod tests {
 
         // Stop the discoverers
         drop(guard1);
+    }
+
+    #[tokio::test]
+    async fn test_replace_addrs_without_goodbye_and_shutdown_emits_goodbye() {
+        let handle = tokio::runtime::Handle::current();
+
+        let peer_id1 = "goodbye_peer1".to_string();
+        let peer_id2 = "goodbye_peer2".to_string();
+
+        let (tx, mut rx) = mpsc::channel(32);
+
+        let discoverer1 = Discoverer::new("test_goodbye_e2e".to_string(), peer_id1.clone())
+            .with_ip_class(IpClass::V4Only)
+            .with_addrs(8000, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+            .with_multicast_interfaces_v4(vec![Ipv4Addr::LOCALHOST])
+            .with_cadence(Duration::from_secs(1))
+            .with_response_rate(2.0);
+
+        let guard1 = discoverer1
+            .spawn(&handle)
+            .expect("Failed to spawn discoverer1");
+
+        // Long cadence (10s => 30s grace period) ensures expiry within 2s can
+        // only come from a TTL=0 Goodbye packet, never from GC timeout.
+        let discoverer2 = Discoverer::new("test_goodbye_e2e".to_string(), peer_id2)
+            .with_ip_class(IpClass::V4Only)
+            .with_multicast_interfaces_v4(vec![Ipv4Addr::LOCALHOST])
+            .with_cadence(Duration::from_secs(10))
+            .with_response_rate(1.0)
+            .with_callback(move |id, peer| {
+                if id == peer_id1 {
+                    let _ = tx.try_send(peer.clone());
+                }
+            });
+
+        let _guard2 = discoverer2
+            .spawn(&handle)
+            .expect("Failed to spawn discoverer2");
+
+        let initial_peer = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("Timeout waiting for initial peer")
+            .expect("Failed to receive initial peer");
+        assert!(!initial_peer.is_expiry());
+        assert_eq!(
+            initial_peer.addrs(),
+            &[(IpAddr::V4(Ipv4Addr::LOCALHOST), 8000)]
+        );
+
+        // Atomic address replacement must update peer_id1 without emitting Goodbye.
+        guard1.replace_addrs(vec![(9000, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])]);
+        let updated_peer = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let peer = rx.recv().await.expect("discovery channel open");
+                assert!(
+                    !peer.is_expiry(),
+                    "replace_addrs must not trigger a Goodbye expiry"
+                );
+                if peer.addrs() == [(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000)] {
+                    return peer;
+                }
+            }
+        })
+        .await
+        .expect("Timeout waiting for replaced address");
+        assert_eq!(
+            updated_peer.addrs(),
+            &[(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000)]
+        );
+
+        // Graceful shutdown must broadcast TTL=0 Goodbye before aborting the actor.
+        guard1.shutdown().await;
+        let expired_peer = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let peer = rx.recv().await.expect("discovery channel open");
+                if peer.is_expiry() {
+                    return peer;
+                }
+            }
+        })
+        .await
+        .expect("Timeout waiting for Goodbye expiry after shutdown");
+        assert!(expired_peer.is_expiry());
+        assert!(expired_peer.addrs().is_empty());
     }
 }

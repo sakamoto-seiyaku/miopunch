@@ -30,6 +30,21 @@ The fork's earlier changes and their contracts are recorded in [UPSTREAM.md](UPS
   `"miortc"`) automatically pin `MtuDiscovery::set_initial_cap(1160, 1100, true)`
   so inner QUIC datagrams stay below outer `dcSCTP` `1191B` fragmentation limits,
   leaving native UDP/TCP paths at `1452B`.
+- `query_local_egress_cap` / `query_local_egress_cap_all` and
+  `MtuDiscovery::set_local_egress_cap` apply bidirectional local interface egress
+  MTU clamping (including caps `>= 1200B` for interfaces such as `NlMtu = 1400`),
+  preventing `WSAEMSGSIZE` without consuming the cap on probe retries.
+- Sub-base (`< 1200B`) PLPMTU step-down (`SUB_BASE_PLPMTU_STEPS`,
+  `proven_sub_base_cap`, `LOW_MTU_TUPLE_TTL = 120s`, and 60 s recovery probing)
+  is enabled only on IPv4 and disabled on IPv6 (RFC 8200 / RFC 9000); IPv4
+  `next_off_path_response_pad_size` requires 4 consecutive losses before stepping
+  down.
+- `SentPacket.is_mtud_probe` and `InFlight::non_probe_ack_eliciting` separate
+  pure MTUD probes from business ACK-eliciting flight accounting so unselected
+  secondary probes do not fabricate suspect paths; `on_transmit_msg_too_big`
+  discards pure MTUD probes before `on_msg_too_big`, and
+  `Bbr3::on_packet_discarded` decrements `in_flight` to prevent phantom
+  congestion or underflow.
 
 ## Upstream protocol fixes
 

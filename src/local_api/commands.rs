@@ -767,48 +767,64 @@ async fn build_host_netcheck(
             let config = Some(runtime.resources.config().clone());
             let mut observation = NatObservation::from_endpoint(runtime.resources.endpoint());
             if observation.ipv4.is_none() && observation.ipv6.is_none() {
-                let bound = runtime
-                    .resources
-                    .endpoint()
-                    .bound_sockets()
-                    .into_iter()
-                    .next();
+                // MIO-42: probe HTTPS Observation directly over the endpoint's
+                // primary UDP socket (`exchange_main_socket_h3`), keeping the
+                // real external port for main-socket HTTP/3 samples and zeroing
+                // the port only for non-main-socket ephemeral fallbacks.
                 let samples = runtime
                     .network_policy
-                    .run_policy_https_observation(bound)
+                    .run_policy_https_observation_on_endpoint(runtime.resources.endpoint())
                     .await;
                 if !samples.is_empty() {
-                    let mut mapping_samples = Vec::new();
+                    let mut main_socket_mapping_samples = Vec::new();
+                    let mut fallback_mapping_samples = Vec::new();
                     for sample in &samples {
+                        let is_main_socket = sample.protocol
+                            == crate::https_observation::ObservedTransport::UdpHttp3;
+                        if !is_main_socket
+                            && !matches!(
+                                sample.protocol,
+                                crate::https_observation::ObservedTransport::IrohQad
+                                    | crate::https_observation::ObservedTransport::Stun
+                            )
+                        {
+                            continue;
+                        }
+                        let reported_addr = if is_main_socket {
+                            sample.observed_addr
+                        } else {
+                            SocketAddr::new(sample.observed_addr.ip(), 0)
+                        };
                         if observation.ipv4.is_none() && sample.observed_addr.is_ipv4() {
                             observation.ipv4 = Some(ObservedEndpoint {
-                                address: sample.observed_addr,
+                                address: reported_addr,
                                 mapping_varies_by_dest_ip: None,
                             });
                         }
                         if observation.ipv6.is_none() && sample.observed_addr.is_ipv6() {
                             observation.ipv6 = Some(ObservedEndpoint {
-                                address: sample.observed_addr,
+                                address: reported_addr,
                                 mapping_varies_by_dest_ip: None,
                             });
                         }
-                        if matches!(
-                            sample.protocol,
-                            crate::https_observation::ObservedTransport::UdpHttp3
-                                | crate::https_observation::ObservedTransport::IrohQad
-                                | crate::https_observation::ObservedTransport::Stun
-                        ) {
-                            mapping_samples.push(crate::nat_mapping::MappingSample {
-                                observer: sample.remote_observer.to_string(),
-                                destination: sample.remote_observer,
-                                mapped: sample.observed_addr,
-                                observed_at: std::time::Instant::now(),
-                            });
+                        let mapping_sample = crate::nat_mapping::MappingSample {
+                            observer: sample.remote_observer.to_string(),
+                            destination: sample.remote_observer,
+                            mapped: sample.observed_addr,
+                            observed_at: std::time::Instant::now(),
+                        };
+                        if is_main_socket {
+                            main_socket_mapping_samples.push(mapping_sample);
+                        } else {
+                            fallback_mapping_samples.push(mapping_sample);
                         }
                     }
                     if observation.mapping_varies_by_dest_ip.is_none() {
                         observation.mapping_varies_by_dest_ip =
-                            netcheck::mapping_varies_by_dest_ip(&mapping_samples);
+                            netcheck::mapping_varies_by_dest_ip(&main_socket_mapping_samples)
+                                .or_else(|| {
+                                    netcheck::mapping_varies_by_dest_ip(&fallback_mapping_samples)
+                                });
                     }
                 }
             }

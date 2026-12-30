@@ -50,3 +50,16 @@ are routed into the `restricted` bootstrap bucket in `member_fusion/dial.rs`
 and treated as `restricted_bootstrap` on initial `PathId::ZERO` control setup,
 never qualifying as business data paths; `RestrictedEndpoint::remove_relay`
 supports live hot-removal alongside `insert_relay`.
+
+Main UDP socket HTTP/3 observation is exposed via
+`Endpoint::exchange_main_socket_h3` / `RestrictedEndpoint::exchange_main_socket_h3`
+(running on the endpoint's real primary UDP socket via `ip_binding_for` and
+`QadSubmission::on_socket` with a minimal single-path `TransportConfig` and
+`H3ExchangeGuard`) and published into `net_report` / `udp_observation` via
+`Endpoint::publish_main_socket_observation` /
+`RestrictedEndpoint::publish_main_socket_observation` (merging filtered per-family
+external addresses and `mapping_varies_by_dest` while preserving the other family
+and QAD/STUN fallback). `replace_observation_servers` supports live updates when
+explicit observation servers are configured. In `member_fusion/direct.rs`,
+`schedule_verified_direct_redials` suppresses `business_reopened` Direct TCP
+ping-pong whenever an equal-or-better direct path is already live.

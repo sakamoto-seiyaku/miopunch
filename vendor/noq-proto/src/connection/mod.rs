@@ -557,6 +557,7 @@ impl Connection {
             n0_nat_traversal: Default::default(),
             qlog,
         };
+        this.sync_path_local_egress_cap(PathId::ZERO);
         if path_validated {
             this.on_path_validated(PathId::ZERO);
         }
@@ -1093,8 +1094,13 @@ impl Connection {
         let sub_base_eligible = !is_miortc
             && path_id != PathId::ZERO
             && self.is_sub_base_plpmtu_eligible(network_path);
+        let local_cap_all = (!is_miortc)
+            .then(|| self.query_local_egress_cap_all(network_path))
+            .flatten();
         let (local_cap, known_cap) = if sub_base_eligible {
-            let local_cap = self.query_local_egress_cap(network_path);
+            let local_cap = local_cap_all
+                .filter(|&cap| cap < MIN_INITIAL_SIZE)
+                .map(|cap| cap.max(crate::config::SUB_BASE_PLPMTU_FLOOR));
             let known_cap = self.low_mtu_cap_for_tuple(network_path, now);
             (local_cap, known_cap)
         } else {
@@ -1135,31 +1141,37 @@ impl Connection {
                     "initialized miortc path with hard 1160B PLPMTU cap"
                 );
             }
-        } else if sub_base_eligible {
-            data.mtud
-                .enable_sub_base_plpmtu(crate::config::SUB_BASE_PLPMTU_FLOOR);
-            let initial_cap = match (local_cap, known_cap) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            if let Some(cap) = initial_cap
-                && cap < MIN_INITIAL_SIZE
-                && data.mtud.set_initial_cap(
-                    cap,
-                    crate::config::SUB_BASE_PLPMTU_FLOOR,
-                    true,
-                )
-            {
+        } else {
+            if sub_base_eligible {
+                data.mtud
+                    .enable_sub_base_plpmtu(crate::config::SUB_BASE_PLPMTU_FLOOR);
+                let initial_cap = match (local_cap, known_cap) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                if let Some(cap) = initial_cap
+                    && cap < MIN_INITIAL_SIZE
+                    && data.mtud.set_initial_cap(
+                        cap,
+                        crate::config::SUB_BASE_PLPMTU_FLOOR,
+                        false,
+                    )
+                {
+                    let new_mtu = data.mtud.current_mtu();
+                    data.congestion.on_mtu_update(new_mtu);
+                    debug!(
+                        %path_id,
+                        ?network_path,
+                        new_mtu,
+                        ?local_cap,
+                        ?known_cap,
+                        "initialized new path below BASE_PLPMTU from low-MTU hint"
+                    );
+                }
+            }
+            if data.mtud.set_local_egress_cap(local_cap_all) {
                 let new_mtu = data.mtud.current_mtu();
                 data.congestion.on_mtu_update(new_mtu);
-                debug!(
-                    %path_id,
-                    ?network_path,
-                    new_mtu,
-                    ?local_cap,
-                    ?known_cap,
-                    "initialized new path below BASE_PLPMTU from low-MTU hint"
-                );
             }
         }
 
@@ -2066,6 +2078,7 @@ impl Connection {
         if !is_eligible {
             return None;
         }
+        self.sync_path_local_egress_cap(path_id);
         let next_pn = self.spaces[SpaceId::Data]
             .for_path(path_id)
             .peek_tx_number();
@@ -3026,7 +3039,7 @@ impl Connection {
         stats.probe_timeout = self.pto(SpaceKind::Data, path_id);
         stats.pto_count = path.data.pto_count;
         stats.acknowledgment = path.data.acknowledgment;
-        if path.data.in_flight.ack_eliciting > 0 {
+        if path.data.in_flight.non_probe_ack_eliciting() > 0 {
             stats.ack_pending_since = path.data.ack_pending_since;
         }
         stats.cwnd = path.data.congestion.window();
@@ -3387,7 +3400,9 @@ impl Connection {
                     && info.ack_eliciting
                     && info.path_generation == path_data.generation()
                 {
-                    path_data.ack_pending_since = Some(now);
+                    if !info.is_mtud_probe {
+                        path_data.ack_pending_since = Some(now);
+                    }
                     if info.local_binding_epoch == path_data.local_binding_epoch {
                         if ingress == Some((path, path_data.network_path)) {
                             let largest = path_data
@@ -4072,7 +4087,7 @@ impl Connection {
                 .unwrap()
                 .remove_in_flight(&info);
             let path_data = self.path_data_mut(path_id);
-            path_data.congestion.on_packet_discarded(packet);
+            path_data.congestion.on_packet_discarded(packet, info.size);
             path_data.mtud.on_probe_lost();
             let path_stats = self.path_stats.get_mut(path_id);
             path_stats.lost_plpmtud_probes += 1;
@@ -4713,7 +4728,7 @@ impl Connection {
         for (pn, packet) in sent_packets.into_entries() {
             path.data.remove_in_flight(&packet);
             if packet.ack_eliciting && packet.size != 0 {
-                path.data.congestion.on_packet_discarded(pn);
+                path.data.congestion.on_packet_discarded(pn, packet.size);
             }
         }
 
@@ -6591,6 +6606,7 @@ impl Connection {
         }
 
         // We need to re-assign the correct remote to this path in qlog
+        self.sync_path_local_egress_cap(path_id);
         self.qlog.emit_tuple_assigned(path_id, network_path, now);
 
         self.timers.set(
@@ -6630,6 +6646,11 @@ impl Connection {
                 // Clear the local address for it to be obtained from the socket again.
                 let local_ip = hint.and_then(|h| h.local_ip_for_recovery(path.data.network_path));
                 path.data.set_local_ip(local_ip);
+            }
+
+            let live_paths: Vec<PathId> = self.paths.keys().copied().collect();
+            for path_id in live_paths {
+                self.sync_path_local_egress_cap(path_id);
             }
 
             self.update_remote_cid(PathId::ZERO);
@@ -6732,6 +6753,16 @@ impl Connection {
         }
 
         /* RECOVERABLE PATHS */
+
+        let live_paths: Vec<PathId> = self
+            .paths
+            .keys()
+            .copied()
+            .filter(|id| !self.abandoned_paths.contains(id))
+            .collect();
+        for path_id in live_paths {
+            self.sync_path_local_egress_cap(path_id);
+        }
 
         for (path_id, remote) in recoverable_paths.into_iter() {
             // Schedule a Ping for a liveness check.
@@ -6988,6 +7019,7 @@ impl Connection {
         } else if self.config.allow_sub_base_plpmtu
             && self.state.is_established()
             && path_id != PathId::ZERO
+            && !path.network_path.remote.ip().to_canonical().is_ipv6()
         {
             path.current_mtu()
                 .min(MIN_INITIAL_SIZE)
@@ -9046,19 +9078,399 @@ mod tests {
 
         let candidate = FourTuple::from_remote("192.0.2.50:42000".parse().unwrap());
         let expected = [
-            MIN_INITIAL_SIZE, // prev_sent == 0: stay at 1200B
-            MIN_INITIAL_SIZE, // prev_sent == 1: stay at 1200B (matches prior_losses >= 2)
-            1152,             // prev_sent == 2: step down to 1152B
-            1056,             // prev_sent == 3: step down to 1056B
-            960,              // prev_sent == 4: step down to 960B
-            768,              // prev_sent == 5: step down to 768B
-            548,              // prev_sent == 6: floor 548B
-            548,              // prev_sent == 7: clamped at floor 548B
+            MIN_INITIAL_SIZE, // prev_sent == 0: 1st response stays at 1200B
+            MIN_INITIAL_SIZE, // prev_sent == 1: 2nd response stays at 1200B
+            MIN_INITIAL_SIZE, // prev_sent == 2: 3rd response stays at 1200B
+            MIN_INITIAL_SIZE, // prev_sent == 3: 4th response stays at 1200B
+            1152,             // prev_sent == 4: 5th response tries 1152B
+            1056,             // prev_sent == 5: 6th response tries 1056B
+            960,              // prev_sent == 6: 7th response tries 960B
+            768,              // prev_sent == 7: 8th response tries 768B
+            548,              // prev_sent == 8: floor 548B
+            548,              // prev_sent == 9: clamped at floor 548B
         ];
         for (i, want) in expected.into_iter().enumerate() {
             let got = conn.next_off_path_response_pad_size(candidate, now);
             assert_eq!(got, want, "mismatch on off-path response #{i}");
+            // Without hard evidence or peer confirmation, speculative step-down must never
+            // pollute `low_mtu_tuples.cap`.
+            assert_eq!(
+                conn.low_mtu_cap_for_tuple(candidate, now),
+                None,
+                "unconfirmed off-path response #{i} must not write low_mtu_tuples.cap"
+            );
         }
+
+        // With hard evidence (e.g. recorded <1200B peer packet / EMSGSIZE / local Known cap),
+        // the very first off-path response immediately adapts to the recorded cap.
+        let hard_ev = FourTuple::from_remote("192.0.2.51:42000".parse().unwrap());
+        conn.record_low_mtu_cap(hard_ev, 1152, now);
+        assert_eq!(conn.next_off_path_response_pad_size(hard_ev, now), 1152);
+    }
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn ipv6_sub_base_plpmtu_strictly_disabled_across_all_paths() {
+        let (now, mut conn) = crate::tests::established_test_connection();
+        Arc::make_mut(&mut conn.config).allow_sub_base_plpmtu = true;
+
+        let v6 = FourTuple::from_remote("[2001:db8::42]:42000".parse().unwrap());
+        for i in 0..7 {
+            assert_eq!(
+                conn.next_off_path_response_pad_size(v6, now),
+                MIN_INITIAL_SIZE,
+                "IPv6 off-path PATH_RESPONSE #{i} must always remain 1200B"
+            );
+            assert_eq!(conn.low_mtu_cap_for_tuple(v6, now), None);
+        }
+
+        let id = PathId(1);
+        conn.create_path(id, v6, now, None);
+        assert_eq!(conn.path_data(id).current_mtu(), MIN_INITIAL_SIZE);
+
+        // Mirroring a peer <1200B packet, receiving EMSGSIZE at 1200B, or repeated
+        // PathChallengeLost timeouts must never drop an IPv6 path below 1200B.
+        conn.mirror_peer_sub_base_plpmtu(now, id, v6, 1152, false);
+        assert_eq!(conn.path_data(id).current_mtu(), MIN_INITIAL_SIZE);
+        assert_eq!(conn.low_mtu_cap_for_tuple(v6, now), None);
+
+        conn.on_transmit_msg_too_big(now, v6, MIN_INITIAL_SIZE);
+        assert_eq!(conn.path_data(id).current_mtu(), MIN_INITIAL_SIZE);
+        assert_eq!(conn.low_mtu_cap_for_tuple(v6, now), None);
+
+        let mut t = now;
+        for _ in 0..5 {
+            t += Duration::from_millis(10);
+            conn.timers.set(
+                Timer::PerPath(id, PathTimer::PathChallengeLost),
+                t,
+                conn.qlog.with_time(t),
+            );
+            conn.handle_timeout(t);
+            assert_eq!(conn.path_data(id).current_mtu(), MIN_INITIAL_SIZE);
+            assert_eq!(conn.low_mtu_cap_for_tuple(v6, t), None);
+        }
+    }
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn ipv4_mirror_peer_sub_base_allows_first_round_upward_dplpmtud() {
+        let (now, mut conn) = crate::tests::established_test_connection();
+        Arc::make_mut(&mut conn.config).allow_sub_base_plpmtu = true;
+
+        let v4 = FourTuple::from_remote("192.0.2.77:42000".parse().unwrap());
+        // Simulate receiving a <1200B peer off-path PATH_RESPONSE before opening the path.
+        conn.mirror_peer_sub_base_plpmtu(now, PathId::ZERO, v4, 1152, true);
+        conn.create_path(PathId(1), v4, now, None);
+        assert_eq!(conn.path_data(PathId(1)).current_mtu(), 1152);
+        // First DPLPMTUD round must not be locked at 1152B; it must probe upward.
+        let probe = conn
+            .path_data_mut(PathId(1))
+            .mtud
+            .poll_transmit(now, 1)
+            .expect("first DPLPMTUD round should probe upward after mirrored sub-base cap");
+        assert!(probe > 1152, "expected upward probe > 1152B, got {probe}");
+    }
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn local_egress_cap_clamps_ipv6_1352_and_ipv4_1464_and_refreshes_on_network_change() {
+        use std::sync::atomic::{AtomicU16, Ordering};
+
+        #[derive(Debug)]
+        struct AllRecoverable;
+        impl NetworkChangeHint for AllRecoverable {
+            fn is_path_recoverable(&self, _path_id: PathId, _network_path: FourTuple) -> bool {
+                true
+            }
+        }
+
+        let (now, mut conn) = crate::tests::established_test_connection();
+        let cap_v6 = Arc::new(AtomicU16::new(1352));
+        let cap_v4 = Arc::new(AtomicU16::new(1464));
+        let cap_v6_r = cap_v6.clone();
+        let cap_v4_r = cap_v4.clone();
+
+        let mut mtud_cfg = crate::MtuDiscoveryConfig::default();
+        mtud_cfg.upper_bound(1500);
+        {
+            let cfg = Arc::make_mut(&mut conn.config);
+            cfg.allow_sub_base_plpmtu = true;
+            cfg.mtu_discovery_config(Some(mtud_cfg));
+            cfg.egress_udp_payload_cap(Some(Arc::new(move |tuple| {
+                if tuple.remote().ip().to_canonical().is_ipv6() {
+                    crate::config::EgressMtuHint::Known(cap_v6_r.load(Ordering::Relaxed))
+                } else {
+                    crate::config::EgressMtuHint::Known(cap_v4_r.load(Ordering::Relaxed))
+                }
+            })));
+        }
+
+        let v6 = FourTuple::from_remote("[2001:db8::10]:42000".parse().unwrap());
+        let v4 = FourTuple::from_remote("198.51.100.10:42000".parse().unwrap());
+        conn.create_path(PathId(1), v6, now, None);
+        conn.create_path(PathId(2), v4, now, None);
+        for id in [PathId(1), PathId(2)] {
+            conn.remote_cids
+                .insert(id, CidQueue::new(ConnectionId::new(&[id.as_u32() as u8; 8])));
+            conn.path_data_mut(id).validated = true;
+            conn.path_data_mut(id).reset_on_path_challenges();
+        }
+
+        // Drive IPv6 path via `get_mtu_probe_data`: never emits a probe > 1352B, converges at 1352B.
+        let mut pn_v6 = 1u64;
+        while let Some((_cid, size)) = conn.get_mtu_probe_data(now, PathId(1)) {
+            assert!(size <= 1352, "IPv6 probe {size} exceeded Known(1352)");
+            let probe_pn = conn.path_data(PathId(1)).mtud.in_flight_mtu_probe().unwrap();
+            assert!(conn.path_data_mut(PathId(1)).mtud.on_acked(SpaceKind::Data, probe_pn, size));
+            pn_v6 += 1;
+            assert!(pn_v6 < 30);
+        }
+        assert_eq!(conn.path_data(PathId(1)).current_mtu(), 1352);
+
+        // Drive IPv4 path via `get_mtu_probe_data`: never emits a probe > 1464B, converges at 1464B.
+        let mut pn_v4 = 1u64;
+        while let Some((_cid, size)) = conn.get_mtu_probe_data(now, PathId(2)) {
+            assert!(size <= 1464, "IPv4 probe {size} exceeded Known(1464)");
+            let probe_pn = conn.path_data(PathId(2)).mtud.in_flight_mtu_probe().unwrap();
+            assert!(conn.path_data_mut(PathId(2)).mtud.on_acked(SpaceKind::Data, probe_pn, size));
+            pn_v4 += 1;
+            assert!(pn_v4 < 30);
+        }
+        assert_eq!(conn.path_data(PathId(2)).current_mtu(), 1464);
+
+        // `migrate` on IPv6 preserves clamping at Known(1352).
+        let v6_migrated = FourTuple::from_remote("[2001:db8::99]:42000".parse().unwrap());
+        conn.migrate(PathId(1), now, v6_migrated, None);
+        conn.path_data_mut(PathId(1)).validated = true;
+        conn.path_data_mut(PathId(1)).reset_on_path_challenges();
+        while let Some((_cid, size)) = conn.get_mtu_probe_data(now, PathId(1)) {
+            assert!(size <= 1352, "migrated IPv6 probe {size} exceeded Known(1352)");
+            let probe_pn = conn.path_data(PathId(1)).mtud.in_flight_mtu_probe().unwrap();
+            assert!(conn.path_data_mut(PathId(1)).mtud.on_acked(SpaceKind::Data, probe_pn, size));
+        }
+        assert_eq!(conn.path_data(PathId(1)).current_mtu(), 1352);
+
+        // Bidirectional network-change refresh: raise IPv6 1352 -> 1452, lower IPv4 1464 -> 1372.
+        cap_v6.store(1452, Ordering::Relaxed);
+        cap_v4.store(1372, Ordering::Relaxed);
+        let t1 = now + Duration::from_secs(1);
+        conn.handle_network_change(Some(&AllRecoverable), t1);
+
+        assert_eq!(conn.path_data(PathId(2)).current_mtu(), 1372);
+        assert_eq!(conn.get_mtu_probe_data(t1, PathId(2)), None);
+
+        let mut saw_higher_v6 = false;
+        while let Some((_cid, size)) = conn.get_mtu_probe_data(t1, PathId(1)) {
+            assert!(size <= 1452, "raised IPv6 probe {size} exceeded Known(1452)");
+            if size > 1352 {
+                saw_higher_v6 = true;
+            }
+            let probe_pn = conn.path_data(PathId(1)).mtud.in_flight_mtu_probe().unwrap();
+            assert!(conn.path_data_mut(PathId(1)).mtud.on_acked(SpaceKind::Data, probe_pn, size));
+        }
+        assert!(saw_higher_v6, "IPv6 should probe above 1352B after cap raised to 1452B");
+        assert_eq!(conn.path_data(PathId(1)).current_mtu(), 1452);
+
+        // Real-time pre-probe tightening in `get_mtu_probe_data` when cap drops back to 1352B.
+        cap_v6.store(1352, Ordering::Relaxed);
+        assert_eq!(conn.get_mtu_probe_data(t1, PathId(1)), None);
+        assert_eq!(conn.path_data(PathId(1)).current_mtu(), 1352);
+    }
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn emsgsize_retracts_pure_mtu_probe_without_loss_or_bbr3_inflight_leak_and_preserves_stream_packets()
+    {
+        use crate::congestion::ControllerFactory as _;
+
+        let (now, mut conn) = crate::tests::established_test_connection();
+        conn.path_data_mut(PathId::ZERO).congestion =
+            Arc::new(crate::congestion::Bbr3Config::default()).build(now, MIN_INITIAL_SIZE);
+        conn.path_data_mut(PathId::ZERO).mtud = mtud::MtuDiscovery::new(
+            MIN_INITIAL_SIZE,
+            MIN_INITIAL_SIZE,
+            Some(1452),
+            crate::MtuDiscoveryConfig::default(),
+        );
+
+        let stats_before = conn.path_stats(PathId::ZERO).unwrap();
+        let next_pn_before = conn.spaces[SpaceId::Data]
+            .for_path(PathId::ZERO)
+            .next_packet_number;
+
+        let mut buf = Vec::new();
+        let probe_tx = conn
+            .poll_transmit(now, NonZeroUsize::MIN, &mut buf)
+            .expect("expected pure MTU probe transmit");
+        assert!(probe_tx.size > usize::from(MIN_INITIAL_SIZE));
+        assert!(conn.path_data(PathId::ZERO).mtud.in_flight_mtu_probe().is_some());
+        assert_eq!(
+            conn.path_congestion_inflight_bytes(PathId::ZERO),
+            Some(probe_tx.size as u64)
+        );
+        let next_pn_after_probe = conn.spaces[SpaceId::Data]
+            .for_path(PathId::ZERO)
+            .next_packet_number;
+        assert!(next_pn_after_probe > next_pn_before);
+
+        // Synchronous EMSGSIZE on the pure MTU probe retracts it with zero loss/congestion/BBR3 leak.
+        let tuple = conn.path_data(PathId::ZERO).network_path;
+        conn.on_transmit_msg_too_big(now, tuple, probe_tx.size as u16);
+
+        let stats_after = conn.path_stats(PathId::ZERO).unwrap();
+        assert_eq!(stats_after.lost_packets, stats_before.lost_packets);
+        assert_eq!(stats_after.congestion_events, stats_before.congestion_events);
+        assert_eq!(stats_after.sent_packets, stats_before.sent_packets);
+        assert_eq!(stats_after.sent_bytes, stats_before.sent_bytes);
+        assert_eq!(
+            stats_after.sent_plpmtud_probes,
+            stats_before.sent_plpmtud_probes
+        );
+        assert_eq!(conn.path_congestion_inflight_bytes(PathId::ZERO), Some(0));
+        assert_eq!(conn.path_congestion_tracked_packets_len(PathId::ZERO), Some(0));
+        assert_eq!(conn.path_data(PathId::ZERO).in_flight.bytes, 0);
+        assert_eq!(conn.path_data(PathId::ZERO).in_flight.ack_eliciting, 0);
+        assert_eq!(conn.path_data(PathId::ZERO).in_flight.mtud_probes, 0);
+        assert_eq!(conn.path_data(PathId::ZERO).mtud.in_flight_mtu_probe(), None);
+        assert_eq!(
+            conn.spaces[SpaceId::Data]
+                .for_path(PathId::ZERO)
+                .next_packet_number,
+            next_pn_after_probe,
+            "retracting EMSGSIZE probe must never rewind next_packet_number"
+        );
+
+        // Negative case: a normal large STREAM packet must NEVER be retracted by EMSGSIZE.
+        let stream = conn.streams().open(Dir::Bi).unwrap();
+        conn.send_stream(stream).write(&[0x5a; 1200]).unwrap();
+        buf.clear();
+        let t_stream = now + Duration::from_millis(50);
+        let stream_tx = conn
+            .poll_transmit(t_stream, NonZeroUsize::MIN, &mut buf)
+            .expect("expected normal STREAM packet");
+        let stream_pn = conn.spaces[SpaceId::Data]
+            .for_path(PathId::ZERO)
+            .sent_packets
+            .iter()
+            .last()
+            .unwrap()
+            .0;
+        assert!(
+            !conn.spaces[SpaceId::Data]
+                .for_path(PathId::ZERO)
+                .sent_packets
+                .get(stream_pn)
+                .unwrap()
+                .is_mtud_probe
+        );
+        let inflight_before = conn.path_data(PathId::ZERO).in_flight.bytes;
+        assert!(inflight_before > 0);
+        conn.on_transmit_msg_too_big(t_stream, tuple, stream_tx.size as u16);
+        assert!(
+            conn.spaces[SpaceId::Data]
+                .for_path(PathId::ZERO)
+                .sent_packets
+                .get(stream_pn)
+                .is_some(),
+            "normal STREAM packet must not be retracted on EMSGSIZE"
+        );
+        assert_eq!(conn.path_data(PathId::ZERO).in_flight.bytes, inflight_before);
+    }
+
+    #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]
+    #[test]
+    fn pure_mtu_probe_after_idle_never_triggers_ack_pending_since_while_concurrent_stream_does() {
+        let (now, mut conn) = crate::tests::established_test_connection();
+        assert_eq!(conn.path_data(PathId::ZERO).in_flight.ack_eliciting, 0);
+        assert_eq!(conn.path_stats(PathId::ZERO).unwrap().ack_pending_since, None);
+
+        // Reset MTUD so a pure probe is emitted after 10s idle.
+        conn.path_data_mut(PathId::ZERO).mtud = mtud::MtuDiscovery::new(
+            MIN_INITIAL_SIZE,
+            MIN_INITIAL_SIZE,
+            Some(1452),
+            crate::MtuDiscoveryConfig::default(),
+        );
+        let t_probe = now + Duration::from_secs(10);
+        let mut buf = Vec::new();
+        let probe_tx = conn
+            .poll_transmit(t_probe, NonZeroUsize::MIN, &mut buf)
+            .expect("expected pure MTU probe after 10s idle");
+        assert!(probe_tx.size > usize::from(MIN_INITIAL_SIZE));
+        let probe_pn = conn
+            .path_data(PathId::ZERO)
+            .mtud
+            .in_flight_mtu_probe()
+            .expect("pure MTU probe should be in flight");
+
+        assert_eq!(conn.path_data(PathId::ZERO).in_flight.ack_eliciting, 1);
+        assert_eq!(conn.path_data(PathId::ZERO).in_flight.mtud_probes, 1);
+        assert_eq!(
+            conn.path_data(PathId::ZERO)
+                .in_flight
+                .non_probe_ack_eliciting(),
+            0
+        );
+        assert_eq!(
+            conn.path_stats(PathId::ZERO).unwrap().ack_pending_since,
+            None,
+            "pure MTU probe alone must never expose ack_pending_since (0 false stall)"
+        );
+
+        // Sending a STREAM packet while the pure MTU probe is still in flight must arm
+        // `ack_pending_since` at `t_stream` (neither None nor stale pre-idle timestamp).
+        let t_stream = t_probe + Duration::from_millis(50);
+        let stream = conn.streams().open(Dir::Bi).unwrap();
+        conn.send_stream(stream).write(b"business payload").unwrap();
+        buf.clear();
+        conn.poll_transmit(t_stream, NonZeroUsize::MIN, &mut buf)
+            .expect("expected STREAM packet");
+
+        assert_eq!(conn.path_data(PathId::ZERO).in_flight.ack_eliciting, 2);
+        assert_eq!(conn.path_data(PathId::ZERO).in_flight.mtud_probes, 1);
+        assert_eq!(
+            conn.path_data(PathId::ZERO)
+                .in_flight
+                .non_probe_ack_eliciting(),
+            1
+        );
+        assert_eq!(
+            conn.path_stats(PathId::ZERO).unwrap().ack_pending_since,
+            Some(t_stream)
+        );
+
+        // ACKing only the pure MTU probe while STREAM remains in flight must NOT overwrite
+        // `ack_pending_since` with the probe's ACK timestamp.
+        let t_probe_ack = t_stream + Duration::from_millis(20);
+        let mut ranges = ArrayRangeSet::new();
+        ranges.insert_one(probe_pn);
+        let ack = frame::Ack {
+            largest: probe_pn,
+            delay: 0,
+            ranges,
+            ecn: None,
+        };
+        let tuple = conn.path_data(PathId::ZERO).network_path;
+        conn.inner_on_ack_received(
+            t_probe_ack,
+            SpaceId::Data,
+            PathId::ZERO,
+            ack,
+            Some((PathId::ZERO, tuple)),
+        )
+        .unwrap();
+        assert_eq!(conn.path_data(PathId::ZERO).in_flight.mtud_probes, 0);
+        assert_eq!(
+            conn.path_data(PathId::ZERO)
+                .in_flight
+                .non_probe_ack_eliciting(),
+            1
+        );
+        assert_eq!(
+            conn.path_stats(PathId::ZERO).unwrap().ack_pending_since,
+            Some(t_stream)
+        );
     }
 
     #[cfg(all(feature = "rustls", any(feature = "aws-lc-rs", feature = "ring")))]

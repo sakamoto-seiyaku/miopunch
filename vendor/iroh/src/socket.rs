@@ -113,7 +113,7 @@ pub(crate) mod remote_map;
 mod stun;
 pub(crate) mod transports;
 #[cfg(not(wasm_browser))]
-pub use stun::UdpStunObservation;
+pub use stun::{MainSocketH3Response, UdpStunObservation};
 
 use self::mapped_addrs::{EndpointIdMappedAddr, MappedAddr};
 pub use self::metrics::Metrics;
@@ -774,10 +774,8 @@ impl DirectAddrUpdateState {
             return;
         }
         self.sock.metrics.net_report.portmap_attempts.inc();
-        self.port_mapper.procure_mapping(matches!(
-            why,
-            UpdateReason::LinkChangeMajor | UpdateReason::LinkChangeMinor
-        ));
+        self.port_mapper
+            .procure_mapping(matches!(why, UpdateReason::LinkChangeMajor));
         if self.observation_servers.is_empty() {
             debug!("skipping net_report, no observation servers");
             self.sock
@@ -1500,6 +1498,50 @@ impl EndpointInner {
         res
     }
 
+    /// Replaces the active QAD observation server set, filtered by the
+    /// endpoint's `RelayResourcePolicy` for `RelayResourceUse::Observation`.
+    ///
+    /// Unlike `insert_relay_checked` and `remove_relay`, this refreshes
+    /// `observation_servers` even when `explicit_qad_servers` is enabled.
+    pub(crate) async fn replace_observation_servers(&self, servers: RelayMap) {
+        let policy = &self.static_config.relay_resource_policy;
+        let allowed: BTreeMap<RelayUrl, Arc<RelayConfig>> = servers
+            .relays::<Vec<_>>()
+            .into_iter()
+            .filter(|cfg| {
+                policy.allows(&cfg.url, crate::endpoint::RelayResourceUse::Observation)
+            })
+            .map(|cfg| (cfg.url.clone(), cfg))
+            .collect();
+        for existing in self.observation_servers.urls::<Vec<_>>() {
+            if !allowed.contains_key(&existing) {
+                self.observation_servers.remove(&existing);
+            }
+        }
+        for (url, cfg) in allowed {
+            self.observation_servers.insert(url, cfg);
+        }
+        if self.observation_servers.is_empty()
+            && !matches!(self.sock.udp_observation.get(), UdpObservation::Disabled)
+        {
+            self.sock.publish_observation_unavailable(
+                UdpObservation::Disabled,
+                UpdateReason::RelayMapChange,
+                None,
+            );
+        }
+        let _ = self
+            .actor_sender
+            .send(ActorMessage::DirectAddrRefresh)
+            .await;
+        if !self.observation_servers.is_empty() {
+            let _ = self
+                .actor_sender
+                .send(ActorMessage::ObservationServersChange)
+                .await;
+        }
+    }
+
     /// Adds an external address to advertise to peers.
     pub(crate) async fn add_external_addr(&self, addr: SocketAddr) {
         self.sock
@@ -1630,6 +1672,7 @@ impl EndpointInner {
 enum ActorMessage {
     NetworkChange,
     RelayMapChange,
+    ObservationServersChange,
     #[debug("ResolveRemote(..)")]
     ResolveRemote(
         EndpointAddr,
@@ -1969,6 +2012,9 @@ impl Actor {
             }
             ActorMessage::RelayMapChange => {
                 self.handle_relay_map_change();
+            }
+            ActorMessage::ObservationServersChange => {
+                self.re_stun(UpdateReason::RelayMapChange);
             }
             ActorMessage::ResolveRemote(addr, tx) => {
                 self.remote_map.resolve_remote(addr, tx).await;
@@ -3084,7 +3130,52 @@ mod tests {
             explicit_ep.observation_servers.contains(&explicit_url),
             "explicit observation_servers must not be modified by remove_relay"
         );
+
+        // Hot-refreshing explicit observation servers updates the live set while respecting policy.
+        let replacement_url: RelayUrl = "https://replacement-qad.example.com".parse().unwrap();
+        let denied_for_explicit = denied_url.clone();
+        let explicit_policy = crate::endpoint::RelayResourcePolicy::new(move |url, use_kind| {
+            use crate::endpoint::RelayResourceUse;
+            !matches!(use_kind, RelayResourceUse::Observation) || *url != denied_for_explicit
+        });
         explicit_ep.close().await;
+
+        let explicit_policy_ep = make_ep(
+            Some(RelayMap::from_iter([explicit_url.clone()])),
+            explicit_policy,
+        )
+        .await?;
+        assert!(explicit_policy_ep.explicit_qad_servers);
+        assert!(explicit_policy_ep.observation_servers.contains(&explicit_url));
+
+        explicit_policy_ep
+            .replace_observation_servers(RelayMap::from_iter([
+                replacement_url.clone(),
+                denied_url.clone(),
+            ]))
+            .await;
+        assert!(
+            !explicit_policy_ep.observation_servers.contains(&explicit_url),
+            "replace_observation_servers must evict stale explicit entries"
+        );
+        assert!(
+            explicit_policy_ep.observation_servers.contains(&replacement_url),
+            "replace_observation_servers must insert policy-allowed entries even in explicit mode"
+        );
+        assert!(
+            !explicit_policy_ep.observation_servers.contains(&denied_url),
+            "replace_observation_servers must enforce Observation policy"
+        );
+
+        explicit_policy_ep
+            .replace_observation_servers(RelayMap::empty())
+            .await;
+        assert!(explicit_policy_ep.observation_servers.is_empty());
+        assert!(matches!(
+            explicit_policy_ep.udp_observation().get(),
+            crate::endpoint::UdpObservation::Disabled
+        ));
+        explicit_policy_ep.close().await;
 
         Ok(())
     }

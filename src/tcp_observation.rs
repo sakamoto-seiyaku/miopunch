@@ -22,6 +22,7 @@ pub(crate) struct TcpSocketObservation {
     pub(crate) generation: iroh::endpoint::ObservationValidity,
     pub(crate) request: tokio_util::sync::CancellationToken,
     pub(crate) _round_listener: Option<crate::tcp_transport::TcpRoundListener>,
+    pub(crate) require_live_stream: bool,
 }
 
 impl TcpSocketObservation {
@@ -29,8 +30,55 @@ impl TcpSocketObservation {
         self.generation.is_current()
             && !self.request.is_cancelled()
             && self.observed_at.elapsed() < std::time::Duration::from_secs(40)
-            && matches!(self.stream.try_read(&mut [0; 1]), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            && (!self.require_live_stream
+                || matches!(self.stream.try_read(&mut [0; 1]), Err(error) if error.kind() == io::ErrorKind::WouldBlock))
     }
+}
+
+/// Returns whether `observer` is an explicit HTTPS HTTP/1.1 observation URL
+/// (rather than a traditional port-3478 TCP STUN or generic relay URL).
+pub(crate) fn is_https_observer_url(observer: &iroh::RelayUrl) -> bool {
+    if observer.scheme() != "https" || observer.port() == Some(3478) {
+        return false;
+    }
+    let path = observer.path();
+    path.starts_with("/observe")
+        || observer.host_str().is_some_and(|host| {
+            host.eq_ignore_ascii_case("observe.jasper1024.com")
+                || host.to_ascii_lowercase().starts_with("observe.")
+        })
+}
+
+/// Returns the default TCP observation port for `observer` (`443` for explicit
+/// HTTPS observers, `3478` for traditional TCP STUN observers).
+pub(crate) fn default_observation_port(observer: &iroh::RelayUrl) -> u16 {
+    if is_https_observer_url(observer) {
+        443
+    } else {
+        3478
+    }
+}
+
+fn https_observer_target(observer: &iroh::RelayUrl) -> Option<(String, String)> {
+    if !is_https_observer_url(observer) {
+        return None;
+    }
+    let host = match observer.host()? {
+        url::Host::Domain(domain) if !domain.is_empty() => domain.to_owned(),
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => ip.to_string(),
+        _ => return None,
+    };
+    let raw_path = observer.path();
+    // `iroh::RelayUrl` canonicalizes paths with a trailing `/`; strip trailing slashes
+    // on non-root paths so file endpoints like `/observe.txt` are preserved verbatim.
+    let trimmed = raw_path.trim_end_matches('/');
+    let path = if trimmed.is_empty() {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    Some((host, path))
 }
 
 pub(crate) trait ObservationEndpoint: Sync {
@@ -65,7 +113,13 @@ macro_rules! observation_endpoint {
                 observer: &iroh::RelayUrl,
                 family: iroh::endpoint::ObservationFamily,
             ) -> io::Result<SocketAddr> {
-                <$ty>::resolve_observation_addr(self, observer, family, 3478).await
+                <$ty>::resolve_observation_addr(
+                    self,
+                    observer,
+                    family,
+                    default_observation_port(observer),
+                )
+                .await
             }
             async fn wait_network_generation_change(
                 &self,
@@ -185,17 +239,54 @@ async fn observe_with_source(
             ));
         }
         let generation = endpoint.binding_route_generation(source, destination)?;
-        let (mapped, stream) = tokio::select! {
-            result = transport.observe_from(destination, source) => result?,
-            _ = async {
-                while generation.is_current() && !endpoint.is_closed() {
-                    endpoint.wait_network_generation_change(&generation).await;
+        let (mapped, stream, local_addr, is_https) =
+            if let Some((server_name, path)) = https_observer_target(observer) {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let (mapped, stream) = tokio::select! {
+                        result = transport.observe_https_from(
+                            destination,
+                            &server_name,
+                            &path,
+                            source,
+                            None,
+                            Duration::from_secs(3),
+                        ) => result?,
+                        _ = async {
+                            while generation.is_current() && !endpoint.is_closed() {
+                                endpoint.wait_network_generation_change(&generation).await;
+                            }
+                        } => return Err(io::Error::new(io::ErrorKind::Interrupted, "TCP HTTPS observation source binding changed")),
+                    };
+                    let local_addr = stream.local_addr().unwrap_or(source);
+                    (mapped, stream, local_addr, true)
                 }
-            } => return Err(io::Error::new(io::ErrorKind::Interrupted, "TCP STUN source binding changed")),
-        };
-        let local_addr = stream.local_addr()?;
-        if stream.peer_addr()? != destination
-            || local_addr.ip() != source.ip()
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (server_name, path);
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "TCP HTTPS observation unavailable on wasm32",
+                    ));
+                }
+            } else {
+                let (mapped, stream) = tokio::select! {
+                    result = transport.observe_from(destination, source) => result?,
+                    _ = async {
+                        while generation.is_current() && !endpoint.is_closed() {
+                            endpoint.wait_network_generation_change(&generation).await;
+                        }
+                    } => return Err(io::Error::new(io::ErrorKind::Interrupted, "TCP STUN source binding changed")),
+                };
+                let local_addr = stream.local_addr()?;
+                if stream.peer_addr()? != destination {
+                    return Err(io::Error::other(
+                        "TCP STUN transport changed or source mismatched",
+                    ));
+                }
+                (mapped, stream, local_addr, false)
+            };
+        if local_addr.ip() != source.ip()
             || local_addr.port() != listener.port()
             || endpoint.is_closed()
             || !generation.is_current()
@@ -215,6 +306,7 @@ async fn observe_with_source(
             generation,
             request: request.clone(),
             _round_listener: round_listener,
+            require_live_stream: !is_https,
         })
     };
     let result = tokio::time::timeout(Duration::from_secs(3), async {
@@ -488,5 +580,34 @@ mod tests {
         let (mapped, _stream) = binding(client).await.expect("STUN TCP binding succeeds");
         assert_eq!(mapped, SocketAddr::V4(expected));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn https_observer_url_classification_and_default_ports() {
+        let stun_tcp: iroh::RelayUrl = "stun+tcp://turn.cloudflare.com:3478/".parse().unwrap();
+        assert!(!is_https_observer_url(&stun_tcp));
+        assert_eq!(default_observation_port(&stun_tcp), 3478);
+
+        let generic_relay: iroh::RelayUrl = "https://relay.example.com/".parse().unwrap();
+        assert!(!is_https_observer_url(&generic_relay));
+        assert_eq!(default_observation_port(&generic_relay), 3478);
+
+        let explicit_3478: iroh::RelayUrl =
+            "https://observe.example.com:3478/observe.txt".parse().unwrap();
+        assert!(!is_https_observer_url(&explicit_3478));
+        assert_eq!(default_observation_port(&explicit_3478), 3478);
+
+        let official_https: iroh::RelayUrl = "https://observe.jasper1024.com/".parse().unwrap();
+        assert!(is_https_observer_url(&official_https));
+        assert_eq!(default_observation_port(&official_https), 443);
+
+        let custom_observe: iroh::RelayUrl =
+            "https://obs.custom.example:8443/observe.txt".parse().unwrap();
+        assert!(is_https_observer_url(&custom_observe));
+        assert_eq!(default_observation_port(&custom_observe), 443);
+        assert_eq!(
+            https_observer_target(&custom_observe),
+            Some(("obs.custom.example".to_owned(), "/observe.txt".to_owned()))
+        );
     }
 }

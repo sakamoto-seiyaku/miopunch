@@ -595,6 +595,14 @@ fn public_origin(input: &str) -> Option<(url::Url, String)> {
     Some((url, host))
 }
 
+fn local_ip_availability(state: &netwatch::interfaces::State) -> (bool, bool) {
+    let addrs = state.physical_regular_ips();
+    (
+        addrs.iter().any(|ip| ip.is_ipv4()),
+        addrs.iter().any(|ip| ip.is_ipv6()),
+    )
+}
+
 enum Event {
     Local(bool, bool),
     Nat(NatObservation),
@@ -644,11 +652,8 @@ async fn run_probes(config: NetcheckConfig) -> NetcheckReport {
     let mut jobs: FuturesUnordered<ProbeFuture<'_, Event>> = FuturesUnordered::new();
     jobs.push(Box::pin(async {
         let state = netwatch::interfaces::State::new().await;
-        let addrs = state.physical_regular_ips();
-        Event::Local(
-            addrs.iter().any(|ip| ip.is_ipv4()),
-            addrs.iter().any(|ip| ip.is_ipv6()),
-        )
+        let (v4, v6) = local_ip_availability(&state);
+        Event::Local(v4, v6)
     }));
     jobs.push(Box::pin(async {
         Event::Nat(config.probe.observe_nat().await)
@@ -1423,5 +1428,101 @@ mod tests {
         assert!(report.relays[0].probe.rtt_ms().is_some());
         assert_eq!(report.captive_portal_suspected, None);
         assert_eq!(report.summary_code, NetcheckSummaryCode::RelayOnly);
+    }
+
+    #[test]
+    fn local_ip_availability_includes_default_or_gateway_virtual_bridge_and_excludes_local_only_virtuals()
+    {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        use netwatch::interfaces::{
+            Interface, InterfaceKind, InterfaceSpec, IpNet, Ipv4Net, Ipv6AddrFlags, Ipv6Net, State,
+        };
+
+        let make_bridge = |name: &str, friendly: &str, index: u32, is_default_route: bool| {
+            Interface::from_spec(InterfaceSpec {
+                name: name.to_string(),
+                friendly_name: Some(friendly.to_string()),
+                description: Some("Hyper-V Virtual Ethernet Adapter".to_string()),
+                index,
+                is_up: true,
+                mac_addr: None,
+                addrs: vec![
+                    IpNet::V4(Ipv4Net::new(Ipv4Addr::new(192, 168, 5, 165), 24).unwrap()),
+                    IpNet::V6 {
+                        net: Ipv6Net::new(
+                            "2408:8409:1823:b0c::5".parse::<Ipv6Addr>().unwrap(),
+                            64,
+                        )
+                        .unwrap(),
+                        scope_id: 0,
+                        flags: Ipv6AddrFlags::default(),
+                    },
+                ],
+                kind: InterfaceKind::VirtualBridge,
+                is_default_route,
+            })
+        };
+
+        // MAIN Hyper-V external switch as default route -> (true, true).
+        let default_bridge = make_bridge("{GUID-BRIDGE}", "vEthernet (bridge)", 12, true);
+        let default_state =
+            State::from_interfaces(vec![default_bridge], Some("{GUID-BRIDGE}".to_string()));
+        assert_eq!(local_ip_availability(&default_state), (true, true));
+
+        // Full-tunnel VPN takes default route, while `vEthernet (bridge)` still has a real LAN
+        // gateway -> netcheck still reports (true, true).
+        let gateway_bridge =
+            make_bridge("{GUID-BRIDGE}", "vEthernet (bridge)", 12, false).with_lan_gateway(true);
+        let vpn_tunnel = Interface::from_spec(InterfaceSpec {
+            name: "{GUID-VPN}".to_string(),
+            friendly_name: Some("WireGuard".to_string()),
+            description: Some("WireGuard Tunnel".to_string()),
+            index: 25,
+            is_up: true,
+            mac_addr: None,
+            addrs: vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(10, 8, 0, 2), 24).unwrap(),
+            )],
+            kind: InterfaceKind::Tunnel,
+            is_default_route: true,
+        });
+        let vpn_state = State::from_interfaces(
+            vec![gateway_bridge, vpn_tunnel],
+            Some("{GUID-VPN}".to_string()),
+        );
+        assert_eq!(local_ip_availability(&vpn_state), (true, true));
+
+        // Local-only WSL bridge + MioCube Wintun (`fd39::`) must remain (false, false).
+        let wsl_bridge = Interface::from_spec(InterfaceSpec {
+            name: "{GUID-WSL}".to_string(),
+            friendly_name: Some("vEthernet (WSL)".to_string()),
+            description: Some("Hyper-V Virtual Ethernet Adapter".to_string()),
+            index: 15,
+            is_up: true,
+            mac_addr: None,
+            addrs: vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(172, 24, 16, 1), 20).unwrap(),
+            )],
+            kind: InterfaceKind::VirtualBridge,
+            is_default_route: false,
+        });
+        let miocube_tun = Interface::from_spec(InterfaceSpec {
+            name: "{GUID-MIOCUBE}".to_string(),
+            friendly_name: Some("MioCube".to_string()),
+            description: Some("MioCube Wintun Tunnel".to_string()),
+            index: 77,
+            is_up: true,
+            mac_addr: None,
+            addrs: vec![IpNet::V6 {
+                net: Ipv6Net::new("fd39:1234::1".parse::<Ipv6Addr>().unwrap(), 64).unwrap(),
+                scope_id: 0,
+                flags: Ipv6AddrFlags::default(),
+            }],
+            kind: InterfaceKind::Tunnel,
+            is_default_route: false,
+        });
+        let virtual_only = State::from_interfaces(vec![wsl_bridge, miocube_tun], None);
+        assert_eq!(local_ip_availability(&virtual_only), (false, false));
     }
 }

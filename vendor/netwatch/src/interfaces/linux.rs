@@ -67,8 +67,24 @@ pub(super) fn android_interfaces() -> Option<Vec<super::Interface>> {
 pub(super) fn android_default(interfaces: &[super::Interface]) -> Option<String> {
     interfaces
         .iter()
-        .find(|iface| iface.is_default_route())
+        .find(|iface| {
+            iface.is_default_route()
+                && !crate::address_scope::is_excluded_virtual_interface(iface)
+        })
         .map(|iface| iface.name().to_owned())
+}
+
+fn is_excluded_linux_interface(index: u32, name: &str) -> bool {
+    let resolved_index = if index != 0 {
+        index
+    } else {
+        std::ffi::CString::new(name)
+            .ok()
+            .map(|c_name| unsafe { libc::if_nametoindex(c_name.as_ptr()) })
+            .unwrap_or(0)
+    };
+    super::is_excluded_virtual_interface_name(Some(name), None, None)
+        || crate::address_scope::excluded_egress(resolved_index, &[name])
 }
 
 pub async fn default_route() -> Option<DefaultRouteDetails> {
@@ -96,8 +112,27 @@ pub async fn default_route() -> Option<DefaultRouteDetails> {
 
 const PROC_NET_ROUTE_PATH: &str = "/proc/net/route";
 
-async fn default_route_proc() -> Result<Option<DefaultRouteDetails>, Error> {
+fn parse_proc_net_route_default_iface(line: &str) -> Result<Option<String>, Error> {
     const ZERO_ADDR: &str = "00000000";
+    if !line.contains(ZERO_ADDR) {
+        return Ok(None);
+    }
+    let mut fields = line.split_ascii_whitespace();
+    let iface = fields.next().ok_or_else(|| e!(Error::MissingIfaceField))?;
+    let destination = fields
+        .next()
+        .ok_or_else(|| e!(Error::MissingDestinationField))?;
+    let mask = fields.nth(5).ok_or_else(|| e!(Error::MissingMaskField))?;
+    if destination == ZERO_ADDR && mask == ZERO_ADDR {
+        if is_excluded_linux_interface(0, iface) {
+            return Ok(None);
+        }
+        return Ok(Some(iface.to_string()));
+    }
+    Ok(None)
+}
+
+async fn default_route_proc() -> Result<Option<DefaultRouteDetails>, Error> {
     let file = File::open(PROC_NET_ROUTE_PATH).await?;
 
     // Explicitly set capacity, this is min(4096, DEFAULT_BUF_SIZE):
@@ -115,22 +150,8 @@ async fn default_route_proc() -> Result<Option<DefaultRouteDetails>, Error> {
     let reader = BufReader::with_capacity(8 * 1024, file);
     let mut lines_iter = reader.lines();
     while let Some(line) = lines_iter.next_line().await? {
-        if !line.contains(ZERO_ADDR) {
-            continue;
-        }
-        let mut fields = line.split_ascii_whitespace();
-        let iface = fields.next().ok_or_else(|| e!(Error::MissingIfaceField))?;
-        let destination = fields
-            .next()
-            .ok_or_else(|| e!(Error::MissingDestinationField))?;
-        let mask = fields.nth(5).ok_or_else(|| e!(Error::MissingMaskField))?;
-        // if iface.starts_with("tailscale") || iface.starts_with("wg") {
-        //     continue;
-        // }
-        if destination == ZERO_ADDR && mask == ZERO_ADDR {
-            return Ok(Some(DefaultRouteDetails {
-                interface_name: iface.to_string(),
-            }));
+        if let Some(interface_name) = parse_proc_net_route_default_iface(&line)? {
+            return Ok(Some(DefaultRouteDetails { interface_name }));
         }
     }
     Ok(None)
@@ -295,6 +316,9 @@ mod sane {
                     continue;
                 }
                 let name = iface_by_index(handle, index).await?;
+                if is_excluded_linux_interface(index, &name) {
+                    continue;
+                }
                 return Ok(Some((name, index)));
             }
         }
@@ -366,8 +390,13 @@ fn parse_android_ip_route(stdout: &str) -> Option<&str> {
             continue;
         }
         let mut fields = line.split_ascii_whitespace();
-        if let Some(_dev) = fields.find(|s: &&str| *s == "dev") {
-            return fields.next();
+        if let Some(_dev) = fields.find(|s: &&str| *s == "dev")
+            && let Some(iface) = fields.next()
+        {
+            if is_excluded_linux_interface(0, iface) {
+                continue;
+            }
+            return Some(iface);
         }
     }
     None
@@ -407,5 +436,37 @@ mod tests {
         let stdout = "default via 10.0.2.2. dev radio0 table 1016 proto static mtu 1500";
         let iface = parse_android_ip_route(stdout).unwrap();
         assert_eq!(iface, "radio0");
+    }
+
+    #[test]
+    fn proc_and_android_default_route_parsers_skip_excluded_virtual_interfaces() {
+        use crate::address_scope::{
+            VirtualNetworkExclusionSpec, register_virtual_network_exclusion,
+        };
+
+        let _guard = register_virtual_network_exclusion(VirtualNetworkExclusionSpec {
+            interface_names: vec!["excl-tun0".to_string()],
+            ..Default::default()
+        });
+
+        let miocube_line =
+            "miocube0\t00000000\t0100A8C0\t0003\t0\t0\t10\t00000000\t0\t0\t0";
+        let excluded_line =
+            "excl-tun0\t00000000\t0100A8C0\t0003\t0\t0\t20\t00000000\t0\t0\t0";
+        let eth0_line = "eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0";
+
+        assert_eq!(parse_proc_net_route_default_iface(miocube_line).unwrap(), None);
+        assert_eq!(parse_proc_net_route_default_iface(excluded_line).unwrap(), None);
+        assert_eq!(
+            parse_proc_net_route_default_iface(eth0_line).unwrap().as_deref(),
+            Some("eth0")
+        );
+
+        let android_out = "\
+default via 10.200.0.1 dev miocube0 table 100 proto static
+default via 10.200.1.1 dev excl-tun0 table 101 proto static
+default via 10.0.2.2 dev radio0 table 1016 proto static mtu 1500
+";
+        assert_eq!(parse_android_ip_route(android_out), Some("radio0"));
     }
 }

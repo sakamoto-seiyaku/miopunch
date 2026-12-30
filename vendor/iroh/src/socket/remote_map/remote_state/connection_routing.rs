@@ -513,7 +513,7 @@ impl ConnectionRouting {
                     !path.is_suspect()
                         && (path.network_path().is_ip()
                             || matches!(path.network_path(), transports::FourTuple::Custom { remote, .. }
-                                if member.policy.acked_custom_transports[0] == Some(remote.id())))
+                                if member.policy.acked_custom_transports.is_direct(remote.id())))
                         && path.stats().is_some_and(|stats| stats.acknowledgment.is_some())
                 });
             health.send_if_modified(|previous| {
@@ -582,9 +582,7 @@ impl ConnectionRouting {
             });
         let return_business_to_relay = conn_state.member_paths.as_ref().is_some_and(|member| {
             selected_binding.is_some_and(|binding| {
-                binding.is_relay()
-                    || matches!(binding.remote(), transports::Addr::Custom(remote)
-                    if member.policy.acked_custom_transports[1] == Some(remote.id()))
+                binding.is_relay() || member.policy.is_member_relay_custom(binding)
             })
         });
         if fused {
@@ -745,6 +743,37 @@ impl RoutingDecision {
         })
     }
 
+    fn retain_suspect_on_activated(
+        &self,
+        suspect_paths: &mut FxHashMap<PathId, SuspectPath>,
+        handoff: Option<PathId>,
+        mut requeue: impl FnMut(PathId) -> bool,
+    ) {
+        let selected_for_conn = self.selected;
+        if let Some(id) = handoff.filter(|id| Some(*id) != selected_for_conn)
+            && requeue(id)
+            && let Some(suspect) = suspect_paths.get_mut(&id)
+        {
+            // PTO probes the old carrier. Once a replacement is Available,
+            // let ordinary scheduling send the old path's outstanding data.
+            suspect.retained_for_recovery = true;
+        }
+        for (&id, suspect) in suspect_paths.iter_mut() {
+            if Some(id) != selected_for_conn && requeue(id) {
+                // A previously selected path can become suspect after the
+                // switch, leaving in-flight frames there even when an
+                // unsplit stream has no explicit path assignment. Split
+                // streams can also lose a backup without a selection change.
+                // Never retain an unselected secondary path for recovery: it
+                // must remain eligible for `close_secondary_ip` once the 6s
+                // upgrade protection expires.
+                if self.current_id == Some(id) {
+                    suspect.retained_for_recovery = true;
+                }
+            }
+        }
+    }
+
     pub(super) fn finish(
         self,
         state: &mut ConnectionState,
@@ -757,28 +786,14 @@ impl RoutingDecision {
         let selected_for_conn = self.selected;
         if activated {
             state.pending_stream_handoff = None;
-            if let Some(id) = handoff.filter(|id| Some(*id) != selected_for_conn)
-                && let Some(path) = conn.path(id)
-            {
-                // PTO probes the old carrier. Once a replacement is Available,
-                // let ordinary scheduling send the old path's outstanding data.
-                path.requeue_unacknowledged_stream_frames();
-                if let Some(suspect) = state.suspect_paths.get_mut(&id) {
-                    suspect.retained_for_recovery = true;
-                }
-            }
-            for (&id, suspect) in &mut state.suspect_paths {
-                if Some(id) != selected_for_conn
-                    && let Some(path) = conn.path(id)
-                {
-                    // A previously selected path can become suspect after the
-                    // switch, leaving in-flight frames there even when an
-                    // unsplit stream has no explicit path assignment. Split
-                    // streams can also lose a backup without a selection change.
+            self.retain_suspect_on_activated(&mut state.suspect_paths, handoff, |id| {
+                if let Some(path) = conn.path(id) {
                     path.requeue_unacknowledged_stream_frames();
-                    suspect.retained_for_recovery = true;
+                    true
+                } else {
+                    false
                 }
-            }
+            });
             if self.return_business_to_relay {
                 conn.return_business_to_preferred_path();
             }
@@ -1072,6 +1087,145 @@ mod direct_split_tests {
                 fresh_ack,
             ),
             Some((p0, p2))
+        );
+    }
+}
+
+#[cfg(test)]
+mod secondary_recovery_tests {
+    use super::*;
+
+    fn test_decision(selected: Option<PathId>, current_id: Option<PathId>) -> RoutingDecision {
+        RoutingDecision {
+            selected,
+            current_id,
+            current: current_id,
+            mode: ConnectionRouting::Member,
+            standby_on_direct: true,
+            standby_recycle_direct_custom: false,
+            health_interval: Some(MEMBER_REEVALUATION_INTERVAL),
+            return_business_to_relay: false,
+        }
+    }
+
+    #[test]
+    fn unselected_suspect_secondary_ip_is_not_retained_and_closes_at_six_seconds() {
+        let primary = PathId::from(0u32);
+        let secondary_v6 = PathId::from(1u32);
+        let demoted_handoff = PathId::from(2u32);
+        let demoted_current = PathId::from(3u32);
+
+        let t0 = Instant::now();
+        let budget = new_path_probe_budget(
+            true,
+            MEMBER_REEVALUATION_INTERVAL,
+            Duration::from_millis(100),
+        );
+        assert_eq!(budget, NEW_IP_PATH_UPGRADE_PROTECTION);
+        let deadline = t0 + budget;
+
+        let mut suspect_paths = FxHashMap::default();
+        suspect_paths.insert(secondary_v6, SuspectPath::new(t0 + Duration::from_secs(1)));
+
+        // 1. Primary stays selected while never-selected secondary IPv6 becomes suspect:
+        //    unacked stream frames are still requeued, but `retained_for_recovery` stays false.
+        let mut requeued = Vec::new();
+        test_decision(Some(primary), Some(primary)).retain_suspect_on_activated(
+            &mut suspect_paths,
+            None,
+            |id| {
+                requeued.push(id);
+                true
+            },
+        );
+        assert!(requeued.contains(&secondary_v6));
+        assert!(
+            !suspect_paths[&secondary_v6].retained_for_recovery,
+            "never-selected suspect secondary IP must not be retained for recovery"
+        );
+
+        // 2. Both explicit `handoff` and `self.current_id` still set `retained_for_recovery = true`,
+        //    while `secondary_v6` still remains `retained_for_recovery = false`.
+        suspect_paths.insert(
+            demoted_handoff,
+            SuspectPath::new(t0 + Duration::from_secs(2)),
+        );
+        suspect_paths.insert(
+            demoted_current,
+            SuspectPath::new(t0 + Duration::from_secs(2)),
+        );
+        test_decision(Some(primary), Some(demoted_current)).retain_suspect_on_activated(
+            &mut suspect_paths,
+            Some(demoted_handoff),
+            |_| true,
+        );
+        assert!(suspect_paths[&demoted_handoff].retained_for_recovery);
+        assert!(suspect_paths[&demoted_current].retained_for_recovery);
+        assert!(!suspect_paths[&secondary_v6].retained_for_recovery);
+
+        // 3. Secondary IPv6 is protected during the 6s upgrade window and closes on time at 6s.
+        let secondary_v6_binding = transports::PathBinding::from_remote(transports::Addr::Ip(
+            "[2001:db8::2]:4433".parse().unwrap(),
+        ));
+        let before_deadline = t0 + Duration::from_millis(5_999);
+        let keep_before = before_deadline < deadline;
+        assert!(keep_before);
+        assert_eq!(
+            miocube_ext::should_close_direct_path(
+                true,
+                &secondary_v6_binding,
+                2,
+                1,
+                false,
+                keep_before,
+                false,
+                false,
+                suspect_paths.get(&secondary_v6),
+                true,
+                false,
+            ),
+            (false, true),
+            "secondary IP stays protected before 6s"
+        );
+
+        let at_deadline = t0 + Duration::from_secs(6);
+        let keep_at_six_secs = at_deadline < deadline;
+        assert!(!keep_at_six_secs);
+        assert_eq!(
+            miocube_ext::should_close_direct_path(
+                true,
+                &secondary_v6_binding,
+                2,
+                1,
+                false,
+                keep_at_six_secs,
+                false,
+                false,
+                suspect_paths.get(&secondary_v6),
+                true,
+                false,
+            ),
+            (true, true),
+            "unselected suspect secondary IP must close via close_secondary_ip at 6s"
+        );
+
+        // 4. Demoted primary retained for recovery is NOT closed even after 6s.
+        assert_eq!(
+            miocube_ext::should_close_direct_path(
+                true,
+                &secondary_v6_binding,
+                2,
+                1,
+                false,
+                false,
+                false,
+                false,
+                suspect_paths.get(&demoted_current),
+                true,
+                false,
+            ),
+            (false, true),
+            "retained_for_recovery path must remain open"
         );
     }
 }

@@ -5,12 +5,13 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
+use iroh::endpoint::transports::CustomTransport;
 use miocube_native::{
     https_observation::{
         ObservationAddressFamily, ObservedExternalAddr, ObservedTransport, OrderedObservationConfig,
@@ -19,6 +20,7 @@ use miocube_native::{
         run_ordered_observation,
     },
     nat_selector::{MappingBehavior, NatType},
+    tcp_transport::{TcpTransport, Traffic},
 };
 use miocube_types::network_policy::{ObservationRule, ObservationTransportKind};
 use rustls::{
@@ -87,6 +89,8 @@ fn build_server_tls(bundle: &TestCertBundle, alpn: &[u8]) -> rustls::ServerConfi
 struct MockH3Observer {
     addr: SocketAddr,
     hits: Arc<AtomicUsize>,
+    seen_paths: Arc<Mutex<Vec<String>>>,
+    close_error_codes: Arc<Mutex<Vec<u64>>>,
     endpoint: noq::Endpoint,
     task: JoinHandle<()>,
 }
@@ -107,12 +111,18 @@ impl MockH3Observer {
             .expect("bind mock H3 server");
         let addr = endpoint.local_addr().expect("mock H3 local_addr");
         let hits = Arc::new(AtomicUsize::new(0));
+        let seen_paths = Arc::new(Mutex::new(Vec::new()));
+        let close_error_codes = Arc::new(Mutex::new(Vec::new()));
         let hits_bg = hits.clone();
+        let paths_bg = seen_paths.clone();
+        let close_codes_bg = close_error_codes.clone();
         let ep_bg = endpoint.clone();
 
         let task = tokio::spawn(async move {
             while let Some(incoming) = ep_bg.accept().await {
                 let hits = hits_bg.clone();
+                let paths = paths_bg.clone();
+                let close_codes = close_codes_bg.clone();
                 tokio::spawn(async move {
                     let peer = incoming.remote_address();
                     let Ok(conn) = incoming.await else {
@@ -147,6 +157,9 @@ impl MockH3Observer {
                             if !has_get || !has_https {
                                 return;
                             }
+                            if let Some((_, path)) = headers.iter().find(|(k, _)| k == ":path") {
+                                paths.lock().unwrap().push(path.clone());
+                            }
                         }
                     }
 
@@ -167,7 +180,14 @@ impl MockH3Observer {
                     let _ = send.write_all(&response_frame).await;
                     let _ = send.finish();
                     // Keep the connection alive briefly until the client receives the response and closes.
-                    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                    if let Ok(noq::ConnectionError::ApplicationClosed(frame)) =
+                        tokio::time::timeout(Duration::from_secs(2), conn.closed()).await
+                    {
+                        close_codes
+                            .lock()
+                            .unwrap()
+                            .push(frame.error_code.into_inner());
+                    }
                 });
             }
         });
@@ -175,6 +195,8 @@ impl MockH3Observer {
         Self {
             addr,
             hits,
+            seen_paths,
+            close_error_codes,
             endpoint,
             task,
         }
@@ -189,6 +211,7 @@ impl MockH3Observer {
 struct MockHttp1Observer {
     addr: SocketAddr,
     hits: Arc<AtomicUsize>,
+    seen_paths: Arc<Mutex<Vec<String>>>,
     task: JoinHandle<()>,
 }
 
@@ -204,7 +227,9 @@ impl MockHttp1Observer {
         let addr = listener.local_addr().expect("mock HTTP/1.1 local_addr");
         let acceptor = TlsAcceptor::from(Arc::new(build_server_tls(bundle, b"http/1.1")));
         let hits = Arc::new(AtomicUsize::new(0));
+        let seen_paths = Arc::new(Mutex::new(Vec::new()));
         let hits_bg = hits.clone();
+        let paths_bg = seen_paths.clone();
 
         let task = tokio::spawn(async move {
             loop {
@@ -213,6 +238,7 @@ impl MockHttp1Observer {
                 };
                 let acceptor = acceptor.clone();
                 let hits = hits_bg.clone();
+                let paths = paths_bg.clone();
                 tokio::spawn(async move {
                     let Ok(mut tls) = acceptor.accept(tcp).await else {
                         return;
@@ -224,6 +250,11 @@ impl MockHttp1Observer {
                     let req = String::from_utf8_lossy(&req_buf[..n]);
                     if !req.starts_with("GET ") {
                         return;
+                    }
+                    if let Some(first_line) = req.lines().next()
+                        && let Some(path) = first_line.split_whitespace().nth(1)
+                    {
+                        paths.lock().unwrap().push(path.to_owned());
                     }
                     hits.fetch_add(1, Ordering::SeqCst);
                     let reported = override_observed.unwrap_or(peer);
@@ -240,7 +271,12 @@ impl MockHttp1Observer {
             }
         });
 
-        Self { addr, hits, task }
+        Self {
+            addr,
+            hits,
+            seen_paths,
+            task,
+        }
     }
 
     fn shutdown(self) {
@@ -697,4 +733,391 @@ async fn ordered_runner_stops_early_with_zero_stun_packets_and_falls_back_on_fai
     h3_2.shutdown();
     stun_1.shutdown();
     stun_2.shutdown();
+}
+
+#[tokio::test]
+async fn main_socket_h3_iroh_endpoint_serial_dual_target_and_path_normalization() {
+    let bundle = generate_test_certs();
+    let h3_1 =
+        MockH3Observer::spawn(Ipv4Addr::new(127, 0, 0, 1), &bundle, false, None, "HTTP/3");
+    let h3_2 =
+        MockH3Observer::spawn(Ipv4Addr::new(127, 0, 0, 2), &bundle, true, None, "h3");
+
+    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))
+        .expect("bind loopback ipv4")
+        .bind()
+        .await
+        .expect("bind iroh endpoint");
+
+    let bound_sockets = endpoint.bound_sockets();
+    assert_eq!(bound_sockets.len(), 1);
+    let primary_udp = bound_sockets[0];
+
+    let (addr_1, addr_2) = (h3_1.addr, h3_2.addr);
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let probe_order = Arc::new(Mutex::new(Vec::new()));
+
+    let ep_for_probe = endpoint.clone();
+    let in_flight_cb = in_flight.clone();
+    let max_in_flight_cb = max_in_flight.clone();
+    let probe_order_cb = probe_order.clone();
+
+    let cfg = OrderedObservationConfig {
+        family: ObservationAddressFamily::Ipv4,
+        use_udp_http3: true,
+        tls_config: Some(bundle.client_tls.clone()),
+        resolver: Some(Arc::new(move |host, _port, _family| {
+            Box::pin(async move {
+                assert_eq!(host, TEST_OBSERVER_HOST);
+                Ok(vec![addr_1, addr_2])
+            })
+        })),
+        main_socket_h3: Some(Arc::new(
+            move |remote, server_name, request_frame, tls_config, timeout| {
+                let ep = ep_for_probe.clone();
+                let in_flight = in_flight_cb.clone();
+                let max_in_flight = max_in_flight_cb.clone();
+                let probe_order = probe_order_cb.clone();
+                Box::pin(async move {
+                    let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(active, Ordering::SeqCst);
+                    probe_order.lock().unwrap().push(remote);
+                    let res = ep
+                        .exchange_main_socket_h3(
+                            remote,
+                            &server_name,
+                            &request_frame,
+                            tls_config,
+                            timeout,
+                        )
+                        .await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let resp = res?;
+                    assert_eq!(resp.local_addr.port(), primary_udp.port());
+                    assert_eq!(resp.remote_addr, remote);
+                    Ok(resp.raw_h3_stream)
+                })
+            },
+        )),
+        ..OrderedObservationConfig::default()
+    };
+
+    let rules = vec![ObservationRule {
+        kind: ObservationTransportKind::HttpsObserve,
+        // Trailing slash exercises `/` -> `/observe.txt` normalization end-to-end.
+        url: format!("https://{TEST_OBSERVER_HOST}/"),
+        enabled: true,
+    }];
+
+    let result = run_ordered_observation(&rules, &cfg)
+        .await
+        .expect("main-socket H3 dual-target observation succeeds");
+
+    assert_eq!(result.samples.len(), 2);
+    assert!(result.stopped_early);
+    assert_eq!(
+        max_in_flight.load(Ordering::SeqCst),
+        1,
+        "main-socket H3 probes must execute strictly serially"
+    );
+    assert_eq!(
+        *probe_order.lock().unwrap(),
+        vec![addr_1, addr_2],
+        "main-socket H3 probes must preserve dual-target order"
+    );
+    for sample in &result.samples {
+        assert_eq!(sample.protocol, ObservedTransport::UdpHttp3);
+        assert_eq!(
+            sample.observed_addr.port(),
+            primary_udp.port(),
+            "observed external port must match endpoint.bound_sockets() primary UDP port"
+        );
+    }
+    assert_eq!(
+        h3_1.seen_paths.lock().unwrap().as_slice(),
+        ["/observe.txt"],
+        "server #1 must receive normalized /observe.txt path"
+    );
+    assert_eq!(
+        h3_2.seen_paths.lock().unwrap().as_slice(),
+        ["/observe.txt"],
+        "server #2 must receive normalized /observe.txt path"
+    );
+
+    // Allow peer CONNECTION_CLOSE frames to settle, then verify zero 0x103 / 0x104 H3 errors.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for codes in [
+        h3_1.close_error_codes.lock().unwrap().clone(),
+        h3_2.close_error_codes.lock().unwrap().clone(),
+    ] {
+        assert!(
+            !codes.contains(&0x0103) && !codes.contains(&0x0104),
+            "unexpected H3 frame error close code (0x103/0x104): {codes:?}"
+        );
+    }
+
+    endpoint.close().await;
+    h3_1.shutdown();
+    h3_2.shutdown();
+}
+
+#[tokio::test]
+async fn tcp_transport_reuses_listener_port_for_https_observation_without_breaking_accept() {
+    let bundle = generate_test_certs();
+    let observer = MockHttp1Observer::spawn(Ipv4Addr::new(127, 0, 0, 2), &bundle, None).await;
+
+    let transport = TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default()))
+        .with_port_reuse_for_test();
+    let custom_endpoint = transport.bind().expect("bind TcpTransport listener");
+    let listener_addr = transport
+        .bound_socket_addr()
+        .expect("bound TCP listener socket addr");
+
+    let (observed, _obs_stream) = transport
+        .observe_https_from(
+            observer.addr,
+            TEST_OBSERVER_HOST,
+            "/",
+            listener_addr,
+            Some(bundle.client_tls.clone()),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("TcpTransport SO_REUSEADDR HTTPS observation succeeds");
+
+    assert_eq!(
+        observed, listener_addr,
+        "observed TCP external address must match the reused TcpTransport listener port"
+    );
+    assert_eq!(observer.hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        observer.seen_paths.lock().unwrap().as_slice(),
+        ["/observe.txt"],
+        "root path must normalize to /observe.txt"
+    );
+
+    // Verify the live TcpTransport listener continues accepting inbound peers cleanly
+    // and emits its 6-byte IPv4 carrier preface advertising `listener_addr`.
+    let mut inbound_peer = tokio::net::TcpStream::connect(listener_addr)
+        .await
+        .expect("connect to TcpTransport listener after HTTPS observation");
+    let mut preface = [0u8; 6];
+    tokio::time::timeout(Duration::from_secs(3), inbound_peer.read_exact(&mut preface))
+        .await
+        .expect("listener accept + preface timed out")
+        .expect("read listener preface");
+    let advertised_ip = Ipv4Addr::new(preface[0], preface[1], preface[2], preface[3]);
+    let advertised_port = u16::from_be_bytes([preface[4], preface[5]]);
+    assert_eq!(
+        SocketAddr::from((advertised_ip, advertised_port)),
+        listener_addr
+    );
+
+    drop(inbound_peer);
+    if let Some(shutdown) = custom_endpoint.shutdown_handler() {
+        shutdown.close().await;
+    }
+    observer.shutdown();
+}
+
+#[tokio::test]
+async fn publish_main_socket_observation_updates_udp_observation_and_preserves_other_family() {
+    use iroh::Watcher as _;
+    use iroh::endpoint::UdpObservation;
+
+    let bundle = generate_test_certs();
+    let v4_first: std::net::SocketAddrV4 = "93.184.216.34:50000".parse().unwrap();
+    let v4_second: std::net::SocketAddrV4 = "93.184.216.34:50003".parse().unwrap();
+    let v6_existing: std::net::SocketAddrV6 = "[2606:2800:220:1::1]:54321".parse().unwrap();
+
+    let h3_1 = MockH3Observer::spawn(
+        Ipv4Addr::new(127, 0, 0, 1),
+        &bundle,
+        false,
+        Some(SocketAddr::V4(v4_first)),
+        "HTTP/3",
+    );
+    let h3_2 = MockH3Observer::spawn(
+        Ipv4Addr::new(127, 0, 0, 2),
+        &bundle,
+        true,
+        Some(SocketAddr::V4(v4_second)),
+        "h3",
+    );
+
+    let endpoint = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))
+        .expect("bind loopback ipv4")
+        .bind()
+        .await
+        .expect("bind iroh endpoint");
+
+    assert!(
+        !endpoint
+            .publish_main_socket_observation(None, None, None, None)
+            .await,
+        "empty observation must return false"
+    );
+    assert!(
+        endpoint
+            .publish_main_socket_observation(None, Some(v6_existing), None, Some(false))
+            .await,
+        "publishing initial IPv6 observation must succeed"
+    );
+
+    let (addr_1, addr_2) = (h3_1.addr, h3_2.addr);
+    let ep_for_probe = endpoint.clone();
+    let cfg = OrderedObservationConfig {
+        family: ObservationAddressFamily::Ipv4,
+        use_udp_http3: true,
+        tls_config: Some(bundle.client_tls.clone()),
+        resolver: Some(Arc::new(move |_host, _port, _family| {
+            Box::pin(async move { Ok(vec![addr_1, addr_2]) })
+        })),
+        main_socket_h3: Some(Arc::new(
+            move |remote, server_name, request_frame, tls_config, timeout| {
+                let ep = ep_for_probe.clone();
+                Box::pin(async move {
+                    let resp = ep
+                        .exchange_main_socket_h3(
+                            remote,
+                            &server_name,
+                            &request_frame,
+                            tls_config,
+                            timeout,
+                        )
+                        .await?;
+                    Ok(resp.raw_h3_stream)
+                })
+            },
+        )),
+        ..OrderedObservationConfig::default()
+    };
+    let rules = vec![ObservationRule {
+        kind: ObservationTransportKind::HttpsObserve,
+        url: format!("https://{TEST_OBSERVER_HOST}/"),
+        enabled: true,
+    }];
+    let res = run_ordered_observation(&rules, &cfg)
+        .await
+        .expect("main-socket H3 observation succeeds");
+    assert_eq!(res.samples.len(), 2);
+    let now = std::time::Instant::now();
+    let mapping_samples: Vec<_> = res
+        .samples
+        .iter()
+        .map(|s| miocube_native::nat_mapping::MappingSample {
+            observer: s.remote_observer.to_string(),
+            destination: s.remote_observer,
+            mapped: s.observed_addr,
+            observed_at: now,
+        })
+        .collect();
+    let varies_v4 = miocube_native::netcheck::mapping_varies_by_dest_ip(&mapping_samples);
+    assert_eq!(varies_v4, Some(true));
+    let observed_v4 = match res.samples[0].observed_addr {
+        SocketAddr::V4(v4) => v4,
+        SocketAddr::V6(_) => panic!("expected IPv4 H3 observation"),
+    };
+
+    assert!(
+        endpoint
+            .publish_main_socket_observation(Some(observed_v4), None, varies_v4, None)
+            .await,
+        "publishing IPv4 H3 observation must succeed"
+    );
+
+    let snapshot = endpoint.udp_observation().get();
+    assert!(snapshot.is_fresh(), "published H3 observation must be fresh");
+    match snapshot {
+        UdpObservation::Fresh {
+            addresses,
+            mapping_varies_by_dest,
+            ..
+        } => {
+            assert!(
+                addresses.contains(&SocketAddr::V4(v4_first)),
+                "udp_observation must contain exact published IPv4 address: {addresses:?}"
+            );
+            assert!(
+                addresses.contains(&SocketAddr::V6(v6_existing)),
+                "udp_observation must retain existing IPv6 observation: {addresses:?}"
+            );
+            assert_eq!(mapping_varies_by_dest, Some(true));
+        }
+        other => panic!("expected Fresh UdpObservation, got {other:?}"),
+    }
+
+    // ActorMessage::DirectAddrRefresh asynchronously updates direct_addrs.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let addr = endpoint.addr();
+            if addr.ip_addrs().any(|ip| *ip == SocketAddr::V4(v4_first))
+                && addr.ip_addrs().any(|ip| *ip == SocketAddr::V6(v6_existing))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("DirectAddrRefresh must advertise both published IPv4 and retained IPv6 addrs");
+
+    endpoint.close().await;
+    h3_1.shutdown();
+    h3_2.shutdown();
+}
+
+#[test]
+fn resource_config_tcp_observation_prefers_https_observers_and_isolates_qad_relay_map() {
+    use miocube_native::resources::{ResourceConfig, ResourceUse};
+
+    let mut cfg = ResourceConfig::default();
+    cfg.https_observers = vec![
+        "https://observe.jasper1024.com".to_owned(),
+        "https://observe.jasper1024.com/".to_owned(),
+        "https://relay.not-an-observer.example/".to_owned(),
+    ];
+
+    let https_only = cfg.https_observer_resources();
+    assert_eq!(https_only.len(), 1);
+    assert_eq!(https_only[0].as_str(), "https://observe.jasper1024.com/");
+
+    let tcp_obs = cfg.tcp_observation_resources();
+    assert!(
+        tcp_obs.len() >= 2,
+        "expected HTTPS observer + stun+tcp fallback, got {tcp_obs:?}"
+    );
+    assert_eq!(
+        tcp_obs[0].as_str(),
+        "https://observe.jasper1024.com/",
+        "HTTPS observer must rank ahead of plaintext stun+tcp"
+    );
+    assert!(
+        tcp_obs[1..]
+            .iter()
+            .any(|url| url.as_str() == "stun+tcp://turn.cloudflare.com:3478/"),
+        "plaintext stun+tcp must remain available as fallback: {tcp_obs:?}"
+    );
+
+    let qad_map = cfg
+        .relay_map(ResourceUse::Observation)
+        .expect("QAD observation relay map");
+    let qad_urls: Vec<String> = qad_map
+        .urls::<Vec<_>>()
+        .into_iter()
+        .map(|u| u.to_string())
+        .collect();
+    assert!(
+        qad_urls
+            .iter()
+            .all(|url| !url.contains("observe.jasper1024.com")),
+        "HTTPS observer must never enter QAD relay_map(Observation): {qad_urls:?}"
+    );
 }

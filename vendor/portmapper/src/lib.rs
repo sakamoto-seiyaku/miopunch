@@ -58,7 +58,7 @@ const SERVICE_CHANNEL_CAPACITY: usize = 32; // should be plenty
 
 /// If a port mapping service has not been seen within the last [`UNAVAILABILITY_TRUST_DURATION`]
 /// we allow trying a mapping using said protocol.
-const UNAVAILABILITY_TRUST_DURATION: Duration = Duration::from_secs(5);
+const UNAVAILABILITY_TRUST_DURATION: Duration = Duration::from_secs(60 * 5); // 5 minutes
 
 /// Output of a port mapping probe.
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
@@ -1116,6 +1116,8 @@ impl Service {
                 .checked_sub(UNAVAILABILITY_TRUST_DURATION)
             {
                 self.full_probe.last_probe = in_the_past;
+            } else {
+                self.full_probe.attachment = None;
             }
         }
         self.get_mapping(None);
@@ -1287,15 +1289,10 @@ impl Service {
                 };
 
                 let attachment = (local_ip, gateway);
-                if self.full_probe.attachment == Some(attachment) {
+                if self.full_probe.has_fresh_probe_for(attachment, &self.config) {
                     let probe_output = self.full_probe.output_for_config(&self.config);
-                    let all_enabled_available = (!self.config.enable_upnp || probe_output.upnp)
-                        && (!self.config.enable_pcp || probe_output.pcp)
-                        && (!self.config.enable_nat_pmp || probe_output.nat_pmp);
-                    if all_enabled_available {
-                        let _ = result_tx.send(Ok(probe_output));
-                        return;
-                    }
+                    let _ = result_tx.send(Ok(probe_output));
+                    return;
                 }
 
                 self.metrics.probes_started.inc();
@@ -1914,5 +1911,128 @@ mod tests {
         assert_eq!(*watcher.borrow(), None);
         assert_eq!(*status.borrow(), MappingStatus::default());
         assert!(service.full_probe.attachment.is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_request_uses_unavailability_cache_for_300s() {
+        assert_eq!(UNAVAILABILITY_TRUST_DURATION, Duration::from_secs(300));
+
+        let (_tx, rx) = mpsc::channel(4);
+        let metrics = Arc::new(Metrics::default());
+        let (mut service, _watcher, _status) =
+            Service::new(Config::default(), rx, metrics.clone(), Duration::ZERO);
+        let attachment = (
+            Ipv4Addr::new(192, 0, 2, 10),
+            Ipv4Addr::new(192, 0, 2, 1),
+        );
+        service.gateway_override = Some(Ok(attachment));
+        service.full_probe.attachment = Some(attachment);
+        service.full_probe.last_probe = Instant::now();
+        service.full_probe.probed_upnp = true;
+        service.full_probe.probed_pcp = true;
+        service.full_probe.probed_nat_pmp = true;
+
+        let (result_tx, result_rx) = oneshot::channel();
+        service.handle_msg(Message::Probe { result_tx }).await;
+        let output = result_rx
+            .await
+            .expect("probe result channel open")
+            .expect("cached negative probe returns Ok");
+        assert_eq!(
+            output,
+            ProbeOutput {
+                upnp: false,
+                pcp: false,
+                nat_pmp: false,
+            }
+        );
+        assert_eq!(
+            metrics.probes_started.get(),
+            0,
+            "fresh negative probe cache must suppress repeat SSDP/PCP/NAT-PMP probes"
+        );
+        assert!(service.probing_task.is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_request_refreshes_immediately_after_network_changed_or_newly_enabled_protocol() {
+        let attachment = (
+            Ipv4Addr::new(192, 0, 2, 10),
+            Ipv4Addr::new(192, 0, 2, 1),
+        );
+
+        // 1. NetworkChanged must clear the 300s negative cache so the next Probe runs immediately.
+        let (_tx, rx) = mpsc::channel(4);
+        let metrics = Arc::new(Metrics::default());
+        let (mut service, _watcher, _status) =
+            Service::new(Config::default(), rx, metrics.clone(), Duration::ZERO);
+        service.gateway_override = Some(Ok(attachment));
+        service.full_probe.attachment = Some(attachment);
+        service.full_probe.last_probe = Instant::now();
+        service.full_probe.probed_upnp = true;
+        service.full_probe.probed_pcp = true;
+        service.full_probe.probed_nat_pmp = true;
+
+        service.handle_msg(Message::NetworkChanged).await;
+        let (result_tx, _result_rx) = oneshot::channel();
+        service.handle_msg(Message::Probe { result_tx }).await;
+        assert_eq!(metrics.probes_started.get(), 1);
+        assert!(service.probing_task.is_some());
+        service.cancel_probing_task();
+
+        // 2. UpdateConfig enabling a new protocol must immediately invalidate the cache for Probe.
+        let (_tx2, rx2) = mpsc::channel(4);
+        let metrics2 = Arc::new(Metrics::default());
+        let initial_config = Config {
+            enable_upnp: false,
+            enable_pcp: true,
+            enable_nat_pmp: false,
+            protocol: Protocol::Udp,
+        };
+        let (mut service2, _watcher2, _status2) =
+            Service::new(initial_config, rx2, metrics2.clone(), Duration::ZERO);
+        service2.gateway_override = Some(Ok(attachment));
+        service2.full_probe.attachment = Some(attachment);
+        service2.full_probe.last_probe = Instant::now();
+        service2.full_probe.probed_pcp = true;
+
+        // Cached negative result for PCP-only config stays silent.
+        let (cached_tx, cached_rx) = oneshot::channel();
+        service2
+            .handle_msg(Message::Probe {
+                result_tx: cached_tx,
+            })
+            .await;
+        assert_eq!(
+            cached_rx.await.unwrap().unwrap(),
+            ProbeOutput {
+                upnp: false,
+                pcp: false,
+                nat_pmp: false,
+            }
+        );
+        assert_eq!(metrics2.probes_started.get(), 0);
+
+        // Enabling UPnP must immediately bypass the negative cache on the next Probe.
+        let (done_tx, done_rx) = oneshot::channel();
+        service2
+            .handle_msg(Message::UpdateConfig {
+                enable_upnp: true,
+                enable_pcp: true,
+                enable_nat_pmp: false,
+                completed: Some(done_tx),
+            })
+            .await;
+        done_rx.await.unwrap();
+
+        let (fresh_tx, _fresh_rx) = oneshot::channel();
+        service2
+            .handle_msg(Message::Probe {
+                result_tx: fresh_tx,
+            })
+            .await;
+        assert_eq!(metrics2.probes_started.get(), 1);
+        assert!(service2.probing_task.is_some());
+        service2.cancel_probing_task();
     }
 }

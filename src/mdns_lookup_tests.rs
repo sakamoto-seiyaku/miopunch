@@ -86,8 +86,18 @@ async fn mdns_publish_resolve() -> Result {
 #[traced_test]
 async fn mdns_publish_expire() -> Result {
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1);
-    let (_, address_lookup_a) = make_address_lookup(&mut rng, "test-expire", false)?;
-    let (endpoint_id_b, address_lookup_b) = make_address_lookup(&mut rng, "test-expire", true)?;
+    let (_, address_lookup_a) = make_address_lookup_with_steady_max(
+        &mut rng,
+        "test-expire",
+        false,
+        Some(Duration::from_millis(1400)),
+    )?;
+    let (endpoint_id_b, address_lookup_b) = make_address_lookup_with_steady_max(
+        &mut rng,
+        "test-expire",
+        true,
+        Some(Duration::from_millis(1400)),
+    )?;
 
     // publish address_lookup_b's address
     let endpoint_data =
@@ -324,18 +334,91 @@ async fn mdns_publish_relay_url() -> Result {
     Ok(())
 }
 
+#[tokio::test]
+#[traced_test]
+async fn mdns_duplicate_publish_and_cached_resolve_stay_quiet() -> Result {
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(6);
+
+    let (_, mdns_a) = make_address_lookup_with_steady_max(
+        &mut rng,
+        "test-steady-diff",
+        false,
+        Some(Duration::from_secs(30)),
+    )?;
+    let (endpoint_id_b, mdns_b) = make_address_lookup_with_steady_max(
+        &mut rng,
+        "test-steady-diff",
+        true,
+        Some(Duration::from_secs(30)),
+    )?;
+
+    let endpoint_data =
+        EndpointData::from_iter([TransportAddr::Ip("0.0.0.0:11111".parse().unwrap())])
+            .with_user_data("steady".parse()?);
+
+    let mut events = mdns_a.subscribe().await.filter(|event| match event {
+        DiscoveryEvent::Discovered { endpoint_info, .. } => {
+            endpoint_info.endpoint_id == endpoint_id_b
+        }
+        _ => false,
+    });
+
+    mdns_b.publish(&endpoint_data);
+    let DiscoveryEvent::Discovered { endpoint_info, .. } =
+        tokio::time::timeout(Duration::from_secs(5), events.next())
+            .await
+            .std_context("timeout")?
+            .unwrap()
+    else {
+        panic!("Received unexpected discovery event");
+    };
+    assert_eq!(endpoint_info.data, endpoint_data);
+
+    // Repeating an identical publish must be coalesced by the diff cache without
+    // emitting spurious re-discovery events, while cached resolve still returns
+    // the snapshot immediately.
+    mdns_b.publish(&endpoint_data);
+    mdns_b.publish(&endpoint_data);
+    let mut resolved = mdns_a.resolve(endpoint_id_b).unwrap();
+    let item = tokio::time::timeout(Duration::from_secs(2), resolved.next())
+        .await
+        .std_context("timeout resolving cached peer")?
+        .unwrap()?;
+    assert_eq!(item.endpoint_info().data, endpoint_data);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), events.next())
+            .await
+            .is_err(),
+        "identical republishes must not emit duplicate Discovered events"
+    );
+
+    Ok(())
+}
+
 fn make_address_lookup<R: CryptoRng + ?Sized>(
     rng: &mut R,
     service_name: &str,
     advertise: bool,
 ) -> Result<(PublicKey, MdnsAddressLookup)> {
+    make_address_lookup_with_steady_max(rng, service_name, advertise, None)
+}
+
+fn make_address_lookup_with_steady_max<R: CryptoRng + ?Sized>(
+    rng: &mut R,
+    service_name: &str,
+    advertise: bool,
+    steady_max_interval: Option<Duration>,
+) -> Result<(PublicKey, MdnsAddressLookup)> {
     let endpoint_id = SecretKey::from_bytes(&rng.random()).public();
+    let mut builder = MdnsAddressLookup::builder()
+        .service_name(service_name)
+        .advertise(advertise);
+    if let Some(steady_max_interval) = steady_max_interval {
+        builder = builder.steady_max_interval(steady_max_interval);
+    }
     Ok((
         endpoint_id,
         // Isolate concurrent tests on the wire, not just by endpoint ID.
-        MdnsAddressLookup::builder()
-            .service_name(service_name)
-            .advertise(advertise)
-            .build(endpoint_id)?,
+        builder.build(endpoint_id)?,
     ))
 }

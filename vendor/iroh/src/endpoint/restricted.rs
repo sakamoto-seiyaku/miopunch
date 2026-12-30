@@ -831,6 +831,52 @@ impl RestrictedEndpoint {
         self.inner.remove_relay(relay).await
     }
 
+    /// Execute a single RFC 9114 HTTP/3 request/response exchange over this
+    /// endpoint's main UDP data socket (same local UDP port as hole punching).
+    #[cfg(not(wasm_browser))]
+    pub async fn exchange_main_socket_h3(
+        &self,
+        remote: std::net::SocketAddr,
+        server_name: &str,
+        request_frame: &[u8],
+        tls_config: std::sync::Arc<rustls::ClientConfig>,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<crate::endpoint::MainSocketH3Response> {
+        self.inner
+            .exchange_main_socket_h3(remote, server_name, request_frame, tls_config, timeout)
+            .await
+    }
+
+    /// Publishes primary-socket UDP address observations (e.g. HTTP/3 over this
+    /// endpoint's main UDP socket) into `udp_observation` and `direct_addrs`,
+    /// preserving any existing observation on the other IP family.
+    #[cfg(not(wasm_browser))]
+    pub async fn publish_main_socket_observation(
+        &self,
+        ipv4: Option<std::net::SocketAddrV4>,
+        ipv6: Option<std::net::SocketAddrV6>,
+        mapping_varies_by_dest_ipv4: Option<bool>,
+        mapping_varies_by_dest_ipv6: Option<bool>,
+    ) -> bool {
+        self.inner
+            .publish_main_socket_observation(
+                ipv4,
+                ipv6,
+                mapping_varies_by_dest_ipv4,
+                mapping_varies_by_dest_ipv6,
+            )
+            .await
+    }
+
+    /// Atomically replace this endpoint's QAD observation servers, filtered by
+    /// the configured [`super::RelayResourcePolicy`] for observation use.
+    ///
+    /// Applies even when observation servers were configured explicitly via
+    /// [`Builder::observation_servers`]. Does nothing if the endpoint is closed.
+    pub async fn replace_observation_servers(&self, servers: crate::RelayMap) {
+        self.inner.replace_observation_servers(servers).await;
+    }
+
     /// Build a server configuration for [`RestrictedIncoming::accept_with`].
     ///
     /// Custom TLS configuration does not expose early business handles or bypass

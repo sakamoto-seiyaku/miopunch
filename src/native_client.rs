@@ -1174,39 +1174,59 @@ impl NativeClientRuntime {
                         let mut relay_stream = resources.endpoint().home_relay_status().stream();
                         let mut interval = tokio::time::interval(Duration::from_secs(15));
                         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        let mut obs_tick: u32 = 0;
+                        let mut last_net_gen = resources.endpoint().udp_network_generation();
+                        let mut last_policy_rev: Option<u64> = None;
+                        let mut last_h3_observe_at: Option<tokio::time::Instant> = None;
+                        const H3_OBSERVE_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
                         loop {
-                            let network_changed = tokio::select! {
+                            tokio::select! {
                                 _ = cancel.cancelled() => break,
-                                _ = interval.tick() => {
-                                    obs_tick = obs_tick.wrapping_add(1);
-                                    obs_tick == 1 || obs_tick.is_multiple_of(20)
-                                }
+                                _ = interval.tick() => {}
+                                _ = resources.endpoint().wait_network_generation_change(&last_net_gen) => {}
                                 next = futures_util::StreamExt::next(&mut relay_stream) => {
                                     if next.is_none() {
                                         break;
                                     }
-                                    true
                                 }
+                            }
+                            let should_observe_h3 = {
+                                let guard = node.lock().await;
+                                let _ = net_policy
+                                    .refresh_metered_forwarding(&guard, &resources)
+                                    .await;
+                                net_policy
+                                    .should_run_background_https_observation(&guard, &resources)
+                                    .await
                             };
-                            let guard = node.lock().await;
-                            let _ = net_policy
-                                .refresh_metered_forwarding(&guard, &resources)
-                                .await;
-                            drop(guard);
-                            if network_changed {
-                                let bound = resources
-                                    .endpoint()
-                                    .bound_sockets()
-                                    .into_iter()
-                                    .next();
-                                let _ = net_policy.run_policy_https_observation(bound).await;
+                            if !should_observe_h3 {
+                                if !last_net_gen.is_current() {
+                                    last_net_gen = resources.endpoint().udp_network_generation();
+                                }
+                                continue;
+                            }
+                            let policy_rev = net_policy.current_revision().await;
+                            let now = tokio::time::Instant::now();
+                            let network_changed = !last_net_gen.is_current();
+                            let policy_changed = last_policy_rev != Some(policy_rev);
+                            let refresh_due = last_h3_observe_at.is_none_or(|at| {
+                                now.saturating_duration_since(at) >= H3_OBSERVE_REFRESH_INTERVAL
+                            });
+                            if network_changed || policy_changed || refresh_due {
+                                last_net_gen = resources.endpoint().udp_network_generation();
+                                last_policy_rev = Some(policy_rev);
+                                last_h3_observe_at = Some(now);
+                                tokio::select! {
+                                    _ = cancel.cancelled() => break,
+                                    _ = net_policy.refresh_main_socket_https_observation(resources.endpoint()) => {}
+                                }
                             }
                         }
                     });
                 }
                 let mut standby = crate::member_standby::MemberStandby::new(&resources);
                 let mut eligibility = node.lock().await.store.changes.subscribe();
+                let mut background_wake = resources.subscribe_background_wake();
+                let mut net_gen = endpoint.udp_network_generation();
                 loop {
                     let next = standby.next_due().filter(|_| {
                         recovery_saved.load(Ordering::Acquire)
@@ -1217,6 +1237,16 @@ impl NativeClientRuntime {
                         _ = standby.completed(), if standby.len() > 0 => {},
                         Some(Ok(connection)) = fusion.accept() => {
                             mount_member_session(&member_sessions, &members, &resources, &connection);
+                        }
+                        _ = endpoint.wait_network_generation_change(&net_gen) => {
+                            net_gen = endpoint.udp_network_generation();
+                            resources.wake_all_background_backoff();
+                            standby.sync_wake_generation(&resources);
+                        }
+                        changed = background_wake.changed() => {
+                            if changed.is_ok() {
+                                standby.sync_wake_generation(&resources);
+                            }
                         }
                         changed = eligibility.changed() => {
                             if changed.is_err() { break; }
@@ -1613,6 +1643,8 @@ fn mount_member_session(
             })
         },
         |cancel| {
+            resources.wake_peer_background_backoff(peer);
+            let session_cancel = cancel.clone();
             let owner = MemberDatagramOwner::mount(connection, cancel);
             let scheduler = owner.scheduler.clone();
             let relay_registration = members.member_relay.transport.track(connection);
@@ -1639,6 +1671,9 @@ fn mount_member_session(
                     native_member_links::observe_session(&connection, &resources, link_events),
                     serving
                 );
+                if !session_cancel.is_cancelled() {
+                    resources.notify_member_session_closed();
+                }
             })
         },
     )
@@ -3864,6 +3899,246 @@ async fn sync_virtual_network_edits(
     }
 }
 
+const STEADY_HEALTHY_SYNC_INTERVAL: Duration = Duration::from_secs(180);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct MemberSyncEpoch {
+    gate_revision: u64,
+    store_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PeerSyncState {
+    last_synced_policy_rev: u64,
+    last_synced_member_epoch: MemberSyncEpoch,
+    last_sync_at: tokio::time::Instant,
+    last_session_id: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MemberSyncAction {
+    CheckRemoval(EndpointId),
+    SyncPeer {
+        peer: EndpointId,
+        active_session_id: Option<usize>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RemovalCheckOutcome {
+    /// Request completed on the wire (removed or confirmed not removed).
+    Completed,
+    /// Request was deferred by backoff or transport failure; keep pending.
+    Deferred,
+}
+
+#[derive(Default)]
+struct MemberSyncTracker {
+    peers: BTreeMap<EndpointId, PeerSyncState>,
+    check_removal: std::collections::BTreeSet<EndpointId>,
+    prev_live_fused: BTreeMap<EndpointId, usize>,
+    pending_wake_peers: std::collections::BTreeSet<EndpointId>,
+    last_sync_all_gen: u64,
+    last_policy_peer: Option<EndpointId>,
+    last_removal_peer: Option<EndpointId>,
+}
+
+impl MemberSyncTracker {
+    fn reconcile_membership(&mut self, eligible: &std::collections::BTreeSet<EndpointId>) {
+        self.peers.retain(|peer, _| eligible.contains(peer));
+        self.check_removal.retain(|peer| eligible.contains(peer));
+        self.prev_live_fused.retain(|peer, _| eligible.contains(peer));
+        self.pending_wake_peers
+            .retain(|peer| eligible.contains(peer));
+    }
+
+    fn observe_wakes(
+        &mut self,
+        wake_peers: std::collections::BTreeSet<EndpointId>,
+        sync_all_gen: u64,
+        eligible: &std::collections::BTreeSet<EndpointId>,
+    ) {
+        if sync_all_gen != self.last_sync_all_gen {
+            self.last_sync_all_gen = sync_all_gen;
+            self.pending_wake_peers.extend(eligible.iter().copied());
+        }
+        self.pending_wake_peers
+            .extend(wake_peers.into_iter().filter(|peer| eligible.contains(peer)));
+    }
+
+    fn observe_live_sessions(
+        &mut self,
+        live_fused: &BTreeMap<EndpointId, usize>,
+        eligible: &std::collections::BTreeSet<EndpointId>,
+    ) {
+        for &peer in self.prev_live_fused.keys() {
+            if eligible.contains(&peer) && !live_fused.contains_key(&peer) {
+                self.check_removal.insert(peer);
+            }
+        }
+        for (&peer, &stable_id) in live_fused {
+            if eligible.contains(&peer) {
+                self.check_removal.remove(&peer);
+                if self.prev_live_fused.get(&peer) != Some(&stable_id) {
+                    self.pending_wake_peers.insert(peer);
+                }
+            }
+        }
+        self.prev_live_fused = live_fused.clone();
+    }
+
+    fn mark_check_removal(&mut self, peer: EndpointId) {
+        self.check_removal.insert(peer);
+    }
+
+    fn finish_removal_check(&mut self, peer: EndpointId, outcome: RemovalCheckOutcome) {
+        if outcome == RemovalCheckOutcome::Completed {
+            self.check_removal.remove(&peer);
+        }
+    }
+
+    fn record_sync_success(
+        &mut self,
+        peer: EndpointId,
+        policy_rev: u64,
+        member_epoch: MemberSyncEpoch,
+        now: tokio::time::Instant,
+        active_session_id: Option<usize>,
+    ) {
+        self.pending_wake_peers.remove(&peer);
+        self.peers.insert(
+            peer,
+            PeerSyncState {
+                last_synced_policy_rev: policy_rev,
+                last_synced_member_epoch: member_epoch,
+                last_sync_at: now,
+                last_session_id: active_session_id,
+            },
+        );
+    }
+
+    fn is_peer_sync_due(
+        &self,
+        peer: EndpointId,
+        live_session: Option<usize>,
+        policy_rev: u64,
+        member_epoch: MemberSyncEpoch,
+        now: tokio::time::Instant,
+        offline_backed_off: bool,
+    ) -> bool {
+        if self.pending_wake_peers.contains(&peer) {
+            return live_session.is_some() || !offline_backed_off;
+        }
+        match live_session {
+            Some(stable_id) => match self.peers.get(&peer) {
+                None => true,
+                Some(state) => {
+                    state.last_session_id != Some(stable_id)
+                        || state.last_synced_policy_rev != policy_rev
+                        || state.last_synced_member_epoch != member_epoch
+                        || now.saturating_duration_since(state.last_sync_at)
+                            >= STEADY_HEALTHY_SYNC_INTERVAL
+                }
+            },
+            None => !offline_backed_off,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn next_action(
+        &mut self,
+        eligible: &std::collections::BTreeSet<EndpointId>,
+        live_fused: &BTreeMap<EndpointId, usize>,
+        policy_rev: u64,
+        member_epoch: MemberSyncEpoch,
+        now: tokio::time::Instant,
+        mut is_offline_backed_off: impl FnMut(EndpointId) -> bool,
+        mut is_recovery_ready: impl FnMut(EndpointId) -> bool,
+    ) -> Option<MemberSyncAction> {
+        use crate::service_protocol::next_member_sync_peer;
+
+        // Priority 1: check_removal runs BEFORE sync_policy_with_peer using
+        // Recovery class so Background backoff never starves removal detection.
+        let removal_candidates = self
+            .check_removal
+            .iter()
+            .copied()
+            .filter(|peer| eligible.contains(peer) && is_recovery_ready(*peer));
+        if let Some(peer) = next_member_sync_peer(removal_candidates, self.last_removal_peer) {
+            self.last_removal_peer = Some(peer);
+            return Some(MemberSyncAction::CheckRemoval(peer));
+        }
+
+        // Priority 2: event-driven policy & management sync.
+        let sync_candidates = eligible.iter().copied().filter(|&peer| {
+            let live_session = live_fused.get(&peer).copied();
+            if self.check_removal.contains(&peer) && live_session.is_none() {
+                return false;
+            }
+            self.is_peer_sync_due(
+                peer,
+                live_session,
+                policy_rev,
+                member_epoch,
+                now,
+                is_offline_backed_off(peer),
+            )
+        });
+        let peer = next_member_sync_peer(sync_candidates, self.last_policy_peer)?;
+        self.last_policy_peer = Some(peer);
+        self.pending_wake_peers.remove(&peer);
+        Some(MemberSyncAction::SyncPeer {
+            peer,
+            active_session_id: live_fused.get(&peer).copied(),
+        })
+    }
+}
+
+fn is_timeout_cause(cause: &str) -> bool {
+    let lower = cause.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("deadline exceeded")
+        || lower.contains("deadline expired")
+        || lower.contains("already in flight")
+        || lower.contains("cancelled")
+}
+
+fn is_rejection_cause(cause: &str) -> bool {
+    if is_timeout_cause(cause) {
+        return false;
+    }
+    let lower = cause.to_ascii_lowercase();
+    lower.contains("identity or admission rejected")
+        || lower.contains("permission denied")
+        || lower.contains("application closed")
+        || lower.contains("no currently permitted data path")
+        || lower.contains("rejected")
+        || lower.contains("admission")
+}
+
+fn is_policy_rejection_requiring_removal_check(
+    error: &crate::resources::ResourceContactError,
+) -> bool {
+    use crate::{
+        connection_coordinator::ConnectError,
+        resources::ResourceContactError,
+    };
+    match error {
+        ResourceContactError::PathBudget(ConnectError::IdentityOrAdmissionRejected) => true,
+        ResourceContactError::PathBudget(
+            ConnectError::DeadlineExceeded
+            | ConnectError::Cancelled
+            | ConnectError::PathDeferred { .. }
+            | ConnectError::LocalNatBudget(_),
+        ) => false,
+        ResourceContactError::PathBudget(_) => true,
+        ResourceContactError::Configuration(_) => false,
+        ResourceContactError::TemporarilyUnreachable { cause, .. } => {
+            cause.as_deref().is_some_and(is_rejection_cause)
+        }
+    }
+}
+
 async fn sync_member_management(
     members: native_member_services::MemberServices,
     policy: Arc<PolicyCommits>,
@@ -3874,95 +4149,210 @@ async fn sync_member_management(
     removal_commits: tokio_util::task::TaskTracker,
     network_policy: Arc<crate::native_network_policy::NetworkPolicyRuntime>,
 ) {
-    use crate::{
-        resources::ContactClass,
-        service_protocol::{MemberSyncMode, next_member_sync_peer},
-    };
+    use crate::{resources::ContactClass, service_protocol::MemberSyncMode};
     let interval = Duration::from_millis(resources.maintenance_policy().exploration_interval_ms);
     let mut ticks = tokio::time::interval(interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last = None;
-    let mut check_removal = std::collections::BTreeSet::new();
+    let mut store_changes = members.node.lock().await.store.changes.subscribe();
+    let mut background_wake = resources.subscribe_background_wake();
+    let mut tracker = MemberSyncTracker::default();
+    let mut departure_last = None;
     let mut revision = None;
     let mut eligible = std::collections::BTreeSet::new();
+    let mut immediate_retry = false;
     loop {
-        ticks.tick().await;
+        if immediate_retry {
+            immediate_retry = false;
+        } else {
+            tokio::select! {
+                _ = ticks.tick() => {}
+                changed = store_changes.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                changed = background_wake.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
         if !recovery_saved.load(Ordering::Acquire) || !replacement_ready.load(Ordering::Acquire) {
             continue;
         }
         if let Some((current, peers)) = gate.member_contact_snapshot(revision) {
             revision = Some(current);
             eligible = peers;
-            check_removal.retain(|peer| eligible.contains(peer));
+            tracker.reconcile_membership(&eligible);
         }
         if eligible.is_empty() {
             let _ = crate::native_device_management::deliver_departure(
                 &members.node,
                 &resources,
-                &mut last,
+                &mut departure_last,
             )
             .await;
             continue;
         }
-        let (waiting, _) = resources.background_contact_schedule();
-        let peers = eligible
-            .iter()
-            .copied()
-            .filter(|peer| !waiting.contains_key(peer));
-        let Some(peer) = next_member_sync_peer(peers, last) else {
+        let (wake_peers, sync_all_gen) = resources.take_sync_wake_state();
+        tracker.observe_wakes(wake_peers, sync_all_gen, &eligible);
+
+        let live_fused: BTreeMap<EndpointId, usize> = gate
+            .live_member_connections()
+            .into_iter()
+            .filter(|connection| connection.alpn() == crate::native_network::FUSED_MEMBER_ALPN)
+            .map(|connection| (connection.remote_id(), connection.stable_id()))
+            .collect();
+        tracker.observe_live_sessions(&live_fused, &eligible);
+
+        let (net_policy, signed_policy) = network_policy.current_policy_and_signed().await;
+        let current_policy_rev = signed_policy
+            .as_ref()
+            .map_or(net_policy.revision, |signed| signed.revision);
+        let store_rev = store_changes.borrow_and_update().revision;
+        let gate_rev = revision.unwrap_or(0);
+        let current_member_epoch = MemberSyncEpoch {
+            gate_revision: gate_rev,
+            store_revision: store_rev,
+        };
+        let now = tokio::time::Instant::now();
+
+        let Some(action) = tracker.next_action(
+            &eligible,
+            &live_fused,
+            current_policy_rev,
+            current_member_epoch,
+            now,
+            |peer| resources.offline_backed_off(peer),
+            |peer| resources.contact_ready(peer, ContactClass::Recovery),
+        ) else {
             continue;
         };
-        last = Some(peer);
-        let _ = crate::native_network_policy::sync_policy_with_peer(
-            peer,
-            &members.node,
-            &resources,
-            &network_policy,
-            None,
-            ContactClass::Background,
-        )
-        .await;
-        if check_removal.remove(&peer) {
-            let _ = crate::native_device_management::receive_removal_notice(
-                members.node.clone(),
-                members.policies.clone(),
-                members.files.clone(),
-                &resources,
-                iroh::EndpointAddr::new(peer),
-                ContactClass::Background,
-                &removal_commits,
-            )
-            .await;
-            continue;
-        }
-        let deadline = resources.contact_deadline();
-        let Ok((connection, attempt)) = resources
-            .connect_data_attempt(
-                iroh::EndpointAddr::new(peer),
-                crate::service_policy::POLICY_ALPN,
-                ContactClass::Background,
-                deadline,
-            )
-            .await
-        else {
-            check_removal.insert(peer);
-            continue;
-        };
-        // Keep transport expiry outside the durable management transaction.
-        let result = crate::native_services::sync_member(
-            &connection,
-            &policy,
-            MemberSyncMode::Management,
-            deadline.into(),
-            &removal_commits,
-        )
-        .await;
-        connection.close(0u32.into(), b"member management exchange ended");
-        match result {
-            Ok(()) => attempt.succeeded(),
-            Err(error) => {
-                attempt.failed(error.to_string());
-                check_removal.insert(peer);
+
+        match action {
+            MemberSyncAction::CheckRemoval(peer) => {
+                let result = crate::native_device_management::receive_removal_notice(
+                    members.node.clone(),
+                    members.policies.clone(),
+                    members.files.clone(),
+                    &resources,
+                    iroh::EndpointAddr::new(peer),
+                    ContactClass::Recovery,
+                    &removal_commits,
+                )
+                .await;
+                let outcome = match result {
+                    Ok(_) => RemovalCheckOutcome::Completed,
+                    Err(_) => RemovalCheckOutcome::Deferred,
+                };
+                tracker.finish_removal_check(peer, outcome);
+            }
+            MemberSyncAction::SyncPeer {
+                peer,
+                active_session_id,
+            } => {
+                let policy_sync_result = crate::native_network_policy::sync_policy_with_peer(
+                    peer,
+                    &members.node,
+                    &resources,
+                    &network_policy,
+                    None,
+                    ContactClass::Background,
+                )
+                .await;
+                if policy_sync_result.is_err()
+                    || !resources.contact_ready(peer, ContactClass::Background)
+                {
+                    if resources
+                        .last_contact_cause(peer, ContactClass::Background)
+                        .as_deref()
+                        .is_some_and(is_rejection_cause)
+                    {
+                        tracker.mark_check_removal(peer);
+                        if resources.contact_ready(peer, ContactClass::Recovery) {
+                            immediate_retry = true;
+                        }
+                    }
+                    continue;
+                }
+                let deadline = resources.contact_deadline();
+                let (connection, attempt) = match resources
+                    .connect_data_attempt(
+                        iroh::EndpointAddr::new(peer),
+                        crate::service_policy::POLICY_ALPN,
+                        ContactClass::Background,
+                        deadline,
+                    )
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        if is_policy_rejection_requiring_removal_check(&error) {
+                            tracker.mark_check_removal(peer);
+                            if resources.contact_ready(peer, ContactClass::Recovery) {
+                                immediate_retry = true;
+                            }
+                        }
+                        continue;
+                    }
+                };
+                // Keep transport expiry outside the durable management transaction.
+                let result = crate::native_services::sync_member(
+                    &connection,
+                    &policy,
+                    MemberSyncMode::Management,
+                    deadline.into(),
+                    &removal_commits,
+                )
+                .await;
+                connection.close(0u32.into(), b"member management exchange ended");
+                match result {
+                    Ok(()) => {
+                        attempt.succeeded();
+                        let synced_policy_rev = if matches!(policy_sync_result, Ok(true)) {
+                            let (net_policy, signed_policy) =
+                                network_policy.current_policy_and_signed().await;
+                            signed_policy
+                                .as_ref()
+                                .map_or(net_policy.revision, |signed| signed.revision)
+                        } else {
+                            current_policy_rev
+                        };
+                        let synced_gate_rev =
+                            if let Some((updated_rev, updated_peers)) =
+                                gate.member_contact_snapshot(revision)
+                            {
+                                revision = Some(updated_rev);
+                                eligible = updated_peers;
+                                tracker.reconcile_membership(&eligible);
+                                updated_rev
+                            } else {
+                                gate_rev
+                            };
+                        let synced_store_rev = store_changes.borrow().revision;
+                        tracker.record_sync_success(
+                            peer,
+                            synced_policy_rev,
+                            MemberSyncEpoch {
+                                gate_revision: synced_gate_rev,
+                                store_revision: synced_store_rev,
+                            },
+                            tokio::time::Instant::now(),
+                            active_session_id,
+                        );
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        attempt.failed(message.clone());
+                        if !is_timeout_cause(&message) {
+                            tracker.mark_check_removal(peer);
+                            if resources.contact_ready(peer, ContactClass::Recovery) {
+                                immediate_retry = true;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -4893,6 +5283,210 @@ mod tests {
         exit_new.send(()).unwrap();
         exit_other.send(()).unwrap();
         registry.close_and_wait().await;
+    }
+
+    #[test]
+    fn member_sync_tracker_skips_steady_healthy_ticks_and_triggers_on_changes_or_new_session() {
+        let peer = iroh::SecretKey::from_bytes(&[0x41; 32]).public();
+        let eligible = std::collections::BTreeSet::from([peer]);
+        let mut live_fused = BTreeMap::from([(peer, 101usize)]);
+        let mut tracker = MemberSyncTracker::default();
+        let t0 = tokio::time::Instant::now();
+        let epoch0 = MemberSyncEpoch {
+            gate_revision: 1,
+            store_revision: 10,
+        };
+
+        tracker.observe_live_sessions(&live_fused, &eligible);
+        // Initial session triggers an immediate sync.
+        assert_eq!(
+            tracker.next_action(&eligible, &live_fused, 1, epoch0, t0, |_| false, |_| true),
+            Some(MemberSyncAction::SyncPeer {
+                peer,
+                active_session_id: Some(101),
+            })
+        );
+        tracker.record_sync_success(peer, 1, epoch0, t0, Some(101));
+
+        // 5s / 60s / 179s ticks with unchanged policy_rev & member_epoch skip repeat sync.
+        for secs in [5u64, 60, 179] {
+            assert_eq!(
+                tracker.next_action(
+                    &eligible,
+                    &live_fused,
+                    1,
+                    epoch0,
+                    t0 + Duration::from_secs(secs),
+                    |_| false,
+                    |_| true,
+                ),
+                None,
+                "healthy steady peer must skip sync at +{secs}s"
+            );
+        }
+
+        // At 180s steady anti-entropy fallback triggers one sync.
+        assert_eq!(
+            tracker.next_action(
+                &eligible,
+                &live_fused,
+                1,
+                epoch0,
+                t0 + STEADY_HEALTHY_SYNC_INTERVAL,
+                |_| false,
+                |_| true,
+            ),
+            Some(MemberSyncAction::SyncPeer {
+                peer,
+                active_session_id: Some(101),
+            })
+        );
+        let t1 = t0 + STEADY_HEALTHY_SYNC_INTERVAL;
+        tracker.record_sync_success(peer, 1, epoch0, t1, Some(101));
+
+        // Local policy revision bump triggers immediate sync.
+        assert_eq!(
+            tracker.next_action(
+                &eligible,
+                &live_fused,
+                2,
+                epoch0,
+                t1 + Duration::from_secs(5),
+                |_| false,
+                |_| true,
+            ),
+            Some(MemberSyncAction::SyncPeer {
+                peer,
+                active_session_id: Some(101),
+            })
+        );
+        tracker.record_sync_success(peer, 2, epoch0, t1 + Duration::from_secs(5), Some(101));
+
+        // Local membership/store epoch bump triggers immediate sync.
+        let epoch1 = MemberSyncEpoch {
+            gate_revision: 2,
+            store_revision: 11,
+        };
+        assert_eq!(
+            tracker.next_action(
+                &eligible,
+                &live_fused,
+                2,
+                epoch1,
+                t1 + Duration::from_secs(10),
+                |_| false,
+                |_| true,
+            ),
+            Some(MemberSyncAction::SyncPeer {
+                peer,
+                active_session_id: Some(101),
+            })
+        );
+        tracker.record_sync_success(peer, 2, epoch1, t1 + Duration::from_secs(10), Some(101));
+
+        // Re-established session (new stable_id) triggers immediate sync.
+        live_fused.insert(peer, 202);
+        tracker.observe_live_sessions(&live_fused, &eligible);
+        assert_eq!(
+            tracker.next_action(
+                &eligible,
+                &live_fused,
+                2,
+                epoch1,
+                t1 + Duration::from_secs(12),
+                |_| false,
+                |_| true,
+            ),
+            Some(MemberSyncAction::SyncPeer {
+                peer,
+                active_session_id: Some(202),
+            })
+        );
+    }
+
+    #[test]
+    fn member_sync_tracker_prioritizes_check_removal_over_policy_sync_and_never_starves_on_backoff()
+    {
+        use crate::{
+            connection_coordinator::ConnectError,
+            resources::ResourceContactError,
+        };
+
+        let peer = iroh::SecretKey::from_bytes(&[0x42; 32]).public();
+        let eligible = std::collections::BTreeSet::from([peer]);
+        let mut tracker = MemberSyncTracker::default();
+        let now = tokio::time::Instant::now();
+        let epoch = MemberSyncEpoch {
+            gate_revision: 1,
+            store_revision: 1,
+        };
+
+        // Pure timeout does NOT trigger check_removal; explicit rejection DOES.
+        assert!(!is_policy_rejection_requiring_removal_check(
+            &ResourceContactError::TemporarilyUnreachable {
+                retry_after: Duration::from_secs(4),
+                cause: Some("bounded contact attempt timed out".into()),
+            }
+        ));
+        assert!(!is_policy_rejection_requiring_removal_check(
+            &ResourceContactError::PathBudget(ConnectError::DeadlineExceeded)
+        ));
+        assert!(is_policy_rejection_requiring_removal_check(
+            &ResourceContactError::PathBudget(ConnectError::IdentityOrAdmissionRejected)
+        ));
+        assert!(is_policy_rejection_requiring_removal_check(
+            &ResourceContactError::TemporarilyUnreachable {
+                retry_after: Duration::from_secs(1),
+                cause: Some("identity or admission rejected".into()),
+            }
+        ));
+
+        // Active FUSED_MEMBER_ALPN session disconnecting abnormally inserts peer into check_removal.
+        let live = BTreeMap::from([(peer, 77usize)]);
+        tracker.observe_live_sessions(&live, &eligible);
+        let empty = BTreeMap::new();
+        tracker.observe_live_sessions(&empty, &eligible);
+        assert!(tracker.check_removal.contains(&peer));
+
+        // Even while Background/Standby is in 300s offline backoff, check_removal runs FIRST via Recovery.
+        assert_eq!(
+            tracker.next_action(
+                &eligible,
+                &empty,
+                1,
+                epoch,
+                now,
+                |_| true, // Background/Standby backed off!
+                |_| true, // Recovery ready!
+            ),
+            Some(MemberSyncAction::CheckRemoval(peer))
+        );
+
+        // If Recovery is deferred/backed off and no wire request completed, peer MUST stay in check_removal.
+        tracker.finish_removal_check(peer, RemovalCheckOutcome::Deferred);
+        assert!(tracker.check_removal.contains(&peer));
+        assert_eq!(
+            tracker.next_action(&eligible, &empty, 1, epoch, now, |_| true, |_| false),
+            None
+        );
+        assert!(
+            tracker.check_removal.contains(&peer),
+            "skipped check_removal due to backoff must never drop peer"
+        );
+
+        // Once Recovery is ready and completes on the wire, peer is removed from check_removal.
+        assert_eq!(
+            tracker.next_action(&eligible, &empty, 1, epoch, now, |_| true, |_| true),
+            Some(MemberSyncAction::CheckRemoval(peer))
+        );
+        tracker.finish_removal_check(peer, RemovalCheckOutcome::Completed);
+        assert!(!tracker.check_removal.contains(&peer));
+
+        // Offline peer without active session shares offline backoff and is skipped for SyncPeer.
+        assert_eq!(
+            tracker.next_action(&eligible, &empty, 1, epoch, now, |_| true, |_| true),
+            None
+        );
     }
 }
 

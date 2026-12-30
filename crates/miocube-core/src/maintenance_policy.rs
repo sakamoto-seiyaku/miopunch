@@ -191,6 +191,22 @@ pub async fn run_ping_rounds<T, F>(
     }
 }
 
+/// Applies symmetric `±jitter_percent` millisecond jitter to `delay` (clamped
+/// to at least 1 ms when `delay` is non-zero).
+pub fn jittered_delay(delay: std::time::Duration, jitter_percent: u8) -> std::time::Duration {
+    if jitter_percent == 0 || delay.is_zero() {
+        return delay;
+    }
+    let delay_ms = delay.as_millis().min(u64::MAX as u128) as u64;
+    if delay_ms == 0 {
+        return delay;
+    }
+    let span = (delay_ms.saturating_mul(u64::from(jitter_percent)) / 100).max(1);
+    let range = span.saturating_mul(2).saturating_add(1);
+    let offset = rand::random::<u64>() % range;
+    std::time::Duration::from_millis(delay_ms.saturating_sub(span).saturating_add(offset).max(1))
+}
+
 /// Standby decisions use elapsed time supplied by the host. A dial is a
 /// reservation, not a task: the host starts and cancels its own waiters.
 pub mod standby {
@@ -205,14 +221,17 @@ pub mod standby {
         pub base: Duration,
         pub cap: Duration,
         pub back_off_on_disconnect: bool,
+        pub jitter_percent: u8,
     }
 
     impl RetryPolicy {
-        // Native retries a lost session at the next exploration tick.
+        // Native retries a lost session at the next exploration tick, backing
+        // off exponentially up to 300s with ±20% jitter for offline peers.
         pub const NATIVE: Self = Self {
             base: Duration::from_secs(1),
-            cap: Duration::from_secs(32),
+            cap: Duration::from_secs(300),
             back_off_on_disconnect: false,
+            jitter_percent: 20,
         };
 
         pub fn browser(path_retry_base_ms: u64) -> Self {
@@ -220,6 +239,7 @@ pub mod standby {
                 base: Duration::from_millis(path_retry_base_ms),
                 cap: Duration::from_secs(60),
                 back_off_on_disconnect: true,
+                jitter_percent: 0,
             }
         }
 
@@ -227,10 +247,13 @@ pub mod standby {
             self.base.min(self.cap)
         }
 
-        fn after_failure(self, delay: Duration, now: Duration) -> State {
+        fn after_failure(self, delay: Duration, failures: u32, now: Duration) -> State {
+            let capped = delay.min(self.cap);
+            let scheduled = super::jittered_delay(capped, self.jitter_percent);
             State::Retry {
-                at: now.saturating_add(delay),
-                next_delay: delay.saturating_mul(2).min(self.cap),
+                at: now.saturating_add(scheduled),
+                next_delay: capped.saturating_mul(2).min(self.cap),
+                failures: failures.saturating_add(1),
             }
         }
     }
@@ -245,9 +268,17 @@ pub mod standby {
 
     #[derive(Clone, Copy)]
     enum State {
-        Dialing { serial: u64, delay: Duration },
+        Dialing {
+            serial: u64,
+            delay: Duration,
+            failures: u32,
+        },
         Live,
-        Retry { at: Duration, next_delay: Duration },
+        Retry {
+            at: Duration,
+            next_delay: Duration,
+            failures: u32,
+        },
     }
 
     pub struct Schedule<P> {
@@ -296,7 +327,7 @@ pub mod standby {
                     if !retry.back_off_on_disconnect {
                         return false;
                     }
-                    *state = retry.after_failure(retry.initial_delay(), now);
+                    *state = retry.after_failure(retry.initial_delay(), 0, now);
                 }
                 allowed
             });
@@ -345,37 +376,63 @@ pub mod standby {
             ready
         }
 
-        fn ready_delay(&self, peer: P, now: Duration) -> Option<Duration> {
+        fn ready_state(&self, peer: P, now: Duration) -> Option<(Duration, u32)> {
             match self.peers.get(&peer) {
-                None | Some(State::Live) => Some(self.retry.initial_delay()),
-                Some(State::Retry { at, next_delay }) if now >= *at => Some(*next_delay),
+                None | Some(State::Live) => Some((self.retry.initial_delay(), 0)),
+                Some(State::Retry {
+                    at,
+                    next_delay,
+                    failures,
+                }) if now >= *at => Some((*next_delay, *failures)),
                 _ => None,
             }
         }
 
         pub fn contact_ready(&self, peer: P, now: Duration) -> bool {
-            self.ready_delay(peer, now).is_some()
+            self.ready_state(peer, now).is_some()
+        }
+
+        pub fn is_backing_off(&self, peer: P, now: Duration) -> bool {
+            matches!(self.peers.get(&peer), Some(State::Retry { at, .. }) if now < *at)
+        }
+
+        pub fn consecutive_failures(&self, peer: P) -> u32 {
+            match self.peers.get(&peer) {
+                Some(State::Dialing { failures, .. } | State::Retry { failures, .. }) => *failures,
+                None | Some(State::Live) => 0,
+            }
         }
 
         /// A host-requested background acquisition shares the in-flight and
         /// retry guard, but may reuse a live session even with standby disabled.
         pub fn start_requested(&mut self, peer: P, now: Duration) -> Option<Dial<P>> {
-            let delay = self.ready_delay(peer, now)?;
+            let (delay, failures) = self.ready_state(peer, now)?;
             self.serial += 1;
             let serial = self.serial;
-            self.peers.insert(peer, State::Dialing { serial, delay });
+            self.peers.insert(
+                peer,
+                State::Dialing {
+                    serial,
+                    delay,
+                    failures,
+                },
+            );
             Some(Dial { peer, serial })
         }
 
         /// Returns false for a late result from an already retired owner.
         pub fn finished(&mut self, dial: Dial<P>, connected: bool, now: Duration) -> bool {
-            if let Some(State::Dialing { serial, delay }) = self.peers.get(&dial.peer).copied()
+            if let Some(State::Dialing {
+                serial,
+                delay,
+                failures,
+            }) = self.peers.get(&dial.peer).copied()
                 && serial == dial.serial
             {
                 let state = if connected {
                     State::Live
                 } else {
-                    self.retry.after_failure(delay, now)
+                    self.retry.after_failure(delay, failures, now)
                 };
                 self.peers.insert(dial.peer, state);
                 true
@@ -386,7 +443,11 @@ pub mod standby {
 
         /// Dropping an unfinished wait is not a failed contact.
         pub fn cancelled(&mut self, dial: Dial<P>) {
-            if let Some(State::Dialing { serial, delay }) = self.peers.get(&dial.peer).copied()
+            if let Some(State::Dialing {
+                serial,
+                delay,
+                failures,
+            }) = self.peers.get(&dial.peer).copied()
                 && serial == dial.serial
             {
                 self.peers.insert(
@@ -394,6 +455,7 @@ pub mod standby {
                     State::Retry {
                         at: Duration::ZERO,
                         next_delay: delay,
+                        failures,
                     },
                 );
             }
@@ -405,9 +467,30 @@ pub mod standby {
                 Some(State::Retry { .. }) => {
                     self.peers.remove(&peer);
                 }
-                Some(State::Dialing { delay, .. }) => *delay = self.retry.initial_delay(),
+                Some(State::Dialing {
+                    delay, failures, ..
+                }) => {
+                    *delay = self.retry.initial_delay();
+                    *failures = 0;
+                }
                 _ => {}
             }
+        }
+
+        /// Network transitions clear every peer's retry backoff without
+        /// aborting in-flight dials or live sessions.
+        pub fn reset_all_retries(&mut self) {
+            self.peers.retain(|_, state| match state {
+                State::Retry { .. } => false,
+                State::Dialing {
+                    delay, failures, ..
+                } => {
+                    *delay = self.retry.initial_delay();
+                    *failures = 0;
+                    true
+                }
+                State::Live => true,
+            });
         }
     }
 
@@ -502,22 +585,36 @@ pub mod standby {
 
         #[test]
         fn failures_double_to_the_host_cap_and_success_resets_the_delay() {
+            assert_eq!(RetryPolicy::NATIVE.cap, Duration::from_secs(300));
             for (policy, delays) in [
-                (RetryPolicy::NATIVE, [1, 2, 4, 8, 16, 32, 32]),
-                (RetryPolicy::browser(20_000), [20, 40, 60, 60, 60, 60, 60]),
+                (
+                    RetryPolicy::NATIVE,
+                    &[1u64, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300][..],
+                ),
+                (
+                    RetryPolicy::browser(20_000),
+                    &[20u64, 40, 60, 60, 60, 60, 60][..],
+                ),
             ] {
                 let mut schedule = Schedule::new(None, 1, policy);
                 let peers = [1].into();
                 let mut now = Duration::ZERO;
-                for delay in delays {
+                for (step, &delay) in delays.iter().enumerate() {
                     let dial = schedule.start_ready(&peers, 0, now)[0];
                     schedule.finished(dial, false, now);
-                    now += Duration::from_secs(delay);
-                    let early = now - Duration::from_millis(1);
+                    assert_eq!(schedule.consecutive_failures(1), (step + 1) as u32);
+                    let jitter = u64::from(policy.jitter_percent);
+                    let min_ms = delay * 1_000 * (100 - jitter) / 100;
+                    let max_ms = delay * 1_000 * (100 + jitter) / 100;
+                    let early = now + Duration::from_millis(min_ms) - Duration::from_millis(1);
+                    assert!(schedule.is_backing_off(1, early));
                     assert!(schedule.start_ready(&peers, 0, early).is_empty());
+                    now += Duration::from_millis(max_ms);
+                    assert!(!schedule.is_backing_off(1, now));
                 }
                 let dial = schedule.start_ready(&peers, 0, now)[0];
                 schedule.finished(dial, true, now);
+                assert_eq!(schedule.consecutive_failures(1), 0);
                 schedule.reconcile(&peers, &BTreeSet::new(), now);
                 if policy.back_off_on_disconnect {
                     let early = now + policy.base - Duration::from_millis(1);
@@ -526,6 +623,32 @@ pub mod standby {
                 }
                 assert_eq!(schedule.start_ready(&peers, 0, now)[0].peer, 1);
             }
+        }
+
+        #[test]
+        fn reset_all_retries_clears_native_300s_backoff_and_failure_counts() {
+            let mut schedule = Schedule::new(None, 2, RetryPolicy::NATIVE);
+            let peers = [1, 2].into();
+            let mut now = Duration::ZERO;
+            for _ in 0..10 {
+                let dial = schedule.start_ready(&[1].into(), 0, now)[0];
+                schedule.finished(dial, false, now);
+                now += Duration::from_secs(360);
+            }
+            assert!(schedule.consecutive_failures(1) >= 10);
+            let dial = schedule.start_ready(&[1].into(), 0, now)[0];
+            schedule.finished(dial, false, now);
+            assert!(schedule.is_backing_off(1, now + Duration::from_secs(239)));
+
+            let live_dial = schedule.start_ready(&[2].into(), 0, now)[0];
+            schedule.reset_all_retries();
+            assert!(!schedule.is_backing_off(1, now));
+            assert_eq!(schedule.consecutive_failures(1), 0);
+            assert!(schedule.contact_ready(1, now));
+            // In-flight dial for peer 2 is preserved.
+            assert!(!schedule.contact_ready(2, now));
+            assert!(schedule.finished(live_dial, true, now));
+            assert_eq!(schedule.start_ready(&peers, 1, now)[0].peer, 1);
         }
 
         #[test]

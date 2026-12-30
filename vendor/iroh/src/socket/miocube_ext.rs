@@ -2330,6 +2330,58 @@ impl EndpointInner {
         }
         res
     }
+
+    /// Publishes primary-socket UDP address observations (e.g. HTTP/3 over the
+    /// endpoint's main UDP socket) into `udp_observation` and `direct_addrs`,
+    /// merging only the supplied IP families while preserving any fresh
+    /// observation on the other family and keeping QAD/STUN fallbacks intact.
+    #[cfg(not(wasm_browser))]
+    pub(crate) async fn publish_main_socket_observation(
+        &self,
+        ipv4: Option<std::net::SocketAddrV4>,
+        ipv6: Option<std::net::SocketAddrV6>,
+        mapping_varies_by_dest_ipv4: Option<bool>,
+        mapping_varies_by_dest_ipv6: Option<bool>,
+    ) -> bool {
+        if self.sock.shutdown.is_closed() {
+            return false;
+        }
+        let ipv4 = ipv4
+            .filter(|addr| !is_excluded_virtual_ip(IpAddr::V4(*addr.ip())) && addr.port() != 0);
+        let ipv6 = ipv6
+            .filter(|addr| !is_excluded_virtual_ip(IpAddr::V6(*addr.ip())) && addr.port() != 0);
+        if ipv4.is_none() && ipv6.is_none() {
+            return false;
+        }
+        let mut report = self.sock.net_report.get().0.unwrap_or_default();
+        if let Some(v4) = ipv4 {
+            report.global_v4 = Some(v4);
+            report.udp_v4 = true;
+            report.mapping_varies_by_dest_ipv4 = mapping_varies_by_dest_ipv4;
+        }
+        if let Some(v6) = ipv6 {
+            report.global_v6 = Some(v6);
+            report.udp_v6 = true;
+            report.mapping_varies_by_dest_ipv6 = mapping_varies_by_dest_ipv6;
+        }
+        filter_observation_report(&mut report);
+        if report.global_v4.is_none() && report.global_v6.is_none() {
+            return false;
+        }
+        self.sock
+            .ipv6_reported
+            .store(report.udp_v6, Ordering::Relaxed);
+        self.sock.publish_observation_report(&report);
+        self.sock
+            .net_report
+            .set((Some(report), UpdateReason::Periodic))
+            .ok();
+        let _ = self
+            .actor_sender
+            .send(ActorMessage::DirectAddrRefresh)
+            .await;
+        true
+    }
 }
 
 impl Actor {

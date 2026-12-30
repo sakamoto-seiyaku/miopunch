@@ -27,6 +27,11 @@ pub(crate) struct MtuDiscovery {
     /// paths). Prevents DPLPMTUD from ever probing upward past this cap across search rounds
     /// and interval refreshes.
     hard_upper_bound: Option<u16>,
+    /// Dynamic local egress UDP payload cap (IPv4 + IPv6) from the local interface MTU
+    /// resolver. Participates only in `effective_peer_max()` clamping; never enables sub-base
+    /// PLPMTU, is never consumed by `.take()`, and supports bidirectional refresh across
+    /// network changes.
+    local_egress_cap: Option<u16>,
     /// Validation padding / MTU size at which each in-flight on-path `PATH_CHALLENGE` token was
     /// transmitted, so a late response to an earlier `>= 1200B` challenge never confirms a
     /// subsequent `< 1200B` step-down.
@@ -75,6 +80,7 @@ impl MtuDiscovery {
             sub_base_floor: None,
             proven_sub_base_cap: None,
             hard_upper_bound: None,
+            local_egress_cap: None,
             challenge_sent_mtus: Vec::new(),
         }
     }
@@ -151,6 +157,81 @@ impl MtuDiscovery {
         changed
     }
 
+    /// Updates the dynamic local egress UDP payload cap for this path (IPv4 and IPv6).
+    ///
+    /// Participates only in `effective_peer_max()` clamping without enabling sub-base PLPMTU
+    /// or being consumed across search rounds, and supports bidirectional refresh when the
+    /// underlying interface changes.
+    ///
+    /// Returns `true` if `current_mtu` was reduced.
+    pub(crate) fn set_local_egress_cap(&mut self, cap: Option<u16>) -> bool {
+        let min_legal = self
+            .proven_sub_base_cap
+            .unwrap_or(self.base_min_mtu)
+            .min(self.base_min_mtu);
+        let sanitized = cap.map(|c| c.max(min_legal));
+        if sanitized == self.local_egress_cap {
+            return false;
+        }
+        let prev_effective_max = self
+            .state
+            .as_ref()
+            .map(EnabledMtuDiscovery::effective_peer_max);
+        self.local_egress_cap = sanitized;
+
+        let mut mtu_changed = false;
+        if let Some(cap) = sanitized
+            && cap < self.current_mtu
+        {
+            self.current_mtu = cap;
+            self.black_hole_detector.acked_mtu = self.black_hole_detector.acked_mtu.min(cap);
+            self.black_hole_detector.suspicious_loss_bursts.clear();
+            self.black_hole_detector.current_loss_burst = None;
+            mtu_changed = true;
+        }
+
+        if let Some(state) = self.state.as_mut() {
+            state.local_egress_cap = sanitized;
+            let new_effective_max = state.effective_peer_max();
+            match &mut state.phase {
+                Phase::Initial => {}
+                Phase::Searching(search) => {
+                    search.lower_bound = search
+                        .lower_bound
+                        .min(self.current_mtu)
+                        .min(new_effective_max);
+                    if prev_effective_max.is_some_and(|prev| new_effective_max > prev) {
+                        search.upper_bound = state
+                            .config
+                            .upper_bound
+                            .clamp(search.lower_bound, new_effective_max);
+                        search.lost_probe_count = 0;
+                    } else {
+                        search.upper_bound = search
+                            .upper_bound
+                            .min(new_effective_max)
+                            .max(search.lower_bound);
+                        if search.last_probed_mtu > new_effective_max {
+                            search.last_probed_mtu = search.lower_bound;
+                            search.lost_probe_count = 0;
+                        }
+                    }
+                }
+                Phase::Complete(_) => {
+                    let target_upper = state.config.upper_bound.min(new_effective_max);
+                    if prev_effective_max.is_some_and(|prev| new_effective_max > prev)
+                        && target_upper.saturating_sub(self.current_mtu)
+                            >= state.config.minimum_change
+                    {
+                        state.phase = Phase::Initial;
+                    }
+                }
+            }
+        }
+
+        mtu_changed
+    }
+
     /// Confirms a proven `< BASE_PLPMTU` capacity for this path (e.g., when a `< 1200B`
     /// `PATH_CHALLENGE` receives a matching `PATH_RESPONSE`, or when mirroring an authenticated
     /// peer `< 1200B` validation packet).
@@ -221,6 +302,9 @@ impl MtuDiscovery {
         let restored = self.base_min_mtu.max(crate::MIN_INITIAL_SIZE);
         let restored = self
             .hard_upper_bound
+            .map_or(restored, |cap| restored.min(cap));
+        let restored = self
+            .local_egress_cap
             .map_or(restored, |cap| restored.min(cap));
         let target = if let Some(state) = self.state.as_ref() {
             restored.min(state.effective_peer_max())
@@ -373,11 +457,14 @@ impl MtuDiscovery {
     /// Notifies the [`MtuDiscovery`] that the peer's `max_udp_payload_size` transport parameter has
     /// been received
     pub(crate) fn on_peer_max_udp_payload_size_received(&mut self, peer_max_udp_payload_size: u16) {
-        let effective_peer_max = self
+        let hard_clamped_peer_max = self
             .hard_upper_bound
             .map_or(peer_max_udp_payload_size, |cap| {
                 peer_max_udp_payload_size.min(cap)
             });
+        let effective_peer_max = self
+            .local_egress_cap
+            .map_or(hard_clamped_peer_max, |cap| hard_clamped_peer_max.min(cap));
         self.current_mtu = self.current_mtu.min(effective_peer_max);
 
         if let Some(state) = self.state.as_mut() {
@@ -389,7 +476,7 @@ impl MtuDiscovery {
                 !matches!(state.phase, Phase::Searching(_)),
                 "Transport parameters received after MTU probing started"
             );
-            state.peer_max_udp_payload_size = effective_peer_max;
+            state.peer_max_udp_payload_size = hard_clamped_peer_max;
         }
     }
 
@@ -486,6 +573,9 @@ struct EnabledMtuDiscovery {
     initial_upper_bound: Option<u16>,
     /// Permanent per-path PLPMTU ceiling (e.g. `1160` bytes for `miortc` paths).
     hard_upper_bound: Option<u16>,
+    /// Dynamic local egress UDP payload cap (IPv4 + IPv6); never consumed on search start and
+    /// supports bidirectional refresh across network changes.
+    local_egress_cap: Option<u16>,
 }
 
 impl EnabledMtuDiscovery {
@@ -496,14 +586,17 @@ impl EnabledMtuDiscovery {
             config,
             initial_upper_bound: None,
             hard_upper_bound: None,
+            local_egress_cap: None,
         }
     }
 
     fn effective_peer_max(&self) -> u16 {
-        self.hard_upper_bound
+        let max = self
+            .hard_upper_bound
             .map_or(self.peer_max_udp_payload_size, |cap| {
                 self.peer_max_udp_payload_size.min(cap)
-            })
+            });
+        self.local_egress_cap.map_or(max, |cap| max.min(cap))
     }
 
     /// Returns the amount of bytes that should be sent as an MTU probe, if any.
@@ -579,11 +672,12 @@ impl EnabledMtuDiscovery {
     ///
     /// [`SpaceId::Data`]: crate::packet::SpaceId
     fn on_probe_acked(&mut self, pn: u64) -> Option<u16> {
+        let effective_max = self.effective_peer_max();
         match &mut self.phase {
             Phase::Searching(state) if state.in_flight_probe == Some(pn) => {
                 state.in_flight_probe = None;
                 state.lost_probe_count = 0;
-                Some(state.last_probed_mtu)
+                Some(state.last_probed_mtu.min(effective_max))
             }
             _ => None,
         }
@@ -1642,5 +1736,56 @@ mod tests {
             pn += 1;
         }
         assert!(mtud.current_mtu() <= 1160);
+    }
+
+    #[test]
+    fn local_egress_cap_clamps_without_sub_base_and_refreshes_bidirectionally() {
+        let now = Instant::now();
+        let mut config = MtuDiscoveryConfig::default();
+        config.upper_bound(1500);
+        let interval = config.interval;
+        let mut mtud = MtuDiscovery::new(1200, 1200, Some(1500), config);
+
+        // Setting a dynamic local egress cap of 1352B (e.g. IPv6 WLAN MTU 1400) must clamp
+        // probes without enabling sub-base PLPMTU.
+        assert!(!mtud.set_local_egress_cap(Some(1352)));
+        assert_eq!(mtud.sub_base_floor, None);
+        let probed_v6 = drive_to_completion(&mut mtud, now, 1500);
+        assert!(!probed_v6.is_empty());
+        assert!(probed_v6.iter().all(|&p| p <= 1352));
+        assert_eq!(mtud.current_mtu(), 1352);
+        assert!(completed(&mtud));
+
+        // Unlike `initial_upper_bound`, `local_egress_cap` is NOT consumed by `.take()` across
+        // interval refreshes.
+        let after_interval = now + interval + Duration::from_secs(1);
+        assert_eq!(mtud.poll_transmit(after_interval, 200), None);
+        assert_eq!(mtud.current_mtu(), 1352);
+
+        // Switching to a higher-MTU link (e.g. IPv4 PPPoE 1464B) raises the ceiling immediately.
+        assert!(!mtud.set_local_egress_cap(Some(1464)));
+        let probed_v4 = drive_to_completion(&mut mtud, after_interval, 1500);
+        assert!(!probed_v4.is_empty());
+        assert!(probed_v4.iter().all(|&p| p > 1352 && p <= 1464));
+        assert_eq!(mtud.current_mtu(), 1464);
+
+        // Switching back to a narrower link lowers `current_mtu` immediately and suppresses probes.
+        assert!(mtud.set_local_egress_cap(Some(1352)));
+        assert_eq!(mtud.current_mtu(), 1352);
+        assert_eq!(mtud.poll_transmit(after_interval, 300), None);
+
+        // Clearing `local_egress_cap` (`None` / Unknown) restores upward probing to config upper_bound.
+        assert!(!mtud.set_local_egress_cap(None));
+        let probed_unclamped = drive_to_completion(&mut mtud, after_interval, 1500);
+        assert!(!probed_unclamped.is_empty());
+        assert!(probed_unclamped.iter().all(|&p| p <= 1500));
+        assert_eq!(mtud.current_mtu(), 1500);
+
+        // A sub-1200 local cap when sub-base is not enabled clamps at `base_min_mtu` (1200B)
+        // and never triggers `enable_sub_base_plpmtu`.
+        assert!(mtud.set_local_egress_cap(Some(1100)));
+        assert_eq!(mtud.sub_base_floor, None);
+        assert_eq!(mtud.current_mtu(), 1200);
+        assert_eq!(mtud.poll_transmit(after_interval, 400), None);
     }
 }

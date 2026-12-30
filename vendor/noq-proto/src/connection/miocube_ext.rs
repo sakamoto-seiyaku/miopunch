@@ -498,7 +498,9 @@ impl Connection {
         );
     }
     pub(super) fn is_sub_base_plpmtu_eligible(&self, network_path: FourTuple) -> bool {
-        if !self.config.allow_sub_base_plpmtu {
+        if !self.config.allow_sub_base_plpmtu
+            || network_path.remote.ip().to_canonical().is_ipv6()
+        {
             return false;
         }
         !matches!(
@@ -510,20 +512,64 @@ impl Connection {
         )
     }
 
-    pub(super) fn query_local_egress_cap(&self, network_path: FourTuple) -> Option<u16> {
-        if !self.config.allow_sub_base_plpmtu {
-            return None;
-        }
+    /// Queries the local egress UDP payload cap for any real IP path (IPv4 and IPv6)
+    /// whenever the configured resolver returns [`crate::config::EgressMtuHint::Known`].
+    pub(super) fn query_local_egress_cap_all(&self, network_path: FourTuple) -> Option<u16> {
         match self
             .config
             .egress_udp_payload_cap
             .as_ref()
             .map(|resolver| resolver(network_path))
         {
-            Some(crate::config::EgressMtuHint::Known(cap)) if cap < MIN_INITIAL_SIZE => {
-                Some(cap.max(SUB_BASE_PLPMTU_FLOOR))
-            }
+            Some(crate::config::EgressMtuHint::Known(cap)) => Some(cap),
             _ => None,
+        }
+    }
+
+    pub(super) fn query_local_egress_cap(&self, network_path: FourTuple) -> Option<u16> {
+        if !self.is_sub_base_plpmtu_eligible(network_path) {
+            return None;
+        }
+        match self.query_local_egress_cap_all(network_path) {
+            Some(cap) if cap < MIN_INITIAL_SIZE => Some(cap.max(SUB_BASE_PLPMTU_FLOOR)),
+            _ => None,
+        }
+    }
+
+    /// Synchronizes a live path's dynamic `local_egress_cap` (IPv4 + IPv6) without enabling
+    /// sub-base PLPMTU for IPv6 or `PathId::ZERO`.
+    pub(super) fn sync_path_local_egress_cap(&mut self, path_id: PathId) {
+        let Some(network_path) = self.path(path_id).map(|p| p.network_path) else {
+            return;
+        };
+        if is_miortc_network_path(network_path) {
+            return;
+        }
+        let local_cap = self.query_local_egress_cap_all(network_path);
+        let sub_base_eligible = path_id != PathId::ZERO
+            && self.state.is_established()
+            && self.is_sub_base_plpmtu_eligible(network_path);
+        let mut mtu_changed = false;
+        if let Some(path) = self.path_mut(path_id) {
+            if sub_base_eligible
+                && let Some(cap) = local_cap
+                && cap < MIN_INITIAL_SIZE
+                && path
+                    .mtud
+                    .set_initial_cap(cap, SUB_BASE_PLPMTU_FLOOR, false)
+            {
+                let new_mtu = path.mtud.current_mtu();
+                path.congestion.on_mtu_update(new_mtu);
+                mtu_changed = true;
+            }
+            if path.mtud.set_local_egress_cap(local_cap) {
+                let new_mtu = path.mtud.current_mtu();
+                path.congestion.on_mtu_update(new_mtu);
+                mtu_changed = true;
+            }
+        }
+        if mtu_changed {
+            self.reconcile_datagram_budget();
         }
     }
 
@@ -562,7 +608,7 @@ impl Connection {
     }
 
     pub(super) fn record_low_mtu_cap(&mut self, network_path: FourTuple, cap: u16, now: Instant) {
-        if !self.config.allow_sub_base_plpmtu || cap >= MIN_INITIAL_SIZE {
+        if !self.is_sub_base_plpmtu_eligible(network_path) || cap >= MIN_INITIAL_SIZE {
             return;
         }
         let clamped = cap.max(SUB_BASE_PLPMTU_FLOOR);
@@ -602,10 +648,12 @@ impl Connection {
 
     /// Select the padding target for an off-path `PATH_RESPONSE` to `network_path`.
     ///
-    /// Keeps normal `>= 1200B` paths at `MIN_INITIAL_SIZE` (1200B) for the first two responses
-    /// (`prev_sent < 2`, matching initiator `PathChallengeLost` `prior_losses >= 2`), while using
-    /// the 0-RTT local egress cap if `< 1200B`, or stepping down along RFC 8899 `MIN_PLPMTU`
-    /// steps on subsequent retries / prior `EMSGSIZE`.
+    /// IPv6 paths always stay at `MIN_INITIAL_SIZE` (1200B). On eligible IPv4 paths, uses any
+    /// hard evidence (`Known(cap) < 1200`, synchronous `EMSGSIZE`, or peer `< 1200B`
+    /// validation packet) immediately; without hard evidence, keeps the first four responses
+    /// (`prev_sent < 4`) at `1200B` and tries RFC 8899 step-down sizes from the 5th response
+    /// onward without recording into `low_mtu_tuples.cap` until confirmed by a subsequent
+    /// authenticated peer packet.
     pub(super) fn next_off_path_response_pad_size(
         &mut self,
         network_path: FourTuple,
@@ -627,16 +675,17 @@ impl Connection {
         if let Some(cap) = state.cap {
             return cap.max(SUB_BASE_PLPMTU_FLOOR).min(MIN_INITIAL_SIZE);
         }
-        if prev_sent < 2 {
+        if prev_sent < 4 {
             MIN_INITIAL_SIZE
         } else {
-            let idx = usize::from(prev_sent - 2).min(SUB_BASE_PLPMTU_STEPS.len() - 1);
+            let idx = usize::from(prev_sent - 4).min(SUB_BASE_PLPMTU_STEPS.len() - 1);
             SUB_BASE_PLPMTU_STEPS[idx]
         }
     }
 
     /// Validation padding target for on-path `PATH_CHALLENGE` / `PATH_RESPONSE` /
-    /// `ReturnConfirmation` on `path_id`. Never reduces `Initial` or pre-established paths.
+    /// `ReturnConfirmation` on `path_id`. Never reduces `Initial`, pre-established, or IPv6
+    /// paths below `MIN_INITIAL_SIZE`.
     pub(super) fn effective_validation_pad_size(&self, path_id: PathId) -> u16 {
         if !self.config.allow_sub_base_plpmtu
             || !self.state.is_established()
@@ -644,8 +693,13 @@ impl Connection {
         {
             return MIN_INITIAL_SIZE;
         }
-        self.path(path_id)
-            .map_or(MIN_INITIAL_SIZE, |p| p.current_mtu())
+        let Some(path) = self.path(path_id) else {
+            return MIN_INITIAL_SIZE;
+        };
+        if path.network_path.remote.ip().to_canonical().is_ipv6() {
+            return MIN_INITIAL_SIZE;
+        }
+        path.current_mtu()
             .min(MIN_INITIAL_SIZE)
             .max(SUB_BASE_PLPMTU_FLOOR)
     }
@@ -697,12 +751,44 @@ impl Connection {
 
         let mut updated_any = false;
         let mut lowered_cap: Option<u16> = None;
+        let mut retracted_probe_paths = Vec::new();
         for (&path_id, path_state) in &mut self.paths {
             if self.abandoned_paths.contains(&path_id) {
                 continue;
             }
             if Self::canonical_nat_mapping(path_state.data.network_path) != canonical {
                 continue;
+            }
+            // Read the in-flight MTU probe PN before `mtud.on_msg_too_big(...)` clears it so
+            // a synchronous local `EMSGSIZE` on a pure MTU probe can be retracted cleanly
+            // without touching normal STREAM/retransmit packets or rewinding `next_packet_number`.
+            let probe_pn = path_state.data.mtud.in_flight_mtu_probe();
+            if let Some(pn) = probe_pn
+                && let Some(space) = self.spaces[SpaceId::Data].path_space_mut(path_id)
+                && space
+                    .sent_packets
+                    .get(pn)
+                    .is_some_and(|pkt| pkt.is_mtud_probe && pkt.size == failed_len)
+                && let Some(pkt) = space.take(pn)
+            {
+                path_state.remove_in_flight(&pkt);
+                let stats = self.path_stats.get_mut(path_id);
+                stats.sent_packets = stats.sent_packets.saturating_sub(1);
+                stats.sent_bytes = stats.sent_bytes.saturating_sub(u64::from(pkt.size));
+                stats.sent_plpmtud_probes = stats.sent_plpmtud_probes.saturating_sub(1);
+                if pkt.ack_eliciting && pkt.size != 0 {
+                    path_state
+                        .data
+                        .congestion
+                        .on_packet_discarded(pn, pkt.size);
+                }
+                retracted_probe_paths.push(path_id);
+                debug!(
+                    %path_id,
+                    pn,
+                    failed_len,
+                    "retracted EMSGSIZE pure MTU probe before loss detection"
+                );
             }
             let floor = (allow_sub_base && path_id != PathId::ZERO).then_some(SUB_BASE_PLPMTU_FLOOR);
             if let Some(new_mtu) = path_state.data.mtud.on_msg_too_big(now, failed_len, floor) {
@@ -721,6 +807,9 @@ impl Connection {
                     "EMSGSIZE reduced path PLPMTU"
                 );
             }
+        }
+        for path_id in retracted_probe_paths {
+            self.set_loss_detection_timer(now, path_id);
         }
         if let Some(cap) = lowered_cap {
             self.record_low_mtu_cap(network_path, cap, now);
@@ -796,6 +885,12 @@ impl Connection {
         self.paths
             .get(&path_id)
             .map(|path| path.data.congestion.tracked_packets_len())
+    }
+    #[cfg(test)]
+    pub(crate) fn path_congestion_inflight_bytes(&self, path_id: PathId) -> Option<u64> {
+        self.paths
+            .get(&path_id)
+            .map(|path| path.data.congestion.tracked_inflight_bytes())
     }
     /// Queue one authenticated on-path confirmation on an established binding.
     #[doc(hidden)]

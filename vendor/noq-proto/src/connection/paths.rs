@@ -1036,6 +1036,8 @@ pub(super) struct InFlight {
     /// considered "in flight" by congestion control. However, if this is nonzero, bytes will
     /// always also be nonzero.
     pub(super) ack_eliciting: u64,
+    /// Number of in-flight ack-eliciting packets that are pure DPLPMTUD MTU probes.
+    pub(super) mtud_probes: u64,
 }
 
 impl InFlight {
@@ -1043,18 +1045,26 @@ impl InFlight {
         Self {
             bytes: 0,
             ack_eliciting: 0,
+            mtud_probes: 0,
         }
+    }
+
+    /// Number of in-flight ack-eliciting packets excluding pure DPLPMTUD probes.
+    pub(super) fn non_probe_ack_eliciting(&self) -> u64 {
+        self.ack_eliciting.saturating_sub(self.mtud_probes)
     }
 
     fn insert(&mut self, packet: &SentPacket) {
         self.bytes += u64::from(packet.size);
         self.ack_eliciting += u64::from(packet.ack_eliciting);
+        self.mtud_probes += u64::from(packet.ack_eliciting && packet.is_mtud_probe);
     }
 
     /// Update counters to account for a packet becoming acknowledged, lost, or abandoned
     fn remove(&mut self, packet: &SentPacket) {
         self.bytes -= u64::from(packet.size);
         self.ack_eliciting -= u64::from(packet.ack_eliciting);
+        self.mtud_probes -= u64::from(packet.ack_eliciting && packet.is_mtud_probe);
     }
 }
 

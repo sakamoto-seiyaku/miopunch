@@ -70,6 +70,12 @@ pub trait Controller: Send + Sync + core::fmt::Debug {
         0
     }
 
+    /// Internal tracked bytes in flight (for leak regression tests).
+    #[cfg(test)]
+    fn tracked_inflight_bytes(&self) -> u64 {
+        0
+    }
+
     /// Packets were deemed lost or marked congested
     ///
     /// `in_persistent_congestion` indicates whether all packets sent within the persistent
@@ -93,12 +99,14 @@ pub trait Controller: Send + Sync + core::fmt::Debug {
     fn on_packet_lost(&mut self, lost_bytes: u16, pn: u64, now: Instant) {}
 
     /// A previously sent packet was discarded without being acknowledged or triggering
-    /// congestion loss (e.g., a lost PLPMTUD probe or a discarded Initial/Handshake space).
+    /// congestion loss (e.g., a lost PLPMTUD probe, an `EMSGSIZE`-retracted pure MTU probe,
+    /// or a discarded Initial/Handshake space).
     ///
-    /// Implementations may reclaim internal per-packet tracking entries without altering
-    /// delivery rate, loss counters, or congestion window.
+    /// Implementations may reclaim internal per-packet tracking entries and subtract `bytes`
+    /// from tracked in-flight bytes without altering delivery rate, loss counters, or
+    /// congestion window.
     #[allow(unused_variables)]
-    fn on_packet_discarded(&mut self, _packet_number: u64) {}
+    fn on_packet_discarded(&mut self, _packet_number: u64, _bytes: u16) {}
 
     /// Packets were incorrectly deemed lost
     ///

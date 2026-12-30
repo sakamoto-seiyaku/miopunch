@@ -31,7 +31,7 @@
 //! [`RelayUrl`]: iroh_base::RelayUrl
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     str::FromStr,
     sync::{Arc, Mutex},
     time::Instant,
@@ -41,10 +41,10 @@ use iroh::{
     Endpoint,
     address_lookup::{
         AddrFilter, AddressLookup, AddressLookupBuilder, AddressLookupBuilderError, EndpointData,
-        EndpointInfo, Error as AddressLookupError, Item as AddressLookupItem,
+        EndpointInfo, Error as AddressLookupError, Item as AddressLookupItem, UserData,
     },
 };
-use iroh_base::{EndpointId, PublicKey};
+use iroh_base::{EndpointId, PublicKey, RelayUrl};
 use n0_future::{
     Stream,
     boxed::BoxStream,
@@ -75,6 +75,9 @@ const USER_DATA_ATTRIBUTE: &str = "user-data";
 /// How long we will wait before we stop attempting to resolve an endpoint ID to an address.
 const LOOKUP_DURATION: Duration = Duration::from_secs(10);
 const DISCOVERY_QUEUE_CAPACITY: usize = 1024;
+
+/// Minimum cooldown between cache-miss or passive-triggered active mDNS refreshes.
+const REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// The key of the attribute under which the `RelayUrl` is stored in
 /// the TXT record supported by swarm-discovery.
@@ -338,6 +341,7 @@ pub struct MdnsAddressLookupBuilder {
     advertise: bool,
     service_name: String,
     filter: AddrFilter,
+    steady_max_interval: Option<Duration>,
 }
 
 impl MdnsAddressLookupBuilder {
@@ -347,6 +351,7 @@ impl MdnsAddressLookupBuilder {
             advertise: true,
             service_name: N0_SERVICE_NAME.to_string(),
             filter: AddrFilter::default(),
+            steady_max_interval: None,
         }
     }
 
@@ -377,6 +382,14 @@ impl MdnsAddressLookupBuilder {
         self
     }
 
+    /// Sets the maximum steady-state query interval for the underlying mDNS discoverer.
+    ///
+    /// Defaults to `swarm-discovery`'s interactive cap (30 seconds).
+    pub fn steady_max_interval(mut self, max_interval: Duration) -> Self {
+        self.steady_max_interval = Some(max_interval);
+        self
+    }
+
     /// Builds an [`MdnsAddressLookup`] instance with the configured settings.
     ///
     /// # Errors
@@ -393,6 +406,7 @@ impl MdnsAddressLookupBuilder {
             self.advertise,
             self.service_name,
             self.filter,
+            self.steady_max_interval,
             Vec::new(),
             None,
         )
@@ -415,6 +429,7 @@ impl AddressLookupBuilder for MdnsAddressLookupBuilder {
             self.advertise,
             self.service_name,
             self.filter,
+            self.steady_max_interval,
             endpoint.bound_sockets(),
             Some(endpoint.interface_state()),
         )
@@ -461,6 +476,7 @@ impl MdnsAddressLookup {
         advertise: bool,
         service_name: String,
         filter: AddrFilter,
+        steady_max_interval: Option<Duration>,
         bindings: Vec<SocketAddr>,
         interfaces: Option<n0_watcher::Direct<netwatch::interfaces::State>>,
     ) -> Result<Self, AddressLookupBuilderError> {
@@ -475,6 +491,7 @@ impl MdnsAddressLookup {
             discovery.clone(),
             BTreeSet::new(),
             service_name,
+            steady_max_interval,
             &rt,
         )?;
 
@@ -500,17 +517,16 @@ impl MdnsAddressLookup {
                 Some(state) => state.get(),
                 None => netwatch::interfaces::State::new().await,
             };
-            configure_interfaces(&address_lookup, &initial);
+            let (mut last_ifaces, _) = configure_interfaces(&address_lookup, &initial, None);
+            let mut last_advertisement: Option<PublishedAdvertisement> = None;
 
-            // A multicast round covers every endpoint. Share the four fast
-            // intervals of new_interactive across a burst of local requests.
-            // A round on the previous network doesn't cover the new links.
-            let mut next_refresh = Instant::now();
-            let mut refresh = |network_changed: bool| {
-                let now = Instant::now();
-                if network_changed || now >= next_refresh {
-                    address_lookup.refresh();
-                    next_refresh = now + Duration::from_millis(4 * 700);
+            // A multicast round covers every endpoint. Coalesce non-forced
+            // refreshes behind a 30s steady-state cooldown while allowing real
+            // interface or LAN advertisement changes to refresh immediately.
+            let mut refresh_throttle = RefreshThrottle::new(REFRESH_COOLDOWN);
+            let mut maybe_refresh = |service: &DropGuard, network_changed: bool| {
+                if refresh_throttle.should_refresh(network_changed, Instant::now()) {
+                    service.refresh();
                 }
             };
 
@@ -536,12 +552,24 @@ impl MdnsAddressLookup {
                         }
                     } => {
                         if let Some(state) = changed {
-                            configure_interfaces(&address_lookup, &state);
-                            // Rebuild announcements even when EndpointData is equal.
-                            if let Some(data) = addrs_change.get() {
-                                publish_addresses(&address_lookup, data, &state, advertise, &bindings, &filter);
+                            let (next_ifaces, ifaces_changed) =
+                                configure_interfaces(&address_lookup, &state, Some(&last_ifaces));
+                            last_ifaces = next_ifaces;
+                            let mut adv_changed = false;
+                            if advertise
+                                && let Some(data) = addrs_change.get()
+                            {
+                                let next_adv =
+                                    prepare_advertisement(data, &state, &bindings, &filter);
+                                if last_advertisement.as_ref() != Some(&next_adv) {
+                                    apply_advertisement(&address_lookup, &next_adv);
+                                    last_advertisement = Some(next_adv);
+                                    adv_changed = true;
+                                }
                             }
-                            refresh(true);
+                            if ifaces_changed || adv_changed {
+                                maybe_refresh(&address_lookup, true);
+                            }
                         } else {
                             interfaces = None;
                         }
@@ -549,13 +577,18 @@ impl MdnsAddressLookup {
                     }
                     Ok(Some(data)) = addrs_change.updated() => {
                         tracing::trace!(?data, "Mdns address changed");
-                        let state = match &mut interfaces {
-                            Some(state) => state.get(),
-                            None => netwatch::interfaces::State::new().await,
-                        };
-                        configure_interfaces(&address_lookup, &state);
-                        publish_addresses(&address_lookup, data, &state, advertise, &bindings, &filter);
-                        refresh(true);
+                        if advertise {
+                            let state = match &mut interfaces {
+                                Some(state) => state.get(),
+                                None => netwatch::interfaces::State::new().await,
+                            };
+                            let next_adv = prepare_advertisement(data, &state, &bindings, &filter);
+                            if last_advertisement.as_ref() != Some(&next_adv) {
+                                apply_advertisement(&address_lookup, &next_adv);
+                                last_advertisement = Some(next_adv);
+                                maybe_refresh(&address_lookup, true);
+                            }
+                        }
                         continue;
                     }
                 };
@@ -564,7 +597,7 @@ impl MdnsAddressLookup {
                         error!("Mdns channel closed");
                         error!("closing Mdns");
                         timeouts.abort_all();
-                        address_lookup.remove_all();
+                        address_lookup.shutdown().await;
                         return;
                     }
                     Some(msg) => msg,
@@ -572,7 +605,7 @@ impl MdnsAddressLookup {
                 match msg {
                     Message::Discovery(DiscoveryUpdate::Reset) => {
                         reset_snapshots(&mut endpoint_addrs, &mut senders, &mut subscribers);
-                        refresh(false);
+                        maybe_refresh(&address_lookup, false);
                     }
                     Message::Discovery(DiscoveryUpdate::Peer(key, data)) => {
                         update_link(
@@ -587,7 +620,6 @@ impl MdnsAddressLookup {
                         if sender.is_closed() {
                             continue;
                         }
-                        refresh(false);
                         let id = last_id + 1;
                         last_id = id;
                         trace!(?endpoint_id, "Mdns Message::SendAddrs");
@@ -597,6 +629,8 @@ impl MdnsAddressLookup {
                         {
                             debug!(?item, "sending AddressLookupItem");
                             sender.send(Some(item.clone())).ok();
+                        } else {
+                            maybe_refresh(&address_lookup, false);
                         }
                         let query = sender.clone();
                         if let Some(senders_for_endpoint_id) = senders.get_mut(&endpoint_id) {
@@ -634,7 +668,7 @@ impl MdnsAddressLookup {
                             continue;
                         }
                         subscribers.push(subscriber);
-                        refresh(false);
+                        maybe_refresh(&address_lookup, false);
                     }
                 }
             }
@@ -665,6 +699,7 @@ impl MdnsAddressLookup {
         discovery: Arc<DiscoveryQueue>,
         socketaddrs: BTreeSet<SocketAddr>,
         service_name: String,
+        steady_max_interval: Option<Duration>,
         rt: &tokio::runtime::Handle,
     ) -> Result<DropGuard, AddressLookupBuilderError> {
         let callback = move |discovered: &str, peer: &Peer| {
@@ -684,6 +719,9 @@ impl MdnsAddressLookup {
         let mut discoverer = Discoverer::new_interactive(service_name, endpoint_id_str)
             .with_callback(callback)
             .with_ip_class(IpClass::Auto);
+        if let Some(steady_max_interval) = steady_max_interval {
+            discoverer = discoverer.with_steady_max_interval(steady_max_interval);
+        }
         if advertise {
             let addrs = MdnsAddressLookup::socketaddrs_to_addrs(socketaddrs.iter());
             for addr in addrs {
@@ -709,46 +747,165 @@ impl MdnsAddressLookup {
     }
 }
 
-fn publish_addresses(
-    address_lookup: &DropGuard,
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MulticastInterfaces {
+    v4: Vec<Ipv4Addr>,
+    v6: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PublishedAdvertisement {
+    addrs: BTreeSet<SocketAddr>,
+    relay_url: Option<RelayUrl>,
+    user_data: Option<UserData>,
+}
+
+#[derive(Debug)]
+struct RefreshThrottle {
+    cooldown: Duration,
+    last_refresh: Option<Instant>,
+}
+
+impl RefreshThrottle {
+    fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown,
+            last_refresh: None,
+        }
+    }
+
+    fn should_refresh(&mut self, force: bool, now: Instant) -> bool {
+        if force
+            || self
+                .last_refresh
+                .is_none_or(|last| now.saturating_duration_since(last) >= self.cooldown)
+        {
+            self.last_refresh = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn sort_interfaces_canonically(
+    state: &netwatch::interfaces::State,
+    ifaces: &mut [&netwatch::interfaces::Interface],
+) {
+    ifaces.sort_by(|a, b| {
+        (!state.is_default_route_interface(a))
+            .cmp(&!state.is_default_route_interface(b))
+            .then_with(|| a.index().cmp(&b.index()))
+            .then_with(|| a.name().cmp(b.name()))
+    });
+}
+
+fn collect_multicast_interface_lists(
+    interfaces: &[&netwatch::interfaces::Interface],
+) -> MulticastInterfaces {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for interface in interfaces {
+        let mut iface_v4 = BTreeSet::new();
+        let mut has_v6 = false;
+        for address in interface.addrs() {
+            match address {
+                netwatch::interfaces::IpNet::V4(net) => {
+                    iface_v4.insert(net.addr());
+                }
+                netwatch::interfaces::IpNet::V6 { .. } if interface.index() != 0 => {
+                    // Multicast membership names a link. Global and ULA
+                    // addresses correctly have scope zero, while their link
+                    // still has a usable interface index.
+                    has_v6 = true;
+                }
+                _ => {}
+            }
+        }
+        for addr in iface_v4 {
+            if !v4.contains(&addr) {
+                v4.push(addr);
+            }
+        }
+        if has_v6 && !v6.contains(&interface.index()) {
+            v6.push(interface.index());
+        }
+    }
+    MulticastInterfaces { v4, v6 }
+}
+
+/// Selects interfaces eligible for LAN mDNS multicast in canonical order
+/// (default-route link first). Falls back to running non-excluded, non-tunnel
+/// interfaces when strict filtering yields no usable IPv4 or IPv6 multicast link
+/// (e.g. isolated CI containers without a default route).
+fn select_multicast_interfaces<'a>(
+    state: &'a netwatch::interfaces::State,
+) -> (Vec<&'a netwatch::interfaces::Interface>, MulticastInterfaces) {
+    let mut strict: Vec<&netwatch::interfaces::Interface> = state
+        .interfaces
+        .values()
+        .filter(|iface| state.lan_multicast_interface_eligible(iface))
+        .collect();
+    sort_interfaces_canonically(state, &mut strict);
+    let strict_lists = collect_multicast_interface_lists(&strict);
+    if !strict_lists.v4.is_empty() || !strict_lists.v6.is_empty() {
+        return (strict, strict_lists);
+    }
+
+    let mut fallback: Vec<&netwatch::interfaces::Interface> = state
+        .interfaces
+        .values()
+        .filter(|iface| {
+            iface.is_running()
+                && !netwatch::interfaces::is_excluded_virtual_interface(iface)
+                && iface.kind() != netwatch::interfaces::InterfaceKind::Tunnel
+        })
+        .collect();
+    sort_interfaces_canonically(state, &mut fallback);
+    let fallback_lists = collect_multicast_interface_lists(&fallback);
+    (fallback, fallback_lists)
+}
+
+fn prepare_advertisement(
     data: EndpointData,
     interfaces: &netwatch::interfaces::State,
-    advertise: bool,
     bindings: &[SocketAddr],
     filter: &AddrFilter,
-) {
-    if !advertise {
-        return;
-    }
-    address_lookup.remove_all();
+) -> PublishedAdvertisement {
+    let (eligible_ifaces, _) = select_multicast_interfaces(interfaces);
+    let eligible_ips: BTreeSet<IpAddr> = eligible_ifaces
+        .iter()
+        .flat_map(|iface| iface.addrs().map(|net| net.addr().to_canonical()))
+        .collect();
+    let ineligible_ips: BTreeSet<IpAddr> = interfaces
+        .interfaces
+        .values()
+        .flat_map(|iface| iface.addrs().map(|net| net.addr().to_canonical()))
+        .filter(|ip| !eligible_ips.contains(ip))
+        .collect();
 
-    // apply user-supplied filter
     let mut data = data;
     for binding in bindings {
-        if let SocketAddr::V6(binding) = binding {
-            if binding.ip().is_unspecified() {
-                for interface in interfaces.interfaces.values().filter(|i| i.is_up()) {
-                    for address in interface.addrs() {
-                        if let netwatch::interfaces::IpNet::V6 {
-                            net,
+        if let SocketAddr::V6(binding) = binding
+            && binding.ip().is_unspecified()
+        {
+            for interface in &eligible_ifaces {
+                for address in interface.addrs() {
+                    if let netwatch::interfaces::IpNet::V6 {
+                        net,
+                        scope_id,
+                        flags,
+                    } = address
+                        && net.addr().is_unicast_link_local()
+                        && !flags.tentative
+                        && !flags.duplicated
+                    {
+                        data.add_ip_addrs(vec![SocketAddr::V6(std::net::SocketAddrV6::new(
+                            net.addr(),
+                            binding.port(),
+                            0,
                             scope_id,
-                            flags,
-                        } = address
-                        {
-                            if net.addr().is_unicast_link_local()
-                                && !flags.tentative
-                                && !flags.duplicated
-                            {
-                                data.add_ip_addrs(vec![SocketAddr::V6(
-                                    std::net::SocketAddrV6::new(
-                                        net.addr(),
-                                        binding.port(),
-                                        0,
-                                        scope_id,
-                                    ),
-                                )]);
-                            }
-                        }
+                        ))]);
                     }
                 }
             }
@@ -756,52 +913,76 @@ fn publish_addresses(
     }
 
     let data = data.apply_filter(filter).into_owned();
-    let addrs = MdnsAddressLookup::socketaddrs_to_addrs(data.ip_addrs());
-    for addr in addrs {
-        address_lookup.add(addr.0, addr.1)
-    }
-    if let Some(relay) = data.relay_urls().next()
-        && let Err(err) = address_lookup
-            .set_txt_attribute(RELAY_URL_ATTRIBUTE.to_string(), Some(relay.to_string()))
-    {
-        warn!("Failed to set the relay url in mDNS: {err:?}");
-    }
-    if let Some(user_data) = data.user_data()
-        && let Err(err) = address_lookup
-            .set_txt_attribute(USER_DATA_ATTRIBUTE.to_string(), Some(user_data.to_string()))
-    {
-        warn!("Failed to set the user-defined data in mDNS: {err:?}");
+    let has_bindings = !bindings.is_empty();
+    let addrs = data
+        .ip_addrs()
+        .copied()
+        .filter(|addr| {
+            let ip = addr.ip().to_canonical();
+            if ip.is_unspecified() || ip.is_loopback() || eligible_ips.contains(&ip) {
+                return true;
+            }
+            if ineligible_ips.contains(&ip) || netwatch::interfaces::is_excluded_virtual_ip(ip) {
+                return false;
+            }
+            // When bound to a live endpoint socket, drop non-local observed
+            // external addresses (e.g. QAD/STUN public IPv4 mappings) so
+            // external port jitter never triggers LAN mDNS republish storms.
+            !has_bindings
+        })
+        .collect();
+
+    PublishedAdvertisement {
+        addrs,
+        relay_url: data.relay_urls().next().cloned(),
+        user_data: data.user_data().cloned(),
     }
 }
 
-fn configure_interfaces(service: &DropGuard, state: &netwatch::interfaces::State) {
-    let mut v4 = Vec::new();
-    let mut v6 = Vec::new();
-    // An administratively up link without carrier cannot carry multicast.
-    // The monitor will add it when it starts running. Joining idle links
-    // ties up the discovery actor and consumes limited group memberships.
-    for interface in state.interfaces.values().filter(|i| i.is_running()) {
-        for address in interface.addrs() {
-            match address {
-                netwatch::interfaces::IpNet::V4(net) => {
-                    if !v4.contains(&net.addr()) {
-                        v4.push(net.addr());
-                    }
-                }
-                netwatch::interfaces::IpNet::V6 { .. } if interface.index() != 0 => {
-                    // Multicast membership names a link. Global and ULA
-                    // addresses correctly have scope zero, while their link
-                    // still has a usable interface index.
-                    if !v6.contains(&interface.index()) {
-                        v6.push(interface.index());
-                    }
-                }
-                _ => {}
+fn apply_advertisement(address_lookup: &DropGuard, adv: &PublishedAdvertisement) {
+    let addrs: Vec<(u16, Vec<IpAddr>)> =
+        MdnsAddressLookup::socketaddrs_to_addrs(adv.addrs.iter())
+            .into_iter()
+            .collect();
+    address_lookup.replace_addrs(addrs);
+    match &adv.relay_url {
+        Some(relay) => {
+            if let Err(err) = address_lookup
+                .set_txt_attribute(RELAY_URL_ATTRIBUTE.to_string(), Some(relay.to_string()))
+            {
+                warn!("Failed to set the relay url in mDNS: {err:?}");
             }
         }
+        None => address_lookup.remove_txt_attribute(RELAY_URL_ATTRIBUTE.to_string()),
     }
-    service.set_ipv4_interfaces(v4);
-    service.set_ipv6_interfaces(v6);
+    match &adv.user_data {
+        Some(user_data) => {
+            if let Err(err) = address_lookup.set_txt_attribute(
+                USER_DATA_ATTRIBUTE.to_string(),
+                Some(user_data.to_string()),
+            ) {
+                warn!("Failed to set the user-defined data in mDNS: {err:?}");
+            }
+        }
+        None => address_lookup.remove_txt_attribute(USER_DATA_ATTRIBUTE.to_string()),
+    }
+}
+
+fn configure_interfaces(
+    service: &DropGuard,
+    state: &netwatch::interfaces::State,
+    previous: Option<&MulticastInterfaces>,
+) -> (MulticastInterfaces, bool) {
+    let (_, current) = select_multicast_interfaces(state);
+    let v4_changed = previous.is_none_or(|prev| prev.v4 != current.v4);
+    let v6_changed = previous.is_none_or(|prev| prev.v6 != current.v6);
+    if v4_changed {
+        service.set_ipv4_interfaces(current.v4.clone());
+    }
+    if v6_changed {
+        service.set_ipv6_interfaces(current.v6.clone());
+    }
+    (current, v4_changed || v6_changed)
 }
 
 fn peer_data(peer: &Peer) -> EndpointData {
@@ -1052,5 +1233,269 @@ mod tests {
             events.try_recv().unwrap(),
             DiscoveryEvent::Expired { endpoint_id }
         );
+    }
+
+    fn test_interface(
+        name: &str,
+        index: u32,
+        kind: netwatch::interfaces::InterfaceKind,
+        is_up: bool,
+        is_default_route: bool,
+        addrs: Vec<netwatch::interfaces::IpNet>,
+    ) -> netwatch::interfaces::Interface {
+        netwatch::interfaces::Interface::from_spec(netwatch::interfaces::InterfaceSpec {
+            name: name.to_string(),
+            friendly_name: None,
+            description: None,
+            index,
+            is_up,
+            mac_addr: None,
+            addrs,
+            kind,
+            is_default_route,
+        })
+    }
+
+    #[test]
+    fn select_multicast_interfaces_filters_virtual_and_falls_back_when_empty() {
+        use netwatch::interfaces::{InterfaceKind, IpNet, Ipv4Net, Ipv6AddrFlags, Ipv6Net, State};
+
+        let eth0 = test_interface(
+            "eth0",
+            2,
+            InterfaceKind::Regular,
+            true,
+            true,
+            vec![
+                IpNet::V4(Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 10), 24).unwrap()),
+                IpNet::V6 {
+                    net: Ipv6Net::new("fe80::10".parse().unwrap(), 64).unwrap(),
+                    scope_id: 2,
+                    flags: Ipv6AddrFlags::default(),
+                },
+            ],
+        );
+        let wg0 = test_interface(
+            "wg0",
+            3,
+            InterfaceKind::Tunnel,
+            true,
+            false,
+            vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(100, 64, 0, 2), 32).unwrap(),
+            )],
+        );
+        let miocube0 = test_interface(
+            "miocube0",
+            4,
+            InterfaceKind::Tunnel,
+            true,
+            false,
+            vec![IpNet::V6 {
+                net: Ipv6Net::new("fd39::2".parse().unwrap(), 64).unwrap(),
+                scope_id: 4,
+                flags: Ipv6AddrFlags::default(),
+            }],
+        );
+        let docker0 = test_interface(
+            "docker0",
+            5,
+            InterfaceKind::VirtualBridge,
+            true,
+            false,
+            vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(172, 17, 0, 1), 16).unwrap(),
+            )],
+        );
+        let eth1_down = test_interface(
+            "eth1",
+            6,
+            InterfaceKind::Regular,
+            false,
+            false,
+            vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(192, 168, 2, 10), 24).unwrap(),
+            )],
+        );
+
+        let state = State::from_interfaces(
+            vec![docker0.clone(), wg0.clone(), miocube0.clone(), eth1_down, eth0],
+            Some("eth0".to_string()),
+        );
+        let (selected, lists) = select_multicast_interfaces(&state);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].name(), "eth0");
+        assert_eq!(lists.v4, vec![Ipv4Addr::new(192, 168, 1, 10)]);
+        assert_eq!(lists.v6, vec![2]);
+
+        // Strict filter empty (e.g. CI container with only non-default bridge + tunnels):
+        // falls back to running non-excluded, non-tunnel interfaces.
+        let fallback_state = State::from_interfaces(vec![docker0, wg0, miocube0], None);
+        let (fallback_selected, fallback_lists) = select_multicast_interfaces(&fallback_state);
+        assert_eq!(fallback_selected.len(), 1);
+        assert_eq!(fallback_selected[0].name(), "docker0");
+        assert_eq!(fallback_lists.v4, vec![Ipv4Addr::new(172, 17, 0, 1)]);
+        assert!(fallback_lists.v6.is_empty());
+    }
+
+    #[test]
+    fn advertisement_diff_ignores_virtual_and_external_qad_jitter() {
+        use netwatch::interfaces::{InterfaceKind, IpNet, Ipv4Net, Ipv6AddrFlags, Ipv6Net, State};
+
+        let eth0 = test_interface(
+            "eth0",
+            2,
+            InterfaceKind::Regular,
+            true,
+            true,
+            vec![
+                IpNet::V4(Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 10), 24).unwrap()),
+                IpNet::V6 {
+                    net: Ipv6Net::new("fe80::10".parse().unwrap(), 64).unwrap(),
+                    scope_id: 2,
+                    flags: Ipv6AddrFlags::default(),
+                },
+            ],
+        );
+        let wg0 = test_interface(
+            "wg0",
+            3,
+            InterfaceKind::Tunnel,
+            true,
+            false,
+            vec![
+                IpNet::V4(Ipv4Net::new(Ipv4Addr::new(100, 64, 0, 2), 32).unwrap()),
+                IpNet::V6 {
+                    net: Ipv6Net::new("fe80::20".parse().unwrap(), 64).unwrap(),
+                    scope_id: 3,
+                    flags: Ipv6AddrFlags::default(),
+                },
+            ],
+        );
+        let docker0 = test_interface(
+            "docker0",
+            5,
+            InterfaceKind::VirtualBridge,
+            true,
+            false,
+            vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(172, 17, 0, 1), 16).unwrap(),
+            )],
+        );
+        let state = State::from_interfaces(vec![eth0, wg0, docker0], Some("eth0".to_string()));
+        let bindings = vec![
+            SocketAddr::from(([0, 0, 0, 0], 5000)),
+            SocketAddr::from(([0u16; 8], 5000)),
+        ];
+        let filter = AddrFilter::default();
+        let relay1: RelayUrl = "https://relay-a.example.com".parse().unwrap();
+        let relay2: RelayUrl = "https://relay-b.example.com".parse().unwrap();
+
+        let mut data1 = EndpointData::from(BTreeSet::from([
+            "192.168.1.10:5000".parse::<SocketAddr>().unwrap(),
+            "100.64.0.2:5000".parse::<SocketAddr>().unwrap(),
+            "172.17.0.1:5000".parse::<SocketAddr>().unwrap(),
+            "203.0.113.5:41001".parse::<SocketAddr>().unwrap(),
+        ]));
+        data1.add_relay_url(relay1.clone());
+
+        let adv1 = prepare_advertisement(data1, &state, &bindings, &filter);
+        let expected_v6 = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::10".parse().unwrap(),
+            5000,
+            0,
+            2,
+        ));
+        assert_eq!(
+            adv1.addrs,
+            BTreeSet::from([
+                "192.168.1.10:5000".parse::<SocketAddr>().unwrap(),
+                expected_v6,
+            ])
+        );
+        assert_eq!(adv1.relay_url, Some(relay1.clone()));
+
+        // External QAD port jitter + extra secondary relay must not change the
+        // filtered LAN advertisement.
+        let mut data2 = EndpointData::from(BTreeSet::from([
+            "192.168.1.10:5000".parse::<SocketAddr>().unwrap(),
+            "100.64.0.2:5000".parse::<SocketAddr>().unwrap(),
+            "203.0.113.5:49999".parse::<SocketAddr>().unwrap(),
+        ]));
+        data2.add_relay_url(relay1.clone());
+        data2.add_relay_url(relay2);
+        let adv2 = prepare_advertisement(data2, &state, &bindings, &filter);
+        assert_eq!(adv2, adv1);
+
+        // Actual LAN port change must produce a different advertisement.
+        let mut data3 = EndpointData::from(BTreeSet::from([
+            "192.168.1.10:5001".parse::<SocketAddr>().unwrap(),
+        ]));
+        data3.add_relay_url(relay1);
+        let adv3 = prepare_advertisement(data3, &state, &bindings, &filter);
+        assert_ne!(adv3, adv1);
+    }
+
+    #[test]
+    fn multicast_interface_diff_ignores_order_and_virtual_churn() {
+        use netwatch::interfaces::{InterfaceKind, IpNet, Ipv4Net, State};
+
+        let eth0 = test_interface(
+            "eth0",
+            2,
+            InterfaceKind::Regular,
+            true,
+            true,
+            vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 10), 24).unwrap(),
+            )],
+        );
+        let eth1 = test_interface(
+            "eth1",
+            3,
+            InterfaceKind::Regular,
+            true,
+            false,
+            vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(192, 168, 2, 10), 24).unwrap(),
+            )],
+        );
+        let docker0 = test_interface(
+            "docker0",
+            9,
+            InterfaceKind::VirtualBridge,
+            true,
+            false,
+            vec![IpNet::V4(
+                Ipv4Net::new(Ipv4Addr::new(172, 17, 0, 1), 16).unwrap(),
+            )],
+        );
+
+        let state_a =
+            State::from_interfaces(vec![eth0.clone(), eth1.clone()], Some("eth0".to_string()));
+        let state_b = State::from_interfaces(
+            vec![docker0, eth1, eth0],
+            Some("eth0".to_string()),
+        );
+        let (_, lists_a) = select_multicast_interfaces(&state_a);
+        let (_, lists_b) = select_multicast_interfaces(&state_b);
+        assert_eq!(lists_a, lists_b);
+        // Default route interface must be ordered first.
+        assert_eq!(
+            lists_a.v4,
+            vec![Ipv4Addr::new(192, 168, 1, 10), Ipv4Addr::new(192, 168, 2, 10)]
+        );
+    }
+
+    #[test]
+    fn refresh_throttle_enforces_30s_cooldown_unless_forced() {
+        let mut throttle = RefreshThrottle::new(REFRESH_COOLDOWN);
+        let t0 = Instant::now();
+        assert!(throttle.should_refresh(false, t0));
+        assert!(!throttle.should_refresh(false, t0 + Duration::from_secs(5)));
+        assert!(!throttle.should_refresh(false, t0 + Duration::from_secs(29)));
+        assert!(throttle.should_refresh(false, t0 + Duration::from_secs(30)));
+        assert!(throttle.should_refresh(true, t0 + Duration::from_secs(31)));
+        assert!(!throttle.should_refresh(false, t0 + Duration::from_secs(45)));
     }
 }

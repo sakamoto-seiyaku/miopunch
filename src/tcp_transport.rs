@@ -322,6 +322,12 @@ impl TcpTransport {
         self
     }
 
+    #[cfg(any(test, feature = "miocube-test-hooks"))]
+    #[doc(hidden)]
+    pub fn with_port_reuse_for_test(self) -> Self {
+        self.with_punching()
+    }
+
     pub(crate) fn supports_punching(&self) -> bool {
         self.punching
     }
@@ -396,6 +402,60 @@ impl TcpTransport {
         reject_excluded_address(stream.local_addr()?)?;
         reject_excluded_address(mapped)?;
         Ok((mapped, stream))
+    }
+
+    /// Performs an HTTPS HTTP/1.1 external address observation reusing an active
+    /// listener port (`SO_REUSEADDR` / `SO_REUSEPORT`) through [`connect_from_listener`],
+    /// preserving route and virtual-network exclusion checks.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn observe_https_from(
+        &self,
+        observer: SocketAddr,
+        server_name: &str,
+        path: &str,
+        source: SocketAddr,
+        tls_config: Option<Arc<rustls::ClientConfig>>,
+        timeout: Duration,
+    ) -> io::Result<(SocketAddr, TcpStream)> {
+        let shared = self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+            .ok_or_else(|| io::Error::other("TCP endpoint unavailable"))?;
+        if !shared.reuse_local_port {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "TCP observation requires retained transport port reuse",
+            ));
+        }
+        let stream = connect_from_listener(source, observer).await?;
+        let local_addr = stream.local_addr()?;
+        let peer_addr = stream.peer_addr()?;
+        if peer_addr != observer {
+            return Err(io::Error::other("TCP HTTPS observer peer mismatched"));
+        }
+        reject_excluded_address(observer)?;
+        reject_excluded_address(local_addr)?;
+        let (observed, stream) =
+            crate::https_observation::observe_https_tcp_http1_on_stream_retaining(
+                stream,
+                observer,
+                server_name,
+                path,
+                tls_config,
+                timeout,
+            )
+            .await
+            .map_err(|err| match err {
+                crate::https_observation::HttpsObservationError::Timeout => {
+                    io::Error::new(io::ErrorKind::TimedOut, err.to_string())
+                }
+                crate::https_observation::HttpsObservationError::Io(io_err) => io_err,
+                other => io::Error::new(io::ErrorKind::InvalidData, other.to_string()),
+            })?;
+        reject_excluded_address(observed.observed_addr)?;
+        Ok((observed.observed_addr, stream))
     }
 
     pub(crate) fn bind_punch_listener(&self, target: SocketAddr) -> io::Result<TcpRoundListener> {
@@ -1767,6 +1827,9 @@ impl TcpAddressSource {
                         {
                             monitored = None;
                         }
+                        if let Some(mapping) = &mapping {
+                            mapping.client.network_changed();
+                        }
                     }
                     live = async {
                         match &mut monitored {
@@ -1776,9 +1839,6 @@ impl TcpAddressSource {
                     } => {
                         if !live {
                             monitored = None;
-                        }
-                        if let Some(mapping) = &mapping {
-                            mapping.client.network_changed();
                         }
                     }
                     _ = async {

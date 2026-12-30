@@ -35,18 +35,44 @@ mod macos;
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 pub(crate) use self::macos::*;
 
+fn is_excluded_netdev_interface(iface: &netdev::Interface) -> bool {
+    super::is_excluded_virtual_interface_name(
+        Some(iface.name.as_str()),
+        iface.friendly_name.as_deref(),
+        iface.description.as_deref(),
+    ) || crate::address_scope::excluded_egress(
+        iface.index,
+        &[
+            iface.name.as_str(),
+            iface.friendly_name.as_deref().unwrap_or(""),
+        ],
+    )
+}
+
 #[allow(
     clippy::unused_async,
     reason = "same signature as `default_route` on every other platform"
 )]
 pub async fn default_route() -> Option<DefaultRouteDetails> {
-    let idx = default_route_interface_index()?;
+    let rib = fetch_routing_table()?;
+    let msgs = parse_routing_table(&rib)?;
     let interfaces = netdev::get_interfaces();
-    let iface = interfaces.into_iter().find(|i| i.index == idx)?;
-
-    Some(DefaultRouteDetails {
-        interface_name: iface.name,
-    })
+    for rm in msgs {
+        if !is_default_gateway(&rm) {
+            continue;
+        }
+        let idx = rm.index as u32;
+        let Some(iface) = interfaces.iter().find(|i| i.index == idx) else {
+            continue;
+        };
+        if is_excluded_netdev_interface(iface) {
+            continue;
+        }
+        return Some(DefaultRouteDetails {
+            interface_name: iface.name.clone(),
+        });
+    }
+    None
 }
 
 /// Locates the home router via the routing table.
@@ -65,17 +91,33 @@ pub(super) fn home_router() -> Option<HomeRouter> {
 fn likely_home_router() -> Option<IpAddr> {
     let rib = fetch_routing_table()?;
     let msgs = parse_routing_table(&rib)?;
+    let interfaces = netdev::get_interfaces();
     for rm in msgs {
         if !is_default_gateway(&rm) {
             continue;
         }
+        let idx = rm.index as u32;
+        if crate::address_scope::excluded_egress(idx, &[])
+            || interfaces
+                .iter()
+                .find(|i| i.index == idx)
+                .is_some_and(is_excluded_netdev_interface)
+        {
+            continue;
+        }
 
         if let Some(gw) = rm.addrs.get(RTAX_GATEWAY as usize) {
-            if let Addr::Inet4 { ip } = gw {
+            if let Addr::Inet4 { ip } = gw
+                && !ip.is_unspecified()
+                && !crate::address_scope::is_excluded_virtual_ip(IpAddr::V4(*ip))
+            {
                 return Some(IpAddr::V4(*ip));
             }
 
-            if let Addr::Inet6 { ip, .. } = gw {
+            if let Addr::Inet6 { ip, .. } = gw
+                && !ip.is_unspecified()
+                && !crate::address_scope::is_excluded_virtual_ip(IpAddr::V6(*ip))
+            {
                 return Some(IpAddr::V6(*ip));
             }
         }
@@ -104,7 +146,7 @@ fn default_route_interface_index() -> Option<u32> {
     let rib = fetch_routing_table()?;
     let msgs = parse_routing_table(&rib)?;
     for rm in msgs {
-        if is_default_gateway(&rm) {
+        if is_default_gateway(&rm) && !crate::address_scope::excluded_egress(rm.index as u32, &[]) {
             return Some(rm.index as u32);
         }
     }
@@ -1154,5 +1196,40 @@ mod tests {
 
             assert_eq!(addrs, tt.addrs, "{i}");
         }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+    #[test]
+    fn test_is_default_gateway_rejects_ifscope() {
+        let addrs = vec![
+            Addr::Inet4 {
+                ip: Ipv4Addr::UNSPECIFIED,
+            },
+            Addr::Inet4 {
+                ip: Ipv4Addr::new(192, 168, 1, 1),
+            },
+            Addr::Inet4 {
+                ip: Ipv4Addr::UNSPECIFIED,
+            },
+        ];
+        let scoped = RouteMessage {
+            version: RTM_VERSION as isize,
+            r#type: RTM_GET as isize,
+            flags: (RTF_GATEWAY | RTF_IFSCOPE) as u32,
+            index: 4,
+            id: 0,
+            seq: 0,
+            error: None,
+            addrs: addrs.clone(),
+            ext_off: 0,
+        };
+        assert!(!is_default_gateway(&scoped));
+
+        let global = RouteMessage {
+            flags: RTF_GATEWAY as u32,
+            addrs,
+            ..scoped
+        };
+        assert!(is_default_gateway(&global));
     }
 }

@@ -377,6 +377,27 @@ impl PathCandidates {
             || matches!(address, TransportAddr::Custom(address) if self.direct == Some(address.id()))
     }
 
+    fn classify_direct_hint_scope(
+        &self,
+        hint: &TransportAddr,
+        interfaces: Option<&netwatch::interfaces::State>,
+    ) -> Option<netwatch::AddressScope> {
+        let remote_ip = match hint {
+            TransportAddr::Ip(addr) => addr.ip(),
+            TransportAddr::Custom(custom) if self.direct == Some(custom.id()) => self
+                .endpoint
+                .inner
+                .static_config
+                .admission
+                .as_ref()
+                .and_then(|policy| policy.member_direct())
+                .and_then(|paths| paths.candidate_socket_addr(custom))?
+                .ip(),
+            _ => return None,
+        };
+        classify_scope_with_interfaces(None, remote_ip, interfaces)
+    }
+
     async fn initiate(&self, connection: &Connection) -> io::Result<()> {
         let policy = self
             .endpoint
@@ -1012,6 +1033,19 @@ async fn watch(
             }
             let open_paths = (candidates.dialer && !verified_direct_hints.is_empty())
                 .then(|| connection.paths());
+            let redial_interfaces = (healthy_now
+                && !concurrent_now
+                && business_reopened
+                && open_paths.is_some())
+            .then(|| {
+                use n0_watcher::Watcher;
+                candidates.endpoint.inner.interface_state().get()
+            });
+            let best_udp_scope = if healthy_now && !concurrent_now && business_reopened {
+                best_healthy_udp_scope(open_paths.as_ref(), redial_interfaces.as_ref())
+            } else {
+                None
+            };
             let next_redial_wake = schedule_verified_direct_redials(
                 candidates.dialer,
                 &verified_direct_hints,
@@ -1020,6 +1054,7 @@ async fn watch(
                 concurrent_now,
                 healthy_now,
                 healthy_dropped,
+                best_udp_scope,
                 now,
                 |hint| {
                     candidates.permits(hint)
@@ -1027,6 +1062,7 @@ async fn watch(
                             paths.iter().any(|path| path.remote_addr() == hint)
                         })
                 },
+                |hint| candidates.classify_direct_hint_scope(hint, redial_interfaces.as_ref()),
                 &in_flight_addrs,
                 &mut redial_queue,
                 &mut redial_backoff,
@@ -1523,6 +1559,44 @@ fn record_verified_direct_hint(
     hints.push_back(addr);
 }
 
+fn classify_scope_with_interfaces(
+    local_ip: Option<std::net::IpAddr>,
+    remote_ip: std::net::IpAddr,
+    interfaces: Option<&netwatch::interfaces::State>,
+) -> Option<netwatch::AddressScope> {
+    match interfaces {
+        Some(state) => state.classify_routed_path_scope(local_ip, None, remote_ip),
+        None => netwatch::interfaces::classify_ip_scope(remote_ip),
+    }
+}
+
+fn best_healthy_udp_scope(
+    open_paths: Option<&crate::endpoint::PathList<'_>>,
+    interfaces: Option<&netwatch::interfaces::State>,
+) -> Option<netwatch::AddressScope> {
+    let paths = open_paths?;
+    let mut best: Option<netwatch::AddressScope> = None;
+    for path in paths.iter() {
+        if !path.is_selected() || path.stats().acknowledgment.is_none() {
+            continue;
+        }
+        let TransportAddr::Ip(remote) = path.remote_addr() else {
+            continue;
+        };
+        let local_ip = match path.local_addr() {
+            crate::endpoint::LocalTransportAddr::Ip(ip) => *ip,
+            _ => None,
+        };
+        if let Some(scope) = classify_scope_with_interfaces(local_ip, remote.ip(), interfaces) {
+            best = Some(match best {
+                Some(prev) if prev.rank() <= scope.rank() => prev,
+                _ => scope,
+            });
+        }
+    }
+    best
+}
+
 #[allow(clippy::too_many_arguments)]
 fn schedule_verified_direct_redials(
     dialer: bool,
@@ -1532,8 +1606,10 @@ fn schedule_verified_direct_redials(
     concurrent_now: bool,
     healthy_now: bool,
     healthy_dropped: bool,
+    best_healthy_udp_scope: Option<netwatch::AddressScope>,
     now: time::Instant,
     mut can_redial: impl FnMut(&TransportAddr) -> bool,
+    mut hint_scope: impl FnMut(&TransportAddr) -> Option<netwatch::AddressScope>,
     in_flight_addrs: &BTreeSet<TransportAddr>,
     redial_queue: &mut VecDeque<TransportAddr>,
     redial_backoff: &mut HashMap<TransportAddr, (u32, time::Instant)>,
@@ -1546,6 +1622,17 @@ fn schedule_verified_direct_redials(
     {
         for hint in verified_direct_hints {
             if !can_redial(hint) || in_flight_addrs.contains(hint) || redial_queue.contains(hint) {
+                continue;
+            }
+            // When a healthy non-concurrent direct UDP path is already active at an
+            // equal or superior AddressScope (`rank <=`), suppress `business_reopened`
+            // Direct TCP redials to eliminate 30s standby-recycle ping-pong loops.
+            if healthy_now
+                && !concurrent_now
+                && let Some(udp_scope) = best_healthy_udp_scope
+                && let Some(tcp_scope) = hint_scope(hint)
+                && udp_scope.rank() <= tcp_scope.rank()
+            {
                 continue;
             }
             if business_reopened || concurrent_started || healthy_dropped {
@@ -1680,8 +1767,10 @@ mod tests {
             true,
             true,
             false,
+            None,
             t0,
             |_| true,
+            |_| None,
             &in_flight,
             &mut redial_queue,
             &mut redial_backoff,
@@ -1700,8 +1789,10 @@ mod tests {
             true,
             true,
             false,
+            None,
             due,
             |_| true,
+            |_| None,
             &in_flight,
             &mut redial_queue,
             &mut redial_backoff,
@@ -1710,6 +1801,160 @@ mod tests {
         assert_eq!(wake_after, None);
         assert!(!attempted.0.contains(&hint));
         assert_eq!(redial_queue.pop_front(), Some(hint));
+    }
+
+    #[test]
+    fn healthy_non_concurrent_business_reopen_suppresses_same_or_worse_scope_tcp_redial() {
+        let overlay_tcp = TransportAddr::Custom(iroh_base::CustomAddr::from_parts(
+            0x6d696f746370,
+            &[100, 64, 10, 2, 0x11, 0x51],
+        ));
+        let public_tcp = TransportAddr::Custom(iroh_base::CustomAddr::from_parts(
+            0x6d696f746370,
+            &[8, 8, 8, 8, 0x11, 0x51],
+        ));
+        let lan_tcp = TransportAddr::Custom(iroh_base::CustomAddr::from_parts(
+            0x6d696f746370,
+            &[192, 168, 1, 20, 0x11, 0x51],
+        ));
+
+        let decode_scope = |hint: &TransportAddr| -> Option<netwatch::AddressScope> {
+            let TransportAddr::Custom(custom) = hint else {
+                return None;
+            };
+            let bytes = custom.data();
+            let ip = std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+                bytes[0], bytes[1], bytes[2], bytes[3],
+            ));
+            classify_scope_with_interfaces(None, ip, None)
+        };
+        assert_eq!(decode_scope(&overlay_tcp), Some(netwatch::AddressScope::Overlay));
+        assert_eq!(decode_scope(&public_tcp), Some(netwatch::AddressScope::Public));
+        assert_eq!(decode_scope(&lan_tcp), Some(netwatch::AddressScope::PrivateLan));
+
+        let in_flight = BTreeSet::new();
+        let t0 = time::Instant::now();
+
+        // 1. Healthy Overlay UDP + non-concurrent business_reopened:
+        //    Overlay TCP is suppressed, while Public TCP and PrivateLan TCP are still allowed.
+        let verified = VecDeque::from([overlay_tcp.clone(), public_tcp.clone(), lan_tcp.clone()]);
+        let mut redial_queue = VecDeque::new();
+        let mut redial_backoff = HashMap::new();
+        redial_backoff.insert(overlay_tcp.clone(), (1, t0 + Duration::from_secs(5)));
+        let mut attempted = AddressHistory::default();
+        attempted.insert(overlay_tcp.clone());
+        attempted.insert(public_tcp.clone());
+        attempted.insert(lan_tcp.clone());
+
+        let wake = schedule_verified_direct_redials(
+            true,
+            &verified,
+            true,  // business_reopened
+            false, // concurrent_started
+            false, // concurrent_now
+            true,  // healthy_now
+            false, // healthy_dropped
+            Some(netwatch::AddressScope::Overlay),
+            t0,
+            |_| true,
+            decode_scope,
+            &in_flight,
+            &mut redial_queue,
+            &mut redial_backoff,
+            &mut attempted,
+        );
+        assert_eq!(wake, None);
+        assert_eq!(
+            redial_queue.into_iter().collect::<Vec<_>>(),
+            vec![public_tcp.clone(), lan_tcp.clone()]
+        );
+        assert!(
+            attempted.0.contains(&overlay_tcp),
+            "suppressed Overlay TCP hint must keep its attempted history"
+        );
+        assert!(
+            redial_backoff.contains_key(&overlay_tcp),
+            "suppressed Overlay TCP hint must not clear backoff"
+        );
+
+        // 2. Healthy Public UDP + non-concurrent business_reopened:
+        //    Public TCP and Overlay TCP are suppressed; PrivateLan TCP is allowed.
+        let mut redial_queue = VecDeque::new();
+        let mut redial_backoff = HashMap::new();
+        let mut attempted = AddressHistory::default();
+        let wake = schedule_verified_direct_redials(
+            true,
+            &verified,
+            true,
+            false,
+            false,
+            true,
+            false,
+            Some(netwatch::AddressScope::Public),
+            t0,
+            |_| true,
+            decode_scope,
+            &in_flight,
+            &mut redial_queue,
+            &mut redial_backoff,
+            &mut attempted,
+        );
+        assert_eq!(wake, None);
+        assert_eq!(
+            redial_queue.into_iter().collect::<Vec<_>>(),
+            vec![lan_tcp.clone()]
+        );
+
+        // 3. Healthy Overlay UDP + concurrent_now == true:
+        //    Overlay TCP is NOT suppressed (concurrent split-stream still allowed).
+        let only_overlay = VecDeque::from([overlay_tcp.clone()]);
+        let mut redial_queue = VecDeque::new();
+        let mut redial_backoff = HashMap::new();
+        let mut attempted = AddressHistory::default();
+        let wake = schedule_verified_direct_redials(
+            true,
+            &only_overlay,
+            true,
+            true,
+            true, // concurrent_now
+            true, // healthy_now
+            false,
+            Some(netwatch::AddressScope::Overlay),
+            t0,
+            |_| true,
+            decode_scope,
+            &in_flight,
+            &mut redial_queue,
+            &mut redial_backoff,
+            &mut attempted,
+        );
+        assert_eq!(wake, None);
+        assert_eq!(redial_queue.pop_front(), Some(overlay_tcp.clone()));
+
+        // 4. Unhealthy direct (`healthy_now == false`):
+        //    Overlay TCP is NOT suppressed.
+        let mut redial_queue = VecDeque::new();
+        let mut redial_backoff = HashMap::new();
+        let mut attempted = AddressHistory::default();
+        let wake = schedule_verified_direct_redials(
+            true,
+            &only_overlay,
+            false,
+            false,
+            false,
+            false, // healthy_now
+            true,  // healthy_dropped
+            Some(netwatch::AddressScope::Overlay),
+            t0,
+            |_| true,
+            decode_scope,
+            &in_flight,
+            &mut redial_queue,
+            &mut redial_backoff,
+            &mut attempted,
+        );
+        assert_eq!(wake, None);
+        assert_eq!(redial_queue.pop_front(), Some(overlay_tcp));
     }
 
     #[test]

@@ -342,7 +342,6 @@ pub(crate) struct NetworkPolicyRuntime {
     daily_subprefs: RwLock<PersistedDailySubprefs>,
     contact_listener: Mutex<Option<(u64, ContactListenerControl)>>,
     side_channel_breaker: Arc<SideChannelCircuitBreaker>,
-    observed_external_addrs: Arc<RwLock<Vec<SocketAddr>>>,
     on_resealed_broadcast: std::sync::Mutex<Option<ResealedBroadcastHook>>,
     last_metered_state: std::sync::atomic::AtomicBool,
     pending_generation_mismatch: std::sync::atomic::AtomicBool,
@@ -556,7 +555,9 @@ pub(crate) fn project_network_config(
 
     let mut upsert_resource =
         |raw_url: &str, usage: ResourceUse, token: Option<&str>| -> Option<String> {
-            let url = if usage == ResourceUse::Observation && raw_url.starts_with("stun://") {
+            let url = if usage == ResourceUse::Observation
+                && (raw_url.starts_with("stun://") || raw_url.starts_with("stun+tcp://"))
+            {
                 raw_url.to_owned()
             } else {
                 normalize_relay_url_string(raw_url)?
@@ -728,6 +729,7 @@ pub(crate) fn project_network_config(
         .collect();
 
     cfg.replacement = Some(replacement);
+    cfg.https_observers = https_observers.clone();
     cfg.disabled.clear();
     cfg.disabled_uses.remove(&ResourceUse::DataRelay);
     cfg.disabled_uses.remove(&ResourceUse::Signaling);
@@ -856,7 +858,6 @@ impl NetworkPolicyRuntime {
                 daily_subprefs: RwLock::new(daily_subprefs),
                 contact_listener: Mutex::new(None),
                 side_channel_breaker: Arc::new(SideChannelCircuitBreaker::default()),
-                observed_external_addrs: Arc::new(RwLock::new(Vec::new())),
                 on_resealed_broadcast: std::sync::Mutex::new(None),
                 last_metered_state: std::sync::atomic::AtomicBool::new(initial_metered),
                 pending_generation_mismatch: std::sync::atomic::AtomicBool::new(
@@ -944,20 +945,13 @@ impl NetworkPolicyRuntime {
         Ok(next)
     }
 
-    pub(crate) fn observed_external_addrs(&self) -> Vec<SocketAddr> {
-        self.observed_external_addrs
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    /// Runs the active ordered observation rules (encrypted HTTPS HTTP/1.1 on the
-    /// shared TCP listener port when available, or HTTP/3 otherwise) when any
-    /// `HttpsObserve` rule is enabled, caching verified external addresses for
-    /// side-channel punch replies and returning samples for `netcheck`.
-    pub(crate) async fn run_policy_https_observation(
+    /// Runs the active ordered observation rules directly over the live
+    /// `endpoint`'s primary UDP socket (`exchange_main_socket_h3`) per bound IP
+    /// family, preserving QAD/STUN fallbacks and never touching TCP ports or
+    /// mutating side-channel `ContactPayload.direct_addrs` (MIO-42).
+    pub(crate) async fn run_policy_https_observation_on_endpoint(
         &self,
-        shared_tcp_bind: Option<SocketAddr>,
+        endpoint: &iroh::endpoint::RestrictedEndpoint,
     ) -> Vec<ObservedExternalAddr> {
         let (policy, _) = self.current_policy_and_signed().await;
         let rules = materialize_observation_rules(&policy);
@@ -967,42 +961,68 @@ impl NetworkPolicyRuntime {
         {
             return Vec::new();
         }
-        let mut cfg = OrderedObservationConfig::default();
-        if let Some(bind) = shared_tcp_bind.filter(|addr| addr.port() != 0) {
-            cfg.local_bind = Some(bind);
-            // Reuse the active TCP listener port via SO_REUSEADDR/SO_REUSEPORT
-            // so the observed NAT mapping matches our real TCP punch socket.
-            cfg.use_udp_http3 = false;
-            cfg.family = if bind.is_ipv6() {
-                crate::https_observation::ObservationAddressFamily::Ipv6
-            } else {
-                crate::https_observation::ObservationAddressFamily::Ipv4
-            };
+        let bound_sockets = endpoint.bound_sockets();
+        let mut families = Vec::with_capacity(2);
+        if bound_sockets.iter().any(|addr| addr.is_ipv4()) {
+            families.push(crate::https_observation::ObservationAddressFamily::Ipv4);
         }
-        match run_ordered_observation(&rules, &cfg).await {
-            Ok(outcome) => {
-                // Only cache observed external addresses for holepunching when the
-                // observation socket explicitly shared a bound local port; never
-                // pollute `observed_external_addrs` with ephemeral `0.0.0.0:0` ports
-                // (decision B9).
-                if cfg.local_bind.is_some_and(|bind| bind.port() != 0) {
-                    let mut addrs: Vec<SocketAddr> =
-                        outcome.samples.iter().map(|s| s.observed_addr).collect();
-                    addrs.dedup();
-                    if !addrs.is_empty() {
-                        *self
-                            .observed_external_addrs
-                            .write()
-                            .unwrap_or_else(|e| e.into_inner()) = addrs;
-                    }
+        if bound_sockets.iter().any(|addr| addr.is_ipv6()) {
+            families.push(crate::https_observation::ObservationAddressFamily::Ipv6);
+        }
+        if families.is_empty() {
+            return Vec::new();
+        }
+        let mut samples = Vec::new();
+        for family in families {
+            let cfg = policy_observation_config_for_endpoint(endpoint, family);
+            match run_ordered_observation(&rules, &cfg).await {
+                Ok(outcome) => samples.extend(outcome.samples),
+                Err(err) => {
+                    tracing::debug!(
+                        ?family,
+                        %err,
+                        "ordered main-socket HTTPS observation did not complete"
+                    );
                 }
-                outcome.samples
-            }
-            Err(err) => {
-                tracing::debug!(%err, "ordered HTTPS observation did not complete");
-                Vec::new()
             }
         }
+        samples
+    }
+
+    /// Probes active HTTPS HTTP/3 observers over `endpoint`'s primary UDP
+    /// socket and publishes only `ObservedTransport::UdpHttp3` samples into the
+    /// endpoint's runtime `udp_observation` / `direct_addrs` state (never
+    /// mixing TCP or ephemeral-socket ports).
+    pub(crate) async fn refresh_main_socket_https_observation(
+        &self,
+        endpoint: &iroh::endpoint::RestrictedEndpoint,
+    ) -> usize {
+        let samples = self.run_policy_https_observation_on_endpoint(endpoint).await;
+        publish_main_socket_h3_samples(endpoint, &samples).await
+    }
+
+    pub(crate) async fn current_revision(&self) -> u64 {
+        self.register.lock().await.current_revision()
+    }
+
+    pub(crate) async fn should_run_background_https_observation(
+        &self,
+        node: &NativeNetwork,
+        resources: &ResourceEndpoint,
+    ) -> bool {
+        if resources
+            .config()
+            .disabled_uses
+            .contains(&ResourceUse::Observation)
+        {
+            return false;
+        }
+        let (_, signed) = self.current_policy_and_signed().await;
+        if signed.is_some() || !resources.config().https_observer_resources().is_empty() {
+            return true;
+        }
+        node.resource_configuration()
+            .is_ok_and(|base_cfg| config_uses_official_bundled_relay(&base_cfg))
     }
 
     /// Atomically re-seals the persisted [`SignedNetworkPolicy`] during
@@ -1109,14 +1129,12 @@ impl NetworkPolicyRuntime {
         let dial_key = key.clone();
         let dial_breaker = Arc::clone(&self.side_channel_breaker);
         let dial_resources = Arc::downgrade(resources);
-        let obs_addrs_dial = Arc::clone(&self.observed_external_addrs);
         let side_dialer: SideChannelDialer = Arc::new(move |peer_ep: EndpointId, budget: Duration| {
             let rules = dial_rules.clone();
             let custom_nodes = dial_custom_nodes.clone();
             let key = dial_key.clone();
             let breaker = Arc::clone(&dial_breaker);
             let weak_res = dial_resources.clone();
-            let obs_addrs_dial = Arc::clone(&obs_addrs_dial);
             Box::pin(async move {
                 let res = weak_res
                     .upgrade()
@@ -1124,22 +1142,6 @@ impl NetworkPolicyRuntime {
                 let target_node = NodeId::from_bytes(*peer_ep.as_bytes());
                 let local_addr = res.endpoint().addr();
                 drop(res);
-                let mut direct_addrs: Vec<SocketAddr> = local_addr.ip_addrs().copied().collect();
-                let extra_obs = obs_addrs_dial
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                for obs in extra_obs {
-                    if !direct_addrs.contains(&obs) {
-                        direct_addrs.push(obs);
-                    }
-                }
-                direct_addrs.truncate(16);
-                let relay_urls: Vec<String> = local_addr
-                    .relay_urls()
-                    .map(|u| u.to_string())
-                    .take(8)
-                    .collect();
                 let now_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
@@ -1148,16 +1150,14 @@ impl NetworkPolicyRuntime {
                 let mut nonce = [0u8; 16];
                 nonce[..8].copy_from_slice(&now_ms.to_le_bytes());
                 nonce[8..].copy_from_slice(&seq.to_le_bytes());
-                let query = ContactPayload {
-                    kind: ContactMessageKind::Query,
-                    sender: local_node_id,
-                    target: Some(target_node),
-                    direct_addrs,
-                    relay_urls,
+                let query = build_side_channel_contact_payload(
+                    ContactMessageKind::Query,
+                    local_node_id,
+                    Some(target_node),
+                    &local_addr,
                     nonce,
-                    issued_at_ms: now_ms,
-                    opaque_hint: Vec::new(),
-                };
+                    now_ms,
+                );
                 let dial_cfg = SideChannelDialConfig::default();
                 let (reply, _) = dial_ordered_side_channel_reply(
                     &rules,
@@ -1201,7 +1201,6 @@ impl NetworkPolicyRuntime {
         let (control, mut incoming_rx) = handle.split();
         let responder_control = control.clone();
         let weak_resources = Arc::downgrade(resources);
-        let obs_addrs_reply = Arc::clone(&self.observed_external_addrs);
         tokio::spawn(async move {
             while let Some(msg) = incoming_rx.recv().await {
                 let Some(resources_clone) = weak_resources.upgrade() else {
@@ -1220,55 +1219,30 @@ impl NetworkPolicyRuntime {
                 let Ok(peer_id) = EndpointId::from_bytes(msg.payload.sender.as_bytes()) else {
                     continue;
                 };
-                let mut ep_addr = EndpointAddr::new(peer_id);
-                for ip in &msg.payload.direct_addrs {
-                    ep_addr.addrs.insert(TransportAddr::Ip(*ip));
-                }
-                for raw_relay in &msg.payload.relay_urls {
-                    if let Ok(url) = raw_relay.parse::<RelayUrl>() {
-                        ep_addr.addrs.insert(TransportAddr::Relay(url));
-                    }
-                }
-                if !ep_addr.addrs.is_empty() {
-                    resources_clone.contacts.add_endpoint_info(ep_addr);
-                }
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let _ = ingest_side_channel_contact_wakeup(
+                    &resources_clone,
+                    peer_id,
+                    &msg.payload,
+                    now_ms,
+                );
                 if matches!(
                     msg.payload.kind,
                     ContactMessageKind::Query | ContactMessageKind::Offer
                 ) {
                     let local_addr = resources_clone.endpoint().addr();
                     drop(resources_clone);
-                    let mut direct_addrs: Vec<SocketAddr> =
-                        local_addr.ip_addrs().copied().collect();
-                    let extra_obs_reply = obs_addrs_reply
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    for obs in &extra_obs_reply {
-                        if !direct_addrs.contains(obs) {
-                            direct_addrs.push(*obs);
-                        }
-                    }
-                    direct_addrs.truncate(16);
-                    let relay_urls: Vec<String> = local_addr
-                        .relay_urls()
-                        .map(|u| u.to_string())
-                        .take(8)
-                        .collect();
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
-                    let reply = ContactPayload {
-                        kind: ContactMessageKind::Reply,
-                        sender: local_node_id,
-                        target: Some(msg.payload.sender),
-                        direct_addrs,
-                        relay_urls,
-                        nonce: msg.payload.nonce,
-                        issued_at_ms: now_ms,
-                        opaque_hint: Vec::new(),
-                    };
+                    let reply = build_side_channel_contact_payload(
+                        ContactMessageKind::Reply,
+                        local_node_id,
+                        Some(msg.payload.sender),
+                        &local_addr,
+                        msg.payload.nonce,
+                        now_ms,
+                    );
                     let _ = responder_control.publish_on_active(reply).await;
                 }
             }
@@ -1450,32 +1424,159 @@ impl NetworkPolicyRuntime {
                 projected.member_relay_forwarding_enabled,
             )
             .await?;
+        let observation_servers = projected
+            .resource_config
+            .relay_map(ResourceUse::Observation)?;
+        resources
+            .endpoint()
+            .replace_observation_servers(observation_servers)
+            .await;
         self.reconcile_side_channel_listener(node, resources).await;
         Ok(())
     }
 }
 
+async fn publish_main_socket_h3_samples(
+    endpoint: &iroh::endpoint::RestrictedEndpoint,
+    samples: &[ObservedExternalAddr],
+) -> usize {
+    let mut sample_count = 0usize;
+    let mut ipv4: Option<std::net::SocketAddrV4> = None;
+    let mut ipv6: Option<std::net::SocketAddrV6> = None;
+    let now = std::time::Instant::now();
+    let mut v4_mapping_samples = Vec::new();
+    let mut v6_mapping_samples = Vec::new();
+    for sample in samples {
+        if sample.protocol != crate::https_observation::ObservedTransport::UdpHttp3 {
+            continue;
+        }
+        sample_count += 1;
+        let mapping = crate::nat_mapping::MappingSample {
+            observer: sample.remote_observer.to_string(),
+            destination: sample.remote_observer,
+            mapped: sample.observed_addr,
+            observed_at: now,
+        };
+        match sample.observed_addr {
+            SocketAddr::V4(v4) => {
+                ipv4.get_or_insert(v4);
+                v4_mapping_samples.push(mapping);
+            }
+            SocketAddr::V6(v6) => {
+                ipv6.get_or_insert(v6);
+                v6_mapping_samples.push(mapping);
+            }
+        }
+    }
+    if sample_count == 0 {
+        return 0;
+    }
+    let mapping_varies_by_dest_ipv4 =
+        crate::netcheck::mapping_varies_by_dest_ip(&v4_mapping_samples);
+    let mapping_varies_by_dest_ipv6 =
+        crate::netcheck::mapping_varies_by_dest_ip(&v6_mapping_samples);
+    let published = endpoint
+        .publish_main_socket_observation(
+            ipv4,
+            ipv6,
+            mapping_varies_by_dest_ipv4,
+            mapping_varies_by_dest_ipv6,
+        )
+        .await;
+    if !published {
+        return 0;
+    }
+    tracing::info!(
+        samples = sample_count,
+        has_ipv4 = ipv4.is_some(),
+        has_ipv6 = ipv6.is_some(),
+        ?mapping_varies_by_dest_ipv4,
+        ?mapping_varies_by_dest_ipv6,
+        "published main-socket HTTPS HTTP/3 UDP observation"
+    );
+    sample_count
+}
+
+fn policy_observation_config_for_endpoint(
+    endpoint: &iroh::endpoint::RestrictedEndpoint,
+    family: crate::https_observation::ObservationAddressFamily,
+) -> OrderedObservationConfig {
+    let mut cfg = OrderedObservationConfig::default();
+    cfg.family = family;
+    cfg.use_udp_http3 = true;
+    cfg.local_bind = None;
+    cfg.main_socket_h3 = Some(
+        crate::https_observation::main_socket_h3_probe_for_endpoint(endpoint.clone()),
+    );
+    cfg
+}
+
+/// Builds a side-channel [`ContactPayload`] exclusively from the live
+/// `EndpointAddr` (`local_addr.ip_addrs()` and `local_addr.relay_urls()`).
+///
+/// External ports observed over TCP HTTP/1.1 or standalone ephemeral UDP
+/// sockets MUST NEVER be injected into `direct_addrs`, because receivers ingest
+/// every `direct_addrs` entry as a QUIC UDP `TransportAddr::Ip` candidate
+/// (MIO-42).
+fn build_side_channel_contact_payload(
+    kind: ContactMessageKind,
+    sender: NodeId,
+    target: Option<NodeId>,
+    local_addr: &EndpointAddr,
+    nonce: [u8; 16],
+    issued_at_ms: u64,
+) -> ContactPayload {
+    let mut direct_addrs: Vec<SocketAddr> = Vec::new();
+    for &addr in local_addr.ip_addrs() {
+        if !direct_addrs.contains(&addr) {
+            direct_addrs.push(addr);
+            if direct_addrs.len() >= 16 {
+                break;
+            }
+        }
+    }
+    let relay_urls: Vec<String> = local_addr
+        .relay_urls()
+        .map(|u| u.to_string())
+        .take(8)
+        .collect();
+    ContactPayload {
+        kind,
+        sender,
+        target,
+        direct_addrs,
+        relay_urls,
+        nonce,
+        issued_at_ms,
+        opaque_hint: Vec::new(),
+    }
+}
+
 fn normalize_stun_observer_url(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
-    let with_scheme = if let Some(rest) = trimmed.strip_prefix("stun://") {
-        format!("stun://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("stun:") {
-        format!("stun://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("STUN://") {
-        format!("stun://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("STUN:") {
-        format!("stun://{rest}")
+    let (scheme, with_scheme) = if let Some(rest) = trimmed
+        .strip_prefix("stun+tcp://")
+        .or_else(|| trimmed.strip_prefix("STUN+TCP://"))
+    {
+        ("stun+tcp", format!("stun+tcp://{rest}"))
+    } else if let Some(rest) = trimmed
+        .strip_prefix("stun://")
+        .or_else(|| trimmed.strip_prefix("STUN://"))
+        .or_else(|| trimmed.strip_prefix("stun:"))
+        .or_else(|| trimmed.strip_prefix("STUN:"))
+    {
+        ("stun", format!("stun://{rest}"))
     } else {
-        format!("stun://{trimmed}")
+        ("stun", format!("stun://{trimmed}"))
     };
     if let Ok(parsed) = url::Url::parse(&with_scheme)
         && let Some(host) = parsed.host()
     {
         let port = parsed.port().unwrap_or(3478);
         return match host {
-            url::Host::Ipv6(v6) => format!("stun://[{v6}]:{port}/"),
-            url::Host::Ipv4(v4) => format!("stun://{v4}:{port}/"),
-            url::Host::Domain(domain) => format!("stun://{domain}:{port}/"),
+            url::Host::Ipv6(v6) => format!("{scheme}://[{v6}]:{port}/"),
+            url::Host::Ipv4(v4) => format!("{scheme}://{v4}:{port}/"),
+            url::Host::Domain(domain) => format!("{scheme}://{domain}:{port}/"),
         };
     }
     if with_scheme.ends_with('/') {
@@ -1572,6 +1673,50 @@ pub(crate) async fn handle_incoming_policy_sync<C: AuthenticatedControl + ?Sized
     .map(|_| ())
 }
 
+const SIDE_CHANNEL_WAKE_MAX_AGE_MS: u64 = 120_000;
+const SIDE_CHANNEL_WAKE_MAX_FUTURE_SKEW_MS: u64 = 60_000;
+
+fn is_fresh_side_channel_wake(payload: &ContactPayload, now_ms: u64) -> bool {
+    if !matches!(
+        payload.kind,
+        ContactMessageKind::Query | ContactMessageKind::Offer
+    ) || payload.issued_at_ms == 0
+    {
+        return false;
+    }
+    if payload.issued_at_ms > now_ms {
+        payload.issued_at_ms.saturating_sub(now_ms) <= SIDE_CHANNEL_WAKE_MAX_FUTURE_SKEW_MS
+    } else {
+        now_ms.saturating_sub(payload.issued_at_ms) <= SIDE_CHANNEL_WAKE_MAX_AGE_MS
+    }
+}
+
+fn ingest_side_channel_contact_wakeup(
+    resources: &ResourceEndpoint,
+    peer_id: EndpointId,
+    payload: &ContactPayload,
+    now_ms: u64,
+) -> bool {
+    let mut ep_addr = EndpointAddr::new(peer_id);
+    for ip in &payload.direct_addrs {
+        ep_addr.addrs.insert(TransportAddr::Ip(*ip));
+    }
+    for raw_relay in &payload.relay_urls {
+        if let Ok(url) = raw_relay.parse::<RelayUrl>() {
+            ep_addr.addrs.insert(TransportAddr::Relay(url));
+        }
+    }
+    if !ep_addr.addrs.is_empty() {
+        resources.contacts.add_endpoint_info(ep_addr);
+    }
+    if is_fresh_side_channel_wake(payload, now_ms) {
+        resources.wake_peer_background_backoff(peer_id);
+        true
+    } else {
+        false
+    }
+}
+
 /// Dials `peer` first over standard `POLICY_SYNC_ALPN` (supports the full 64 KiB
 /// policy budget), falling back to bounded `POLICY_RESCUE_ALPN` (which succeeds
 /// even over signaling-only relays when all data relays are disabled), optionally
@@ -1595,48 +1740,86 @@ pub(crate) async fn sync_policy_with_peer(
         (network_id_for_node(&guard), gen_, sec)
     };
 
+    // Reserve ONE shared ContactAttempt across step 1 (POLICY_SYNC_ALPN) and
+    // step 2 (POLICY_RESCUE_ALPN) so a step-1 failure never locks the rescue
+    // fallback of this same call into backoff.
+    let Ok((deadline, attempt)) = resources.begin_contact_attempt(peer, class) else {
+        return Ok(false);
+    };
+    let now = n0_future::time::Instant::now();
+    let remaining = deadline.saturating_duration_since(now);
+    let step1_budget = if remaining > Duration::from_secs(4) {
+        remaining / 2
+    } else {
+        (remaining / 2)
+            .max(Duration::from_millis(250))
+            .min(remaining)
+    };
+    let step1_deadline = now + step1_budget;
     // 1) Try standard full-size member policy sync stream first (decision 2A).
-    if let Ok((control, attempt)) = resources
-        .connect_control_attempt(EndpointAddr::new(peer), POLICY_SYNC_ALPN, class)
-        .await
-    {
-        match exchange_policy_sync(
-            &control,
-            known_revision,
-            push_offer.clone(),
-            network_id,
-            network_id.root,
-            generation,
-            &secret,
+    let step1_error: String = match resources
+        .connect_control_on_attempt_until(
+            EndpointAddr::new(peer),
+            POLICY_SYNC_ALPN,
+            &attempt,
+            step1_deadline,
         )
         .await
-        {
-            Ok(Some((signed, _))) => {
-                attempt.succeeded();
-                let guard = node.lock().await;
-                let applied = runtime_policy
-                    .ingest_peer_signed_policy(&guard, resources, &signed)
-                    .await
-                    .unwrap_or(false);
-                return Ok(applied);
-            }
-            Ok(None) => {
-                attempt.succeeded();
-                return Ok(false);
-            }
-            Err(err) => {
-                let _ = attempt.failed(err.to_string());
-                tracing::debug!(%err, "regular policy sync failed; falling back to rescue ALPN");
+    {
+        Ok(control) => {
+            let sync_outcome = exchange_policy_sync(
+                &control,
+                known_revision,
+                push_offer.clone(),
+                network_id,
+                network_id.root,
+                generation,
+                &secret,
+            )
+            .await;
+            control.close(0u32.into(), b"policy sync ended");
+            match sync_outcome {
+                Ok(Some((signed, _))) => {
+                    attempt.succeeded();
+                    let guard = node.lock().await;
+                    let applied = runtime_policy
+                        .ingest_peer_signed_policy(&guard, resources, &signed)
+                        .await
+                        .unwrap_or(false);
+                    return Ok(applied);
+                }
+                Ok(None) => {
+                    attempt.succeeded();
+                    return Ok(false);
+                }
+                Err(err) => {
+                    tracing::debug!(%err, "regular policy sync failed; falling back to rescue ALPN");
+                    err.to_string()
+                }
             }
         }
-    }
+        Err(err) => {
+            tracing::debug!(%err, "regular policy sync connect failed; falling back to rescue ALPN");
+            err.to_string()
+        }
+    };
 
-    // 2) Fallback to bounded signaling-capable POLICY_RESCUE_ALPN.
-    let Ok((control, attempt)) = resources
-        .connect_control_attempt(EndpointAddr::new(peer), POLICY_RESCUE_ALPN, class)
+    // 2) Fallback to bounded signaling-capable POLICY_RESCUE_ALPN using the same ContactAttempt.
+    let control = match resources
+        .connect_control_on_attempt_until(
+            EndpointAddr::new(peer),
+            POLICY_RESCUE_ALPN,
+            &attempt,
+            deadline,
+        )
         .await
-    else {
-        return Ok(false);
+    {
+        Ok(control) => control,
+        Err(err) => {
+            let cause = format!("{step1_error}; rescue: {err}");
+            let _ = attempt.failed(cause);
+            return Ok(false);
+        }
     };
 
     let outcome = exchange_policy_rescue(
@@ -1650,6 +1833,7 @@ pub(crate) async fn sync_policy_with_peer(
         &secret,
     )
     .await;
+    control.close(0u32.into(), b"policy sync ended");
 
     match outcome {
         Ok(Some((signed, _))) => {
@@ -1669,5 +1853,526 @@ pub(crate) async fn sync_policy_with_peer(
             let _ = attempt.failed(err.to_string());
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::https_observation::ObservationAddressFamily;
+
+    #[test]
+    fn contact_payload_direct_addrs_only_uses_endpoint_udp_addrs() {
+        let endpoint_id = iroh::SecretKey::generate().public();
+        let sender = NodeId::from_bytes(*endpoint_id.as_bytes());
+        let target = NodeId::from_bytes([0x55; 32]);
+        let udp_v4: SocketAddr = "198.51.100.10:41234".parse().unwrap();
+        let udp_v6: SocketAddr = "[2001:db8::10]:41235".parse().unwrap();
+        let relay: RelayUrl = "https://relay.example.test/".parse().unwrap();
+
+        let mut local_addr = EndpointAddr::new(endpoint_id);
+        local_addr.addrs.insert(TransportAddr::Ip(udp_v4));
+        local_addr.addrs.insert(TransportAddr::Ip(udp_v6));
+        local_addr.addrs.insert(TransportAddr::Relay(relay.clone()));
+
+        let nonce = [7u8; 16];
+        let query = build_side_channel_contact_payload(
+            ContactMessageKind::Query,
+            sender,
+            Some(target),
+            &local_addr,
+            nonce,
+            1_700_000_000_000,
+        );
+        assert_eq!(query.kind, ContactMessageKind::Query);
+        assert_eq!(query.direct_addrs.len(), 2);
+        assert!(query.direct_addrs.contains(&udp_v4));
+        assert!(query.direct_addrs.contains(&udp_v6));
+        assert_eq!(query.relay_urls, vec![relay.to_string()]);
+
+        let reply = build_side_channel_contact_payload(
+            ContactMessageKind::Reply,
+            sender,
+            Some(target),
+            &local_addr,
+            nonce,
+            1_700_000_000_001,
+        );
+        assert_eq!(reply.kind, ContactMessageKind::Reply);
+        assert_eq!(reply.direct_addrs, query.direct_addrs);
+
+        // Caps at 16 entries without injecting external addresses.
+        let mut many_addrs = EndpointAddr::new(endpoint_id);
+        for port in 40000u16..40025u16 {
+            many_addrs
+                .addrs
+                .insert(TransportAddr::Ip(SocketAddr::from(([198, 51, 100, 1], port))));
+        }
+        let capped = build_side_channel_contact_payload(
+            ContactMessageKind::Reply,
+            sender,
+            Some(target),
+            &many_addrs,
+            nonce,
+            1_700_000_000_002,
+        );
+        assert_eq!(capped.direct_addrs.len(), 16);
+        assert!(capped
+            .direct_addrs
+            .iter()
+            .all(|addr| many_addrs.ip_addrs().any(|ep_ip| ep_ip == addr)));
+    }
+
+    #[tokio::test]
+    async fn run_policy_https_observation_on_endpoint_short_circuits_when_disabled_and_configures_main_h3() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = NativeNetwork::create(dir.path().join("node"))
+            .await
+            .unwrap();
+        let mut config = node.resource_configuration().unwrap();
+        config.replacement = Some(vec![]);
+        config.tcp_direct_disabled = true;
+        config.lan_discovery = crate::resources::LanDiscovery::Disabled;
+        config.port_mapping = crate::resources::PortMapping::disabled();
+        node.save_resource_configuration(&config).unwrap();
+        let resources = node
+            .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+
+        let cfg_v4 = policy_observation_config_for_endpoint(
+            resources.endpoint(),
+            ObservationAddressFamily::Ipv4,
+        );
+        assert!(cfg_v4.use_udp_http3);
+        assert_eq!(cfg_v4.local_bind, None);
+        assert_eq!(cfg_v4.family, ObservationAddressFamily::Ipv4);
+        assert!(cfg_v4.main_socket_h3.is_some());
+
+        let root = VerifyingKeyId::from_bytes([0x11; 32]);
+        let genesis = miocube_types::DigestId::from_bytes([0x22; 32]);
+        let network_id = NetworkId { root, genesis };
+        let mut policy = NetworkAccessPolicy::default_official();
+        for rule in &mut policy.observation {
+            if rule.kind == ObservationTransportKind::HttpsObserve {
+                rule.enabled = false;
+            }
+        }
+        let register = NetworkPolicyRegister::new(network_id, root, policy)
+            .expect("register init");
+        let runtime = NetworkPolicyRuntime {
+            register: Mutex::new(register),
+            local_prefs: RwLock::new(LocalNetworkPrefs::default()),
+            daily_subprefs: RwLock::new(PersistedDailySubprefs::default()),
+            contact_listener: Mutex::new(None),
+            side_channel_breaker: Arc::new(SideChannelCircuitBreaker::default()),
+            on_resealed_broadcast: std::sync::Mutex::new(None),
+            last_metered_state: std::sync::atomic::AtomicBool::new(false),
+            pending_generation_mismatch: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        let samples = runtime
+            .run_policy_https_observation_on_endpoint(resources.endpoint())
+            .await;
+        assert!(samples.is_empty());
+        assert_eq!(
+            runtime
+                .refresh_main_socket_https_observation(resources.endpoint())
+                .await,
+            0
+        );
+
+        let endpoint_id = iroh::SecretKey::generate().public();
+        let udp_addr: SocketAddr = "203.0.113.5:51820".parse().unwrap();
+        let mut local_addr = EndpointAddr::new(endpoint_id);
+        local_addr.addrs.insert(TransportAddr::Ip(udp_addr));
+        let payload = build_side_channel_contact_payload(
+            ContactMessageKind::Query,
+            NodeId::from_bytes(*endpoint_id.as_bytes()),
+            None,
+            &local_addr,
+            [0u8; 16],
+            1,
+        );
+        assert_eq!(payload.direct_addrs, vec![udp_addr]);
+
+        resources.close().await;
+        node.close().await;
+    }
+
+    #[test]
+    fn project_network_config_orders_https_observers_before_tcp_stun_and_keeps_qad_clean() {
+        let mut policy = NetworkAccessPolicy::default_official();
+        policy.observation.push(ObservationRule {
+            kind: ObservationTransportKind::Stun,
+            url: "stun+tcp://turn.cloudflare.com:3478/".to_owned(),
+            enabled: true,
+        });
+        let projected = project_network_config(
+            &ResourceConfig::default(),
+            &policy,
+            &LocalNetworkPrefs::default(),
+            true,
+        )
+        .expect("project_network_config succeeds");
+
+        let tcp_obs = projected.resource_config.tcp_observation_resources();
+        assert!(
+            tcp_obs.len() >= 2,
+            "expected HTTPS observer + stun+tcp fallback, got {tcp_obs:?}"
+        );
+        assert_eq!(
+            tcp_obs[0].as_str(),
+            "https://observe.jasper1024.com/",
+            "HTTPS observer must rank before plaintext stun+tcp"
+        );
+        assert_eq!(
+            tcp_obs[1].as_str(),
+            "stun+tcp://turn.cloudflare.com:3478/",
+            "plaintext stun+tcp must remain fallback after HTTPS observers"
+        );
+
+        let qad_map = projected
+            .resource_config
+            .relay_map(ResourceUse::Observation)
+            .expect("qad relay map");
+        let qad_urls: Vec<String> = qad_map
+            .urls::<Vec<_>>()
+            .into_iter()
+            .map(|url| url.to_string())
+            .collect();
+        assert!(
+            qad_urls
+                .iter()
+                .all(|url| !url.contains("observe.jasper1024.com")),
+            "HTTPS observer must never enter QAD relay_map(Observation): {qad_urls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_main_socket_observation_updates_nat_observation_and_preserves_other_family() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = NativeNetwork::create(dir.path().join("node"))
+            .await
+            .unwrap();
+        let mut config = node.resource_configuration().unwrap();
+        config.replacement = Some(vec![]);
+        config.tcp_direct_disabled = true;
+        config.lan_discovery = crate::resources::LanDiscovery::Disabled;
+        config.port_mapping = crate::resources::PortMapping::disabled();
+        node.save_resource_configuration(&config).unwrap();
+        let resources = node
+            .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        let endpoint = resources.endpoint();
+
+        let v6_addr: std::net::SocketAddrV6 = "[2606:2800:220:1::1]:54321".parse().unwrap();
+        assert!(
+            endpoint
+                .publish_main_socket_observation(None, Some(v6_addr), None, Some(false))
+                .await
+        );
+        let v4_addr: std::net::SocketAddrV4 = "93.184.216.34:49152".parse().unwrap();
+        let v4_addr_2: std::net::SocketAddrV4 = "93.184.216.34:49155".parse().unwrap();
+        let mixed_samples = vec![
+            ObservedExternalAddr {
+                remote_observer: "127.0.0.1:443".parse().unwrap(),
+                observed_addr: "198.51.100.99:9999".parse().unwrap(),
+                protocol: crate::https_observation::ObservedTransport::TcpHttp1,
+            },
+            ObservedExternalAddr {
+                remote_observer: "127.0.0.1:443".parse().unwrap(),
+                observed_addr: SocketAddr::V4(v4_addr),
+                protocol: crate::https_observation::ObservedTransport::UdpHttp3,
+            },
+            ObservedExternalAddr {
+                remote_observer: "127.0.0.2:443".parse().unwrap(),
+                observed_addr: SocketAddr::V4(v4_addr_2),
+                protocol: crate::https_observation::ObservedTransport::UdpHttp3,
+            },
+        ];
+        assert_eq!(
+            publish_main_socket_h3_samples(endpoint, &mixed_samples).await,
+            2,
+            "only UdpHttp3 samples must be counted and published"
+        );
+
+        let nat = crate::netcheck::NatObservation::from_endpoint(endpoint);
+        assert_eq!(
+            nat.ipv4.as_ref().map(|e| e.address),
+            Some(SocketAddr::V4(v4_addr))
+        );
+        assert_eq!(
+            nat.ipv6.as_ref().map(|e| e.address),
+            Some(SocketAddr::V6(v6_addr))
+        );
+        assert_eq!(nat.mapping_varies_by_dest_ip, Some(true));
+
+        resources.close().await;
+        node.close().await;
+    }
+
+    #[tokio::test]
+    async fn fresh_side_channel_query_or_offer_clears_background_and_standby_backoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = NativeNetwork::create(dir.path().join("node"))
+            .await
+            .unwrap();
+        let mut config = node.resource_configuration().unwrap();
+        config.replacement = Some(vec![]);
+        config.tcp_direct_disabled = true;
+        config.lan_discovery = crate::resources::LanDiscovery::Disabled;
+        config.port_mapping = crate::resources::PortMapping::disabled();
+        node.save_resource_configuration(&config).unwrap();
+        let resources = node
+            .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+            .await
+            .unwrap();
+        let peer = iroh::SecretKey::from_bytes(&[0x33; 32]).public();
+        let peer_node = NodeId::from_bytes(*peer.as_bytes());
+        let now_ms = 1_700_000_500_000u64;
+
+        let put_in_backoff = |res: &ResourceEndpoint| {
+            let (_, attempt) = res
+                .begin_contact_attempt(peer, ContactClass::Background)
+                .unwrap();
+            let _ = attempt.failed("offline".into());
+            drop(attempt);
+            let (_, ready) = res.reserve_standby(&[peer].into(), &Default::default(), 0);
+            assert_eq!(ready.len(), 1);
+            ready[0].finish_for_test(false);
+        };
+        let make_payload = |kind: ContactMessageKind, issued_at_ms: u64| ContactPayload {
+            kind,
+            sender: peer_node,
+            target: None,
+            direct_addrs: vec!["198.51.100.44:41234".parse().unwrap()],
+            relay_urls: Vec::new(),
+            nonce: [1u8; 16],
+            issued_at_ms,
+            opaque_hint: Vec::new(),
+        };
+
+        // Stale Query (5 minutes old) must NOT clear offline backoff.
+        put_in_backoff(&resources);
+        assert!(!resources.contact_ready(peer, ContactClass::Background));
+        assert!(!resources.contact_ready(peer, ContactClass::Standby));
+        assert!(!ingest_side_channel_contact_wakeup(
+            &resources,
+            peer,
+            &make_payload(ContactMessageKind::Query, now_ms - 300_000),
+            now_ms,
+        ));
+        assert!(!resources.contact_ready(peer, ContactClass::Background));
+        assert!(!resources.contact_ready(peer, ContactClass::Standby));
+
+        // Fresh Reply must NOT clear offline backoff.
+        assert!(!ingest_side_channel_contact_wakeup(
+            &resources,
+            peer,
+            &make_payload(ContactMessageKind::Reply, now_ms - 1_000),
+            now_ms,
+        ));
+        assert!(!resources.contact_ready(peer, ContactClass::Background));
+        assert!(!resources.contact_ready(peer, ContactClass::Standby));
+
+        // Fresh Query immediately clears backoff and queues sync reconciliation.
+        assert!(ingest_side_channel_contact_wakeup(
+            &resources,
+            peer,
+            &make_payload(ContactMessageKind::Query, now_ms - 5_000),
+            now_ms,
+        ));
+        assert!(resources.contact_ready(peer, ContactClass::Background));
+        assert!(resources.contact_ready(peer, ContactClass::Standby));
+        let (pending, _) = resources.take_sync_wake_state();
+        assert!(pending.contains(&peer));
+
+        // Fresh Offer also immediately clears backoff.
+        put_in_backoff(&resources);
+        assert!(!resources.contact_ready(peer, ContactClass::Background));
+        assert!(!resources.contact_ready(peer, ContactClass::Standby));
+        assert!(ingest_side_channel_contact_wakeup(
+            &resources,
+            peer,
+            &make_payload(ContactMessageKind::Offer, now_ms),
+            now_ms,
+        ));
+        assert!(resources.contact_ready(peer, ContactClass::Background));
+        assert!(resources.contact_ready(peer, ContactClass::Standby));
+
+        resources.close().await;
+        node.close().await;
+    }
+
+    #[tokio::test]
+    async fn sync_policy_with_peer_falls_back_to_rescue_on_shared_attempt_and_closes_control() {
+        use iroh::protocol::{ControlProtocolHandler, RestrictedRouter as Router};
+        use std::sync::atomic::AtomicBool;
+
+        struct RescueOnlyHandler {
+            node: Arc<Mutex<NativeNetwork>>,
+            resources: Arc<ResourceEndpoint>,
+            policy: Arc<NetworkPolicyRuntime>,
+            served: Arc<AtomicBool>,
+            closed_by_client: Arc<AtomicBool>,
+        }
+        impl std::fmt::Debug for RescueOnlyHandler {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("RescueOnlyHandler")
+            }
+        }
+        impl ControlProtocolHandler for RescueOnlyHandler {
+            async fn accept(
+                &self,
+                control: iroh::endpoint::ControlConnection,
+            ) -> Result<(), iroh::protocol::AcceptError> {
+                self.served.store(true, Ordering::Release);
+                let _ = handle_incoming_policy_rescue(
+                    &control,
+                    &self.node,
+                    &self.resources,
+                    &self.policy,
+                )
+                .await;
+                if tokio::time::timeout(
+                    Duration::from_secs(2),
+                    control.revocation_handle().closed(),
+                )
+                .await
+                .is_ok()
+                {
+                    self.closed_by_client.store(true, Ordering::Release);
+                }
+                Ok(())
+            }
+        }
+
+        let (root, a, b) = crate::native_link_throughput::tests::admitted_pair().await;
+        tokio::try_join!(
+            Arc::try_unwrap(a).ok().unwrap().close(),
+            Arc::try_unwrap(b).ok().unwrap().close(),
+        )
+        .unwrap();
+        let provider_raw = NativeNetwork::open(root.path().join("provider"))
+            .await
+            .unwrap();
+        let consumer_raw = NativeNetwork::open(root.path().join("consumer"))
+            .await
+            .unwrap();
+        let mut cfg = provider_raw.resource_configuration().unwrap();
+        cfg.replacement = Some(vec![]);
+        cfg.tcp_direct_disabled = true;
+        cfg.lan_discovery = crate::resources::LanDiscovery::Disabled;
+        cfg.port_mapping = crate::resources::PortMapping::disabled();
+        cfg.maintenance.contact_timeout_ms = 2_000;
+        provider_raw.save_resource_configuration(&cfg).unwrap();
+        consumer_raw.save_resource_configuration(&cfg).unwrap();
+
+        let (provider_policy, _) = NetworkPolicyRuntime::load_for_startup(&provider_raw, &cfg)
+            .await
+            .unwrap();
+        let (consumer_policy, _) = NetworkPolicyRuntime::load_for_startup(&consumer_raw, &cfg)
+            .await
+            .unwrap();
+        let provider_res = Arc::new(
+            provider_raw
+                .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+                .await
+                .unwrap()
+                .with_contact_timeout(Duration::from_secs(2))
+                .unwrap(),
+        );
+        let consumer_res = Arc::new(
+            consumer_raw
+                .bind_configured_endpoint(Ipv4Addr::LOCALHOST)
+                .await
+                .unwrap()
+                .with_contact_timeout(Duration::from_secs(2))
+                .unwrap(),
+        );
+        let mut local_policy = NetworkAccessPolicy::default_official();
+        local_policy.data_relays.clear();
+        local_policy.observation.clear();
+        local_policy.signaling = vec![SignalingRule {
+            kind: SignalingTransportKind::MemberRelay,
+            enabled: true,
+            url: None,
+        }];
+        provider_policy
+            .seal_and_apply_genesis_policy(&provider_raw, &provider_res, local_policy)
+            .await
+            .unwrap();
+        let provider_id = provider_res.endpoint().id();
+        let provider_addr = provider_res.addr();
+        let provider_node = Arc::new(Mutex::new(provider_raw));
+        let consumer_node = Arc::new(Mutex::new(consumer_raw));
+        let served = Arc::new(AtomicBool::new(false));
+        let closed_by_client = Arc::new(AtomicBool::new(false));
+
+        // Server intentionally accepts ONLY POLICY_RESCUE_ALPN (not POLICY_SYNC_ALPN).
+        let router = Router::builder(provider_res.endpoint().clone())
+            .accept_control(
+                POLICY_RESCUE_ALPN,
+                RescueOnlyHandler {
+                    node: provider_node.clone(),
+                    resources: provider_res.clone(),
+                    policy: provider_policy.clone(),
+                    served: served.clone(),
+                    closed_by_client: closed_by_client.clone(),
+                },
+            )
+            .spawn();
+        consumer_res.remember(provider_addr, ContactClass::Background);
+
+        let applied = sync_policy_with_peer(
+            provider_id,
+            &consumer_node,
+            &consumer_res,
+            &consumer_policy,
+            None,
+            ContactClass::Background,
+        )
+        .await
+        .expect("rescue fallback must succeed on shared ContactAttempt");
+        assert!(applied, "consumer must ingest revision 1 via rescue ALPN");
+        assert!(served.load(Ordering::Acquire));
+        assert_eq!(
+            consumer_policy
+                .current_policy_and_signed()
+                .await
+                .1
+                .expect("synced signed policy")
+                .revision,
+            1
+        );
+        assert!(
+            consumer_res.contact_ready(provider_id, ContactClass::Background),
+            "successful rescue fallback must clear background backoff"
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !closed_by_client.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("sync_policy_with_peer must explicitly close control connection");
+
+        provider_policy.stop(&provider_res).await;
+        consumer_policy.stop(&consumer_res).await;
+        router.shutdown().await.unwrap();
+        consumer_res.endpoint().close().await;
+        provider_res.endpoint().close().await;
+        Arc::into_inner(consumer_node)
+            .unwrap()
+            .into_inner()
+            .close()
+            .await;
+        Arc::into_inner(provider_node)
+            .unwrap()
+            .into_inner()
+            .close()
+            .await;
     }
 }

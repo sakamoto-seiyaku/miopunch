@@ -70,7 +70,8 @@ pub use super::socket::{
 };
 #[cfg(not(wasm_browser))]
 pub use super::socket::{
-    ObservationValidity, UdpMappingSample, UdpMappingSequence, UdpStunObservation,
+    MainSocketH3Response, ObservationValidity, UdpMappingSample, UdpMappingSequence,
+    UdpStunObservation,
 };
 #[cfg(wasm_browser)]
 use crate::address_lookup::PkarrResolver;

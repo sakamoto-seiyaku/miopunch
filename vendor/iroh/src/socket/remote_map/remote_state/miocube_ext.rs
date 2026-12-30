@@ -828,8 +828,7 @@ impl RemoteStateActor {
                     .to_transport_addr(addr)
                     .is_some_and(|address| packet_policy.permits(address))
             });
-            if policy.acked_custom_transports.iter().any(Option::is_some) || policy.ack_native_relay
-            {
+            if policy.acked_custom_transports.any_some() || policy.ack_native_relay {
                 let mapped = self.state.mapped_addrs.clone();
                 let packet_policy = policy.clone();
                 conn.require_application_path_ack(move |path| {
@@ -898,6 +897,11 @@ impl RemoteStateActor {
                         return Err("could not close signaling path");
                     }
                 }
+            } else if state.is_member_relay_custom_path(path_addr)
+                && let Some(path) = conn.path(*id)
+                && let Err(e) = path.set_max_idle_timeout(Some(RELAY_PATH_MAX_IDLE_TIMEOUT))
+            {
+                debug!(?e, "failed to set member-relay path idle timeout");
             }
         }
         state.purpose = ConnectionPurpose::Ordinary;
@@ -1119,8 +1123,9 @@ impl RemoteStateActor {
             verified,
             &all_candidates,
             advertised_remote.as_deref().ok(),
+            interfaces.as_ref(),
+            direct.best_healthy_udp_scope,
         );
-        let refreshing = refresh_families.iter().any(|refreshing| *refreshing);
         let peer_ip = known
             .iter()
             .chain(verified.iter())
@@ -1133,6 +1138,7 @@ impl RemoteStateActor {
                     .next()
                     .map(SocketAddr::ip)
             });
+        let public_upgrade_budget_remaining = member.udp_probes.public_upgrade_budget_remaining();
         let pre_update = ProbeConditions {
             direct: &direct,
             interfaces: interfaces.as_ref(),
@@ -1142,6 +1148,7 @@ impl RemoteStateActor {
             refresh: refresh_families,
             adding_direct: false,
             paused: [ipv4_paused, ipv6_paused],
+            public_upgrade_budget_remaining,
             now,
         };
         let private_lan_input = PrivateLanRoundInput {
@@ -1158,13 +1165,35 @@ impl RemoteStateActor {
         let pending_overlay_followup = member
             .udp_probes
             .pending_overlay_followup_families(&private_lan_input, &pre_update);
-        let followup_pending_families: [bool; 2] = std::array::from_fn(|family| {
-            pending_private_lan[family] || pending_overlay_followup[family]
-        });
-        let private_lan_pending = followup_pending_families.contains(&true);
-        let protect_private_lan =
-            ready_direct != 0 && (private_lan_pending || direct.only_hairpin_public);
-        if !active && !enhanced && !protect_private_lan {
+        let pending_public_upgrade = member
+            .udp_probes
+            .pending_public_upgrade_families(&private_lan_input, &pre_update);
+        #[cfg(not(wasm_browser))]
+        let server_replying_scope_upgrade = conn.side().is_server()
+            && ready_direct != 0
+            && (direct.only_hairpin_public || direct.needs_public_upgrade())
+            && conn.member_response_pending(HOLEPUNCH_ATTEMPTS_INTERVAL, |remote| {
+                member.policy.permits(transports::Addr::Ip(remote))
+            });
+        #[cfg(wasm_browser)]
+        let server_replying_scope_upgrade = false;
+        let concurrent = member.policy.has_concurrent_business();
+        let has_local_family =
+            [false, true].map(|ipv6| all_candidates.iter().any(|addr| addr.is_ipv6() == ipv6));
+        let gates = ScopeUpgradeGates::compute(
+            ready_direct,
+            conn.side().is_server(),
+            member.policy.business_active(),
+            concurrent,
+            &direct,
+            refresh_families,
+            pending_private_lan,
+            pending_overlay_followup,
+            pending_public_upgrade,
+            has_local_family,
+            server_replying_scope_upgrade,
+        );
+        if !active && !enhanced && !gates.protect_scope_upgrade {
             #[cfg(not(wasm_browser))]
             {
                 if member.policy.building.is_some() {
@@ -1180,23 +1209,11 @@ impl RemoteStateActor {
             }
             return;
         }
-        let concurrent = member.policy.has_concurrent_business();
         if concurrent == Some(false) || ready_direct >= 2 {
             member.udp_probes.clear_additional_direct();
         }
-        let balancing = ready_direct != 0
-            && concurrent.is_some()
-            && !refreshing
-            && !private_lan_pending
-            && !direct.only_hairpin_public;
-        let adding_direct = balancing && ready_direct == 1 && concurrent == Some(true);
-        #[cfg(not(wasm_browser))]
-        let healthy_return = ready_direct != 0
-            && !refreshing
-            && !private_lan_pending
-            && !direct.only_hairpin_public
-            && (!member.policy.business_active() || balancing)
-            && !adding_direct;
+        let balancing = gates.balancing;
+        let adding_direct = gates.adding_direct;
         #[cfg(not(wasm_browser))]
         member.update_probe_permit(
             &conn,
@@ -1204,8 +1221,8 @@ impl RemoteStateActor {
             &self.state,
             verified,
             now,
-            healthy_return,
-            (adding_direct || private_lan_pending) && conn.side().is_server(),
+            gates.healthy_return,
+            gates.may_answer_balance_probe,
         );
         #[cfg(not(wasm_browser))]
         let mut bypass_targets: Vec<SocketAddr> = Vec::new();
@@ -1234,12 +1251,7 @@ impl RemoteStateActor {
                 }
             }
         }
-        if ready_direct != 0
-            && !refreshing
-            && !private_lan_pending
-            && !direct.only_hairpin_public
-            && (!member.policy.business_active() || balancing)
-        {
+        if gates.healthy_settle {
             member.policy.needs_enhanced_udp([false; 2]);
             if !adding_direct {
                 #[cfg(not(wasm_browser))]
@@ -1264,16 +1276,8 @@ impl RemoteStateActor {
                 return;
             }
         }
-        let has_local_family =
-            [false, true].map(|ipv6| all_candidates.iter().any(|addr| addr.is_ipv6() == ipv6));
-        let needs_enhanced = std::array::from_fn(|family| {
-            refresh_families[family]
-                || (followup_pending_families[family]
-                    && (!direct.good_udp || direct.only_hairpin_public))
-                || (direct.only_hairpin_public && has_local_family[family])
-                || (!direct.healthy_tcp && verified.is_empty())
-        });
-        if !active && !protect_private_lan {
+        let needs_enhanced = gates.needs_enhanced;
+        if !active && !gates.protect_scope_upgrade {
             if trace_ipv6 {
                 eprintln!(
                     "PEER_IPV6 member-qnt-skipped stable_id={} reason=inactive",
@@ -1292,6 +1296,7 @@ impl RemoteStateActor {
             refresh: refresh_families,
             adding_direct,
             paused: [ipv4_paused, ipv6_paused],
+            public_upgrade_budget_remaining,
             now,
         };
         let limit = conn.local_nat_traversal_address_limit().unwrap_or(0);
@@ -1451,8 +1456,6 @@ impl RemoteStateActor {
             .collect();
         update_qnt_candidates(&conn, &advertise, interfaces.as_ref(), peer_ip);
         let mut started = [false; 2];
-        let count_private_lan_upgrade = direct.only_hairpin_public
-            || (!direct.good_private_lan_udp && (direct.good_udp || direct.healthy_tcp));
         for ipv6 in [false, true] {
             let Some(attempt) = member.udp_probes.next_exchange(
                 ipv6,
@@ -1503,9 +1506,40 @@ impl RemoteStateActor {
                         bypass_targets.push(target);
                     }
                 }
-                member
-                    .udp_probes
-                    .exchange_started(ipv6, attempt, count_private_lan_upgrade);
+                let has_private_lan_target = attempt.remote_candidates.iter().any(|target| {
+                    member_udp::private_lan_target(target.ip(), interfaces.as_ref())
+                        && (!verified.contains(target) || {
+                            #[cfg(not(wasm_browser))]
+                            {
+                                interfaces.as_ref().is_some_and(|ifs| {
+                                    ifs.physical_bypass_for_tunnel_routed_private(*target)
+                                        .is_some()
+                                })
+                            }
+                            #[cfg(wasm_browser)]
+                            {
+                                false
+                            }
+                        })
+                });
+                let has_public_target = attempt.remote_candidates.iter().any(|target| {
+                    member_udp::scope_with_state(None, target.ip(), interfaces.as_ref())
+                        == Some(netwatch::AddressScope::Public)
+                        && !verified.contains(target)
+                });
+                let count_private_lan_upgrade = direct.only_hairpin_public
+                    || (!direct.good_private_lan_udp
+                        && (direct.good_udp
+                            || direct.healthy_tcp
+                            || direct.only_overlay_healthy_udp())
+                        && has_private_lan_target);
+                let count_public_upgrade = direct.needs_public_upgrade() && has_public_target;
+                member.udp_probes.exchange_started(
+                    ipv6,
+                    attempt,
+                    count_private_lan_upgrade,
+                    count_public_upgrade,
+                );
                 trace!(
                     stable_id = id.0,
                     ipv6, "member QNT candidate exchange on original connection"
@@ -2225,15 +2259,14 @@ impl ConnectionState {
         let mut healthy_direct = Vec::new();
         let mut primary_scope = None;
         let mut selected_primary_scope = None;
+        let mut best_healthy_udp: Option<(netwatch::AddressScope, u8)> = None;
         let mut verified = BTreeSet::new();
         let mut healthy_tcp = false;
         let mut best_tcp_scope: Option<netwatch::AddressScope> = None;
         for (path_id, binding) in &self.paths {
             let udp = match &binding.address {
                 transports::FourTuple::Ip { local, remote } => Some((*local, *remote)),
-                transports::FourTuple::Custom { remote, .. }
-                    if member.policy.acked_custom_transports[0] == Some(remote.id()) =>
-                {
+                transports::FourTuple::Custom { .. } if member.policy.is_direct_custom(binding) => {
                     None
                 }
                 _ => continue,
@@ -2273,6 +2306,12 @@ impl ConnectionState {
                         has_hairpin_public = true;
                     } else {
                         has_non_hairpin_udp = true;
+                    }
+                    if let Some(scope) = scope {
+                        let rank = member_udp::effective_udp_tier_rank(scope, is_hairpin_public);
+                        if best_healthy_udp.is_none_or(|(_, best_rank)| rank < best_rank) {
+                            best_healthy_udp = Some((scope, rank));
+                        }
                     }
                     if self.path_state.selected_id() == Some(*path_id) {
                         selected_primary_scope = scope;
@@ -2322,6 +2361,7 @@ impl ConnectionState {
         DirectPaths {
             ready: healthy_direct.into_iter().map(|(id, _)| id).collect(),
             primary_scope: selected_primary_scope.or(primary_scope),
+            best_healthy_udp_scope: best_healthy_udp.map(|(scope, _)| scope),
             verified,
             good_udp: good_direct,
             good_private_lan_udp,
@@ -2331,13 +2371,26 @@ impl ConnectionState {
         }
     }
 
-    pub(super) fn is_native_member_path(&self, binding: &transports::PathBinding) -> bool {
-        self.member_paths.as_ref().is_some_and(|member| {
-            binding.is_ip()
-                || binding.is_relay()
-                || matches!(binding.remote(), transports::Addr::Custom(address)
-                    if member.policy.acked_custom_transports[0] == Some(address.id()))
-        })
+    pub(super) fn is_member_relay_custom_path(&self, binding: &transports::PathBinding) -> bool {
+        self.member_paths
+            .as_ref()
+            .is_some_and(|member| member.policy.is_member_relay_custom(binding))
+    }
+
+    pub(super) fn is_member_direct_path(&self, binding: &transports::PathBinding) -> bool {
+        self.member_paths
+            .as_ref()
+            .is_some_and(|member| member.policy.is_member_direct_path(binding))
+    }
+
+    pub(super) fn is_member_managed_path(&self, binding: &transports::PathBinding) -> bool {
+        self.member_paths
+            .as_ref()
+            .is_some_and(|member| member.policy.is_member_managed_path(binding))
+    }
+
+    pub(super) fn should_use_relay_idle_timeout(&self, binding: &transports::PathBinding) -> bool {
+        binding.is_relay() || self.is_member_relay_custom_path(binding)
     }
 
     pub(super) fn binding_matches(
@@ -2380,7 +2433,7 @@ impl ConnectionState {
         }
         for (id, binding) in &self.paths {
             if *id != selected
-                && self.is_native_member_path(binding)
+                && self.is_member_managed_path(binding)
                 && self.path_is_qualified(*id, conn)
                 && let Some(path) = conn.path(*id)
                 && let Ok(live) = path.network_path()
@@ -2415,62 +2468,45 @@ impl ConnectionState {
                     && let Some(path) = conn.path(*id)
                 {
                     let stats = path.stats();
-                    let member_path = self.is_native_member_path(binding);
-                    let member_direct = member_path && !binding.is_relay();
-                    let progress = member_path
-                        && path.confirmation().is_some_and(|(live, received)| {
-                            self.binding_matches(binding, live)
-                                && now.saturating_duration_since(received.into())
-                                    < interval.max(2 * stats.probe_timeout)
-                                && stats
-                                    .ack_pending_since
-                                    .is_none_or(|pending| pending <= received)
-                        });
-                    let stall_interval = if member_direct {
-                        interval.max(MEMBER_DIRECT_ACK_STALL_MIN)
-                    } else {
-                        interval
-                    };
-                    let stalled = stats.ack_pending_since.is_some_and(|since| {
-                        now.saturating_duration_since(since.into())
-                            >= stall_interval.max(2 * stats.probe_timeout)
-                    });
-                    Some((*id, stats, progress, member_direct, stalled))
+                    let confirmation_received = path
+                        .confirmation()
+                        .filter(|(live, _)| self.binding_matches(binding, *live))
+                        .map(|(_, received)| Instant::from(received));
+                    let eval = evaluate_member_path_health(
+                        self.is_member_managed_path(binding),
+                        self.is_member_direct_path(binding),
+                        confirmation_received,
+                        stats.ack_pending_since.map(Instant::from),
+                        stats.probe_timeout,
+                        now,
+                        interval,
+                    );
+                    Some((*id, stats, eval))
                 } else {
                     None
                 }
             })
             .collect();
-        for (id, stats, progress, member_direct, _) in &paths {
-            if *progress {
-                self.suspect_paths.remove(id);
-                continue;
-            }
-            if self.suspect_paths.get(id).is_some_and(|suspect| {
-                stats
-                    .acknowledgment
-                    .is_some_and(|ack| Instant::from(ack.sent_at) > suspect.detected_at)
-            }) {
-                self.suspect_paths.remove(id);
-            }
-            // On member direct paths, PTOs can prepare backups while the
-            // current sender still has time to make progress.
-            if !member_direct && stats.pto_count >= 2 {
-                self.suspect_paths
-                    .entry(*id)
-                    .or_insert_with(|| SuspectPath::new(now));
-            }
+        for (id, stats, eval) in &paths {
+            apply_path_health_transition(
+                &mut self.suspect_paths,
+                *id,
+                *eval,
+                stats.acknowledgment.map(|ack| Instant::from(ack.sent_at)),
+                stats.pto_count,
+                now,
+            );
         }
 
         if self.member_paths.is_some()
-            || paths.iter().any(|(id, stats, _, _, stalled)| {
+            || paths.iter().any(|(id, stats, eval)| {
                 !self.suspect_paths.contains_key(id)
-                    && !stalled
+                    && !eval.stalled
                     && has_fresh_ack(stats, now, interval)
             })
         {
-            for (id, _, progress, _, stalled) in paths {
-                if !progress && stalled {
+            for (id, _, eval) in paths {
+                if !eval.progress && eval.stalled {
                     self.suspect_paths
                         .entry(id)
                         .or_insert_with(|| SuspectPath::new(now));
@@ -2521,7 +2557,7 @@ impl ConnectionState {
         self.paths.get(&id).is_some_and(|path| {
             self.may_select(path)
                 && conn.path(id).is_some_and(|live| {
-                    !self.is_native_member_path(path)
+                    !self.is_member_managed_path(path)
                         || live
                             .network_path()
                             .is_ok_and(|live| self.binding_matches(path, live))
@@ -2783,6 +2819,46 @@ impl<'a> PathSelectionData<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AckedCustomTransports {
+    pub(crate) direct_custom: Option<u64>,
+    pub(crate) member_relay_custom: Option<u64>,
+}
+
+impl AckedCustomTransports {
+    pub(crate) const fn new(
+        direct_custom: Option<u64>,
+        member_relay_custom: Option<u64>,
+    ) -> Self {
+        Self {
+            direct_custom,
+            member_relay_custom,
+        }
+    }
+
+    pub(crate) const fn any_some(self) -> bool {
+        self.direct_custom.is_some() || self.member_relay_custom.is_some()
+    }
+
+    pub(crate) const fn is_direct(self, id: u64) -> bool {
+        matches!(self.direct_custom, Some(direct_id) if direct_id == id)
+    }
+
+    pub(crate) const fn is_member_relay(self, id: u64) -> bool {
+        matches!(self.member_relay_custom, Some(relay_id) if relay_id == id)
+    }
+
+    pub(crate) const fn contains(self, id: u64) -> bool {
+        self.is_direct(id) || self.is_member_relay(id)
+    }
+}
+
+impl From<[Option<u64>; 2]> for AckedCustomTransports {
+    fn from([direct_custom, member_relay_custom]: [Option<u64>; 2]) -> Self {
+        Self::new(direct_custom, member_relay_custom)
+    }
+}
+
 #[derive(Clone, derive_more::Debug)]
 pub(crate) struct MemberPathPolicy {
     // Bootstrap is active until release. Afterward retained standby or streams
@@ -2790,7 +2866,7 @@ pub(crate) struct MemberPathPolicy {
     pub(super) activity: Option<watch::Receiver<bool>>,
     pub(super) business_activity: Option<watch::Receiver<bool>>,
     pub(super) concurrent_business: Option<watch::Receiver<bool>>,
-    pub(super) acked_custom_transports: [Option<u64>; 2],
+    pub(super) acked_custom_transports: AckedCustomTransports,
     pub(super) ack_native_relay: bool,
     pub(super) standby_recycle_grace: Duration,
     pub(super) repair: Option<watch::Sender<bool>>,
@@ -2818,7 +2894,7 @@ impl MemberPathPolicy {
             activity,
             business_activity: None,
             concurrent_business: None,
-            acked_custom_transports: [None; 2],
+            acked_custom_transports: AckedCustomTransports::default(),
             ack_native_relay: false,
             standby_recycle_grace: Duration::from_secs(30),
             repair: None,
@@ -2855,10 +2931,10 @@ impl MemberPathPolicy {
     #[cfg(not(wasm_browser))]
     pub(crate) fn with_required_path_acks(
         mut self,
-        custom: [Option<u64>; 2],
+        custom: impl Into<AckedCustomTransports>,
         native_relay: bool,
     ) -> Self {
-        self.acked_custom_transports = custom;
+        self.acked_custom_transports = custom.into();
         self.ack_native_relay = native_relay;
         self
     }
@@ -2872,8 +2948,28 @@ impl MemberPathPolicy {
     pub(super) fn is_direct_custom(&self, binding: &transports::PathBinding) -> bool {
         matches!(
             binding.remote(),
-            transports::Addr::Custom(remote) if self.acked_custom_transports[0] == Some(remote.id())
+            transports::Addr::Custom(remote)
+                if self.acked_custom_transports.is_direct(remote.id())
         )
+    }
+
+    pub(super) fn is_member_relay_custom(&self, binding: &transports::PathBinding) -> bool {
+        matches!(
+            binding.remote(),
+            transports::Addr::Custom(remote)
+                if self.acked_custom_transports.is_member_relay(remote.id())
+        )
+    }
+
+    pub(super) fn is_member_direct_path(&self, binding: &transports::PathBinding) -> bool {
+        binding.is_ip() || self.is_direct_custom(binding)
+    }
+
+    pub(super) fn is_member_managed_path(&self, binding: &transports::PathBinding) -> bool {
+        binding.is_ip()
+            || binding.is_relay()
+            || self.is_direct_custom(binding)
+            || self.is_member_relay_custom(binding)
     }
 
     #[cfg(not(wasm_browser))]
@@ -2943,9 +3039,7 @@ impl MemberPathPolicy {
 
     pub(super) fn requires_path_ack(&self, address: &transports::Addr) -> bool {
         match address {
-            transports::Addr::Custom(custom) => {
-                self.acked_custom_transports.contains(&Some(custom.id()))
-            }
+            transports::Addr::Custom(custom) => self.acked_custom_transports.contains(custom.id()),
             transports::Addr::Relay(..) => self.ack_native_relay,
             _ => false,
         }
@@ -3235,7 +3329,7 @@ impl MemberPaths {
                 .expect("ordinary physical leases")
                 .clear();
         }
-        if in_flight && !validating && (!healthy_return || self.building.is_some()) {
+        if in_flight && !validating && (!healthy_return || replying || self.building.is_some()) {
             self.allow_probes(conn, remote.endpoint_id);
         }
         conn.set_nat_traversal_probes_permitted(self.building.is_some());
@@ -3742,7 +3836,7 @@ impl RemoteStateActor {
         }
         let member_return_path = binding
             .as_ref()
-            .is_some_and(|binding| conn_state.is_native_member_path(binding));
+            .is_some_and(|binding| conn_state.is_member_managed_path(binding));
         if let (Some(member), Some(binding)) = (&mut conn_state.member_paths, binding) {
             if member_return_path {
                 // Keep the new carrier's qualification ACKs on its own binding.
@@ -4131,29 +4225,30 @@ impl RemoteStateActor {
                 // paths and idle secondary direct custom (TCP) paths after the
                 // standby recycle grace period are closed by the client only, to
                 // avoid the client and server racing to abandon the last path.
-                let healthy = !conn_state.suspect_paths.contains_key(path_id);
-                let close_secondary_ip = path_fourtuple.is_ip()
-                    && remaining_ip_paths > 1
-                    && (!healthy || healthy_ip_paths > 1);
+                let suspect = conn_state.suspect_paths.get(path_id);
+                let healthy = suspect.is_none();
                 let close_idle_direct_custom =
                     routing.should_recycle_direct_custom(conn_state, path_fourtuple);
-                if conn.side().is_client()
-                    && (close_secondary_ip || close_idle_direct_custom)
-                    && !keep_member_path
-                    && !conn_state
-                        .candidate_leases
-                        .lock()
-                        .expect("candidate leases")
-                        .get(path_id)
-                        .is_some_and(|lease| lease.strong_count() > 0)
-                    && handoff != Some(*path_id)
-                    && !conn_state
-                        .suspect_paths
-                        .get(path_id)
-                        .is_some_and(|suspect| suspect.retained_for_recovery)
-                    && selected_for_conn.is_some()
-                    && !routing.is_selected(conn_state, *path_id, path_fourtuple)
-                {
+                let has_candidate_lease = conn_state
+                    .candidate_leases
+                    .lock()
+                    .expect("candidate leases")
+                    .get(path_id)
+                    .is_some_and(|lease| lease.strong_count() > 0);
+                let (should_close, close_secondary_ip) = should_close_direct_path(
+                    conn.side().is_client(),
+                    path_fourtuple,
+                    remaining_ip_paths,
+                    healthy_ip_paths,
+                    close_idle_direct_custom,
+                    keep_member_path,
+                    has_candidate_lease,
+                    handoff == Some(*path_id),
+                    suspect,
+                    selected_for_conn.is_some(),
+                    routing.is_selected(conn_state, *path_id, path_fourtuple),
+                );
+                if should_close {
                     trace!(?path_fourtuple, %conn_id, %path_id, "closing direct path");
                     if std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some()
                         && matches!(path_fourtuple.remote(), transports::Addr::Ip(addr) if addr.ip().to_canonical().is_ipv6())
@@ -4194,10 +4289,10 @@ impl RemoteStateActor {
                                             remote.ip(),
                                             interfaces.as_ref(),
                                         );
-                                        let scope_mismatch = closed_scope
-                                            == Some(netwatch::AddressScope::Overlay)
-                                            || (selected_scope.is_some()
-                                                && closed_scope != selected_scope);
+                                        let scope_mismatch = secondary_close_is_scope_mismatch(
+                                            selected_scope,
+                                            closed_scope,
+                                        );
                                         member.udp_probes.secondary_closed(
                                             *remote,
                                             scope_mismatch,
@@ -4237,8 +4332,8 @@ impl State {
     ///
     /// It configures the path with the correct path status (see [`Self::set_path_status`]),
     /// and applies path-type-specific settings:
-    /// Relay paths get a longer idle timeout to accommodate transparent reconnection
-    /// by the relay actor (see [`RELAY_PATH_MAX_IDLE_TIMEOUT`]).
+    /// Relay and member-relay paths get a longer idle timeout to accommodate transparent
+    /// reconnection by the relay actor (see [`RELAY_PATH_MAX_IDLE_TIMEOUT`]).
     pub(super) fn register_and_configure_path(
         &mut self,
         conn_id: ConnId,
@@ -4269,7 +4364,7 @@ impl State {
         {
             conn_state.record_remote_status(path.id(), remote_status);
         }
-        if network_path.is_relay()
+        if conn_state.should_use_relay_idle_timeout(&network_path)
             && let Err(e) = path.set_max_idle_timeout(Some(RELAY_PATH_MAX_IDLE_TIMEOUT))
         {
             debug!(?e, "failed to set relay path idle timeout");
@@ -4368,25 +4463,23 @@ impl<'a> PathSelectionContext<'a> {
                                     state.path_state.selected_id().is_none_or(|current| {
                                         state.suspect_paths.contains_key(&current)
                                     });
-                                // A fresh same-binding response proves a backup can carry
-                                // this direction even when its ordinary ACKs use the failed path.
-                                let needs_response = !current
-                                    && current_suspect
-                                    && state.path_state.selected_id().is_some()
-                                    && state.purpose == ConnectionPurpose::Ordinary
-                                    && state.is_native_member_path(addr);
-                                // A response remains evidence after a healthy relay
-                                // takes over while the backup confirmation is in flight.
-                                let may_use_tcp_confirmation =
-                                    addr.is_custom() && state.is_native_member_path(addr);
-                                let confirmed = (needs_response || may_use_tcp_confirmation)
-                                    && (!may_use_tcp_confirmation || !suspect)
+                                let flags = member_selection_flags(
+                                    &member.policy,
+                                    addr,
+                                    current,
+                                    current_suspect,
+                                    state.path_state.selected_id().is_some(),
+                                    state.purpose == ConnectionPurpose::Ordinary,
+                                );
+                                let confirmed = (flags.needs_response
+                                    || flags.may_use_tcp_confirmation)
+                                    && (!flags.may_use_tcp_confirmation || !suspect)
                                     && self.health_window.is_some_and(|(now, interval)| {
                                         conn.path(*id).is_some_and(|path| {
                                             let stats = path.stats();
                                             let window =
                                                 fresh_ack_window(interval, stats.probe_timeout);
-                                            let proof = if needs_response {
+                                            let proof = if flags.needs_response {
                                                 path.return_evidence()
                                             } else {
                                                 path.confirmation()
@@ -4394,7 +4487,7 @@ impl<'a> PathSelectionContext<'a> {
                                             state
                                                 .recent_binding_evidence(addr, proof, now, window)
                                                 .is_some_and(|received| {
-                                                    !may_use_tcp_confirmation
+                                                    !flags.may_use_tcp_confirmation
                                                         || member.evidence_after_network_change(
                                                             *id,
                                                             || Some(received),
@@ -4414,17 +4507,20 @@ impl<'a> PathSelectionContext<'a> {
                                         stats.acknowledgment.is_some()
                                             && member.has_current_ack(*id, stats)
                                     });
-                                if (needs_response && !confirmed)
-                                    || (suspect && !confirmed)
-                                    || (addr.is_ip() && !member.ip_ack_survives_change(*id, &conn))
-                                    || (!confirmed
-                                        && !current_tcp_healthy_idle
-                                        && (state.requires_path_ack(addr)
-                                            || (!current && (current_suspect || addr.is_ip())))
-                                        && !path_stats
-                                            .as_ref()
-                                            .is_some_and(|stats| self.has_fresh_ack(stats)))
-                                {
+                                if !member_selection_admitted(
+                                    flags,
+                                    addr,
+                                    current,
+                                    current_suspect,
+                                    suspect,
+                                    state.requires_path_ack(addr),
+                                    confirmed,
+                                    !addr.is_ip() || member.ip_ack_survives_change(*id, &conn),
+                                    current_tcp_healthy_idle,
+                                    path_stats
+                                        .as_ref()
+                                        .is_some_and(|stats| self.has_fresh_ack(stats)),
+                                ) {
                                     return None;
                                 }
                             }
@@ -4682,4 +4778,657 @@ pub(super) enum ConnectionPurpose {
     Control,
     /// Custom paths are forbidden by the per-connection packet gate.
     Data,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PathHealthEval {
+    progress: bool,
+    member_direct: bool,
+    stalled: bool,
+}
+
+fn evaluate_member_path_health(
+    member_managed: bool,
+    member_direct: bool,
+    confirmation_received: Option<Instant>,
+    ack_pending_since: Option<Instant>,
+    probe_timeout: Duration,
+    now: Instant,
+    interval: Duration,
+) -> PathHealthEval {
+    let progress = member_managed
+        && confirmation_received.is_some_and(|received| {
+            now.saturating_duration_since(received) < interval.max(2 * probe_timeout)
+                && ack_pending_since.is_none_or(|pending| pending <= received)
+        });
+    let stall_interval = if member_direct {
+        interval.max(MEMBER_DIRECT_ACK_STALL_MIN)
+    } else {
+        interval
+    };
+    let stalled = ack_pending_since.is_some_and(|since| {
+        now.saturating_duration_since(since) >= stall_interval.max(2 * probe_timeout)
+    });
+    PathHealthEval {
+        progress,
+        member_direct,
+        stalled,
+    }
+}
+
+fn apply_path_health_transition(
+    suspect_paths: &mut FxHashMap<PathId, SuspectPath>,
+    id: PathId,
+    eval: PathHealthEval,
+    ack_sent_at: Option<Instant>,
+    pto_count: u32,
+    now: Instant,
+) {
+    if eval.progress {
+        suspect_paths.remove(&id);
+        return;
+    }
+    if suspect_paths
+        .get(&id)
+        .is_some_and(|suspect| ack_sent_at.is_some_and(|sent_at| sent_at > suspect.detected_at))
+    {
+        suspect_paths.remove(&id);
+    }
+    // On member direct paths, PTOs can prepare backups while the
+    // current sender still has time to make progress.
+    if !eval.member_direct && pto_count >= 2 {
+        suspect_paths
+            .entry(id)
+            .or_insert_with(|| SuspectPath::new(now));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MemberSelectionFlags {
+    needs_response: bool,
+    may_use_tcp_confirmation: bool,
+}
+
+fn member_selection_flags(
+    policy: &MemberPathPolicy,
+    addr: &transports::PathBinding,
+    current: bool,
+    current_suspect: bool,
+    has_selected: bool,
+    is_ordinary: bool,
+) -> MemberSelectionFlags {
+    // A fresh same-binding response proves a backup can carry
+    // this direction even when its ordinary ACKs use the failed path.
+    let needs_response = !current
+        && current_suspect
+        && has_selected
+        && is_ordinary
+        && policy.is_member_managed_path(addr);
+    // A response remains evidence after a healthy relay takes over while
+    // direct TCP backup confirmation is in flight; member-relay must never
+    // bypass `has_fresh_ack` via this flag.
+    let may_use_tcp_confirmation = policy.is_direct_custom(addr);
+    MemberSelectionFlags {
+        needs_response,
+        may_use_tcp_confirmation,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn member_selection_admitted(
+    flags: MemberSelectionFlags,
+    addr: &transports::PathBinding,
+    current: bool,
+    current_suspect: bool,
+    suspect: bool,
+    requires_path_ack: bool,
+    confirmed: bool,
+    ip_ack_survives_change: bool,
+    current_tcp_healthy_idle: bool,
+    has_fresh_ack: bool,
+) -> bool {
+    !((flags.needs_response && !confirmed)
+        || (suspect && !confirmed)
+        || (addr.is_ip() && !ip_ack_survives_change)
+        || (!confirmed
+            && !current_tcp_healthy_idle
+            && (requires_path_ack || (!current && (current_suspect || addr.is_ip())))
+            && !has_fresh_ack))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn should_close_direct_path(
+    is_client: bool,
+    binding: &transports::PathBinding,
+    remaining_ip_paths: usize,
+    healthy_ip_paths: usize,
+    close_idle_direct_custom: bool,
+    keep_member_path: bool,
+    has_candidate_lease: bool,
+    is_handoff: bool,
+    suspect: Option<&SuspectPath>,
+    has_selected: bool,
+    is_selected: bool,
+) -> (bool, bool) {
+    let healthy = suspect.is_none();
+    let close_secondary_ip = binding.is_ip()
+        && remaining_ip_paths > 1
+        && (!healthy || healthy_ip_paths > 1);
+    let should_close = is_client
+        && (close_secondary_ip || close_idle_direct_custom)
+        && !keep_member_path
+        && !has_candidate_lease
+        && !is_handoff
+        && !suspect.is_some_and(|suspect| suspect.retained_for_recovery)
+        && has_selected
+        && !is_selected;
+    (should_close, close_secondary_ip)
+}
+
+#[cfg_attr(wasm_browser, allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScopeUpgradeGates {
+    protect_scope_upgrade: bool,
+    balancing: bool,
+    adding_direct: bool,
+    healthy_settle: bool,
+    healthy_return: bool,
+    may_answer_balance_probe: bool,
+    needs_enhanced: [bool; 2],
+}
+
+impl ScopeUpgradeGates {
+    #[allow(clippy::too_many_arguments)]
+    fn compute(
+        ready_direct: usize,
+        is_server: bool,
+        business_active: bool,
+        concurrent: Option<bool>,
+        direct: &DirectPaths,
+        refresh_families: [bool; 2],
+        pending_private_lan: [bool; 2],
+        pending_overlay_followup: [bool; 2],
+        pending_public_upgrade: [bool; 2],
+        has_local_family: [bool; 2],
+        server_replying_scope_upgrade: bool,
+    ) -> Self {
+        let refreshing = refresh_families.iter().any(|refreshing| *refreshing);
+        let scope_upgrade_pending_families: [bool; 2] = std::array::from_fn(|family| {
+            pending_private_lan[family]
+                || pending_overlay_followup[family]
+                || pending_public_upgrade[family]
+        });
+        let scope_upgrade_pending = scope_upgrade_pending_families.contains(&true);
+        let protect_scope_upgrade = ready_direct != 0
+            && (scope_upgrade_pending
+                || direct.only_hairpin_public
+                || server_replying_scope_upgrade);
+        let balancing = ready_direct != 0
+            && concurrent.is_some()
+            && !refreshing
+            && !scope_upgrade_pending
+            && !direct.only_hairpin_public;
+        let adding_direct = balancing && ready_direct == 1 && concurrent == Some(true);
+        let healthy_settle = ready_direct != 0
+            && !refreshing
+            && !scope_upgrade_pending
+            && !direct.only_hairpin_public
+            && (!business_active || balancing);
+        let healthy_return = healthy_settle && !adding_direct;
+        let may_answer_balance_probe = is_server
+            && (adding_direct
+                || scope_upgrade_pending
+                || direct.only_hairpin_public
+                || direct.needs_public_upgrade());
+        let needs_enhanced = std::array::from_fn(|family| {
+            refresh_families[family]
+                || (scope_upgrade_pending_families[family]
+                    && (!direct.good_udp
+                        || direct.only_hairpin_public
+                        || pending_public_upgrade[family]))
+                || (direct.only_hairpin_public && has_local_family[family])
+                || (!direct.healthy_tcp && direct.verified.is_empty())
+        });
+        Self {
+            protect_scope_upgrade,
+            balancing,
+            adding_direct,
+            healthy_settle,
+            healthy_return,
+            may_answer_balance_probe,
+            needs_enhanced,
+        }
+    }
+}
+
+/// Returns `true` only when a closed secondary IP path is an `Overlay` path or
+/// is strictly inferior in scope tier to the selected primary path.
+/// Closing an unpromoted strictly superior `Public` / `PrivateLan` secondary
+/// while primary is `Overlay` MUST NOT blacklist it into `scope_mismatched`.
+fn secondary_close_is_scope_mismatch(
+    selected_scope: Option<netwatch::AddressScope>,
+    closed_scope: Option<netwatch::AddressScope>,
+) -> bool {
+    closed_scope == Some(netwatch::AddressScope::Overlay)
+        || match (closed_scope, selected_scope) {
+            (Some(closed), Some(selected)) => {
+                member_udp::scope_tier_rank(closed) > member_udp::scope_tier_rank(selected)
+            }
+            _ => false,
+        }
+}
+
+#[cfg(all(test, not(wasm_browser)))]
+mod member_relay_policy_tests {
+    use super::*;
+
+    const DIRECT_TCP_ID: u64 = 0x6d69_6f74_6370;
+    const MEMBER_RELAY_ID: u64 = 0x6d69_6f72_656c;
+    const OTHER_CUSTOM_ID: u64 = 0x6f74_6865_7200;
+
+    fn test_policy() -> MemberPathPolicy {
+        MemberPathPolicy::new(None, |_| true).with_required_path_acks(
+            AckedCustomTransports::new(Some(DIRECT_TCP_ID), Some(MEMBER_RELAY_ID)),
+            true,
+        )
+    }
+
+    fn test_bindings() -> (
+        transports::PathBinding,
+        transports::PathBinding,
+        transports::PathBinding,
+        transports::PathBinding,
+        transports::PathBinding,
+    ) {
+        let ip = transports::PathBinding::from_remote(transports::Addr::Ip(
+            "8.8.8.8:4433".parse().unwrap(),
+        ));
+        let native_relay = transports::PathBinding::from(transports::FourTuple::Relay {
+            url: "https://relay.example.invalid".parse().unwrap(),
+            endpoint_id: iroh_base::SecretKey::from_bytes(&[7; 32]).public(),
+        });
+        let direct_custom = transports::PathBinding::from_remote(transports::Addr::Custom(
+            iroh_base::CustomAddr::from_parts(DIRECT_TCP_ID, &[8, 8, 8, 8, 0x11, 0x51]),
+        ));
+        let member_relay = transports::PathBinding::from_remote(transports::Addr::Custom(
+            iroh_base::CustomAddr::from_parts(MEMBER_RELAY_ID, &[1, 2, 3, 4]),
+        ));
+        let other_custom = transports::PathBinding::from_remote(transports::Addr::Custom(
+            iroh_base::CustomAddr::from_parts(OTHER_CUSTOM_ID, &[9, 9]),
+        ));
+        (ip, native_relay, direct_custom, member_relay, other_custom)
+    }
+
+    #[test]
+    fn acked_custom_transports_named_roles_and_four_predicates() {
+        let from_array = AckedCustomTransports::from([Some(DIRECT_TCP_ID), Some(MEMBER_RELAY_ID)]);
+        let named = AckedCustomTransports::new(Some(DIRECT_TCP_ID), Some(MEMBER_RELAY_ID));
+        assert_eq!(from_array, named);
+        assert!(named.any_some());
+        assert!(!AckedCustomTransports::default().any_some());
+        assert!(named.is_direct(DIRECT_TCP_ID));
+        assert!(!named.is_direct(MEMBER_RELAY_ID));
+        assert!(named.is_member_relay(MEMBER_RELAY_ID));
+        assert!(!named.is_member_relay(DIRECT_TCP_ID));
+        assert!(named.contains(DIRECT_TCP_ID));
+        assert!(named.contains(MEMBER_RELAY_ID));
+        assert!(!named.contains(OTHER_CUSTOM_ID));
+
+        let policy = test_policy();
+        let (ip, native_relay, direct_custom, member_relay, other_custom) = test_bindings();
+
+        // is_direct_custom: Direct TCP only
+        assert!(!policy.is_direct_custom(&ip));
+        assert!(!policy.is_direct_custom(&native_relay));
+        assert!(policy.is_direct_custom(&direct_custom));
+        assert!(!policy.is_direct_custom(&member_relay));
+        assert!(!policy.is_direct_custom(&other_custom));
+
+        // is_member_relay_custom: member-relay only (aligns with RELAY_PATH_MAX_IDLE_TIMEOUT)
+        assert!(!policy.is_member_relay_custom(&ip));
+        assert!(!policy.is_member_relay_custom(&native_relay));
+        assert!(!policy.is_member_relay_custom(&direct_custom));
+        assert!(policy.is_member_relay_custom(&member_relay));
+        assert!(!policy.is_member_relay_custom(&other_custom));
+
+        // is_member_direct_path: IP + Direct TCP only (member-relay stays false)
+        assert!(policy.is_member_direct_path(&ip));
+        assert!(!policy.is_member_direct_path(&native_relay));
+        assert!(policy.is_member_direct_path(&direct_custom));
+        assert!(!policy.is_member_direct_path(&member_relay));
+        assert!(!policy.is_member_direct_path(&other_custom));
+
+        // is_member_managed_path: IP + native relay + Direct TCP + member-relay
+        // (gates start_return_path_probe, confirm_member_backups, path_is_qualified, progress)
+        assert!(policy.is_member_managed_path(&ip));
+        assert!(policy.is_member_managed_path(&native_relay));
+        assert!(policy.is_member_managed_path(&direct_custom));
+        assert!(policy.is_member_managed_path(&member_relay));
+        assert!(!policy.is_member_managed_path(&other_custom));
+
+        // Idle timeout parity: both native relay and member-relay use RELAY_PATH_MAX_IDLE_TIMEOUT.
+        assert!(native_relay.is_relay() || policy.is_member_relay_custom(&native_relay));
+        assert!(member_relay.is_relay() || policy.is_member_relay_custom(&member_relay));
+        assert!(!(direct_custom.is_relay() || policy.is_member_relay_custom(&direct_custom)));
+    }
+
+    #[test]
+    fn member_relay_health_fast_fails_on_two_ptos_and_clears_suspect_on_progress() {
+        let policy = test_policy();
+        let (_ip, _native_relay, direct_custom, member_relay, _other_custom) = test_bindings();
+        let now = Instant::now();
+        let interval = MEMBER_REEVALUATION_INTERVAL;
+        let pto = Duration::from_millis(120);
+        let relay_id = PathId::from(3u32);
+        let direct_tcp_id = PathId::from(4u32);
+        let mut suspect_paths = FxHashMap::default();
+
+        // 1. Without confirmation, 2 PTOs mark member-relay suspect (member_direct = false),
+        //    while direct TCP (member_direct = true) is NOT marked suspect by 2 PTOs alone.
+        let relay_eval_no_confirm = evaluate_member_path_health(
+            policy.is_member_managed_path(&member_relay),
+            policy.is_member_direct_path(&member_relay),
+            None,
+            None,
+            pto,
+            now,
+            interval,
+        );
+        assert!(!relay_eval_no_confirm.member_direct);
+        assert!(!relay_eval_no_confirm.progress);
+        apply_path_health_transition(&mut suspect_paths, relay_id, relay_eval_no_confirm, None, 2, now);
+        assert!(
+            suspect_paths.contains_key(&relay_id),
+            "member-relay must keep 2*PTO fast failover"
+        );
+
+        let tcp_eval_no_confirm = evaluate_member_path_health(
+            policy.is_member_managed_path(&direct_custom),
+            policy.is_member_direct_path(&direct_custom),
+            None,
+            None,
+            pto,
+            now,
+            interval,
+        );
+        assert!(tcp_eval_no_confirm.member_direct);
+        apply_path_health_transition(
+            &mut suspect_paths,
+            direct_tcp_id,
+            tcp_eval_no_confirm,
+            None,
+            2,
+            now,
+        );
+        assert!(!suspect_paths.contains_key(&direct_tcp_id));
+
+        // 2. Fresh confirmation receipt on member-relay sets `progress = true`
+        //    (via is_member_managed_path) and clears `suspect`.
+        let t1 = now + Duration::from_millis(200);
+        let relay_eval_confirmed = evaluate_member_path_health(
+            policy.is_member_managed_path(&member_relay),
+            policy.is_member_direct_path(&member_relay),
+            Some(t1 - Duration::from_millis(50)),
+            Some(t1 - Duration::from_millis(80)),
+            pto,
+            t1,
+            interval,
+        );
+        assert!(relay_eval_confirmed.progress);
+        assert!(!relay_eval_confirmed.member_direct);
+        apply_path_health_transition(
+            &mut suspect_paths,
+            relay_id,
+            relay_eval_confirmed,
+            None,
+            2,
+            t1,
+        );
+        assert!(
+            !suspect_paths.contains_key(&relay_id),
+            "member-relay confirmation progress must clear suspect"
+        );
+    }
+
+    #[test]
+    fn member_relay_never_bypasses_fresh_ack_via_tcp_confirmation_but_takes_over_when_primary_suspect()
+    {
+        let policy = test_policy();
+        let (_ip, _native_relay, direct_custom, member_relay, _other_custom) = test_bindings();
+
+        // Healthy primary (`current_suspect = false`):
+        // - member-relay has `may_use_tcp_confirmation = false` and `needs_response = false`,
+        //   so without `has_fresh_ack` it cannot be admitted.
+        let relay_flags_steady =
+            member_selection_flags(&policy, &member_relay, false, false, true, true);
+        assert!(!relay_flags_steady.needs_response);
+        assert!(!relay_flags_steady.may_use_tcp_confirmation);
+        assert!(
+            !member_selection_admitted(
+                relay_flags_steady,
+                &member_relay,
+                false,
+                false,
+                false,
+                policy.requires_path_ack(&member_relay.remote()),
+                false, // confirmed is false because both flags are false
+                true,
+                false,
+                false, // no fresh ACK
+            ),
+            "member-relay must not bypass has_fresh_ack"
+        );
+        // With fresh ACK it is admitted.
+        assert!(member_selection_admitted(
+            relay_flags_steady,
+            &member_relay,
+            false,
+            false,
+            false,
+            policy.requires_path_ack(&member_relay.remote()),
+            false,
+            true,
+            false,
+            true,
+        ));
+
+        // Direct TCP keeps `may_use_tcp_confirmation = true`.
+        let tcp_flags_steady =
+            member_selection_flags(&policy, &direct_custom, false, false, true, true);
+        assert!(!tcp_flags_steady.needs_response);
+        assert!(tcp_flags_steady.may_use_tcp_confirmation);
+
+        // Suspect primary (`current_suspect = true`):
+        // member-relay backup sets `needs_response = true` (via is_member_managed_path),
+        // requiring fresh return_evidence to take over cleanly over slower native relays.
+        let relay_flags_failover =
+            member_selection_flags(&policy, &member_relay, false, true, true, true);
+        assert!(relay_flags_failover.needs_response);
+        assert!(!relay_flags_failover.may_use_tcp_confirmation);
+        assert!(!member_selection_admitted(
+            relay_flags_failover,
+            &member_relay,
+            false,
+            true,
+            false,
+            policy.requires_path_ack(&member_relay.remote()),
+            false, // unconfirmed backup waits for return_evidence
+            true,
+            false,
+            true,
+        ));
+        assert!(member_selection_admitted(
+            relay_flags_failover,
+            &member_relay,
+            false,
+            true,
+            false,
+            policy.requires_path_ack(&member_relay.remote()),
+            true, // confirmed via return_evidence: takes over immediately
+            true,
+            false,
+            false,
+        ));
+    }
+}
+
+#[cfg(all(test, not(wasm_browser)))]
+mod overlay_public_upgrade_gate_tests {
+    use super::*;
+    use netwatch::AddressScope;
+
+    #[test]
+    fn near_overlay_5ms_and_overlay_tcp_enable_needs_enhanced_protect_upgrade_and_server_reply() {
+        let peer_overlay: SocketAddr = "172.29.211.72:54000".parse().unwrap();
+        let near_overlay_and_tcp = DirectPaths {
+            ready: vec![PathId::ZERO],
+            primary_scope: Some(AddressScope::Overlay),
+            best_healthy_udp_scope: Some(AddressScope::Overlay),
+            good_udp: true,
+            good_private_lan_udp: false,
+            only_hairpin_public: false,
+            healthy_tcp: true,
+            best_tcp_scope: Some(AddressScope::Overlay),
+            verified: BTreeSet::from([peer_overlay]),
+        };
+
+        // Client side: near-distance Overlay (RTT <= 10ms -> good_udp == true) + Overlay TCP
+        // with pending Public upgrade MUST enable needs_enhanced, protect_scope_upgrade, and
+        // prevent healthy_return early exit.
+        let client_gates = ScopeUpgradeGates::compute(
+            1,
+            false,
+            false,
+            Some(false),
+            &near_overlay_and_tcp,
+            [false, false],
+            [false, false],
+            [false, false],
+            [true, false],
+            [true, false],
+            false,
+        );
+        assert!(client_gates.protect_scope_upgrade);
+        assert!(!client_gates.balancing);
+        assert!(!client_gates.healthy_settle);
+        assert!(!client_gates.healthy_return);
+        assert!(!client_gates.may_answer_balance_probe);
+        assert_eq!(client_gates.needs_enhanced, [true, false]);
+
+        // Server side while Public upgrade is pending: must protect and permit answering
+        // incoming Public off-path PATH_CHALLENGE probes.
+        let server_pending_gates = ScopeUpgradeGates::compute(
+            1,
+            true,
+            false,
+            Some(false),
+            &near_overlay_and_tcp,
+            [false, false],
+            [false, false],
+            [false, false],
+            [true, false],
+            [true, false],
+            false,
+        );
+        assert!(server_pending_gates.protect_scope_upgrade);
+        assert!(!server_pending_gates.healthy_return);
+        assert!(server_pending_gates.may_answer_balance_probe);
+        assert_eq!(server_pending_gates.needs_enhanced, [true, false]);
+
+        // Server side after advertising local Public (no outbound work pending), when Client's
+        // Public off-path PATH_CHALLENGE arrives: still protects and allows answering!
+        let server_replying_gates = ScopeUpgradeGates::compute(
+            1,
+            true,
+            false,
+            Some(false),
+            &near_overlay_and_tcp,
+            [false, false],
+            [false, false],
+            [false, false],
+            [false, false],
+            [true, false],
+            true,
+        );
+        assert!(server_replying_gates.protect_scope_upgrade);
+        assert!(server_replying_gates.may_answer_balance_probe);
+
+        // Once 4-round budget is exhausted (pending_public_upgrade == [false, false]),
+        // Client settles calmly on Overlay with healthy_return == true and needs_enhanced == false.
+        let client_settled = ScopeUpgradeGates::compute(
+            1,
+            false,
+            false,
+            Some(false),
+            &near_overlay_and_tcp,
+            [false, false],
+            [false, false],
+            [false, false],
+            [false, false],
+            [true, false],
+            false,
+        );
+        assert!(!client_settled.protect_scope_upgrade);
+        assert!(client_settled.healthy_settle);
+        assert!(client_settled.healthy_return);
+        assert_eq!(client_settled.needs_enhanced, [false, false]);
+    }
+
+    #[test]
+    fn close_secondary_ip_never_blacklists_superior_public_or_private_lan_under_overlay() {
+        // Gate 8: Primary is Overlay -> closing unpromoted Public or PrivateLan MUST NOT set scope_mismatch.
+        assert!(!secondary_close_is_scope_mismatch(
+            Some(AddressScope::Overlay),
+            Some(AddressScope::Public),
+        ));
+        assert!(!secondary_close_is_scope_mismatch(
+            Some(AddressScope::Overlay),
+            Some(AddressScope::PrivateLan),
+        ));
+        // Primary is Public -> closing unpromoted PrivateLan MUST NOT set scope_mismatch.
+        assert!(!secondary_close_is_scope_mismatch(
+            Some(AddressScope::Public),
+            Some(AddressScope::PrivateLan),
+        ));
+        // Same-scope non-Overlay secondary close MUST NOT set scope_mismatch.
+        assert!(!secondary_close_is_scope_mismatch(
+            Some(AddressScope::Public),
+            Some(AddressScope::Public),
+        ));
+        assert!(!secondary_close_is_scope_mismatch(
+            Some(AddressScope::PrivateLan),
+            Some(AddressScope::PrivateLan),
+        ));
+
+        // Closing strictly inferior secondary or any Overlay secondary MUST set scope_mismatch.
+        assert!(secondary_close_is_scope_mismatch(
+            Some(AddressScope::PrivateLan),
+            Some(AddressScope::Public),
+        ));
+        assert!(secondary_close_is_scope_mismatch(
+            Some(AddressScope::PrivateLan),
+            Some(AddressScope::Overlay),
+        ));
+        assert!(secondary_close_is_scope_mismatch(
+            Some(AddressScope::Public),
+            Some(AddressScope::Overlay),
+        ));
+        assert!(secondary_close_is_scope_mismatch(
+            Some(AddressScope::Overlay),
+            Some(AddressScope::Overlay),
+        ));
+        assert!(secondary_close_is_scope_mismatch(
+            None,
+            Some(AddressScope::Overlay),
+        ));
+        // Unknown selected or closed non-Overlay scope must not falsely blacklist.
+        assert!(!secondary_close_is_scope_mismatch(
+            None,
+            Some(AddressScope::Public),
+        ));
+        assert!(!secondary_close_is_scope_mismatch(
+            Some(AddressScope::PrivateLan),
+            None,
+        ));
+    }
 }
