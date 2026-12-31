@@ -214,13 +214,17 @@ pub fn member_fusion_attempt_id(
 const ATTEMPT_EXPORTER_LABEL: &[u8] = b"EXPORTER-miocube-member-fusion-attempt-1";
 
 fn attempt_log(connection: &ControlConnection) -> AttemptLog {
-    let mut log = AttemptLog::new(AttemptRole::initial(connection), "member_fusion")
-        .with_round(1)
-        .with_peer(connection.remote_id());
-    if let Some((attempt, route)) = connection.diagnostic_dial() {
-        log.local_id = attempt;
-        log.route_phase_id = Some(route);
+    let role = AttemptRole::initial(connection);
+    let mut log = match connection.diagnostic_dial() {
+        Some((attempt, route)) => {
+            let mut log = AttemptLog::with_local_id(attempt, role, "member_fusion");
+            log.route_phase_id = Some(route);
+            log
+        }
+        None => AttemptLog::new(role, "member_fusion"),
     }
+    .with_round(1)
+    .with_peer(connection.remote_id());
     log.incoming_attempt_id = connection.diagnostic_incoming_member_attempt();
     let mut attempt = [0; 16];
     if connection

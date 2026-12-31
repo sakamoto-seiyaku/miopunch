@@ -216,10 +216,19 @@ impl Host {
         let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
         let notice: Notice = serde_json::from_str(&lines.next_line().await?.unwrap())?;
 
-        // The target socket is closed. A failed flow must not close the listener.
+        // The target socket is closed. A failed flow must not close the listener,
+        // though the host may record `last_error` for the ended flow.
         let mut client = TcpStream::connect(&notice.entry.bind_addr).await?;
         assert!(matches!(client.read(&mut [0]).await, Ok(0) | Err(_)));
-        assert_eq!(self.list().await?, [notice.entry]);
+        let mut listed = self.list().await?;
+        assert_eq!(listed.len(), 1);
+        assert!(
+            matches!(listed[0].last_error.as_deref(), None | Some("forward_flow_ended")),
+            "unexpected listener last_error: {:?}",
+            listed[0].last_error
+        );
+        listed[0].last_error = notice.entry.last_error.clone();
+        assert_eq!(listed, [notice.entry]);
         assert!(child.try_wait()?.is_none());
 
         // Inject the host's accept-failure result at the MCIP boundary.

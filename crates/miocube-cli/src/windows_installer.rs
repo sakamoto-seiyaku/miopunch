@@ -145,6 +145,54 @@ fn encode_process_path(mut path: Vec<u16>, kind: ProcessPathKind) -> Result<Vec<
 }
 
 #[cfg(any(windows, test))]
+fn quote_wide_arg(line: &mut Vec<u16>, arg: impl Iterator<Item = u16>) -> Result<()> {
+    use std::io::ErrorKind;
+
+    const QUOTE: u16 = b'"' as u16;
+    const SLASH: u16 = b'\\' as u16;
+    line.push(QUOTE);
+    let mut slashes = 0;
+    for unit in arg {
+        match unit {
+            0 => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "NUL in command argument",
+                ));
+            }
+            SLASH => slashes += 1,
+            _ => {
+                let escaped = if unit == QUOTE {
+                    slashes * 2 + 1
+                } else {
+                    slashes
+                };
+                line.extend(std::iter::repeat_n(SLASH, escaped));
+                slashes = 0;
+                line.push(unit);
+            }
+        }
+    }
+    line.extend(std::iter::repeat_n(SLASH, slashes * 2));
+    line.push(QUOTE);
+    Ok(())
+}
+
+/// Builds a NUL-terminated UTF-16 command line for launching `MioCube-Onboarding.exe`
+/// either in `--tray` background mode or as an interactive desktop window.
+#[cfg(any(windows, test))]
+fn build_companion_command_line(app_wide_nul: &[u16], tray: bool) -> Result<Vec<u16>> {
+    let body = app_wide_nul.strip_suffix(&[0]).unwrap_or(app_wide_nul);
+    let mut command = Vec::with_capacity(body.len() + 12);
+    quote_wide_arg(&mut command, body.iter().copied())?;
+    if tray {
+        command.extend(" --tray".encode_utf16());
+    }
+    command.push(0);
+    Ok(command)
+}
+
+#[cfg(any(windows, test))]
 fn is_auto_grantable_interactive_sid(sid: &str) -> bool {
     miocube_types::host_ipc::operator_sid(sid).is_ok() && sid.starts_with("S-1-5-21-")
 }
@@ -549,6 +597,26 @@ mod machine {
         out.sync_all()?;
         drop(out);
         publish(&temp, path, true)
+    }
+
+    /// Retry directory rename across brief kernel/Defender image-section handle
+    /// teardown (`ERROR_ACCESS_DENIED = 5` / `ERROR_SHARING_VIOLATION = 32`)
+    /// immediately after stopping S0 service and S1 companions.
+    fn publish_program_dir(from: &Path, to: &Path) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            match publish(from, to, false) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if Instant::now() < deadline
+                        && (err.kind() == ErrorKind::PermissionDenied
+                            || matches!(err.raw_os_error(), Some(5 | 32))) =>
+                {
+                    sleep(Duration::from_millis(250));
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     fn copy(from: &Path, to: &Path) -> Result<()> {
@@ -1500,6 +1568,13 @@ if ($null -eq $v.arp) {
 
         fn stop(&self) -> Result<()> {
             let current = self.state()?;
+            // Stop MioCubeHostService FIRST so Session-0 collab_bridge does not
+            // auto-respawn a fresh Session-N `--tray` companion while we are
+            // terminating existing user-session companions.
+            if current.service.is_some_and(|s| s.running) {
+                self.sc("stop", &[])?;
+            }
+            wait_for_service(false)?;
             let pids = self.ps(
                 "list desktop companions",
                 Effect::Read,
@@ -1511,27 +1586,40 @@ if ($null -eq $v.arp) {
                 .collect::<std::result::Result<_, _>>()
                 .map_err(Error::other)?;
             if !pids.is_empty() {
-                // WM_CLOSE only hides the companion. Ask the UI message loop to exit.
+                // WM_CLOSE only hides the companion. Ask same-session UI loops to exit first,
+                // then cleanly terminate any remaining Session-N companion processes (such as
+                // tray-only or cross-session instances during Session-0 `/S` silent upgrades)
+                // so no stale S1 binary lingers across upgrades.
                 // SAFETY: enumeration is synchronous and pids outlives the callback.
                 unsafe { EnumWindows(Some(quit_ui), (&pids as *const Vec<u32>) as isize) };
                 self.ps(
-                    "wait for desktop companions",
-                    Effect::Read,
+                    "stop desktop companions",
+                    Effect::Write,
                     r#"
-$until = [DateTime]::UtcNow.AddSeconds(15)
-while (Get-Companions) {
+$grace = [DateTime]::UtcNow.AddSeconds(4)
+while ((Get-Companions) -and ([DateTime]::UtcNow -lt $grace)) {
+    Start-Sleep -Milliseconds 200
+}
+$until = [DateTime]::UtcNow.AddSeconds(12)
+while ($remaining = @(Get-Companions)) {
+    foreach ($proc in $remaining) {
+        Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+    }
     if ([DateTime]::UtcNow -gt $until) { throw 'Exit MioCube from the tray in each user session' }
     Start-Sleep -Milliseconds 250
 }
 "#,
                 )?;
             }
-            if current.service.is_some_and(|s| s.running) {
-                self.sc("stop", &[])?;
-            }
-            wait_for_service(false)?;
-            self.ps("wait for old host exit", Effect::Read, r#"
-$until = [DateTime]::UtcNow.AddSeconds(25)
+            self.ps("wait for old host exit", Effect::Write, r#"
+$grace = [DateTime]::UtcNow.AddSeconds(8)
+while ((Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | Where-Object ExecutablePath -eq $exe) -and ([DateTime]::UtcNow -lt $grace)) {
+    Start-Sleep -Milliseconds 250
+}
+foreach ($proc in @(Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | Where-Object ExecutablePath -eq $exe)) {
+    Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+}
+$until = [DateTime]::UtcNow.AddSeconds(17)
 while (Get-CimInstance Win32_Process -Filter "Name='MioCube-Onboarding.exe'" | Where-Object ExecutablePath -eq $exe) {
     if ([DateTime]::UtcNow -gt $until) { throw 'Close all MioCube windows and tray instances before retrying' }
     Start-Sleep -Milliseconds 250
@@ -1926,10 +2014,10 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                             paths.host("--uninstall-service")?;
                         }
                         if self.previous.is_some() || self.empty_target {
-                            publish(&paths.target, &backup, false)?;
+                            publish_program_dir(&paths.target, &backup)?;
                         }
                         if let Some((_, release)) = payload {
-                            publish(&staged, &paths.target, false)?;
+                            publish_program_dir(&staged, &paths.target)?;
                             release.verify(&paths.target, true)?;
                         }
                     }
@@ -2014,10 +2102,10 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
                 files,
                 FileRollback::RemoveNew | FileRollback::RestoreBackup { discard_new: true }
             ) {
-                publish(&paths.target, &paths.work.join("discard"), false)?;
+                publish_program_dir(&paths.target, &paths.work.join("discard"))?;
             }
             if matches!(files, FileRollback::RestoreBackup { .. }) {
-                publish(&old, &paths.target, false)?;
+                publish_program_dir(&old, &paths.target)?;
             }
             self.verify_backup(paths)?;
             paths.integrate(self.after.as_ref().unwrap(), &self.before)?;
@@ -2438,6 +2526,7 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
         }
         if let Some(mode) = selected_mode {
             seed_initial_interactive_operator(&paths, mode);
+            launch_tray_best_effort(&paths.target);
         }
         Ok(if reboot { 3010 } else { code })
     }
@@ -2924,17 +3013,43 @@ Get-ChildItem -LiteralPath $stage -Force -Recurse | ForEach-Object { Set-Program
     }
 
     pub(super) fn launch(target: &Path) -> Result<i32> {
+        launch_with_mode(target, false)
+    }
+
+    /// Best-effort post-install/upgrade `--tray` companion launch into the
+    /// active interactive user session at Medium IL. Headless Session-0 runs
+    /// skip cleanly; Session 0's `CollabHub` also recovers `--tray` whenever an
+    /// interactive user session is active.
+    fn launch_tray_best_effort(target: &Path) {
+        if let Err(error) = launch_with_mode(target, true)
+            && error.kind() != ErrorKind::NotFound
+        {
+            eprintln!("MioCube tray companion launch deferred to service: {error}");
+        }
+    }
+
+    fn launch_with_mode(target: &Path, tray: bool) -> Result<i32> {
+        use miocube_native::windows_service::collab_bridge::{
+            CompanionLaunchMode, launch_user_companion_in_active_session,
+        };
+
         check_target(target)?;
         let app = process_wide_path(&target.join(HOST), ProcessPathKind::Application)?;
         let cwd = process_wide_path(target, ProcessPathKind::CurrentDirectory)?;
-        let mut command = Vec::new();
-        commands::quote_arg(&mut command, app[..app.len() - 1].iter().copied())?;
-        command.push(0);
+        let mut command = build_companion_command_line(&app, tray)?;
         // SAFETY: only use the shell's non-elevated primary token. Every owned
         // handle is closed, including both handles returned by process creation.
         unsafe {
             let shell = GetShellWindow();
-            ensure(!shell.is_null(), "no interactive shell")?;
+            if shell.is_null() {
+                let mode = if tray {
+                    CompanionLaunchMode::Tray
+                } else {
+                    CompanionLaunchMode::Interactive
+                };
+                launch_user_companion_in_active_session(&target.join(HOST), mode)?;
+                return Ok(0);
+            }
             let mut pid = 0;
             GetWindowThreadProcessId(shell, &mut pid);
             let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -3338,5 +3453,29 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn companion_command_line_supports_tray_and_interactive_launches() {
+        let app = encode_process_path(
+            r"\\?\C:\Program Files\MioCube\MioCube-Onboarding.exe"
+                .encode_utf16()
+                .collect(),
+            ProcessPathKind::Application,
+        )
+        .unwrap();
+        let tray = build_companion_command_line(&app, true).unwrap();
+        assert_eq!(
+            String::from_utf16_lossy(&tray[..tray.len() - 1]),
+            r#""C:\Program Files\MioCube\MioCube-Onboarding.exe" --tray"#
+        );
+        assert_eq!(tray.last(), Some(&0));
+
+        let interactive = build_companion_command_line(&app, false).unwrap();
+        assert_eq!(
+            String::from_utf16_lossy(&interactive[..interactive.len() - 1]),
+            r#""C:\Program Files\MioCube\MioCube-Onboarding.exe""#
+        );
+        assert_eq!(interactive.last(), Some(&0));
     }
 }

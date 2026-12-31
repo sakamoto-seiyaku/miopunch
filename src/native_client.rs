@@ -279,6 +279,7 @@ pub(crate) struct NativeClientRuntime {
     pub(crate) policy: Arc<PolicyCommits>,
     pub(crate) service_handles: Arc<AtomicU64>,
     service_sync_notify: Arc<Notify>,
+    auto_service_sync: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) link_probes: Arc<crate::native_link_throughput::Probes>,
     pub(crate) node: Arc<Mutex<NativeNetwork>>,
     pub(crate) resources: Arc<ResourceEndpoint>,
@@ -694,13 +695,24 @@ impl NativeClient {
     }
 }
 
+pub(crate) struct AutoServiceSyncGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for AutoServiceSyncGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl NativeClientRuntime {
     pub(crate) fn notify_service_sync(&self) {
         self.service_sync_notify.notify_one();
     }
 
-    pub(crate) fn service_sync_notify(&self) -> Arc<Notify> {
-        Arc::clone(&self.service_sync_notify)
+    pub(crate) fn attach_auto_service_sync(&self) -> AutoServiceSyncGuard {
+        if self.auto_service_sync.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.service_sync_notify.notify_one();
+        }
+        AutoServiceSyncGuard(Arc::clone(&self.auto_service_sync))
     }
 
     pub(crate) async fn start(
@@ -837,6 +849,7 @@ impl NativeClientRuntime {
             .await?;
         let access = services.access_shared(&node)?;
         let service_sync_notify = Arc::new(Notify::new());
+        let auto_service_sync = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let notifications = crate::native_notifications::NotificationRuntime::new(
             node.anchor.into(),
             access.clone(),
@@ -895,6 +908,12 @@ impl NativeClientRuntime {
         // Keep the transport bind future out of the caller's startup stack.
         let resources =
             Arc::new(Box::pin(node.bind_application_with_config(bind, resources_config)).await?);
+        resources.endpoint().set_physical_egress_preferred(
+            network_policy
+                .local_network_prefs()
+                .egress_mode
+                .prefers_physical_uplink(),
+        );
         if let Some(provider) = &resources.member_relay
             && !initial_preferred_peers.is_empty()
         {
@@ -1072,6 +1091,8 @@ impl NativeClientRuntime {
                     }
                 });
             }
+            let service_sync_notify_for_listener = Arc::clone(&service_sync_notify);
+            let auto_service_sync_for_listener = Arc::clone(&auto_service_sync);
             tokio::spawn(async move {
                 let mut handlers = tokio::task::JoinSet::new();
                 let mut background = tokio::task::JoinSet::new();
@@ -1104,6 +1125,8 @@ impl NativeClientRuntime {
                     replacement_ready.clone(),
                     removal_commits.clone(),
                     network_policy_for_listener.clone(),
+                    Arc::clone(&service_sync_notify_for_listener),
+                    Arc::clone(&auto_service_sync_for_listener),
                 ));
                 background.spawn(sync_virtual_network_edits(
                     members.clone(),
@@ -1116,6 +1139,7 @@ impl NativeClientRuntime {
                     let node = node.clone();
                     let policy = policy.clone();
                     let files = files.clone();
+                    let expiry_sync_notify = Arc::clone(&service_sync_notify_for_listener);
                     background.spawn(async move {
                         let mut changes = node.lock().await.store.changes.subscribe();
                         loop {
@@ -1126,7 +1150,9 @@ impl NativeClientRuntime {
                                 continue;
                             }
                             tokio::select! {
-                                _ = policy.wait_for_expiry() => {},
+                                _ = policy.wait_for_expiry() => {
+                                    expiry_sync_notify.notify_one();
+                                },
                                 changed = changes.changed() => if changed.is_err() { break },
                             }
                         }
@@ -1227,6 +1253,7 @@ impl NativeClientRuntime {
                 let mut eligibility = node.lock().await.store.changes.subscribe();
                 let mut background_wake = resources.subscribe_background_wake();
                 let mut net_gen = endpoint.udp_network_generation();
+                let mut physical_uplink = physical_uplink_fingerprint(&endpoint.addr());
                 loop {
                     let next = standby.next_due().filter(|_| {
                         recovery_saved.load(Ordering::Acquire)
@@ -1240,8 +1267,14 @@ impl NativeClientRuntime {
                         }
                         _ = endpoint.wait_network_generation_change(&net_gen) => {
                             net_gen = endpoint.udp_network_generation();
-                            resources.wake_all_background_backoff();
-                            standby.sync_wake_generation(&resources);
+                            let current_uplink = physical_uplink_fingerprint(&endpoint.addr());
+                            let changed =
+                                physical_uplink_changed(&physical_uplink, &current_uplink);
+                            physical_uplink = current_uplink;
+                            if changed {
+                                resources.wake_all_background_backoff();
+                                standby.sync_wake_generation(&resources);
+                            }
                         }
                         changed = background_wake.changed() => {
                             if changed.is_ok() {
@@ -1495,6 +1528,7 @@ impl NativeClientRuntime {
             policy,
             service_handles,
             service_sync_notify,
+            auto_service_sync,
             node,
             resources,
             _file_owner: crate::native_file_transfer::FileOwner(files.clone()),
@@ -2349,7 +2383,7 @@ impl NativeClient {
             return;
         }
         let current = access.ledger.rule(access.local, service);
-        if current.rule.members || !current.rule.allowed.is_empty() {
+        if current.revision.is_some() || current.rule.members || !current.rule.allowed.is_empty() {
             return;
         }
         let mut rule = current.rule;
@@ -3939,6 +3973,7 @@ struct MemberSyncTracker {
     prev_live_fused: BTreeMap<EndpointId, usize>,
     pending_wake_peers: std::collections::BTreeSet<EndpointId>,
     last_sync_all_gen: u64,
+    last_service_sync_rev: u64,
     last_policy_peer: Option<EndpointId>,
     last_removal_peer: Option<EndpointId>,
 }
@@ -3964,6 +3999,38 @@ impl MemberSyncTracker {
         }
         self.pending_wake_peers
             .extend(wake_peers.into_iter().filter(|peer| eligible.contains(peer)));
+    }
+
+    fn observe_service_sync(
+        &mut self,
+        service_sync_rev: u64,
+        eligible: &std::collections::BTreeSet<EndpointId>,
+    ) {
+        if service_sync_rev != self.last_service_sync_rev {
+            self.last_service_sync_rev = service_sync_rev;
+            self.pending_wake_peers.extend(eligible.iter().copied());
+        }
+    }
+
+    fn needs_network_policy_sync(
+        &self,
+        peer: EndpointId,
+        policy_rev: u64,
+        now: tokio::time::Instant,
+        active_session_id: Option<usize>,
+    ) -> bool {
+        let Some(stable_id) = active_session_id else {
+            return true;
+        };
+        match self.peers.get(&peer) {
+            None => true,
+            Some(state) => {
+                state.last_session_id != Some(stable_id)
+                    || state.last_synced_policy_rev != policy_rev
+                    || now.saturating_duration_since(state.last_sync_at)
+                        >= STEADY_HEALTHY_SYNC_INTERVAL
+            }
+        }
     }
 
     fn observe_live_sessions(
@@ -4086,12 +4153,46 @@ impl MemberSyncTracker {
         });
         let peer = next_member_sync_peer(sync_candidates, self.last_policy_peer)?;
         self.last_policy_peer = Some(peer);
-        self.pending_wake_peers.remove(&peer);
         Some(MemberSyncAction::SyncPeer {
             peer,
             active_session_id: live_fused.get(&peer).copied(),
         })
     }
+}
+
+fn is_physical_uplink_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() {
+                return false;
+            }
+            // Exclude MioCube's virtual network IPv4 overlay (100.64.0.0/10).
+            let [a, b, _, _] = v4.octets();
+            !(a == 100 && (64..=127).contains(&b))
+        }
+        std::net::IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_unicast_link_local()
+                && !v6.is_unique_local()
+        }
+    }
+}
+
+fn physical_uplink_fingerprint(
+    addr: &iroh::EndpointAddr,
+) -> std::collections::BTreeSet<std::net::IpAddr> {
+    addr.ip_addrs()
+        .map(std::net::SocketAddr::ip)
+        .filter(|ip| is_physical_uplink_ip(*ip))
+        .collect()
+}
+
+fn physical_uplink_changed(
+    previous: &std::collections::BTreeSet<std::net::IpAddr>,
+    current: &std::collections::BTreeSet<std::net::IpAddr>,
+) -> bool {
+    previous != current && !current.is_empty()
 }
 
 fn is_timeout_cause(cause: &str) -> bool {
@@ -4139,6 +4240,7 @@ fn is_policy_rejection_requiring_removal_check(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn sync_member_management(
     members: native_member_services::MemberServices,
     policy: Arc<PolicyCommits>,
@@ -4148,24 +4250,50 @@ async fn sync_member_management(
     replacement_ready: Arc<AtomicBool>,
     removal_commits: tokio_util::task::TaskTracker,
     network_policy: Arc<crate::native_network_policy::NetworkPolicyRuntime>,
+    service_sync_notify: Arc<Notify>,
+    auto_service_sync: Arc<std::sync::atomic::AtomicUsize>,
 ) {
     use crate::{resources::ContactClass, service_protocol::MemberSyncMode};
     let interval = Duration::from_millis(resources.maintenance_policy().exploration_interval_ms);
     let mut ticks = tokio::time::interval(interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut relay_upgrade_nudge = tokio::time::interval(Duration::from_secs(30));
+    relay_upgrade_nudge.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut store_changes = members.node.lock().await.store.changes.subscribe();
     let mut background_wake = resources.subscribe_background_wake();
     let mut tracker = MemberSyncTracker::default();
     let mut departure_last = None;
     let mut revision = None;
     let mut eligible = std::collections::BTreeSet::new();
+    let mut service_sync_rev: u64 = 0;
+    let mut attempted_in_burst = std::collections::BTreeSet::new();
     let mut immediate_retry = false;
+    let mut cold_start_gated = false;
     loop {
         if immediate_retry {
             immediate_retry = false;
         } else {
+            attempted_in_burst.clear();
+            let retry_delay = resources
+                .next_background_retry_delay(&tracker.pending_wake_peers)
+                .map(|d| d + Duration::from_millis(20));
+            let has_daemon_service_sync = auto_service_sync.load(Ordering::Acquire) > 0;
             tokio::select! {
-                _ = ticks.tick() => {}
+                _ = ticks.tick() => {
+                    resources.nudge_relay_only_data_upgrades().await;
+                }
+                _ = relay_upgrade_nudge.tick() => {
+                    resources.nudge_relay_only_data_upgrades().await;
+                }
+                _ = tokio::time::sleep(retry_delay.unwrap_or(Duration::from_secs(3600))), if retry_delay.is_some() => {}
+                _ = service_sync_notify.notified(), if has_daemon_service_sync => {
+                    service_sync_rev = service_sync_rev.wrapping_add(1);
+                    if members.files.has_external_backend()
+                        && let Err(error) = policy.refresh_external_file_receiver().await
+                    {
+                        tracing::warn!(%error, "could not publish live Files availability");
+                    }
+                }
                 changed = store_changes.changed() => {
                     if changed.is_err() {
                         break;
@@ -4195,8 +4323,18 @@ async fn sync_member_management(
             .await;
             continue;
         }
+        if !cold_start_gated {
+            cold_start_gated = true;
+            resources
+                .wait_cold_start_background_readiness(&eligible)
+                .await;
+        }
         let (wake_peers, sync_all_gen) = resources.take_sync_wake_state();
         tracker.observe_wakes(wake_peers, sync_all_gen, &eligible);
+        let full_mode = auto_service_sync.load(Ordering::Acquire) > 0;
+        if full_mode {
+            tracker.observe_service_sync(service_sync_rev, &eligible);
+        }
 
         let live_fused: BTreeMap<EndpointId, usize> = gate
             .live_member_connections()
@@ -4217,9 +4355,13 @@ async fn sync_member_management(
             store_revision: store_rev,
         };
         let now = tokio::time::Instant::now();
+        let remaining_in_burst: std::collections::BTreeSet<EndpointId> = eligible
+            .difference(&attempted_in_burst)
+            .copied()
+            .collect();
 
         let Some(action) = tracker.next_action(
-            &eligible,
+            &remaining_in_burst,
             &live_fused,
             current_policy_rev,
             current_member_epoch,
@@ -4232,6 +4374,8 @@ async fn sync_member_management(
 
         match action {
             MemberSyncAction::CheckRemoval(peer) => {
+                attempted_in_burst.insert(peer);
+                immediate_retry = true;
                 let result = crate::native_device_management::receive_removal_notice(
                     members.node.clone(),
                     members.policies.clone(),
@@ -4252,15 +4396,26 @@ async fn sync_member_management(
                 peer,
                 active_session_id,
             } => {
-                let policy_sync_result = crate::native_network_policy::sync_policy_with_peer(
+                attempted_in_burst.insert(peer);
+                immediate_retry = full_mode;
+                let policy_sync_result = if tracker.needs_network_policy_sync(
                     peer,
-                    &members.node,
-                    &resources,
-                    &network_policy,
-                    None,
-                    ContactClass::Background,
-                )
-                .await;
+                    current_policy_rev,
+                    now,
+                    active_session_id,
+                ) {
+                    crate::native_network_policy::sync_policy_with_peer(
+                        peer,
+                        &members.node,
+                        &resources,
+                        &network_policy,
+                        None,
+                        ContactClass::Background,
+                    )
+                    .await
+                } else {
+                    Ok(false)
+                };
                 if policy_sync_result.is_err()
                     || !resources.contact_ready(peer, ContactClass::Background)
                 {
@@ -4271,7 +4426,7 @@ async fn sync_member_management(
                     {
                         tracker.mark_check_removal(peer);
                         if resources.contact_ready(peer, ContactClass::Recovery) {
-                            immediate_retry = true;
+                            attempted_in_burst.remove(&peer);
                         }
                     }
                     continue;
@@ -4291,22 +4446,55 @@ async fn sync_member_management(
                         if is_policy_rejection_requiring_removal_check(&error) {
                             tracker.mark_check_removal(peer);
                             if resources.contact_ready(peer, ContactClass::Recovery) {
-                                immediate_retry = true;
+                                attempted_in_burst.remove(&peer);
                             }
                         }
                         continue;
                     }
                 };
                 // Keep transport expiry outside the durable management transaction.
-                let result = crate::native_services::sync_member(
+                // Use Full mode when LocalApiServer is attached so management +
+                // service rules/capabilities/guests converge without a duplicate
+                // LocalApiServer dial loop, and fall back to Management if Full
+                // service validation fails so rejected service rules never block
+                // membership/strong-removal convergence.
+                let primary_mode = if full_mode {
+                    MemberSyncMode::Full
+                } else {
+                    MemberSyncMode::Management
+                };
+                let mut result = crate::native_services::sync_member(
                     &connection,
                     &policy,
-                    MemberSyncMode::Management,
+                    primary_mode,
                     deadline.into(),
                     &removal_commits,
                 )
                 .await;
                 connection.close(0u32.into(), b"member management exchange ended");
+                if result.is_err() && primary_mode == MemberSyncMode::Full {
+                    if let Ok(fallback_conn) = resources
+                        .connect_until(
+                            iroh::EndpointAddr::new(peer),
+                            crate::service_policy::POLICY_ALPN,
+                            deadline,
+                        )
+                        .await
+                    {
+                        let fallback_res = crate::native_services::sync_member(
+                            &fallback_conn,
+                            &policy,
+                            MemberSyncMode::Management,
+                            deadline.into(),
+                            &removal_commits,
+                        )
+                        .await;
+                        fallback_conn.close(0u32.into(), b"member management fallback ended");
+                        if fallback_res.is_ok() {
+                            result = Ok(());
+                        }
+                    }
+                }
                 match result {
                     Ok(()) => {
                         attempt.succeeded();
@@ -4348,7 +4536,7 @@ async fn sync_member_management(
                         if !is_timeout_cause(&message) {
                             tracker.mark_check_removal(peer);
                             if resources.contact_ready(peer, ContactClass::Recovery) {
-                                immediate_retry = true;
+                                attempted_in_burst.remove(&peer);
                             }
                         }
                     }
@@ -5488,6 +5676,109 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn service_sync_notify_wakes_live_peers_without_redundant_policy_sync_or_offline_storm() {
+        let online = iroh::SecretKey::from_bytes(&[0x43; 32]).public();
+        let offline = iroh::SecretKey::from_bytes(&[0x44; 32]).public();
+        let eligible = std::collections::BTreeSet::from([online, offline]);
+        let live_fused = BTreeMap::from([(online, 303usize)]);
+        let mut tracker = MemberSyncTracker::default();
+        let t0 = tokio::time::Instant::now();
+        let epoch = MemberSyncEpoch {
+            gate_revision: 1,
+            store_revision: 1,
+        };
+
+        tracker.observe_live_sessions(&live_fused, &eligible);
+        tracker.record_sync_success(online, 1, epoch, t0, Some(303));
+        assert!(!tracker.needs_network_policy_sync(
+            online,
+            1,
+            t0 + Duration::from_secs(5),
+            Some(303),
+        ));
+
+        // Local service change wakes online peer without requiring a redundant
+        // network policy sync, while backed-off offline peer stays asleep.
+        tracker.observe_service_sync(1, &eligible);
+        assert_eq!(
+            tracker.next_action(
+                &eligible,
+                &live_fused,
+                1,
+                epoch,
+                t0 + Duration::from_secs(5),
+                |p| p == offline,
+                |_| true,
+            ),
+            Some(MemberSyncAction::SyncPeer {
+                peer: online,
+                active_session_id: Some(303),
+            })
+        );
+        assert!(!tracker.needs_network_policy_sync(
+            online,
+            1,
+            t0 + Duration::from_secs(5),
+            Some(303),
+        ));
+        tracker.record_sync_success(online, 1, epoch, t0 + Duration::from_secs(5), Some(303));
+
+        assert_eq!(
+            tracker.next_action(
+                &eligible,
+                &live_fused,
+                1,
+                epoch,
+                t0 + Duration::from_secs(6),
+                |p| p == offline,
+                |_| true,
+            ),
+            None,
+            "backed-off offline peer must not be woken by local service change"
+        );
+    }
+
+    #[test]
+    fn physical_uplink_filter_ignores_virtual_tun_churn_and_wakes_on_real_uplink_change() {
+        use std::net::SocketAddr;
+
+        let peer = iroh::SecretKey::from_bytes(&[0x45; 32]).public();
+        let base_addr = iroh::EndpointAddr::new(peer).with_addrs([
+            iroh::TransportAddr::Ip("192.168.1.50:41641".parse::<SocketAddr>().unwrap()),
+            iroh::TransportAddr::Ip("100.64.0.1:41641".parse::<SocketAddr>().unwrap()),
+            iroh::TransportAddr::Ip("[fd12:3456:789a::1]:41641".parse::<SocketAddr>().unwrap()),
+            iroh::TransportAddr::Ip("127.0.0.1:41641".parse::<SocketAddr>().unwrap()),
+            iroh::TransportAddr::Ip("[fe80::1]:41641".parse::<SocketAddr>().unwrap()),
+        ]);
+        let fp1 = physical_uplink_fingerprint(&base_addr);
+        assert_eq!(
+            fp1,
+            std::collections::BTreeSet::from(["192.168.1.50".parse().unwrap()])
+        );
+
+        // Self-induced MioCube Wintun / ULA churn does NOT change the physical fingerprint.
+        let tun_churn = iroh::EndpointAddr::new(peer).with_addrs([
+            iroh::TransportAddr::Ip("192.168.1.50:41641".parse::<SocketAddr>().unwrap()),
+            iroh::TransportAddr::Ip("100.64.0.9:41641".parse::<SocketAddr>().unwrap()),
+            iroh::TransportAddr::Ip("[fd99:1111:2222::5]:41641".parse::<SocketAddr>().unwrap()),
+        ]);
+        let fp2 = physical_uplink_fingerprint(&tun_churn);
+        assert!(!physical_uplink_changed(&fp1, &fp2));
+
+        // Dropping offline (empty physical set) does not wake backoff prematurely.
+        let empty = std::collections::BTreeSet::new();
+        assert!(!physical_uplink_changed(&fp2, &empty));
+
+        // Switching to a new physical uplink DOES trigger a backoff wake.
+        let roamed = iroh::EndpointAddr::new(peer).with_addrs([iroh::TransportAddr::Ip(
+            "10.0.0.42:41641".parse::<SocketAddr>().unwrap(),
+        )]);
+        let fp3 = physical_uplink_fingerprint(&roamed);
+        assert!(physical_uplink_changed(&fp2, &fp3));
+        assert!(physical_uplink_changed(&empty, &fp3));
+    }
 }
 
 #[cfg(all(test, feature = "nat-lab-test-hooks"))]
@@ -5838,10 +6129,15 @@ impl NativeClient {
     ) -> Result<miocube_types::network_policy::LocalNetworkPrefs, ClientError> {
         let runtime = self.runtime();
         let node = runtime.node.lock().await;
-        runtime
+        let saved = runtime
             .network_policy
             .save_and_apply_local_prefs(&node, &runtime.resources, prefs)
-            .await
+            .await?;
+        runtime
+            .resources
+            .endpoint()
+            .set_physical_egress_preferred(saved.egress_mode.prefers_physical_uplink());
+        Ok(saved)
     }
 
     pub async fn probe_custom_node(

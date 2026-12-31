@@ -597,6 +597,7 @@ fn sample_contact(sender_byte: u8, port: u16) -> ContactPayload {
 
 fn fast_listener_config() -> ContactListenerConfig {
     ContactListenerConfig {
+        residency_enabled: true,
         backoff_schedule: vec![
             Duration::from_millis(200),
             Duration::from_millis(400),

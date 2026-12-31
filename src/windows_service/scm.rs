@@ -12,9 +12,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use miocube_types::host_ipc::{LocalApiAccessTier, LocalApiHostMode};
@@ -48,7 +48,8 @@ use windows::{
         Storage::FileSystem::{
             CreateFileW, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, OPEN_ALWAYS, PIPE_ACCESS_DUPLEX, READ_CONTROL, WRITE_DAC,
+            FILE_SHARE_WRITE, FILE_WRITE_DATA, OPEN_ALWAYS, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+            READ_CONTROL, WRITE_DAC,
         },
         System::{
             JobObjects::{
@@ -373,14 +374,246 @@ fn encode_wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
 }
 
-fn append_durable_service_log(logs_dir: &Path, level: &str, message: &str) {
-    use std::{io::Write, time::SystemTime};
+const MAX_LOG_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_LOG_FILES_PER_CATEGORY: usize = 5;
+const MAX_TOTAL_LOG_DIR_BYTES: u64 = 48 * 1024 * 1024;
+const LOG_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
+const LOG_PRUNE_EVERY_N_TICKS: u64 = 10;
 
+static RUNTIME_LOG_LOCK: Mutex<()> = Mutex::new(());
+static LOG_ROTATION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LogCategory {
+    Link,
+    ServiceRuntime,
+    Panic,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LogRetentionPolicy {
+    max_file_bytes: u64,
+    max_files_per_category: usize,
+    max_total_bytes: u64,
+}
+
+const DEFAULT_LOG_RETENTION: LogRetentionPolicy = LogRetentionPolicy {
+    max_file_bytes: MAX_LOG_FILE_BYTES,
+    max_files_per_category: MAX_LOG_FILES_PER_CATEGORY,
+    max_total_bytes: MAX_TOTAL_LOG_DIR_BYTES,
+};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct LogPruneReport {
+    removed_files: usize,
+    remaining_files: usize,
+    remaining_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+struct ManagedLogEntry {
+    path: PathBuf,
+    name: String,
+    size: u64,
+    modified: SystemTime,
+    is_active: bool,
+    locked: bool,
+}
+
+fn classify_log_file(name: &str) -> Option<LogCategory> {
+    if !name.ends_with(".log") {
+        return None;
+    }
+    if name.starts_with("link-") {
+        Some(LogCategory::Link)
+    } else if name.starts_with("service-runtime-") {
+        Some(LogCategory::ServiceRuntime)
+    } else if name.starts_with("panic-") {
+        Some(LogCategory::Panic)
+    } else {
+        None
+    }
+}
+
+fn log_file_exceeds(path: &Path, limit: u64) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_file() && meta.len() >= limit)
+}
+
+fn rotated_archive_path(logs_dir: &Path, active_path: &Path) -> Option<PathBuf> {
+    let file_name = active_path.file_name()?.to_str()?;
+    let stem = file_name.strip_suffix(".log")?;
+    let millis = SystemTime::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_millis();
+    let seq = LOG_ROTATION_SEQ.fetch_add(1, Ordering::Relaxed);
+    Some(logs_dir.join(format!("{stem}-rot-{millis}-{seq}.log")))
+}
+
+fn prune_logs_dir(
+    logs_dir: &Path,
+    active_paths: &[&Path],
+    policy: LogRetentionPolicy,
+) -> LogPruneReport {
+    let Ok(entries) = fs::read_dir(logs_dir) else {
+        return LogPruneReport::default();
+    };
+
+    let mut link_files = Vec::new();
+    let mut runtime_files = Vec::new();
+    let mut panic_files = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        let Some(category) = classify_log_file(name) else {
+            continue;
+        };
+        let is_active = active_paths.iter().any(|active| {
+            *active == path.as_path()
+                || active
+                    .file_name()
+                    .is_some_and(|active_name| active_name == file_name.as_os_str())
+        });
+        let item = ManagedLogEntry {
+            path,
+            name: name.to_owned(),
+            size: meta.len(),
+            modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            is_active,
+            locked: false,
+        };
+        match category {
+            LogCategory::Link => link_files.push(item),
+            LogCategory::ServiceRuntime => runtime_files.push(item),
+            LogCategory::Panic => panic_files.push(item),
+        }
+    }
+
+    let mut removed_files = 0usize;
+    let mut surviving = Vec::new();
+    for mut group in [link_files, runtime_files, panic_files] {
+        group.sort_by(|a, b| {
+            b.is_active
+                .cmp(&a.is_active)
+                .then_with(|| b.modified.cmp(&a.modified))
+                .then_with(|| b.name.cmp(&a.name))
+        });
+        for (idx, mut item) in group.into_iter().enumerate() {
+            if idx >= policy.max_files_per_category && !item.is_active {
+                match fs::remove_file(&item.path) {
+                    Ok(()) => {
+                        removed_files += 1;
+                        continue;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        removed_files += 1;
+                        continue;
+                    }
+                    Err(err) => {
+                        warn!(path = %item.path.display(), %err, "could not prune aged service log");
+                        item.locked = true;
+                    }
+                }
+            }
+            surviving.push(item);
+        }
+    }
+
+    let mut remaining_bytes: u64 = surviving.iter().map(|item| item.size).sum();
+    while remaining_bytes > policy.max_total_bytes {
+        let victim = surviving
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| !item.is_active && !item.locked)
+            .min_by(|(_, a), (_, b)| a.modified.cmp(&b.modified).then_with(|| a.name.cmp(&b.name)))
+            .map(|(idx, _)| idx);
+        let Some(idx) = victim else {
+            break;
+        };
+        let path = surviving[idx].path.clone();
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                let removed = surviving.swap_remove(idx);
+                remaining_bytes = remaining_bytes.saturating_sub(removed.size);
+                removed_files += 1;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let removed = surviving.swap_remove(idx);
+                remaining_bytes = remaining_bytes.saturating_sub(removed.size);
+                removed_files += 1;
+            }
+            Err(err) => {
+                warn!(path = %path.display(), %err, "could not prune oversized service log");
+                surviving[idx].locked = true;
+            }
+        }
+    }
+
+    LogPruneReport {
+        removed_files,
+        remaining_files: surviving.len(),
+        remaining_bytes,
+    }
+}
+
+fn truncate_runtime_log(path: &Path) -> std::io::Result<()> {
+    let wide = win32_wide_path(path)?;
+    // SAFETY: `wide` is NUL-terminated; `FILE_FLAG_OPEN_REPARSE_POINT` prevents
+    // following symlinks when truncating an in-use runtime log in place.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_WRITE_DATA.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(std::io::Error::other)?;
+    let file = unsafe { fs::File::from_raw_handle(handle.0) };
+    file.set_len(0)
+}
+
+fn rotate_runtime_log_if_needed(
+    logs_dir: &Path,
+    path: &Path,
+    policy: LogRetentionPolicy,
+) -> bool {
+    if !log_file_exceeds(path, policy.max_file_bytes) {
+        return false;
+    }
+    let renamed = rotated_archive_path(logs_dir, path)
+        .is_some_and(|archive| fs::rename(path, &archive).is_ok());
+    if !renamed && let Err(err) = truncate_runtime_log(path) {
+        warn!(path = %path.display(), %err, "could not rotate or truncate oversized service runtime log");
+        return false;
+    }
+    true
+}
+
+fn append_durable_service_log(logs_dir: &Path, level: &str, message: &str) {
+    use std::io::Write;
+
+    let _guard = RUNTIME_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let millis = SystemTime::UNIX_EPOCH
         .elapsed()
         .unwrap_or_default()
         .as_millis();
     let path = logs_dir.join(format!("service-runtime-{}.log", std::process::id()));
+    let rotated = rotate_runtime_log_if_needed(logs_dir, &path, DEFAULT_LOG_RETENTION);
     let line = format!(
         "[ts={millis} pid={} level={level}] {message}\n",
         std::process::id()
@@ -388,6 +621,9 @@ fn append_durable_service_log(logs_dir: &Path, level: &str, message: &str) {
     if let Err(error) = open_runtime_log(&path).and_then(|mut file| file.write_all(line.as_bytes()))
     {
         warn!(path = %path.display(), %error, "could not append service runtime log");
+    }
+    if rotated {
+        let _ = prune_logs_dir(logs_dir, &[path.as_path()], DEFAULT_LOG_RETENTION);
     }
 }
 
@@ -1595,6 +1831,7 @@ fn service_main_inner() {
         report_machine_state_failure(&bootstrap.config.data_dir, err);
         Err(err.clone())
     } else {
+        let _ = prune_logs_dir(&logs_dir, &[], DEFAULT_LOG_RETENTION);
         if let Err(err) = ensure_installed_service_query_status_dacl(&bootstrap.config.service_name)
         {
             append_durable_service_log(
@@ -1974,13 +2211,28 @@ async fn host_service_async_main(
     status_reporter: ServiceStatusReporter,
 ) -> Result<(), String> {
     let logs_dir = config.logs_dir();
-    let (link_log, mut service_link_log) = match open_service_link_log(&logs_dir) {
-        Ok(log) => (ServiceLinkLog::Live(log.status()), Some(log)),
-        Err(err) => (
-            ServiceLinkLog::CreationFailed(format!("无法创建服务日志 · {err}")),
-            None,
-        ),
-    };
+    let runtime_log_path = logs_dir.join(format!("service-runtime-{}.log", std::process::id()));
+    let _ = prune_logs_dir(
+        &logs_dir,
+        &[runtime_log_path.as_path()],
+        DEFAULT_LOG_RETENTION,
+    );
+    let (link_log, mut service_link_log, mut active_link_log_path) =
+        match open_service_link_log(&logs_dir) {
+            Ok((log, path)) => (ServiceLinkLog::Live(log.status()), Some(log), Some(path)),
+            Err(err) => (
+                ServiceLinkLog::CreationFailed(format!("无法创建服务日志 · {err}")),
+                None,
+                None,
+            ),
+        };
+    if let Some(link_path) = active_link_log_path.as_deref() {
+        let _ = prune_logs_dir(
+            &logs_dir,
+            &[link_path, runtime_log_path.as_path()],
+            DEFAULT_LOG_RETENTION,
+        );
+    }
     let exe_path = std::env::current_exe()
         .map_err(|err| format!("failed to determine service executable path: {err}"))?;
     let shutdown = CancellationToken::new();
@@ -2140,6 +2392,13 @@ async fn host_service_async_main(
         active_console_session: current_active_console_session(),
     });
 
+    let mut log_maintenance = tokio::time::interval_at(
+        tokio::time::Instant::now() + LOG_MAINTENANCE_INTERVAL,
+        LOG_MAINTENANCE_INTERVAL,
+    );
+    log_maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut log_maintenance_ticks: u64 = 0;
+
     loop {
         tokio::select! {
             biased;
@@ -2160,6 +2419,53 @@ async fn host_service_async_main(
             }
             Some(event) = internal_rx.recv() => supervisor.handle_agent_event(event),
             event = supervisor.next_timeout() => supervisor.handle_agent_event(event),
+            _ = log_maintenance.tick() => {
+                log_maintenance_ticks = log_maintenance_ticks.wrapping_add(1);
+                let link_needs_rotate = active_link_log_path
+                    .as_deref()
+                    .is_some_and(|path| log_file_exceeds(path, DEFAULT_LOG_RETENTION.max_file_bytes));
+                if link_needs_rotate
+                    && let (Some(old_log), Some(active_path)) =
+                        (service_link_log.take(), active_link_log_path.clone())
+                {
+                    let logs_dir_bg = logs_dir.clone();
+                    let runtime_path_bg = runtime_log_path.clone();
+                    if let Ok((new_log, new_path)) = tokio::task::spawn_blocking(move || {
+                        rotate_active_link_log(
+                            old_log,
+                            &logs_dir_bg,
+                            &active_path,
+                            &runtime_path_bg,
+                            DEFAULT_LOG_RETENTION,
+                        )
+                    })
+                    .await
+                    {
+                        service_link_log = new_log;
+                        active_link_log_path = Some(new_path);
+                    }
+                } else if log_file_exceeds(&runtime_log_path, DEFAULT_LOG_RETENTION.max_file_bytes)
+                    || log_maintenance_ticks.is_multiple_of(LOG_PRUNE_EVERY_N_TICKS)
+                {
+                    let logs_dir_bg = logs_dir.clone();
+                    let runtime_path_bg = runtime_log_path.clone();
+                    let link_path_bg = active_link_log_path.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _guard = RUNTIME_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = rotate_runtime_log_if_needed(
+                            &logs_dir_bg,
+                            &runtime_path_bg,
+                            DEFAULT_LOG_RETENTION,
+                        );
+                        let mut active: Vec<&Path> = vec![runtime_path_bg.as_path()];
+                        if let Some(link) = link_path_bg.as_deref() {
+                            active.push(link);
+                        }
+                        let _ = prune_logs_dir(&logs_dir_bg, &active, DEFAULT_LOG_RETENTION);
+                    })
+                    .await;
+                }
+            }
         }
     }
 
@@ -2452,16 +2758,72 @@ async fn run_agent_pipe_accept_loop(
     }
 }
 
-fn open_service_link_log(logs_dir: &Path) -> std::io::Result<LinkLog> {
+fn open_service_link_log(logs_dir: &Path) -> std::io::Result<(LinkLog, PathBuf)> {
     let started = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(std::io::Error::other)?;
-    let path = logs_dir.join(format!(
+    let base_path = logs_dir.join(format!(
         "link-{}-{}.log",
         started.as_millis(),
         std::process::id()
     ));
-    LinkLog::start(path)
+    match LinkLog::start(&base_path) {
+        Ok(log) => Ok((log, base_path)),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let seq = LOG_ROTATION_SEQ.fetch_add(1, Ordering::Relaxed);
+            let unique_path = logs_dir.join(format!(
+                "link-{}-{}-{seq}.log",
+                started.as_millis(),
+                std::process::id()
+            ));
+            let log = LinkLog::start(&unique_path)?;
+            Ok((log, unique_path))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn rotate_active_link_log(
+    old_log: LinkLog,
+    logs_dir: &Path,
+    active_path: &Path,
+    runtime_path: &Path,
+    policy: LogRetentionPolicy,
+) -> (Option<LinkLog>, PathBuf) {
+    // Finish closes the background writer handle cleanly so Windows rename
+    // does not hit ERROR_SHARING_VIOLATION on our own handle.
+    if let Err(err) = old_log.finish() {
+        warn!(path = %active_path.display(), %err, "link log writer stopped with error before rotation");
+    }
+
+    let renamed = rotated_archive_path(logs_dir, active_path)
+        .is_some_and(|archive| fs::rename(active_path, &archive).is_ok());
+    let (new_log, new_path) = if renamed {
+        match LinkLog::start(active_path) {
+            Ok(log) => (Some(log), active_path.to_path_buf()),
+            Err(err) => {
+                warn!(path = %active_path.display(), %err, "could not reopen link log in place; opening fresh file");
+                match open_service_link_log(logs_dir) {
+                    Ok((log, path)) => (Some(log), path),
+                    Err(open_err) => {
+                        warn!(%open_err, "could not open replacement service link log");
+                        (None, active_path.to_path_buf())
+                    }
+                }
+            }
+        }
+    } else {
+        match open_service_link_log(logs_dir) {
+            Ok((log, path)) => (Some(log), path),
+            Err(err) => {
+                warn!(path = %active_path.display(), %err, "could not rotate active service link log");
+                (None, active_path.to_path_buf())
+            }
+        }
+    };
+
+    let _ = prune_logs_dir(logs_dir, &[new_path.as_path(), runtime_path], policy);
+    (new_log, new_path)
 }
 
 /// High-level Windows SCM status of the MioCube Host Service, queryable from
@@ -3241,5 +3603,118 @@ mod tests {
             assert_eq!(ace_bytes(updated), expected);
             assert!(grant_service_query_status(updated).unwrap().is_none());
         }
+    }
+
+    #[test]
+    fn log_retention_prunes_oldest_per_category_and_caps_total_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path();
+
+        for i in 0..8u32 {
+            fs::write(logs.join(format!("link-10000{i}-1.log")), vec![b'L'; 1024]).unwrap();
+        }
+        for i in 0..7u32 {
+            fs::write(
+                logs.join(format!("service-runtime-100{i}.log")),
+                vec![b'R'; 1024],
+            )
+            .unwrap();
+        }
+        for i in 0..6u32 {
+            fs::write(
+                logs.join(format!("panic-10000{i}-1.log")),
+                vec![b'P'; 1024],
+            )
+            .unwrap();
+        }
+        let unrelated = logs.join("keep-me.txt");
+        fs::write(&unrelated, b"unrelated").unwrap();
+
+        let active_link = logs.join("link-100007-1.log");
+        let active_runtime = logs.join("service-runtime-1006.log");
+        let policy = LogRetentionPolicy {
+            max_file_bytes: 2048,
+            max_files_per_category: 5,
+            max_total_bytes: 10 * 1024,
+        };
+        let report = prune_logs_dir(
+            logs,
+            &[active_link.as_path(), active_runtime.as_path()],
+            policy,
+        );
+
+        assert!(unrelated.exists());
+        assert!(active_link.exists());
+        assert!(active_runtime.exists());
+        assert!(report.remaining_bytes <= policy.max_total_bytes);
+        assert!(report.removed_files >= 11);
+
+        let mut link_count = 0usize;
+        let mut runtime_count = 0usize;
+        let mut panic_count = 0usize;
+        for entry in fs::read_dir(logs).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            match classify_log_file(&name) {
+                Some(LogCategory::Link) => link_count += 1,
+                Some(LogCategory::ServiceRuntime) => runtime_count += 1,
+                Some(LogCategory::Panic) => panic_count += 1,
+                None => {}
+            }
+        }
+        assert!(link_count <= 5);
+        assert!(runtime_count <= 5);
+        assert!(panic_count <= 5);
+
+        // A single oversized historical file from a prior crash must be pruned
+        // when it pushes total log directory size above max_total_bytes.
+        let giant_old = logs.join("link-000001-9.log");
+        fs::write(&giant_old, vec![b'X'; 32 * 1024]).unwrap();
+        let after_giant = prune_logs_dir(
+            logs,
+            &[active_link.as_path(), active_runtime.as_path()],
+            policy,
+        );
+        assert!(!giant_old.exists());
+        assert!(after_giant.remaining_bytes <= policy.max_total_bytes);
+    }
+
+    #[test]
+    fn runtime_and_link_log_rotation_renames_and_reopens_under_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path();
+        let policy = LogRetentionPolicy {
+            max_file_bytes: 256,
+            max_files_per_category: 3,
+            max_total_bytes: 4096,
+        };
+
+        let runtime_path = logs.join("service-runtime-42.log");
+        fs::write(&runtime_path, vec![b'R'; 300]).unwrap();
+        assert!(rotate_runtime_log_if_needed(logs, &runtime_path, policy));
+        assert!(!runtime_path.exists());
+        let rotated_runtime: Vec<_> = fs::read_dir(logs)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("service-runtime-42-rot-") && name.ends_with(".log"))
+            .collect();
+        assert_eq!(rotated_runtime.len(), 1);
+
+        let (link_log, link_path) = open_service_link_log(logs).unwrap();
+        fs::write(&runtime_path, b"fresh runtime line\n").unwrap();
+        let (reopened, active_path) =
+            rotate_active_link_log(link_log, logs, &link_path, &runtime_path, policy);
+        assert_eq!(active_path, link_path);
+        assert!(active_path.exists());
+        let reopened = reopened.expect("rotated link log must reopen cleanly");
+        reopened.finish().unwrap();
+
+        let rotated_links: Vec<_> = fs::read_dir(logs)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("link-") && name.contains("-rot-"))
+            .collect();
+        assert_eq!(rotated_links.len(), 1);
     }
 }

@@ -113,7 +113,7 @@ pub(crate) mod remote_map;
 mod stun;
 pub(crate) mod transports;
 #[cfg(not(wasm_browser))]
-pub use stun::{MainSocketH3Response, UdpStunObservation};
+pub use stun::{MainSocketH3Response, MemberHttpsUdpCodec, UdpStunObservation};
 
 use self::mapped_addrs::{EndpointIdMappedAddr, MappedAddr};
 pub use self::metrics::Metrics;
@@ -407,6 +407,10 @@ pub(crate) struct Socket {
     network_generation_changed: tokio::sync::Notify,
     /// If the last net_report report, reports IPv6 to be available.
     ipv6_reported: Arc<AtomicBool>,
+    /// Whether physical uplinks are preferred over third-party system VPN/TUN routes.
+    physical_egress_preferred: Arc<AtomicBool>,
+    /// Whether home-relay signaling coordination is enabled on this socket.
+    home_relay_signaling_enabled: AtomicBool,
     /// Maps for resolving mapped addrs to/from IP and relay addresses.
     mapped_addrs: MappedAddrs,
 
@@ -424,6 +428,11 @@ pub(crate) struct Socket {
     udp_traversal: Mutex<HashMap<[u8; 16], UdpTraversalRegistration>>,
     #[cfg(not(wasm_browser))]
     stun: stun::Transactions,
+    relay_resource_policy: crate::endpoint::RelayResourcePolicy,
+    #[cfg(not(wasm_browser))]
+    local_interfaces_watcher: n0_watcher::Direct<netmon::State>,
+    #[cfg(not(wasm_browser))]
+    cached_coherent_stun: Mutex<[Option<(u64, Vec<(RelayUrl, SocketAddr)>)>; 2]>,
     #[cfg(not(wasm_browser))]
     udp_socket_pool: Arc<transports::SocketPool>,
     /// The DNS resolver to be used in this socket.
@@ -601,6 +610,13 @@ impl Socket {
         self.mapped_addrs.to_transport_addr(addr)
     }
 
+    pub(crate) fn acquire_custom_handshake(
+        &self,
+        addrs: Vec<iroh_base::CustomAddr>,
+    ) -> Option<remote_map::CustomHandshakeGuard> {
+        self.mapped_addrs.acquire_custom_handshake(addrs)
+    }
+
     pub(crate) fn to_local_transport_addr(
         &self,
         local_ip: Option<IpAddr>,
@@ -776,7 +792,9 @@ impl DirectAddrUpdateState {
         self.sock.metrics.net_report.portmap_attempts.inc();
         self.port_mapper
             .procure_mapping(matches!(why, UpdateReason::LinkChangeMajor));
-        if self.observation_servers.is_empty() {
+        let stun_observers = self.sock.relay_resource_policy.udp_stun_observers();
+        let has_qad_servers = !self.observation_servers.is_empty();
+        if !has_qad_servers && stun_observers.is_empty() {
             debug!("skipping net_report, no observation servers");
             self.sock
                 .publish_observation_unavailable(UdpObservation::Disabled, why, None);
@@ -785,6 +803,7 @@ impl DirectAddrUpdateState {
 
         trace!("requesting net_report report");
         let sock = self.sock.clone();
+        let explicit_qad_servers = self.explicit_qad_servers;
 
         let run_done = self.run_done.clone();
 
@@ -802,13 +821,57 @@ impl DirectAddrUpdateState {
         let network_generation = *sock.network_generation.lock().expect("network epoch");
         task::spawn(
             async move {
-                let mut published_partial = false;
+                let mut published_partials: u64 = 0;
+                #[cfg(not(wasm_browser))]
+                let pre_observed = if !stun_observers.is_empty() {
+                    let pre = sock
+                        .pre_observe_coherent_stun(
+                            &stun_observers,
+                            &if_state,
+                            has_qad_servers,
+                            &token,
+                        )
+                        .await;
+                    if pre.v4.is_some() || pre.v6.is_some() {
+                        let mut preview = Report::default();
+                        if let Some((addr_v4, varies_v4)) = pre.v4 {
+                            preview.udp_v4 = true;
+                            preview.global_v4 = Some(addr_v4);
+                            preview.mapping_varies_by_dest_ipv4 = varies_v4;
+                        }
+                        if let Some((addr_v6, varies_v6)) = pre.v6 {
+                            preview.udp_v6 = true;
+                            preview.global_v6 = Some(addr_v6);
+                            preview.mapping_varies_by_dest_ipv6 = varies_v6;
+                        }
+                        let network = sock.network_generation.lock().expect("network epoch");
+                        let current = sock.observation_generation.lock().expect("poisoned");
+                        let current_invalidation = sock
+                            .observation_invalidation_epoch
+                            .load(Ordering::Acquire);
+                        if *network == network_generation
+                            && *current == generation
+                            && current_invalidation == invalidation_epoch
+                        {
+                            sock.net_report.set((Some(preview), why)).ok();
+                            published_partials = published_partials.saturating_add(1);
+                        }
+                    }
+                    pre
+                } else {
+                    net_report::PreObservedUdp::default()
+                };
+                #[cfg(wasm_browser)]
+                let pre_observed = net_report::PreObservedUdp::default();
                 let partial_sock = sock.clone();
+                let partial_count = Arc::new(std::sync::atomic::AtomicU64::new(published_partials));
+                let partial_count_cb = partial_count.clone();
                 let fut = token.run_until_cancelled(time::timeout(
                     NET_REPORT_TIMEOUT,
-                    net_reporter.get_report_with_updates(
+                    net_reporter.get_report_with_pre_observed(
                         if_state,
                         force_full,
+                        pre_observed,
                         inner_token,
                         |partial| {
                             let network =
@@ -818,17 +881,21 @@ impl DirectAddrUpdateState {
                             let current_invalidation = partial_sock
                                 .observation_invalidation_epoch
                                 .load(Ordering::Acquire);
+                            let allowed_advance = partial_count_cb.load(Ordering::Acquire);
+                            let expected_gen =
+                                (*current).wrapping_sub(generation) <= allowed_advance;
                             if *network == network_generation
-                                && *current == generation
+                                && expected_gen
                                 && current_invalidation == invalidation_epoch
                             {
                                 partial_sock.net_report.set((Some(partial), why)).ok();
-                                published_partial = true;
+                                partial_count_cb.fetch_add(1, Ordering::AcqRel);
                             }
                         },
                     ),
                 ));
 
+                published_partials = partial_count.load(Ordering::Acquire);
                 match fut.await {
                     Some(Ok(report)) => {
                         let network = sock.network_generation.lock().expect("network epoch");
@@ -836,8 +903,8 @@ impl DirectAddrUpdateState {
                         let current_invalidation = sock
                             .observation_invalidation_epoch
                             .load(Ordering::Acquire);
-                        let expected_gen = *current == generation
-                            || (published_partial && *current == generation.wrapping_add(1));
+                        let expected_gen =
+                            (*current).wrapping_sub(generation) <= published_partials;
                         if *network == network_generation
                             && current_invalidation == invalidation_epoch
                             && expected_gen
@@ -847,7 +914,7 @@ impl DirectAddrUpdateState {
                     }
                     Some(Err(time::Elapsed { .. })) => {
                         warn!("net_report report timed out");
-                        if !published_partial {
+                        if published_partials == 0 {
                             let network = sock.network_generation.lock().expect("network epoch");
                             let current_invalidation = sock
                                 .observation_invalidation_epoch
@@ -1096,6 +1163,7 @@ impl EndpointInner {
         let has_ip_transports = !transports.ip_bind_addrs().is_empty();
 
         let direct_addrs = DiscoveredDirectAddrs::default();
+        let physical_egress_preferred = Arc::new(AtomicBool::new(true));
 
         let remote_map = {
             let mut map = RemoteMap::new(
@@ -1106,6 +1174,7 @@ impl EndpointInner {
                 shutdown_token.child_token(),
                 path_selector,
                 connection_path_selector,
+                physical_egress_preferred.clone(),
                 span.clone(),
             );
             map.mapped_addrs.custom_route_senders = Some(transports.custom_route_senders());
@@ -1124,6 +1193,8 @@ impl EndpointInner {
             port_mapper: port_mapper.clone(),
             custom_shutdown: transports.custom_shutdown_handlers(),
             ipv6_reported,
+            physical_egress_preferred,
+            home_relay_signaling_enabled: AtomicBool::new(true),
             mapped_addrs: remote_map.mapped_addrs.clone(),
             address_lookup,
             relay_map: relay_map.clone(),
@@ -1131,11 +1202,18 @@ impl EndpointInner {
             configured_addrs: RwLock::new(configured_addrs),
             direct_addrs,
             net_report: Watchable::new((None, UpdateReason::None)),
-            udp_observation: Watchable::new(if observation_servers.is_empty() {
-                UdpObservation::Disabled
-            } else {
-                UdpObservation::Pending
-            }),
+            udp_observation: Watchable::new(
+                if observation_servers.is_empty()
+                    && static_config
+                        .relay_resource_policy
+                        .udp_stun_observers()
+                        .is_empty()
+                {
+                    UdpObservation::Disabled
+                } else {
+                    UdpObservation::Pending
+                },
+            ),
             observation_generation: Arc::new(Mutex::new(0)),
             observation_invalidation_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             network_generation: Arc::new(Mutex::new(0)),
@@ -1161,6 +1239,11 @@ impl EndpointInner {
             udp_traversal: Mutex::new(HashMap::new()),
             #[cfg(not(wasm_browser))]
             stun: stun::Transactions::default(),
+            relay_resource_policy: static_config.relay_resource_policy.clone(),
+            #[cfg(not(wasm_browser))]
+            local_interfaces_watcher: network_monitor.interface_state(),
+            #[cfg(not(wasm_browser))]
+            cached_coherent_stun: Mutex::new([None, None]),
             tls_config: tls_config.clone(),
             proxy_url: proxy_url.clone(),
             hooks,
@@ -1521,7 +1604,20 @@ impl EndpointInner {
         for (url, cfg) in allowed {
             self.observation_servers.insert(url, cfg);
         }
+        let has_other_udp_observers = !self
+            .sock
+            .relay_resource_policy
+            .udp_stun_observers()
+            .is_empty()
+            || self
+                .sock
+                .net_report
+                .get()
+                .0
+                .as_ref()
+                .is_some_and(|r| r.global_v4.is_some() || r.global_v6.is_some());
         if self.observation_servers.is_empty()
+            && !has_other_udp_observers
             && !matches!(self.sock.udp_observation.get(), UdpObservation::Disabled)
         {
             self.sock.publish_observation_unavailable(
@@ -1530,10 +1626,12 @@ impl EndpointInner {
                 None,
             );
         }
-        let _ = self
-            .actor_sender
-            .send(ActorMessage::DirectAddrRefresh)
-            .await;
+        if !self.observation_servers.is_empty() || !has_other_udp_observers {
+            let _ = self
+                .actor_sender
+                .send(ActorMessage::DirectAddrRefresh)
+                .await;
+        }
         if !self.observation_servers.is_empty() {
             let _ = self
                 .actor_sender

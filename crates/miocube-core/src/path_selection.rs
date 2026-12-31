@@ -430,6 +430,40 @@ impl PathScore {
     }
 }
 
+fn member_path_tier(
+    carriers: &CarrierClasses,
+    carrier: &Carrier,
+    scope: Option<Scope>,
+    member: bool,
+    preference: PathPreference,
+) -> u8 {
+    if !member {
+        return carriers.tier(carrier, preference);
+    }
+    let is_direct = !carriers.is_relay(carrier);
+    let is_overlay = is_direct && scope == Some(Scope::Overlay);
+    match preference {
+        PathPreference::Quality | PathPreference::PreferDirect => {
+            if !is_direct {
+                2
+            } else if is_overlay {
+                1
+            } else {
+                0
+            }
+        }
+        PathPreference::PreferRelay => {
+            if !is_direct {
+                0
+            } else if is_overlay {
+                2
+            } else {
+                1
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct QualityPathSelector {
     policy: PathSelectionPolicy,
@@ -456,11 +490,14 @@ impl ConnectionPathSelector for QualityPathSelector {
             .map(|(index, path)| {
                 let carrier = Carrier::from(&path.remote);
                 let is_direct = !self.carriers.is_relay(&carrier);
-                let tier = if bindings.member && preference == PathPreference::Quality {
-                    u8::from(!is_direct)
-                } else {
-                    self.carriers.tier(&carrier, preference)
-                };
+                let address_scope = path.scope.map(Scope::from);
+                let tier = member_path_tier(
+                    &self.carriers,
+                    &carrier,
+                    address_scope,
+                    bindings.member,
+                    preference,
+                );
                 let (remote_status, remote_status_seq) =
                     path.peer_available.map_or((None, 0), |(available, seq)| {
                         let status = if available {
@@ -486,7 +523,7 @@ impl ConnectionPathSelector for QualityPathSelector {
                     is_direct,
                     is_tcp: matches!(carrier, Carrier::Custom(_)) && path.remote_ip.is_some(),
                     is_hairpin: path.hairpin,
-                    address_scope: path.scope.map(Scope::from),
+                    address_scope,
                     local_ip: path.local_ip,
                     remote_ip: path.remote_ip,
                     remote_status,
@@ -519,11 +556,13 @@ impl ConnectionPathSelector for QualityPathSelector {
         } else {
             decide_ordinary(round, bindings.current_suspect)
         };
-        bindings.resolve(
-            decision.identity,
-            decision.switch_to,
-            &decision.stream_indices,
-        )
+        bindings
+            .resolve(
+                decision.identity,
+                decision.switch_to,
+                &decision.stream_indices,
+            )
+            .with_priority_upgrade(decision.priority_upgrade)
     }
 }
 
@@ -637,6 +676,7 @@ const DEGRADATION_MIN_LOST_PACKETS: u64 = 10;
 const DEGRADATION_LOSS_NUMERATOR: u64 = 20; // >= 5% loss (delta_lost * 20 >= delta_tx)
 const DEGRADATION_BLOAT_FLOOR: Duration = Duration::from_millis(200);
 const DEGRADATION_BLOAT_PEER_MARGIN: Duration = Duration::from_millis(100);
+const OVERLAY_STALL_RTT_FLOOR: Duration = Duration::from_millis(500);
 const DEGRADATION_BASE_BACKOFF: Duration = Duration::from_secs(30);
 const DEGRADATION_MAX_BACKOFF: Duration = Duration::from_secs(300);
 const DEGRADATION_CLEAN_RESET_AFTER: Duration = Duration::from_secs(300);
@@ -887,6 +927,7 @@ struct PathDecision<'round> {
     identity: &'round (usize, u64),
     switch_to: Option<usize>,
     stream_indices: Vec<usize>,
+    priority_upgrade: bool,
 }
 
 impl<'round> PathDecision<'round> {
@@ -895,6 +936,7 @@ impl<'round> PathDecision<'round> {
             identity,
             switch_to: None,
             stream_indices: Vec::new(),
+            priority_upgrade: false,
         }
     }
 }
@@ -906,7 +948,7 @@ fn baseline_upgrade_margin(current_baseline: Duration) -> Duration {
 
 struct InitialRanking {
     degraded: BTreeSet<u32>,
-    minima: HashMap<(bool, u8, u16), i128>,
+    minima: HashMap<(bool, u8, bool, bool, u16), i128>,
 }
 
 impl InitialRanking {
@@ -918,12 +960,18 @@ impl InitialRanking {
         }
     }
 
+    fn is_overlay(candidate: &MemberCandidate) -> bool {
+        candidate.is_direct && candidate.address_scope == Some(Scope::Overlay)
+    }
+
     fn new(candidates: &[MemberCandidate], degraded: BTreeSet<u32>) -> Self {
-        let mut minima: HashMap<(bool, u8, u16), i128> = HashMap::new();
+        let mut minima: HashMap<(bool, u8, bool, bool, u16), i128> = HashMap::new();
         for candidate in candidates.iter().filter(|candidate| !candidate.is_suspect) {
             let group = (
                 degraded.contains(&candidate.path_id),
                 candidate.tier,
+                !candidate.is_direct,
+                Self::is_overlay(candidate),
                 Self::relay_rank_key(candidate),
             );
             minima
@@ -938,11 +986,15 @@ impl InitialRanking {
         let group_a = (
             self.degraded.contains(&a.path_id),
             a.tier,
+            !a.is_direct,
+            Self::is_overlay(a),
             Self::relay_rank_key(a),
         );
         let group_b = (
             self.degraded.contains(&b.path_id),
             b.tier,
+            !b.is_direct,
+            Self::is_overlay(b),
             Self::relay_rank_key(b),
         );
         let within = |candidate: &MemberCandidate, group| {
@@ -1006,41 +1058,61 @@ fn sample_path_load(conn: &mut ConnectionMemory, candidates: &[MemberCandidate],
         entry.prev_genuine_congestion = path.genuine_congestion_events;
         entry.last_sample_at = now;
 
+        let is_overlay = path.is_direct && path.address_scope == Some(Scope::Overlay);
         if !entry.is_degraded(now) {
             if pto_level >= 3 {
                 // Hard PTO burst: zero extra wait, immediately demote so traffic escapes.
                 entry.mark_degraded(now);
-            } else if delta_tx >= DEGRADATION_MIN_TX_DATAGRAMS || pto_level >= 2 {
-                // Congestion only warrants escape to another healthy direct path of
-                // equal or better scope. Overlay/relay share the access bottleneck.
-                // True PTO stalls still escape without such an alternative.
-                let best_direct_peer_rtt = candidates
+            } else if delta_tx >= DEGRADATION_MIN_TX_DATAGRAMS
+                || pto_level >= 2
+                || (is_overlay
+                    && (path.rtt >= OVERLAY_STALL_RTT_FLOOR || entry.bad_streak > 0))
+            {
+                // For physical direct paths (PrivateLan/Public), congestion only warrants
+                // escape to another healthy direct path of equal or better scope (relay
+                // shares the access bottleneck; true PTO stalls still escape).
+                // For third-party Overlay VPN tunnels (Scope::Overlay), a healthy DataRelay
+                // is an independent escape path when the overlay suffers sustained high
+                // loss, bloat, or >500ms RTT stalls.
+                let best_escape_peer_rtt = candidates
                     .iter()
                     .filter(|c| {
                         c.path_id != path.path_id
-                            && c.is_direct
-                            && match (c.address_scope, path.address_scope) {
-                                (Some(cand_scope), Some(cur_scope)) => cand_scope <= cur_scope,
-                                _ => true,
-                            }
                             && !c.is_suspect
                             && !backed_off.contains(&c.path_id)
+                            && if is_overlay {
+                                true
+                            } else {
+                                c.is_direct
+                                    && match (c.address_scope, path.address_scope) {
+                                        (Some(cand_scope), Some(cur_scope)) => {
+                                            cand_scope <= cur_scope
+                                        }
+                                        _ => true,
+                                    }
+                            }
                     })
                     .map(|c| c.rtt)
                     .min();
-                let has_healthy_direct_alt = best_direct_peer_rtt.is_some();
-                let severe_loss = has_healthy_direct_alt
+                let has_healthy_escape_alt = best_escape_peer_rtt.is_some();
+                let severe_loss = has_healthy_escape_alt
+                    && delta_tx >= DEGRADATION_MIN_TX_DATAGRAMS
                     && delta_lost >= DEGRADATION_MIN_LOST_PACKETS
                     && delta_lost.saturating_mul(DEGRADATION_LOSS_NUMERATOR) >= delta_tx
                     && (delta_genuine_cong >= 2 || pto_level >= 1);
                 let pto_stall = pto_level >= 2;
-                let extreme_bloat = best_direct_peer_rtt.is_some_and(|peer_rtt| {
+                let extreme_bloat = best_escape_peer_rtt.is_some_and(|peer_rtt| {
                     path.rtt >= DEGRADATION_BLOAT_FLOOR
                         && path.rtt >= path.baseline_rtt.saturating_mul(4)
                         && peer_rtt.saturating_add(DEGRADATION_BLOAT_PEER_MARGIN) <= path.rtt
                 });
+                let overlay_rtt_stall = is_overlay
+                    && best_escape_peer_rtt.is_some_and(|peer_rtt| {
+                        path.rtt >= OVERLAY_STALL_RTT_FLOOR
+                            && peer_rtt.saturating_add(DEGRADATION_BLOAT_PEER_MARGIN) <= path.rtt
+                    });
 
-                if severe_loss || pto_stall || extreme_bloat {
+                if severe_loss || pto_stall || extreme_bloat || overlay_rtt_stall {
                     entry.bad_streak = entry.bad_streak.saturating_add(1);
                     entry.clean_since = None;
                     if entry.bad_streak >= DEGRADATION_SUSTAINED_TICKS {
@@ -1400,6 +1472,7 @@ fn decide<'round>(
                     conn.upgrade_candidate = None;
                     conn.udp_takeover = None;
                     decision.switch_to = Some(best.index);
+                    decision.priority_upgrade = true;
                 } else if same_scope_udp_over_tcp {
                     conn.upgrade_candidate = None;
                     let ready = match conn.udp_takeover {
@@ -1434,10 +1507,11 @@ fn decide<'round>(
                             (best.address_scope, current.address_scope),
                             (Some(best_scope), Some(cur_scope)) if best_scope < cur_scope
                         )
-                        && best.biased_baseline_ns
-                            <= current
-                                .biased_baseline_ns
-                                .saturating_add(PRIVATE_SCOPE_TIE_NS);
+                        && (current.address_scope == Some(Scope::Overlay)
+                            || best.biased_baseline_ns
+                                <= current
+                                    .biased_baseline_ns
+                                    .saturating_add(PRIVATE_SCOPE_TIE_NS));
                     let hairpin_escape = best.is_direct
                         && current.is_direct
                         && current.is_hairpin
@@ -3139,6 +3213,233 @@ mod member_fusion_selector_tests {
             Some(1),
             "hard PTO blackhole on sole physical direct path must still escape immediately"
         );
+    }
+
+    #[test]
+    fn degraded_overlay_yields_to_healthy_data_relay_while_healthy_overlay_beats_relay() {
+        let carriers = CarrierClasses::native(false);
+        let ip_carrier = Carrier::Ip;
+        let relay_carrier = Carrier::Relay;
+        // Tier hierarchy: P0 Direct (0) < Overlay (1) < DataRelay (2).
+        assert_eq!(
+            member_path_tier(
+                &carriers,
+                &ip_carrier,
+                Some(Scope::PrivateLan),
+                true,
+                PathPreference::Quality
+            ),
+            0
+        );
+        assert_eq!(
+            member_path_tier(
+                &carriers,
+                &ip_carrier,
+                Some(Scope::Public),
+                true,
+                PathPreference::Quality
+            ),
+            0
+        );
+        assert_eq!(
+            member_path_tier(
+                &carriers,
+                &ip_carrier,
+                Some(Scope::Overlay),
+                true,
+                PathPreference::Quality
+            ),
+            1
+        );
+        assert_eq!(
+            member_path_tier(
+                &carriers,
+                &relay_carrier,
+                None,
+                true,
+                PathPreference::Quality
+            ),
+            2
+        );
+
+        let mut mem = MemberFusionMemory::default();
+        let t0 = Instant::now();
+        let overlay_ip = IpAddr::V4(Ipv4Addr::new(172, 29, 10, 5));
+        let public_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+
+        // 1. Healthy physical Public (tier 0) strictly outranks Overlay (tier 1)
+        // even when Overlay reports much lower RTT.
+        let mut overlay_fast = make_candidate(0, 10, overlay_ip, false, 8, 8);
+        overlay_fast.tier = 1;
+        overlay_fast.is_current = true;
+        let mut public_slower = make_candidate(1, 11, public_ip, false, 45, 45);
+        public_slower.tier = 0;
+        let d_pub = evaluate_member_fusion(
+            &mut mem,
+            &(210, 0),
+            Some(true),
+            false,
+            t0,
+            &[overlay_fast, public_slower],
+        );
+        assert_eq!(d_pub.switch_to, Some(1));
+
+        // 2. Healthy low-latency Overlay (tier 1) still beats DataRelay (tier 2)
+        // when no physical Public/PrivateLan direct path exists.
+        let mut overlay_ok = make_candidate(0, 20, overlay_ip, false, 35, 35);
+        overlay_ok.tier = 1;
+        overlay_ok.is_current = true;
+        let mut relay_ok = make_relay(1, 21, 25);
+        relay_ok.tier = 2;
+        for tick in 0..4u64 {
+            overlay_ok.tx_datagrams = tick * 100;
+            let d = evaluate_member_fusion(
+                &mut mem,
+                &(211, 0),
+                Some(true),
+                false,
+                t0 + Duration::from_secs(tick),
+                &[overlay_ok.clone(), relay_ok.clone()],
+            );
+            assert_eq!(
+                d.switch_to, None,
+                "healthy overlay must beat relay at tick {tick}"
+            );
+        }
+
+        // 3. Degraded Overlay (>500ms RTT stall while DataRelay is healthy 40ms)
+        // yields to DataRelay after sustained bad ticks.
+        let overlay_stall = {
+            let mut c = make_candidate(0, 30, overlay_ip, false, 620, 600);
+            c.address_scope = Some(Scope::Overlay);
+            c.tier = 1;
+            c.is_current = true;
+            c
+        };
+        let mut relay_fast = make_relay(1, 31, 40);
+        relay_fast.tier = 2;
+        let mut switched = false;
+        for tick in 0..=4u64 {
+            let d = evaluate_member_fusion(
+                &mut mem,
+                &(212, 0),
+                Some(true),
+                false,
+                t0 + Duration::from_secs(tick),
+                &[overlay_stall.clone(), relay_fast.clone()],
+            );
+            if d.switch_to == Some(1) {
+                switched = true;
+                break;
+            }
+        }
+        assert!(
+            switched,
+            "overlay stuck at >500ms RTT must yield to healthy DataRelay"
+        );
+
+        // 4. Degraded Overlay (sustained high loss + congestion) yields to healthy DataRelay.
+        let mut overlay_lossy = make_candidate(0, 40, overlay_ip, false, 45, 40);
+        overlay_lossy.address_scope = Some(Scope::Overlay);
+        overlay_lossy.tier = 1;
+        overlay_lossy.is_current = true;
+        let mut switched_loss = false;
+        for tick in 0..=4u64 {
+            overlay_lossy.tx_datagrams = tick * 200;
+            overlay_lossy.lost_packets = tick * 30;
+            overlay_lossy.genuine_congestion_events = tick * 3;
+            let d = evaluate_member_fusion(
+                &mut mem,
+                &(213, 0),
+                Some(true),
+                false,
+                t0 + Duration::from_secs(tick),
+                &[overlay_lossy.clone(), relay_fast.clone()],
+            );
+            if d.switch_to == Some(1) {
+                switched_loss = true;
+                break;
+            }
+        }
+        assert!(
+            switched_loss,
+            "lossy congested overlay must yield to healthy DataRelay"
+        );
+    }
+
+    #[test]
+    fn cross_kind_relay_priority_inversions_enforce_table_order() {
+        let peer_pref = iroh::SecretKey::generate().public();
+        let peer_opp = iroh::SecretKey::generate().public();
+        let ext_a: iroh::RelayUrl = "https://relay-a.example.test/".parse().unwrap();
+        let ext_b: iroh::RelayUrl = "https://relay-b.example.test/".parse().unwrap();
+
+        let addr_pref = iroh::TransportAddr::Custom(crate::shared_member_relay::relay_address(
+            peer_pref, [1; 16],
+        ));
+        let addr_opp = iroh::TransportAddr::Custom(crate::shared_member_relay::relay_address(
+            peer_opp, [2; 16],
+        ));
+        let addr_ext_a = iroh::TransportAddr::Relay(ext_a.clone());
+        let addr_ext_b = iroh::TransportAddr::Relay(ext_b.clone());
+
+        // Inversion 1: ExternalRelay(0) > MemberOpportunistic(1) > PreferredPeer(2) > ExternalRelayGroup(3)
+        let policy1 = RelayPriorityPolicy::from_ordered_relays([
+            RelayPriorityEntry::ExternalRelay(ext_a.clone()),
+            RelayPriorityEntry::MemberOpportunistic,
+            RelayPriorityEntry::PreferredPeer(peer_pref),
+            RelayPriorityEntry::ExternalRelayGroup(vec![ext_b.clone()]),
+        ]);
+        assert_eq!(policy1.relay_rank(&addr_ext_a), Some(0));
+        assert_eq!(policy1.relay_rank(&addr_opp), Some(1));
+        assert_eq!(policy1.relay_rank(&addr_pref), Some(2));
+        assert_eq!(policy1.relay_rank(&addr_ext_b), Some(3));
+
+        // Verify decide() promotes ExternalRelay(0) over MemberOpportunistic(1) and PreferredPeer(2).
+        let mut mem = MemberFusionMemory::default();
+        let t0 = Instant::now();
+        let mut pref = make_relay(0, 50, 12);
+        pref.is_current = true;
+        pref.preferred_peer_rank = policy1.relay_rank(&addr_pref);
+        let mut opp = make_relay(1, 51, 20);
+        opp.preferred_peer_rank = policy1.relay_rank(&addr_opp);
+        let mut ext = make_relay(2, 52, 85);
+        ext.preferred_peer_rank = policy1.relay_rank(&addr_ext_a);
+
+        let d1 = evaluate_member_fusion(
+            &mut mem,
+            &(220, 0),
+            Some(true),
+            false,
+            t0,
+            &[pref, opp, ext],
+        );
+        assert_eq!(d1.switch_to, Some(2));
+
+        // Inversion 2: MemberOpportunistic(0) > ExternalRelay(1) > PreferredPeer(2)
+        let policy2 = RelayPriorityPolicy::from_ordered_relays([
+            RelayPriorityEntry::MemberOpportunistic,
+            RelayPriorityEntry::ExternalRelay(ext_a),
+            RelayPriorityEntry::PreferredPeer(peer_pref),
+        ]);
+        assert_eq!(policy2.relay_rank(&addr_opp), Some(0));
+        assert_eq!(policy2.relay_rank(&addr_ext_a), Some(1));
+        assert_eq!(policy2.relay_rank(&addr_pref), Some(2));
+
+        let mut ext_cur = make_relay(0, 60, 15);
+        ext_cur.is_current = true;
+        ext_cur.preferred_peer_rank = policy2.relay_rank(&addr_ext_a);
+        let mut opp_higher = make_relay(1, 61, 60);
+        opp_higher.preferred_peer_rank = policy2.relay_rank(&addr_opp);
+        let d2 = evaluate_member_fusion(
+            &mut mem,
+            &(221, 0),
+            Some(true),
+            false,
+            t0,
+            &[ext_cur, opp_higher],
+        );
+        assert_eq!(d2.switch_to, Some(1));
     }
 }
 

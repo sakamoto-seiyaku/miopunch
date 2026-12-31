@@ -24,7 +24,7 @@ pub(crate) async fn observer_binding(
                 .resolve_observation_addr(&observer, family, port)
                 .await?;
             let binding = match configured {
-                Some(binding) => BindingScope::route_binding(binding, destination)?,
+                Some(binding) => endpoint.route_direct_binding(binding, destination)?,
                 None => endpoint.udp_punching_binding_for(destination).await?,
             };
             endpoint.punching_scope(binding, configured.is_some())?;

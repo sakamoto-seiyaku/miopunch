@@ -248,6 +248,11 @@ pub trait NetcheckProbe: Send + Sync {
 pub struct NetworkProbe;
 
 const RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const HOST_RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const HOST_NETCHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const WARM_RTT_CALIBRATION_TIMEOUT: Duration = Duration::from_secs(2);
+const CONNECTED_RELAY_QAD_TIMEOUT: Duration = Duration::from_millis(1500);
+const OBSERVATION_CACHE_MAX_AGE: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy)]
 enum RelayProtocols {
@@ -279,6 +284,7 @@ struct ProbeRunState {
     http_client: std::sync::OnceLock<Option<reqwest::Client>>,
     captive_portal_definite: std::sync::atomic::AtomicBool,
     portal_body_origins: std::sync::Mutex<std::collections::HashSet<String>>,
+    cold_handshake_rtts: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
 
 tokio::task_local! {
@@ -430,11 +436,19 @@ async fn read_body_prefix(mut response: reqwest::Response, max_bytes: usize) -> 
     String::from_utf8_lossy(&buf).into_owned()
 }
 
+fn response_closes_connection(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONNECTION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("close"))
+}
+
 async fn inspect_http_response(
     origin: &url::Url,
     response: reqwest::Response,
 ) -> CaptivePortalVerdict {
     let status = response.status();
+    let keep_alive = !response_closes_connection(response.headers());
     let head_verdict = classify_http_response_head(origin, status, response.headers());
     if head_verdict != CaptivePortalVerdict::None {
         return head_verdict;
@@ -444,15 +458,27 @@ async fn inspect_http_response(
         if has_captive_portal_html_signature(&body) {
             return CaptivePortalVerdict::SuspectedOnNoUdp;
         }
+    } else if keep_alive {
+        // Drain small non-HTML bodies so reqwest returns the open TLS/TCP
+        // connection to its keep-alive pool for warm 1-RTT calibration.
+        let _ = read_body_prefix(response, PORTAL_BODY_SNIFF_LIMIT).await;
     }
     CaptivePortalVerdict::None
 }
 
 fn network_relay_probe(url: &str, protocols: RelayProtocols) -> ProbeFuture<'_, RelayProbeOutcome> {
+    network_relay_probe_with_timeout(url, protocols, RELAY_PROBE_TIMEOUT)
+}
+
+fn network_relay_probe_with_timeout(
+    url: &str,
+    protocols: RelayProtocols,
+    timeout: Duration,
+) -> ProbeFuture<'_, RelayProbeOutcome> {
     Box::pin(probe_relay_with(
         url,
         protocols,
-        RELAY_PROBE_TIMEOUT,
+        timeout,
         connect_tcp_origin,
         || {
             let build = || {
@@ -512,7 +538,13 @@ where
                     };
                 }
             };
-            let rtt_ms = start.elapsed().as_millis() as u64;
+            let cold_rtt_ms = start.elapsed().as_millis() as u64;
+            let _ = PROBE_RUN_STATE.try_with(|state| {
+                if let Ok(mut map) = state.cold_handshake_rtts.lock() {
+                    map.entry(origin.to_string()).or_insert(cold_rtt_ms);
+                }
+            });
+            let allow_warm_calibration = !response_closes_connection(response.headers());
             match inspect_http_response(&origin, response).await {
                 CaptivePortalVerdict::Definite => {
                     record_captive_portal_definite();
@@ -522,6 +554,19 @@ where
                     record_captive_portal_body_origin(&origin);
                 }
                 CaptivePortalVerdict::None => {}
+            }
+            let mut rtt_ms = cold_rtt_ms;
+            if allow_warm_calibration {
+                let warm_start = Instant::now();
+                if let Ok(Ok(_)) = tokio::time::timeout(
+                    WARM_RTT_CALIBRATION_TIMEOUT,
+                    client.head(origin.clone()).send(),
+                )
+                .await
+                {
+                    let warm_rtt_ms = warm_start.elapsed().as_millis() as u64;
+                    rtt_ms = rtt_ms.min(warm_rtt_ms);
+                }
             }
             Reachable { rtt_ms }
         }
@@ -763,6 +808,432 @@ async fn run_probes(config: NetcheckConfig) -> NetcheckReport {
         diagnostics_redacted: true,
     }
     .sanitized()
+}
+
+/// Netcheck reports evidence from the running endpoint rather than treating a
+/// successful local socket bind as proof of externally reachable UDP.
+struct HostProbe {
+    observation: NatObservation,
+    endpoint: Option<RestrictedEndpoint>,
+    connected_relay_origins: std::collections::HashSet<String>,
+    relay_probe_timeout: Duration,
+    cold_handshake_rtts: Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
+}
+
+impl HostProbe {
+    fn is_connected_origin(&self, url: &str) -> bool {
+        let Some((origin, _)) = public_origin(url) else {
+            return false;
+        };
+        let key = origin.to_string();
+        if self.connected_relay_origins.contains(&key) {
+            return true;
+        }
+        let Some(endpoint) = &self.endpoint else {
+            return false;
+        };
+        if endpoint.home_relay_status().get().iter().any(|status| {
+            status.is_connected()
+                && public_origin(status.url().as_str())
+                    .is_some_and(|(o, _)| o.as_str() == key.as_str())
+        }) {
+            return true;
+        }
+        endpoint.relay_statuses().get().values().any(|status| {
+            status.is_connected()
+                && public_origin(status.url().as_str())
+                    .is_some_and(|(o, _)| o.as_str() == key.as_str())
+        })
+    }
+
+    async fn probe_connected_relay_qad(&self, url: &str) -> Option<u64> {
+        let endpoint = self.endpoint.as_ref()?;
+        let relay_url: iroh::RelayUrl = url.parse().ok()?;
+        let bound = endpoint.bound_sockets();
+        let family = if bound.iter().any(|addr| addr.is_ipv4()) {
+            iroh::endpoint::ObservationFamily::Ipv4
+        } else if bound.iter().any(|addr| addr.is_ipv6()) {
+            iroh::endpoint::ObservationFamily::Ipv6
+        } else {
+            return None;
+        };
+        let qad_map = iroh::RelayMap::from_iter([iroh::RelayConfig::from(relay_url)]);
+        let start = Instant::now();
+        let deadline = tokio::time::Instant::now() + CONNECTED_RELAY_QAD_TIMEOUT;
+        let seq = endpoint
+            .observe_udp_mapping_round_for_family_until(&qad_map, &[], family, deadline)
+            .await
+            .ok()?;
+        if seq.samples.is_empty() {
+            return None;
+        }
+        Some(start.elapsed().as_millis() as u64)
+    }
+
+    async fn probe_connected_relay_tcp_rtt(&self, url: &str) -> Option<u64> {
+        let (origin, _) = public_origin(url)?;
+        let port = origin.port_or_known_default()?;
+        let host = origin.host()?.to_owned();
+        let start = Instant::now();
+        let connect = async move {
+            match host {
+                url::Host::Ipv4(ip) => tokio::net::TcpStream::connect((ip, port)).await,
+                url::Host::Ipv6(ip) => tokio::net::TcpStream::connect((ip, port)).await,
+                url::Host::Domain(domain) => tokio::net::TcpStream::connect((domain, port)).await,
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), connect)
+            .await
+            .ok()?
+            .ok()?;
+        Some(start.elapsed().as_millis() as u64)
+    }
+}
+
+impl NetcheckProbe for HostProbe {
+    fn observe_nat(&self) -> ProbeFuture<'_, NatObservation> {
+        Box::pin(async { self.observation.clone() })
+    }
+
+    fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, RelayProbeOutcome> {
+        Box::pin(async move {
+            let connected = self.is_connected_origin(url);
+            if connected && let Some(rtt_ms) = self.probe_connected_relay_qad(url).await {
+                return RelayProbeOutcome::Reachable { rtt_ms };
+            }
+            let outcome = network_relay_probe_with_timeout(
+                url,
+                RelayProtocols::HttpOnly,
+                self.relay_probe_timeout,
+            )
+            .await;
+            if let Some((origin, _)) = public_origin(url) {
+                let recorded = PROBE_RUN_STATE
+                    .try_with(|state| {
+                        state
+                            .cold_handshake_rtts
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.get(origin.as_str()).copied())
+                    })
+                    .ok()
+                    .flatten();
+                if let Some(cold_ms) = recorded
+                    && let Ok(mut out) = self.cold_handshake_rtts.lock()
+                {
+                    out.entry(origin.to_string()).or_insert(cold_ms);
+                }
+            }
+            if matches!(
+                outcome,
+                RelayProbeOutcome::TimedOut | RelayProbeOutcome::Unreachable
+            ) && connected
+            {
+                let portal_definite = PROBE_RUN_STATE
+                    .try_with(|state| {
+                        state
+                            .captive_portal_definite
+                            .load(std::sync::atomic::Ordering::Acquire)
+                    })
+                    .unwrap_or(false);
+                if !portal_definite
+                    && let Some(rtt_ms) = self.probe_connected_relay_tcp_rtt(url).await
+                {
+                    return RelayProbeOutcome::Reachable { rtt_ms };
+                }
+            }
+            outcome
+        })
+    }
+}
+
+fn collect_connected_relay_origins(
+    endpoint: &RestrictedEndpoint,
+) -> std::collections::HashSet<String> {
+    let mut connected = std::collections::HashSet::new();
+    for status in endpoint.home_relay_status().get() {
+        if status.is_connected()
+            && let Some((origin, _)) = public_origin(status.url().as_str())
+        {
+            connected.insert(origin.to_string());
+        }
+    }
+    for status in endpoint.relay_statuses().get().values() {
+        if status.is_connected()
+            && let Some((origin, _)) = public_origin(status.url().as_str())
+        {
+            connected.insert(origin.to_string());
+        }
+    }
+    connected
+}
+
+pub(crate) fn redact_socket_addr(addr: SocketAddr, redact_addresses: bool) -> SocketAddr {
+    if !redact_addresses {
+        return addr;
+    }
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) => {
+            let [a, b, _, _] = ip.octets();
+            SocketAddr::from(([a, b, 0, 0], 0))
+        }
+        std::net::IpAddr::V6(ip) => {
+            let [a, b, c, _, _, _, _, _] = ip.segments();
+            SocketAddr::from(([a, b, c, 0, 0, 0, 0, 0], 0))
+        }
+    }
+}
+
+pub(crate) fn merge_observation_records(
+    observation: &mut NatObservation,
+    records: &[crate::https_observation::RecordedObservationSample],
+) {
+    let mut v4_mapping_samples = Vec::new();
+    let mut v6_mapping_samples = Vec::new();
+    let now = Instant::now();
+    for record in records {
+        let sample = &record.sample;
+        if !sample.protocol.is_udp() {
+            continue;
+        }
+        if observation.ipv4.is_none() && sample.observed_addr.is_ipv4() {
+            observation.ipv4 = Some(ObservedEndpoint {
+                address: sample.observed_addr,
+                mapping_varies_by_dest_ip: None,
+            });
+        }
+        if observation.ipv6.is_none() && sample.observed_addr.is_ipv6() {
+            observation.ipv6 = Some(ObservedEndpoint {
+                address: sample.observed_addr,
+                mapping_varies_by_dest_ip: None,
+            });
+        }
+        let mapping_sample = crate::nat_mapping::MappingSample {
+            observer: sample.remote_observer.to_string(),
+            destination: sample.remote_observer,
+            mapped: sample.observed_addr,
+            observed_at: now,
+        };
+        if sample.observed_addr.is_ipv4() {
+            v4_mapping_samples.push(mapping_sample);
+        } else {
+            v6_mapping_samples.push(mapping_sample);
+        }
+    }
+    if observation.mapping_varies_by_dest_ip.is_none() {
+        observation.mapping_varies_by_dest_ip = mapping_varies_by_dest_ip(&v4_mapping_samples)
+            .or_else(|| mapping_varies_by_dest_ip(&v6_mapping_samples));
+    }
+}
+
+pub(crate) fn records_to_https_observation_dtos(
+    records: &[crate::https_observation::RecordedObservationSample],
+    redact_addresses: bool,
+) -> Vec<miocube_types::host_ipc::LocalApiHttpsObservationDto> {
+    records
+        .iter()
+        .filter(|record| {
+            record.kind == miocube_types::network_policy::ObservationTransportKind::HttpsObserve
+        })
+        .map(|record| miocube_types::host_ipc::LocalApiHttpsObservationDto {
+            url: record.url.clone(),
+            protocol: record.sample.protocol.as_str().to_owned(),
+            address: redact_socket_addr(record.sample.observed_addr, redact_addresses),
+        })
+        .collect()
+}
+
+/// Capture host endpoint evidence and return the masked companion report.
+pub async fn run_host_netcheck(
+    client: Option<&crate::native_client::NativeClient>,
+) -> miocube_types::host_ipc::NetcheckReport {
+    build_host_netcheck(client, true).await
+}
+
+pub(crate) async fn build_host_netcheck(
+    client: Option<&crate::native_client::NativeClient>,
+    redact_addresses: bool,
+) -> miocube_types::host_ipc::NetcheckReport {
+    use miocube_types::host_ipc::{
+        LocalApiNetcheckDto, LocalApiNetcheckSummary, LocalApiObservedEndpointDto,
+        LocalApiRelayLatencyDto,
+    };
+
+    let (config, observation, endpoint, connected_relay_origins, observation_records) = match client
+    {
+        Some(client) => {
+            let runtime = client.runtime();
+            let config = Some(runtime.resources.config().clone());
+            let endpoint = runtime.resources.endpoint().clone();
+            let connected_relay_origins = collect_connected_relay_origins(&endpoint);
+            let mut observation = NatObservation::from_endpoint(&endpoint);
+
+            // Always consult policy.observation (never gate behind
+            // `ipv4.is_none() && ipv6.is_none()`): reuse fresh cached records
+            // when they already cover all bound families, otherwise run a live
+            // table-ordered dual-stack observation so IPv6 and `https_observations`
+            // are populated even when IPv4 already succeeded (MIO-83 / P8).
+            let bound_sockets = endpoint.bound_sockets();
+            let has_bound_v4 = bound_sockets.iter().any(|addr| addr.is_ipv4());
+            let has_bound_v6 = bound_sockets.iter().any(|addr| addr.is_ipv6());
+            let cached = runtime
+                .network_policy
+                .cached_observation_records(OBSERVATION_CACHE_MAX_AGE);
+            let cached_covers_bound = cached.as_ref().is_some_and(|recs| {
+                let has_v4 = observation.ipv4.is_some()
+                    || recs
+                        .iter()
+                        .any(|r| r.sample.protocol.is_udp() && r.sample.observed_addr.is_ipv4());
+                let has_v6 = observation.ipv6.is_some()
+                    || recs
+                        .iter()
+                        .any(|r| r.sample.protocol.is_udp() && r.sample.observed_addr.is_ipv6());
+                !recs.is_empty() && (!has_bound_v4 || has_v4) && (!has_bound_v6 || has_v6)
+            });
+            let records = if cached_covers_bound {
+                cached.unwrap_or_default()
+            } else {
+                let live = runtime
+                    .network_policy
+                    .run_policy_observation_records_on_endpoint(&endpoint)
+                    .await;
+                if live.is_empty() {
+                    cached.unwrap_or_default()
+                } else {
+                    live
+                }
+            };
+            if !records.is_empty() {
+                merge_observation_records(&mut observation, &records);
+            }
+            (
+                config,
+                observation,
+                Some(endpoint),
+                connected_relay_origins,
+                records,
+            )
+        }
+        None => (
+            None,
+            NatObservation::default(),
+            None,
+            std::collections::HashSet::new(),
+            Vec::new(),
+        ),
+    };
+    let mut relay_urls: Vec<String> = config
+        .and_then(|config| {
+            config
+                .relay_map(crate::resources::ResourceUse::DataRelay)
+                .ok()
+        })
+        .map(|relays| {
+            relays
+                .urls::<Vec<_>>()
+                .into_iter()
+                .map(|url| url.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    // Probe currently connected relays first so active home/data relays never
+    // stall behind disconnected relays in the 4-slot concurrent probe window.
+    if !connected_relay_origins.is_empty() {
+        let mut connected_first = Vec::with_capacity(relay_urls.len());
+        let mut others = Vec::with_capacity(relay_urls.len());
+        for raw in relay_urls {
+            let is_conn = public_origin(&raw)
+                .is_some_and(|(origin, _)| connected_relay_origins.contains(origin.as_str()));
+            if is_conn {
+                connected_first.push(raw);
+            } else {
+                others.push(raw);
+            }
+        }
+        connected_first.extend(others);
+        relay_urls = connected_first;
+    }
+    let cold_handshake_rtts =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let host_probe = Arc::new(HostProbe {
+        observation,
+        endpoint,
+        connected_relay_origins,
+        relay_probe_timeout: HOST_RELAY_PROBE_TIMEOUT,
+        cold_handshake_rtts: Arc::clone(&cold_handshake_rtts),
+    });
+    let report = run_netcheck(NetcheckConfig {
+        timeout: HOST_NETCHECK_TIMEOUT,
+        relay_urls,
+        probe: host_probe.clone(),
+    })
+    .await;
+    fn endpoint_dto(
+        mut value: ObservedEndpoint,
+        redact_addresses: bool,
+    ) -> LocalApiObservedEndpointDto {
+        value.address = redact_socket_addr(value.address, redact_addresses);
+        LocalApiObservedEndpointDto {
+            address: value.address,
+            mapping_varies_by_dest_ip: value.mapping_varies_by_dest_ip,
+        }
+    }
+    let https_observations =
+        records_to_https_observation_dtos(&observation_records, redact_addresses);
+    LocalApiNetcheckDto {
+        captured_at_unix_ms: report.captured_at_unix_ms,
+        udp_available: report.udp_available,
+        local_ipv4: report.local_ipv4,
+        local_ipv6: report.local_ipv6,
+        ipv4: report
+            .ipv4
+            .map(|value| endpoint_dto(value, redact_addresses)),
+        ipv6: report
+            .ipv6
+            .map(|value| endpoint_dto(value, redact_addresses)),
+        mapping_varies_by_dest_ip: report.mapping_varies_by_dest_ip,
+        hairpinning: report.hairpinning,
+        upnp: report.port_mapping.upnp,
+        nat_pmp: report.port_mapping.nat_pmp,
+        pcp: report.port_mapping.pcp,
+        preferred_relay: report.preferred_relay,
+        relays: {
+            let cold_map = cold_handshake_rtts
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            report
+                .relays
+                .into_iter()
+                .map(|relay| {
+                    let session_active = host_probe.is_connected_origin(&relay.url);
+                    let cold_handshake_rtt_ms = public_origin(&relay.url)
+                        .and_then(|(origin, _)| cold_map.get(origin.as_str()).copied());
+                    LocalApiRelayLatencyDto {
+                        name: relay.name,
+                        url: relay.url,
+                        probe: relay.probe,
+                        preferred: relay.preferred,
+                        session_active,
+                        cold_handshake_rtt_ms,
+                    }
+                })
+                .collect()
+        },
+        https_observations,
+        captive_portal_suspected: report.captive_portal_suspected,
+        summary_zh: report.summary_zh,
+        summary_code: match report.summary_code {
+            NetcheckSummaryCode::DirectReady => LocalApiNetcheckSummary::DirectReady,
+            NetcheckSummaryCode::SymmetricNatRelayFallback => {
+                LocalApiNetcheckSummary::SymmetricNatRelayFallback
+            }
+            NetcheckSummaryCode::RelayOnly => LocalApiNetcheckSummary::RelayOnly,
+            NetcheckSummaryCode::UdpRestricted => LocalApiNetcheckSummary::UdpRestricted,
+            NetcheckSummaryCode::Offline => LocalApiNetcheckSummary::Offline,
+        },
+        diagnostics_redacted: report.diagnostics_redacted,
+    }
 }
 
 #[cfg(test)]
@@ -1524,5 +1995,172 @@ mod tests {
         });
         let virtual_only = State::from_interfaces(vec![wsl_bridge, miocube_tun], None);
         assert_eq!(local_ip_availability(&virtual_only), (false, false));
+    }
+
+    #[test]
+    fn https_observations_populate_and_merge_ipv6_even_when_ipv4_already_present_with_redaction() {
+        use crate::https_observation::{
+            ObservedExternalAddr, ObservedTransport, RecordedObservationSample,
+        };
+
+        let existing_v4: SocketAddr = "203.0.113.10:50000".parse().unwrap();
+        let observed_v6_a: SocketAddr = "[2408:8409:1823:b0c::5]:54321".parse().unwrap();
+        let observed_v6_b: SocketAddr = "[2408:8409:1823:b0c::5]:54321".parse().unwrap();
+        let mut observation = NatObservation {
+            ipv4: Some(ObservedEndpoint {
+                address: existing_v4,
+                mapping_varies_by_dest_ip: None,
+            }),
+            ipv6: None,
+            ..Default::default()
+        };
+
+        let records = vec![
+            RecordedObservationSample {
+                kind: miocube_types::network_policy::ObservationTransportKind::HttpsObserve,
+                url: "https://observe.jasper1024.com".into(),
+                sample: ObservedExternalAddr {
+                    remote_observer: "104.21.40.101:443".parse().unwrap(),
+                    observed_addr: "198.51.100.77:51000".parse().unwrap(),
+                    protocol: ObservedTransport::UdpHttp3,
+                },
+            },
+            RecordedObservationSample {
+                kind: miocube_types::network_policy::ObservationTransportKind::HttpsObserve,
+                url: "https://observe.jasper1024.com".into(),
+                sample: ObservedExternalAddr {
+                    remote_observer: "[2606:4700:3030::1]:443".parse().unwrap(),
+                    observed_addr: observed_v6_a,
+                    protocol: ObservedTransport::UdpHttp3,
+                },
+            },
+            RecordedObservationSample {
+                kind: miocube_types::network_policy::ObservationTransportKind::Stun,
+                url: "stun://stun.cloudflare.com:3478/".into(),
+                sample: ObservedExternalAddr {
+                    remote_observer: "[2606:4700:4700::1111]:3478".parse().unwrap(),
+                    observed_addr: observed_v6_b,
+                    protocol: ObservedTransport::Stun,
+                },
+            },
+            RecordedObservationSample {
+                kind: miocube_types::network_policy::ObservationTransportKind::HttpsObserve,
+                url: "https://observe.jasper1024.com".into(),
+                sample: ObservedExternalAddr {
+                    remote_observer: "172.67.184.88:443".parse().unwrap(),
+                    observed_addr: "192.0.2.55:9999".parse().unwrap(),
+                    protocol: ObservedTransport::TcpHttp1,
+                },
+            },
+        ];
+
+        merge_observation_records(&mut observation, &records);
+        assert_eq!(
+            observation.ipv4.as_ref().map(|e| e.address),
+            Some(existing_v4),
+            "existing IPv4 observation must remain intact"
+        );
+        assert_eq!(
+            observation.ipv6.as_ref().map(|e| e.address),
+            Some(observed_v6_a),
+            "IPv6 observation must be merged even when IPv4 was already present"
+        );
+        assert_eq!(observation.mapping_varies_by_dest_ip, Some(false));
+
+        let unredacted = records_to_https_observation_dtos(&records, false);
+        assert_eq!(
+            unredacted.len(),
+            3,
+            "https_observations must include only HttpsObserve rules and exclude Stun/IrohQad"
+        );
+        assert_eq!(unredacted[0].url, "https://observe.jasper1024.com");
+        assert_eq!(unredacted[0].protocol, "udp_http3");
+        assert_eq!(
+            unredacted[0].address,
+            "198.51.100.77:51000".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(unredacted[1].protocol, "udp_http3");
+        assert_eq!(unredacted[1].address, observed_v6_a);
+        assert_eq!(unredacted[2].protocol, "tcp_http1");
+
+        let redacted = records_to_https_observation_dtos(&records, true);
+        assert_eq!(
+            redacted[0].address,
+            "198.51.0.0:0".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            redacted[1].address,
+            "[2408:8409:1823::]:0".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            redacted[2].address,
+            "192.0.0.0:0".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_keep_alive_relay_probe_calibrates_down_cold_handshake_inflation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_srv = Arc::clone(&seen_requests);
+        let serve = async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            // Request 1: cold GET with simulated 200ms handshake/setup delay, keep-alive.
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("GET / "));
+            loop {
+                line.clear();
+                stream.read_line(&mut line).await.unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            seen_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            stream
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+
+            // Request 2: warm HEAD on the SAME keep-alive connection with ~0ms RTT.
+            line.clear();
+            stream.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("HEAD / "));
+            loop {
+                line.clear();
+                stream.read_line(&mut line).await.unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            seen_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            stream
+                .get_mut()
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = stream.get_mut().shutdown().await;
+        };
+        let (served, outcome) = tokio::join!(
+            tokio::time::timeout(RELAY_PROBE_TIMEOUT, serve),
+            probe_relay_with(
+                &url,
+                RelayProtocols::HttpOnly,
+                RELAY_PROBE_TIMEOUT,
+                connect_tcp_origin,
+                || http_client(rustls::RootCertStore::empty()),
+            ),
+        );
+        served.unwrap();
+        assert_eq!(seen_requests.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let rtt = outcome.rtt_ms().expect("relay should be Reachable");
+        assert!(
+            rtt < 120,
+            "warm keep-alive calibration should report 1-RTT instead of 200ms cold delay, got {rtt}ms"
+        );
     }
 }

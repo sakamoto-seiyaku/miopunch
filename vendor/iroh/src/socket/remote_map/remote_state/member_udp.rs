@@ -9,6 +9,99 @@ use super::{
     LOCAL_PROBE_GRACE, MemberPathPolicy, PathId, SocketAddr, transports,
 };
 
+pub(super) fn has_viable_non_tunnel_ipv6_egress(
+    target: SocketAddr,
+    interfaces: Option<&InterfaceState>,
+) -> bool {
+    if !target.is_ipv6() || target.ip().is_loopback() {
+        return false;
+    }
+    #[cfg(wasm_browser)]
+    {
+        let _ = interfaces;
+        false
+    }
+    #[cfg(not(wasm_browser))]
+    {
+        let Some(route) = netwatch::resolve_udp_egress(target, None) else {
+            return false;
+        };
+        let src = route.source_ip.to_canonical();
+        if src.is_unspecified() || netwatch::interfaces::is_excluded_virtual_ip(src) {
+            return false;
+        }
+        if let IpAddr::V6(v6) = src
+            && (v6.segments()[0] & 0xffc0) == 0xfe80
+            && scope_with_state(None, target.ip(), interfaces) != Some(AddressScope::PrivateLan)
+        {
+            return false;
+        }
+        interfaces.is_none_or(|ifs| {
+            ifs.interfaces
+                .values()
+                .find(|iface| {
+                    iface.is_running()
+                        && ((route.interface_index != 0 && iface.index() == route.interface_index)
+                            || iface.addrs().any(|net| net.addr() == src))
+                })
+                .is_some_and(|iface| !iface.is_tunnel())
+        })
+    }
+}
+
+pub(super) fn has_viable_ipv6_probe_egress(
+    target: SocketAddr,
+    interfaces: Option<&InterfaceState>,
+) -> bool {
+    if !target.is_ipv6() || target.ip().is_loopback() {
+        return true;
+    }
+    if scope_with_state(None, target.ip(), interfaces) == Some(AddressScope::Overlay) {
+        return true;
+    }
+    #[cfg(wasm_browser)]
+    {
+        let _ = interfaces;
+        false
+    }
+    #[cfg(not(wasm_browser))]
+    {
+        if has_viable_non_tunnel_ipv6_egress(target, interfaces)
+            || interfaces.is_some_and(|ifs| {
+                ifs.physical_bypass_for_tunnel_routed_direct(target)
+                    .is_some()
+            })
+        {
+            return true;
+        }
+        // When `interfaces` is a synthetic unit-test `InterfaceState` whose
+        // fake interface indices/addresses do not match the host kernel's
+        // `resolve_udp_egress` route (or in an isolated namespace with no
+        // kernel `::/0` route), evaluate pure `InterfaceState` policy without
+        // leaking host-kernel `ifindex` mismatches into synthetic fixtures.
+        let kernel_route_matches_state =
+            netwatch::resolve_udp_egress(target, None).is_some_and(|route| {
+                let src = route.source_ip.to_canonical();
+                interfaces.is_some_and(|ifs| {
+                    ifs.interfaces.values().any(|iface| {
+                        (route.interface_index != 0 && iface.index() == route.interface_index)
+                            || (!src.is_unspecified()
+                                && iface.addrs().any(|net| net.addr() == src))
+                    })
+                })
+            });
+        !kernel_route_matches_state
+            && interfaces.is_some_and(|ifs| {
+                !ifs.interfaces
+                    .values()
+                    .any(|iface| iface.is_running() && iface.is_tunnel() && iface.is_default_route())
+                    || ifs
+                        .physical_bypass_for_tunnel_routed_direct(target)
+                        .is_some()
+            })
+    }
+}
+
 #[derive(Debug, Default)]
 struct FamilyProbes {
     last_exchange: Option<HolepunchAttempt>,
@@ -27,6 +120,11 @@ struct FamilyProbes {
     // `private_lan_exchange_attempts` so late-arriving QNT ADD_ADDRESS candidates
     // in one tier never exhaust or starve the other tier's budget.
     public_upgrade_attempts: u8,
+    // Ensures an active third-party Overlay path never suppresses the initial
+    // enhanced `member_fusion::udp` Public upgrade round even before the peer
+    // advertises a Public QNT candidate: None = not yet started, Some(deadline) =
+    // active/completed window for this network epoch.
+    initial_overlay_public_enhanced_until: Option<Instant>,
 }
 
 const SECONDARY_CLOSED_COOLDOWN: Duration = Duration::from_secs(60);
@@ -50,6 +148,15 @@ pub(super) struct MemberUdpProbes {
     // retries cleanly on the connection's reused pinned PoolSocket.
     #[cfg(not(wasm_browser))]
     physical_bypass_probes: FxHashMap<SocketAddr, (Instant, u8)>,
+    // Remotes already verified over a pinned physical-bypass PoolSocket or
+    // source-routed physical NIC in the current connection, so we do not keep
+    // re-opening bypass paths once direct physical egress is established.
+    #[cfg(not(wasm_browser))]
+    physical_bypass_verified: BTreeSet<SocketAddr>,
+    // When true (`LocalEgressMode::StrictSystemTunnel`), all physical-NIC bypass
+    // probing is suppressed so both PrivateLan and Public traffic follow the OS
+    // routing table strictly. Default is `false` (`PhysicalPreferred`).
+    strict_system_tunnel: bool,
     // Recently closed secondary direct IP paths that were not admitted into the
     // balancing pool; suppress immediate re-probing to prevent 6s flapping loops.
     secondary_closed: FxHashMap<SocketAddr, Instant>,
@@ -338,8 +445,49 @@ impl MemberUdpProbes {
             .is_none_or(|(_, attempts)| *attempts < PRIVATE_LAN_UPGRADE_MAX_ATTEMPTS)
     }
 
+    pub(super) fn set_physical_egress_preferred(&mut self, preferred: bool) {
+        self.strict_system_tunnel = !preferred;
+    }
+
+    pub(super) fn physical_egress_preferred(&self) -> bool {
+        !self.strict_system_tunnel
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(super) fn set_physical_bypass_verified(&mut self, verified: BTreeSet<SocketAddr>) {
+        self.physical_bypass_verified = verified;
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(super) fn needs_physical_bypass_with(
+        &self,
+        remote: SocketAddr,
+        bypass_available: bool,
+    ) -> bool {
+        if !self.physical_egress_preferred() || self.physical_bypass_verified.contains(&remote) {
+            return false;
+        }
+        bypass_available && self.has_physical_bypass_attempts_remaining(&remote)
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(super) fn needs_physical_bypass(
+        &self,
+        remote: SocketAddr,
+        interfaces: Option<&netwatch::interfaces::State>,
+    ) -> bool {
+        self.needs_physical_bypass_with(
+            remote,
+            interfaces
+                .is_some_and(|ifs| ifs.physical_bypass_for_tunnel_routed_direct(remote).is_some()),
+        )
+    }
+
     #[cfg(not(wasm_browser))]
     pub(super) fn can_attempt_physical_bypass(&self, remote: &SocketAddr, now: Instant) -> bool {
+        if !self.physical_egress_preferred() {
+            return false;
+        }
         match self.physical_bypass_probes.get(remote) {
             None => true,
             Some((last, attempts)) => {
@@ -396,6 +544,9 @@ impl MemberUdpProbes {
         #[cfg(not(wasm_browser))]
         self.physical_bypass_probes
             .retain(|addr, _| !changed[usize::from(addr.is_ipv6())]);
+        #[cfg(not(wasm_browser))]
+        self.physical_bypass_verified
+            .retain(|addr| !changed[usize::from(addr.is_ipv6())]);
         self.secondary_closed
             .retain(|addr, _| !changed[usize::from(addr.is_ipv6())]);
         self.scope_mismatched
@@ -413,6 +564,7 @@ impl MemberUdpProbes {
                 family.advertised_verified.clear();
                 family.private_lan_exchange_attempts = 0;
                 family.public_upgrade_attempts = 0;
+                family.initial_overlay_public_enhanced_until = None;
             }
         }
     }
@@ -454,10 +606,7 @@ impl MemberUdpProbes {
             if !pending[family]
                 && !update.paused[family]
                 && input.policy.permits(transports::Addr::Ip(*addr))
-                && update.interfaces.is_some_and(|ifs| {
-                    ifs.physical_bypass_for_tunnel_routed_private(*addr).is_some()
-                })
-                && self.has_physical_bypass_attempts_remaining(addr)
+                && self.needs_physical_bypass(*addr, update.interfaces)
             {
                 pending[family] = true;
             }
@@ -506,9 +655,7 @@ impl MemberUdpProbes {
                     let bypass_needed = {
                         #[cfg(not(wasm_browser))]
                         {
-                            update.interfaces.is_some_and(|ifs| {
-                                ifs.physical_bypass_for_tunnel_routed_private(*addr).is_some()
-                            }) && self.has_physical_bypass_attempts_remaining(addr)
+                            self.needs_physical_bypass(*addr, update.interfaces)
                         }
                         #[cfg(wasm_browser)]
                         {
@@ -876,6 +1023,12 @@ impl MemberUdpProbes {
         ordered_known
             .into_iter()
             .filter(|addr| {
+                if addr.is_ipv6()
+                    && !addr.ip().is_loopback()
+                    && !has_viable_ipv6_probe_egress(*addr, update.interfaces)
+                {
+                    return false;
+                }
                 let family = usize::from(addr.is_ipv6());
                 let is_private_lan = update.is_private_lan(addr);
                 let private_lan_followup = is_private_lan && !update.direct.good_private_lan_udp;
@@ -1012,6 +1165,31 @@ impl MemberUdpProbes {
         })
     }
 
+    pub(super) fn initial_overlay_public_enhanced(
+        &mut self,
+        has_local_family: [bool; 2],
+        needs_public_upgrade: bool,
+        now: Instant,
+    ) -> [bool; 2] {
+        const INITIAL_OVERLAY_PUBLIC_ENHANCED_WINDOW: Duration = Duration::from_secs(25);
+        if !needs_public_upgrade {
+            return [false, false];
+        }
+        std::array::from_fn(|family| {
+            if !has_local_family[family] {
+                return false;
+            }
+            match self.families[family].initial_overlay_public_enhanced_until {
+                Some(until) => now < until,
+                None => {
+                    let until = now + INITIAL_OVERLAY_PUBLIC_ENHANCED_WINDOW;
+                    self.families[family].initial_overlay_public_enhanced_until = Some(until);
+                    true
+                }
+            }
+        })
+    }
+
     pub(super) fn server_advertisements(
         &self,
         local: BTreeSet<SocketAddr>,
@@ -1101,9 +1279,6 @@ impl MemberUdpProbes {
                     && not_excluded_overlay
             })
             .collect();
-        if local_candidates.is_empty() {
-            return None;
-        }
         let remote_candidates: BTreeSet<_> = advertised
             .iter()
             .copied()
@@ -1111,13 +1286,25 @@ impl MemberUdpProbes {
                 let not_excluded_overlay = !exclude_overlay_upgrade_only
                     || scope_with_state(None, addr.ip(), update.interfaces)
                         != Some(AddressScope::Overlay);
+                let ipv6_egress_ok = !ipv6
+                    || addr.ip().is_loopback()
+                    || has_viable_ipv6_probe_egress(*addr, update.interfaces);
                 addr.is_ipv6() == ipv6
+                    && ipv6_egress_ok
                     && policy.permits(transports::Addr::Ip(*addr))
                     && (!only_private_lan || update.is_private_lan(addr))
                     && not_excluded_overlay
                     && !self.is_secondary_suppressed(addr, update)
             })
             .collect();
+        let can_outbound_only_probe = ipv6
+            && local_candidates.is_empty()
+            && remote_candidates
+                .iter()
+                .any(|target| has_viable_non_tunnel_ipv6_egress(*target, update.interfaces));
+        if local_candidates.is_empty() && !can_outbound_only_probe {
+            return None;
+        }
         if exclude_overlay_upgrade_only && remote_candidates.is_empty() {
             return None;
         }
@@ -1127,11 +1314,9 @@ impl MemberUdpProbes {
             #[cfg(not(wasm_browser))]
             {
                 !update.direct.good_private_lan_udp
-                    && remote_candidates.iter().any(|addr| {
-                        update.interfaces.is_some_and(|ifs| {
-                            ifs.physical_bypass_for_tunnel_routed_private(*addr).is_some()
-                        }) && self.has_physical_bypass_attempts_remaining(addr)
-                    })
+                    && remote_candidates
+                        .iter()
+                        .any(|addr| self.needs_physical_bypass(*addr, update.interfaces))
             }
             #[cfg(wasm_browser)]
             {
@@ -3286,4 +3471,34 @@ pub fn verify_virtual_bridge_does_not_starve_public_candidate() {
         window.contains(&public),
         "Round 1 must include Public STUN candidate instead of starving it behind host-only vEthernet switches: {window:?}"
     );
+}
+
+#[cfg(all(test, not(wasm_browser)))]
+#[test]
+fn physical_preferred_vs_strict_system_tunnel_controls_public_and_private_bypass() {
+    let private_v4: SocketAddr = "192.168.4.5:4433".parse().unwrap();
+    let public_v4: SocketAddr = "203.0.113.42:4433".parse().unwrap();
+    let public_v6: SocketAddr = "[2409:8a00:2::5]:4433".parse().unwrap();
+    let now = Instant::now();
+
+    let mut probes = MemberUdpProbes::default();
+    assert!(probes.physical_egress_preferred());
+    assert!(probes.needs_physical_bypass_with(private_v4, true));
+    assert!(probes.needs_physical_bypass_with(public_v4, true));
+    assert!(probes.needs_physical_bypass_with(public_v6, true));
+    assert!(!probes.needs_physical_bypass_with(public_v4, false));
+    assert!(probes.can_attempt_physical_bypass(&public_v4, now));
+
+    // Once a remote is verified on a physical bypass path, stop re-triggering bypass for it.
+    probes.set_physical_bypass_verified(BTreeSet::from([public_v4]));
+    assert!(!probes.needs_physical_bypass_with(public_v4, true));
+    assert!(probes.needs_physical_bypass_with(public_v6, true));
+
+    // StrictSystemTunnel disables physical bypass completely for both Public and PrivateLan.
+    probes.set_physical_egress_preferred(false);
+    assert!(!probes.needs_physical_bypass_with(private_v4, true));
+    assert!(!probes.needs_physical_bypass_with(public_v4, true));
+    assert!(!probes.needs_physical_bypass_with(public_v6, true));
+    assert!(!probes.can_attempt_physical_bypass(&private_v4, now));
+    assert!(!probes.can_attempt_physical_bypass(&public_v6, now));
 }

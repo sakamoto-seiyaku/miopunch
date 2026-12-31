@@ -4685,7 +4685,10 @@ impl NativeClient {
                     }
                     let service = Service::DesktopStream;
                     let current = access.ledger.rule(access.local, service);
-                    if current.rule.members || !current.rule.allowed.is_empty() {
+                    if current.revision.is_some()
+                        || current.rule.members
+                        || !current.rule.allowed.is_empty()
+                    {
                         return Ok((None, None));
                     }
                     let mut rule = current.rule;

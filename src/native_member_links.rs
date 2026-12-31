@@ -21,7 +21,7 @@ use tokio::time::Instant;
 
 use crate::{
     connection_coordinator::connection_diagnostic::{
-        close_reason, emit_link, link_log_enabled, next_id,
+        close_reason, emit_link, link_log_enabled, next_ping_id,
     },
     management_auth::NetworkAnchor,
     native_client::{ClientError, NativeClient},
@@ -459,7 +459,7 @@ struct PingTrace {
 impl PingTrace {
     fn new(peer: EndpointId) -> Self {
         let mut trace = Self {
-            request: next_id(),
+            request: next_ping_id(),
             peer,
             started: Instant::now(),
             current: None,

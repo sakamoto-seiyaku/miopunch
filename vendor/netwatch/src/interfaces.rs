@@ -240,12 +240,15 @@ impl Interface {
     /// Constructs an [`Interface`] from an [`InterfaceSpec`], normalizing `kind` through
     /// the single classification source of truth.
     pub fn from_spec(spec: InterfaceSpec) -> Self {
-        let kind = InterfaceKind::classify(
+        let mut kind = InterfaceKind::classify(
             spec.kind,
             &spec.name,
             spec.friendly_name.as_deref(),
             spec.description.as_deref(),
         );
+        if kind == InterfaceKind::Regular && has_only_host_scoped_overlay_addrs(&spec.addrs) {
+            kind = InterfaceKind::Tunnel;
+        }
         Self {
             name: spec.name,
             friendly_name: spec.friendly_name,
@@ -558,6 +561,44 @@ fn prefixes_major_equal(a: impl Iterator<Item = IpNet>, b: impl Iterator<Item = 
             _ => return false,
         }
     }
+}
+
+/// Returns `true` when an interface rendered as `ARPHRD_ETHER` (for example a
+/// WSL2 mirrored projection of a host Wintun/Tailscale/Headscale adapter)
+/// carries exclusively point-to-point overlay addresses: at least one CGNAT /
+/// Tailscale overlay IP (`100.64.0.0/10` `/32` or `fd7a:115c:a1e0::/48`), and
+/// every non-link-local, non-loopback address is either an IPv4 `/32` in
+/// `100.64.0.0/10`, Tailscale ULA `fd7a:115c:a1e0::/48`, or an IPv6 `/128` ULA.
+pub(crate) fn has_only_host_scoped_overlay_addrs(addrs: &[IpNet]) -> bool {
+    let mut saw_overlay_marker = false;
+    for net in addrs {
+        let ip = net.addr().to_canonical();
+        if is_link_local(ip) || ip.is_loopback() || ip.is_multicast() || ip.is_unspecified() {
+            continue;
+        }
+        match net {
+            IpNet::V4(v4) => {
+                if v4.prefix_len() == 32
+                    && crate::address_scope::is_cgnat_overlay_ip(IpAddr::V4(v4.addr()))
+                {
+                    saw_overlay_marker = true;
+                } else {
+                    return false;
+                }
+            }
+            IpNet::V6 { net: v6, .. } => {
+                let addr = v6.addr();
+                if crate::address_scope::is_cgnat_overlay_ip(IpAddr::V6(addr)) {
+                    saw_overlay_marker = true;
+                } else if addr.is_unique_local() && v6.prefix_len() == 128 {
+                    // Host-scoped `/128` ULA companion on WireGuard/Headscale TUN.
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    saw_overlay_marker
 }
 
 #[cfg(test)]

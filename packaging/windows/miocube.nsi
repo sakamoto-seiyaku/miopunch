@@ -50,7 +50,6 @@ Var Quiet
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN
-!define MUI_FINISHPAGE_RUN_NOTCHECKED
 !define MUI_FINISHPAGE_RUN_TEXT "以当前交互用户启动 MioCube"
 !define MUI_FINISHPAGE_RUN_FUNCTION LaunchCompanion
 !insertmacro MUI_PAGE_FINISH

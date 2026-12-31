@@ -403,6 +403,21 @@ pub mod standby {
             }
         }
 
+        pub fn retry_at(&self, peer: P) -> Option<Duration> {
+            match self.peers.get(&peer) {
+                Some(State::Retry { at, .. }) => Some(*at),
+                _ => None,
+            }
+        }
+
+        pub fn next_delay(&self, peer: P) -> Option<Duration> {
+            match self.peers.get(&peer) {
+                Some(State::Retry { next_delay, .. }) => Some(*next_delay),
+                Some(State::Dialing { delay, .. }) => Some(*delay),
+                None | Some(State::Live) => None,
+            }
+        }
+
         /// A host-requested background acquisition shares the in-flight and
         /// retry guard, but may reuse a live session even with standby disabled.
         pub fn start_requested(&mut self, peer: P, now: Duration) -> Option<Dial<P>> {
@@ -688,6 +703,51 @@ pub mod standby {
             assert!(schedule.contact_ready(1, now));
             assert!(schedule.start_ready(&[1].into(), 0, now).is_empty());
             assert!(schedule.start_requested(1, now).is_some());
+        }
+
+        #[test]
+        fn offline_peer_backoff_progresses_monotonically_without_reconcile_reset() {
+            let mut schedule = Schedule::new(None, 1, RetryPolicy::NATIVE);
+            let eligible = [1].into();
+            let empty = BTreeSet::new();
+            let mut now = Duration::ZERO;
+            let expected_next_delays = [2u64, 4, 8, 16, 32, 64, 128, 256, 300, 300];
+            let mut attempts = 0usize;
+
+            for (idx, &expected_next) in expected_next_delays.iter().enumerate() {
+                schedule.reconcile(&eligible, &empty, now);
+                let ready = schedule.start_ready(&eligible, 0, now);
+                assert_eq!(ready.len(), 1);
+                attempts += 1;
+
+                // Simulate a realistic 15s contact timeout before the dial fails;
+                // backoff must continue growing cleanly rather than resetting to base.
+                now += Duration::from_secs(15);
+                assert!(schedule.finished(ready[0], false, now));
+                assert_eq!(schedule.consecutive_failures(1), (idx + 1) as u32);
+                assert_eq!(
+                    schedule.next_delay(1),
+                    Some(Duration::from_secs(expected_next))
+                );
+                let retry_at = schedule.retry_at(1).expect("retry scheduled");
+                assert!(retry_at > now);
+
+                // Periodic membership reconcile while offline must NOT reset backoff.
+                schedule.reconcile(&eligible, &empty, now + Duration::from_millis(500));
+                assert_eq!(schedule.retry_at(1), Some(retry_at));
+                assert_eq!(
+                    schedule.next_delay(1),
+                    Some(Duration::from_secs(expected_next))
+                );
+                assert!(schedule.is_backing_off(1, retry_at - Duration::from_millis(1)));
+
+                now = retry_at;
+            }
+            assert_eq!(attempts, expected_next_delays.len());
+            assert!(
+                now >= Duration::from_secs(600),
+                "10 failed offline rounds should span well past 10 minutes instead of ~60s loops, got {now:?}"
+            );
         }
     }
 }

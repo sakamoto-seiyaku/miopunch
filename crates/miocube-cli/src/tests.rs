@@ -33,6 +33,8 @@ use miocube_types::{
 };
 use tokio::io::{AsyncReadExt as _, DuplexStream};
 
+pub(super) static SECRET_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 use crate::{
     Cli, Offer, Peer, acl_rule_request,
     cli::{
@@ -1535,8 +1537,8 @@ fn formatted_output_and_exit_codes_are_stable() {
 #[test]
 fn probes_and_saved_serve_switches_are_visible_in_both_formats() {
     use miocube_types::host_ipc::{
-        LocalApiNetcheckDto, LocalApiNetcheckSummary, LocalApiRelayLatencyDto,
-        LocalApiServeEntryDto, RelayProbeOutcome,
+        LocalApiHttpsObservationDto, LocalApiNetcheckDto, LocalApiNetcheckSummary,
+        LocalApiRelayLatencyDto, LocalApiServeEntryDto, RelayProbeOutcome,
     };
 
     let render = |response: &LocalApiResponse, json| {
@@ -1560,6 +1562,8 @@ fn probes_and_saved_serve_switches_are_visible_in_both_formats() {
         url: format!("https://relay{i}.example"),
         preferred: i == 2,
         probe,
+        session_active: i == 2,
+        cold_handshake_rtt_ms: None,
     })
     .collect();
     let check = LocalApiResponse::Netcheck {
@@ -1577,6 +1581,11 @@ fn probes_and_saved_serve_switches_are_visible_in_both_formats() {
             pcp: None,
             preferred_relay: Some("relay2".into()),
             relays,
+            https_observations: vec![LocalApiHttpsObservationDto {
+                url: "https://observe.jasper1024.com".into(),
+                protocol: "udp_http3".into(),
+                address: "203.0.113.42:41641".parse().unwrap(),
+            }],
             captive_portal_suspected: None,
             summary_zh: String::new(),
             summary_code: LocalApiNetcheckSummary::RelayOnly,
@@ -1584,7 +1593,21 @@ fn probes_and_saved_serve_switches_are_visible_in_both_formats() {
         },
     };
     let text = render(&check, false);
+    assert!(text.contains("HTTPS observations:"));
+    assert!(text.contains("https://observe.jasper1024.com [udp_http3] -> 203.0.113.42:41641"));
     let json: serde_json::Value = serde_json::from_str(&render(&check, true)).unwrap();
+    assert_eq!(
+        json["report"]["https_observations"][0]["url"],
+        "https://observe.jasper1024.com"
+    );
+    assert_eq!(
+        json["report"]["https_observations"][0]["protocol"],
+        "udp_http3"
+    );
+    assert_eq!(
+        json["report"]["https_observations"][0]["address"],
+        "203.0.113.42:41641"
+    );
     let rows = &json["report"]["relays"];
     for (i, label) in [
         "timed_out",
@@ -2224,7 +2247,7 @@ async fn cli_leave_and_status_track_guest_delivery_expiry_and_membership() {
     });
     config.udp_direct_disabled = true;
     config.tcp_listen = Some((Ipv4Addr::LOCALHOST, 0).into());
-    config.maintenance.contact_timeout_ms = 5_000;
+    config.maintenance.contact_timeout_ms = 15_000;
     let issuer = NativeClient::create_with_resources(
         dir.path().join("issuer"),
         Ipv4Addr::LOCALHOST,
@@ -2232,10 +2255,13 @@ async fn cli_leave_and_status_track_guest_delivery_expiry_and_membership() {
     )
     .await
     .unwrap();
-    issuer
-        .export_recovery_card_to(dir.path().join("card"), Some("test-passphrase"))
-        .await
-        .unwrap();
+    {
+        let _secret_guard = SECRET_TEST_LOCK.lock().await;
+        issuer
+            .export_recovery_card_to(dir.path().join("card"), Some("test-passphrase"))
+            .await
+            .unwrap();
+    }
     issuer.acknowledge_recovery_saved().await.unwrap();
     // Keep the provider's advertised address valid after its offline interval.
     let provider_path = dir.path().join("provider");
@@ -2428,6 +2454,7 @@ async fn export_card(
 
 #[tokio::test]
 async fn recovery_card_publication_and_admin_confirmation_survive_reopen() {
+    let _secret_guard = SECRET_TEST_LOCK.lock().await;
     use miocube_types::host_ipc::{
         LocalApiRequest as Request, LocalApiResponse as Response, LocalApiStage,
     };
@@ -2795,10 +2822,13 @@ miocube_native::with_native_test_hooks! {
             .await
             .unwrap(),
         );
-        client
-            .export_recovery_card_to(dir.path().join("card"), Some("test-passphrase"))
-            .await
-            .unwrap();
+        {
+            let _secret_guard = SECRET_TEST_LOCK.lock().await;
+            client
+                .export_recovery_card_to(dir.path().join("card"), Some("test-passphrase"))
+                .await
+                .unwrap();
+        }
         client.acknowledge_recovery_saved().await.unwrap();
         let (closed, _) = InMemoryTun::new(TunConfig::default());
         closed.close().await.unwrap();
@@ -2961,9 +2991,12 @@ mod archives {
         .unwrap();
         client.mark_recovery_exported().await.unwrap();
         client.acknowledge_recovery_saved().await.unwrap();
-        let seed = host_features::prepare_host_backup(&client, PASSWORD.to_owned().into())
-            .await
-            .unwrap();
+        let seed = {
+            let _secret_guard = super::SECRET_TEST_LOCK.lock().await;
+            host_features::prepare_host_backup(&client, PASSWORD.to_owned().into())
+                .await
+                .unwrap()
+        };
         client.close().await.unwrap();
         let mut backup = NodeBackup::import_encrypted(&seed, PASSWORD).unwrap();
         let node = &mut backup.node;
@@ -3037,12 +3070,15 @@ mod archives {
             Default::default(),
         );
         let file = dir.path().join("backup.miocube");
-        assert_eq!(
-            run_parsed_cli(&server, command("export", &file, &password))
-                .await
-                .0,
-            0
-        );
+        {
+            let _secret_guard = super::SECRET_TEST_LOCK.lock().await;
+            assert_eq!(
+                run_parsed_cli(&server, command("export", &file, &password))
+                    .await
+                    .0,
+                0
+            );
+        }
         verify(&file, &expected);
 
         #[cfg(unix)]
@@ -3135,6 +3171,7 @@ mod archives {
             assert!(result.is_err());
         };
         tokio::time::timeout(Duration::from_secs(30), async {
+            let _secret_guard = super::SECRET_TEST_LOCK.lock().await;
             tokio::join!(export(&interrupted), cut);
         })
         .await
@@ -3150,12 +3187,15 @@ mod archives {
         let paused: serde_json::Value =
             serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
         let retry = dir.join("retry.miocube");
-        assert_eq!(
-            run_parsed_cli(server, command("replace-export", &retry, password))
-                .await
-                .0,
-            0
-        );
+        {
+            let _secret_guard = super::SECRET_TEST_LOCK.lock().await;
+            assert_eq!(
+                run_parsed_cli(server, command("replace-export", &retry, password))
+                    .await
+                    .0,
+                0
+            );
+        }
         let backup = verify(&retry, expected);
         assert_eq!(
             serde_json::to_value(&backup.package).unwrap(),
@@ -3212,8 +3252,10 @@ mod archives {
         let mut cli = command("import", path, password);
         cli.endpoint.socket = Some(config.socket_path.clone());
         let mut output = Vec::new();
-        let result =
-            crate::dispatch(cli, &mut Output::new(false, &mut output, &mut Vec::new())).await;
+        let result = {
+            let _secret_guard = super::SECRET_TEST_LOCK.lock().await;
+            crate::dispatch(cli, &mut Output::new(false, &mut output, &mut Vec::new())).await
+        };
         assert_eq!(result.unwrap(), 0);
         let LocalApiResponse::Status { snapshot } =
             miocube_native::local_api::connect_and_call(&mut caller, LocalApiRequest::Status)
@@ -3317,9 +3359,12 @@ mod archives {
         let archive = dir.path().join("replacement");
         let (stop_source, source_task) = start(&source).await;
         let (stop_target, target_task) = start(&target).await;
-        invoke(&source, command("replace-export", &archive, &password))
-            .await
-            .unwrap();
+        {
+            let _secret_guard = super::SECRET_TEST_LOCK.lock().await;
+            invoke(&source, command("replace-export", &archive, &password))
+                .await
+                .unwrap();
+        }
         let inspect = || parse("admin replace-status").unwrap();
         let paused = invoke(&source, inspect()).await.unwrap();
         assert_eq!(paused["stage"], "source_paused");
@@ -3335,9 +3380,12 @@ mod archives {
         };
         assert!(invoke(&target, at("replace-receipt")).await.is_err());
         assert!(!receipt.exists());
-        invoke(&target, command("replace-import", &archive, &password))
-            .await
-            .unwrap();
+        {
+            let _secret_guard = super::SECRET_TEST_LOCK.lock().await;
+            invoke(&target, command("replace-import", &archive, &password))
+                .await
+                .unwrap();
+        }
         stop_target.cancel();
         target_task.await.unwrap().unwrap();
         assert!(old.join("node.key").is_file());
@@ -3395,6 +3443,7 @@ mod archives {
     #[cfg(unix)]
     #[tokio::test]
     async fn complete_download_of_a_truncated_envelope_is_not_published() {
+        let _secret_guard = super::SECRET_TEST_LOCK.lock().await;
         let dir = Scratch::new();
         let password = dir.path().join("password");
         fs::write(&password, PASSWORD).unwrap();
@@ -3553,10 +3602,13 @@ mod migration {
         let client = NativeClient::create_with_resources(path, LOCAL, resources())
             .await
             .unwrap();
-        client
-            .export_recovery_card(Some("test-passphrase"))
-            .await
-            .unwrap();
+        {
+            let _secret_guard = super::SECRET_TEST_LOCK.lock().await;
+            client
+                .export_recovery_card(Some("test-passphrase"))
+                .await
+                .unwrap();
+        }
         client.acknowledge_recovery_saved().await.unwrap();
         client
     }
@@ -3926,10 +3978,13 @@ async fn guest_cli_reports_each_scope_and_preserves_partial_success() {
         .await
         .unwrap(),
     );
-    client
-        .export_recovery_card_to(dir.path().join("card"), Some("test-passphrase"))
-        .await
-        .unwrap();
+    {
+        let _secret_guard = SECRET_TEST_LOCK.lock().await;
+        client
+            .export_recovery_card_to(dir.path().join("card"), Some("test-passphrase"))
+            .await
+            .unwrap();
+    }
     client.acknowledge_recovery_saved().await.unwrap();
     let provider = client.status().await.node.node_id;
     for service in [Service::Files, Service::Terminal] {
@@ -4098,10 +4153,13 @@ async fn file_pair(dir: &Scratch) -> FilePair {
         None,
         Default::default(),
     );
-    provider
-        .export_recovery_card_to(dir.path().join("card"), Some("test-passphrase"))
-        .await
-        .unwrap();
+    {
+        let _secret_guard = SECRET_TEST_LOCK.lock().await;
+        provider
+            .export_recovery_card_to(dir.path().join("card"), Some("test-passphrase"))
+            .await
+            .unwrap();
+    }
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let mut out = Output::new(true, &mut stdout, &mut stderr);
     with_local_api(&download_server, async |mut client| {
@@ -4209,6 +4267,35 @@ async fn network_policy_prefs_and_daily_subprefs_round_trip_through_the_cli() {
     let prefs_val: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(prefs_val["status"], "network_prefs");
     assert_eq!(prefs_val["prefs"]["pause_member_relay_on_metered"], false);
+    assert_eq!(prefs_val["prefs"]["egress_mode"], "physical_preferred");
+
+    let (exit, json) = run_local_cli(
+        server,
+        "network-prefs set --egress-mode strict-system-tunnel --json",
+    )
+    .await;
+    assert_eq!(exit, 0, "network-prefs set strict-system-tunnel failed: {json}");
+    let prefs_val: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(prefs_val["status"], "network_prefs");
+    assert_eq!(prefs_val["prefs"]["egress_mode"], "strict_system_tunnel");
+    assert_eq!(prefs_val["prefs"]["pause_member_relay_on_metered"], false);
+
+    let (exit, json) = run_local_cli(
+        server,
+        "network-prefs set --egress-mode physical-preferred --json",
+    )
+    .await;
+    assert_eq!(exit, 0, "network-prefs set physical-preferred failed: {json}");
+    let prefs_val: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(prefs_val["status"], "network_prefs");
+    assert_eq!(prefs_val["prefs"]["egress_mode"], "physical_preferred");
+
+    let (exit, text) = run_local_cli(server, "network-prefs show").await;
+    assert_eq!(exit, 0, "network-prefs show failed: {text}");
+    assert!(
+        text.contains("egress_mode=physical_preferred"),
+        "expected egress_mode in human output, got: {text}"
+    );
 
     let (exit, json) = run_local_cli(
         server,

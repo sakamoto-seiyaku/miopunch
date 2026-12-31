@@ -480,10 +480,12 @@ impl AdmissionGate {
         removed: impl IntoIterator<Item = [u8; 32]>,
     ) {
         let mut state = self.state.lock().expect("admission policy lock");
-        let members = members.into_iter().collect();
+        let members: HashSet<_> = members.into_iter().collect();
         let removed: HashSet<_> = removed.into_iter().collect();
-        if state.policy.members != members || state.policy.removed != removed {
-            self.invalidate_path_qualifications();
+        let member_lost = !state.policy.members.is_subset(&members);
+        let removed_gained = !removed.is_subset(&state.policy.removed);
+        let changed = state.policy.members != members || state.policy.removed != removed;
+        if changed && (member_lost || removed_gained) {
             state.invalidate_udp_rounds();
             state.policy.authorization_epoch = state
                 .policy
@@ -505,6 +507,10 @@ impl AdmissionGate {
         state.policy.removed = removed;
         let policy = state.policy.clone();
         state.sessions.retain(|_, session| session.valid(&policy));
+        drop(state);
+        if changed {
+            self.invalidate_path_qualifications();
+        }
     }
 
     /// Rotate the locally accepted credential generation and terminate every

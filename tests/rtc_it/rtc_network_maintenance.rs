@@ -485,6 +485,13 @@ async fn relay_member_improves_during_the_original_business_lease() {
         assert!(healthy.paths().iter().any(|path| path.is_ip()));
         client.offer_contact(direct_target).await.unwrap();
         wait_neighbors(&client, 1).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while syncs.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial neighbor replica handler settles sync counter");
         let neighbor_id = client.maintenance_status().neighbors[0].stable_id;
         let setup_lease = client.business_activity();
         let before = client.maintenance_status();
@@ -520,9 +527,13 @@ async fn relay_member_improves_during_the_original_business_lease() {
                     if addr.id() == miocube_native::tcp_transport::DATA_TRANSPORT_ID)
                 })
                 .unwrap();
+            let any_tcp = TransportAddr::Custom(iroh_base::CustomAddr::from_parts(
+                miocube_native::tcp_transport::DATA_TRANSPORT_ID,
+                &[],
+            ));
             owner
                 .control_handle(connection)
-                .test_limit_transport_paths(vec![relay_path.clone(), tcp])
+                .test_limit_transport_paths(vec![relay_path.clone(), tcp, any_tcp])
                 .await
                 .unwrap();
             for path in connection.paths().iter().filter(|path| path.is_ip()) {

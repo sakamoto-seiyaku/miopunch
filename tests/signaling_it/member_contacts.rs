@@ -624,10 +624,10 @@ async fn current_announcements_survive_a_full_expired_verified_cache() {
         .await;
         let mut announcement = next_address.clone();
         if reannounced {
-            // Fill all seven announcement positions. A previously verified but
+            // Fill all eight announcement positions. A previously verified but
             // expired copy of next_route must become a current unverified hint,
             // or the other fresh announcements would push it out.
-            for _ in 0..6 {
+            while announcement.addrs.len() < 8 {
                 let socket = inactive_route().await;
                 announcement
                     .addrs

@@ -366,14 +366,18 @@ pub(crate) fn is_benchmark_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Returns `true` if `ip` is in RFC 6598 shared / CGNAT / Tailscale overlay range `100.64.0.0/10`.
+/// Returns `true` if `ip` is in RFC 6598 shared / CGNAT / Tailscale overlay range `100.64.0.0/10`
+/// or Tailscale's canonical IPv6 ULA prefix `fd7a:115c:a1e0::/48`.
 pub(crate) fn is_cgnat_overlay_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
             let [a, b, _, _] = v4.octets();
             a == 100 && (b & 0b1100_0000) == 64
         }
-        IpAddr::V6(_) => false,
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+        }
     }
 }
 
@@ -759,7 +763,7 @@ impl State {
         let mut default_tunnel_global_v6 = false;
 
         for iface in raw {
-            if iface.is_up() && !is_excluded_virtual_interface(&iface) {
+            if iface.is_running() && !is_excluded_virtual_interface(&iface) {
                 let is_tunnel = iface.is_tunnel();
                 let is_default_tunnel = is_tunnel
                     && is_default_route_match(&iface, default_route_interface.as_deref());
@@ -949,6 +953,8 @@ impl State {
         dst_ip: Option<IpAddr>,
     ) -> Option<IpAddr> {
         let dst_ip = dst_ip.map(|ip| ip.to_canonical());
+        let require_global_v6 = is_ipv6
+            && dst_ip.is_some_and(|dst| classify_ip_scope(dst) == Some(AddressScope::Public));
         iface
             .addrs()
             .filter_map(|net| {
@@ -964,6 +970,9 @@ impl State {
                 };
                 let ip = ip.to_canonical();
                 if !is_advertisable_ip(ip) || is_excluded_virtual_ip(ip) {
+                    return None;
+                }
+                if require_global_v6 && classify_ip_scope(ip) != Some(AddressScope::Public) {
                     return None;
                 }
                 let same_subnet_rank = u8::from(
@@ -1075,7 +1084,22 @@ impl State {
             return Some(AddressScope::Overlay);
         }
         if base_scope == AddressScope::Public {
-            return self.classify_path_scope(local_ip, remote);
+            if let Some(local) = local_ip {
+                return self.classify_path_scope(Some(local), remote);
+            }
+            return match self.classify_egress_lookup(resolve_egress()) {
+                RoutedEgressKind::Excluded => Some(AddressScope::Overlay),
+                RoutedEgressKind::Tunnel => {
+                    if self.select_physical_bypass_interface(remote).is_some() {
+                        self.classify_path_scope(local_ip, remote)
+                    } else {
+                        Some(AddressScope::Overlay)
+                    }
+                }
+                RoutedEgressKind::NonTunnel | RoutedEgressKind::Unknown => {
+                    self.classify_path_scope(local_ip, remote)
+                }
+            };
         }
 
         // base_scope == AddressScope::PrivateLan
@@ -1143,7 +1167,7 @@ impl State {
             }
             Some(AddressScope::Overlay) if is_private_lan_ip(remote) => {
                 self.interfaces.values().any(|iface| {
-                    iface.is_up()
+                    iface.is_running()
                         && !iface.is_tunnel()
                         && !is_excluded_virtual_interface(iface)
                         && iface.addrs().any(|net| {
@@ -1157,14 +1181,13 @@ impl State {
         }
     }
 
-    #[cfg(any(not(wasm_browser), test))]
     fn select_physical_bypass_interface(&self, dst_ip: IpAddr) -> Option<(u32, String, IpAddr)> {
         let dst_ip = dst_ip.to_canonical();
         let is_ipv6 = dst_ip.is_ipv6();
         self.interfaces
             .values()
             .filter(|iface| {
-                iface.is_up()
+                iface.is_running()
                     && iface.index() != 0
                     && !iface.is_tunnel()
                     && !is_excluded_virtual_interface(iface)
@@ -1193,7 +1216,7 @@ impl State {
     }
 
     #[cfg(any(not(wasm_browser), test))]
-    fn physical_bypass_for_tunnel_routed_private_with<F>(
+    fn physical_bypass_for_tunnel_routed_direct_with<F>(
         &self,
         dst: SocketAddr,
         resolve_egress: F,
@@ -1203,15 +1226,99 @@ impl State {
     {
         let dst_ip = dst.ip().to_canonical();
         // Use IP-only classification so a local VPN TUN with an overlapping
-        // RFC1918/ULA CIDR still checks live OS egress routing for physical bypass.
-        if classify_ip_scope(dst_ip) != Some(AddressScope::PrivateLan) {
+        // RFC1918/ULA CIDR or a hijacked default route (0.0.0.0/0, ::/0) still
+        // checks live OS egress routing for physical uplink bypass.
+        if !matches!(
+            classify_ip_scope(dst_ip),
+            Some(AddressScope::PrivateLan | AddressScope::Public)
+        ) {
             return None;
         }
         let canonical_dst = SocketAddr::new(dst_ip, dst.port());
-        if self.classify_egress_lookup(resolve_egress(canonical_dst)) != RoutedEgressKind::Tunnel {
+        let verdict = resolve_egress(canonical_dst);
+        let ipv6_link_local_mismatch = dst_ip.is_ipv6()
+            && matches!(
+                &verdict,
+                EgressLookup::Routed { source_ip, .. }
+                    if is_link_local_ipv6_route_mismatch(*source_ip, dst_ip)
+            );
+        let egress_kind = self.classify_egress_lookup(verdict);
+        let ipv6_blackholed =
+            dst_ip.is_ipv6() && (egress_kind == RoutedEgressKind::Unknown || ipv6_link_local_mismatch);
+        if egress_kind != RoutedEgressKind::Tunnel && !ipv6_blackholed {
             return None;
         }
         self.select_physical_bypass_interface(dst_ip)
+    }
+
+    /// Returns a physical bypass `(interface_index, interface_name, source_ip)` when
+    /// a direct (`PrivateLan` or `Public`, IPv4 or IPv6) destination would otherwise be
+    /// hijacked into a non-excluded tunnel interface (e.g. a full-tunnel VPN capturing
+    /// `0.0.0.0/0` / `::/0` or a Tailscale subnet router).
+    pub fn physical_bypass_for_tunnel_routed_direct(
+        &self,
+        dst: SocketAddr,
+    ) -> Option<(u32, String, IpAddr)> {
+        #[cfg(wasm_browser)]
+        {
+            let _ = dst;
+            None
+        }
+        #[cfg(not(wasm_browser))]
+        {
+            let candidate =
+                self.physical_bypass_for_tunnel_routed_direct_with(dst, |canonical_dst| {
+                    crate::udp::resolve_udp_egress_verdict(canonical_dst, None).into()
+                })?;
+            #[cfg(windows)]
+            {
+                let canonical_dst = SocketAddr::new(dst.ip().to_canonical(), dst.port().max(1));
+                let verdict: EgressLookup =
+                    crate::udp::resolve_udp_egress_verdict(canonical_dst, Some(candidate.2)).into();
+                if self.classify_egress_lookup(verdict) != RoutedEgressKind::NonTunnel {
+                    return None;
+                }
+            }
+            Some(candidate)
+        }
+    }
+
+    /// Returns `false` when `local_ip` is a Windows global unicast IPv6 address whose
+    /// physical next-hop router is currently unreachable (`RouteMetric >= 4096` / `10051`).
+    pub fn is_live_global_ip_routable(&self, local_ip: IpAddr) -> bool {
+        #[cfg(windows)]
+        {
+            let ip = local_ip.to_canonical();
+            if ip.is_ipv6() && classify_ip_scope(ip) == Some(AddressScope::Public) {
+                let probe_dst: SocketAddr = "[2606:4700:4700::1111]:443"
+                    .parse()
+                    .expect("valid IPv6 probe destination");
+                let verdict: EgressLookup =
+                    crate::udp::resolve_udp_egress_verdict(probe_dst, Some(ip)).into();
+                return self.classify_egress_lookup(verdict) == RoutedEgressKind::NonTunnel;
+            }
+            true
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = local_ip;
+            true
+        }
+    }
+
+    #[cfg(any(not(wasm_browser), test))]
+    fn physical_bypass_for_tunnel_routed_private_with<F>(
+        &self,
+        dst: SocketAddr,
+        resolve_egress: F,
+    ) -> Option<(u32, String, IpAddr)>
+    where
+        F: FnOnce(SocketAddr) -> EgressLookup,
+    {
+        if classify_ip_scope(dst.ip().to_canonical()) != Some(AddressScope::PrivateLan) {
+            return None;
+        }
+        self.physical_bypass_for_tunnel_routed_direct_with(dst, resolve_egress)
     }
 
     /// Returns a physical bypass `(interface_index, interface_name, source_ip)` when
@@ -1235,7 +1342,7 @@ impl State {
     }
 
     #[cfg(any(not(wasm_browser), test))]
-    fn source_routed_physical_bypass_works_with<F>(
+    fn source_routed_physical_bypass_works_for_direct_with<F>(
         &self,
         dst: SocketAddr,
         phys_src_ip: IpAddr,
@@ -1246,16 +1353,66 @@ impl State {
     {
         let dst_ip = dst.ip().to_canonical();
         let src_ip = phys_src_ip.to_canonical();
-        if classify_ip_scope(dst_ip) != Some(AddressScope::PrivateLan)
+        let Some(dst_scope) = classify_ip_scope(dst_ip) else {
+            return false;
+        };
+        if !matches!(dst_scope, AddressScope::PrivateLan | AddressScope::Public)
             || src_ip.is_unspecified()
             || is_excluded_virtual_ip(src_ip)
             || src_ip.is_ipv6() != dst_ip.is_ipv6()
         {
             return false;
         }
+        if dst_ip.is_ipv6()
+            && dst_scope == AddressScope::Public
+            && classify_ip_scope(src_ip) != Some(AddressScope::Public)
+        {
+            return false;
+        }
         let canonical_dst = SocketAddr::new(dst_ip, dst.port());
         self.classify_egress_lookup(resolve_egress(canonical_dst, Some(src_ip)))
             == RoutedEgressKind::NonTunnel
+    }
+
+    /// Returns `true` when supplying `phys_src_ip` as the explicit UDP source IP
+    /// already causes the OS routing table to select a non-tunnel physical interface
+    /// for a `PrivateLan` or `Public` destination.
+    pub fn source_routed_physical_bypass_works_for_direct(
+        &self,
+        dst: SocketAddr,
+        phys_src_ip: IpAddr,
+    ) -> bool {
+        #[cfg(wasm_browser)]
+        {
+            let _ = (dst, phys_src_ip);
+            false
+        }
+        #[cfg(not(wasm_browser))]
+        {
+            self.source_routed_physical_bypass_works_for_direct_with(
+                dst,
+                phys_src_ip,
+                |canonical_dst, src_ip| {
+                    crate::udp::resolve_udp_egress_verdict(canonical_dst, src_ip).into()
+                },
+            )
+        }
+    }
+
+    #[cfg(any(not(wasm_browser), test))]
+    fn source_routed_physical_bypass_works_with<F>(
+        &self,
+        dst: SocketAddr,
+        phys_src_ip: IpAddr,
+        resolve_egress: F,
+    ) -> bool
+    where
+        F: FnOnce(SocketAddr, Option<IpAddr>) -> EgressLookup,
+    {
+        if classify_ip_scope(dst.ip().to_canonical()) != Some(AddressScope::PrivateLan) {
+            return false;
+        }
+        self.source_routed_physical_bypass_works_for_direct_with(dst, phys_src_ip, resolve_egress)
     }
 
     /// Returns `true` when supplying `phys_src_ip` as the explicit UDP source IP
@@ -1457,7 +1614,7 @@ impl State {
             .interfaces
             .values()
             .filter(|i| {
-                i.is_up()
+                i.is_running()
                     && !is_excluded_virtual_interface(i)
                     && (i.kind() == InterfaceKind::Regular
                         || (i.kind() == InterfaceKind::VirtualBridge
@@ -1508,7 +1665,7 @@ fn order_interface_candidates(
     for iface in interfaces
         .iter()
         .copied()
-        .filter(|i| i.is_up() && i.is_tunnel() && !is_excluded_virtual_interface(i))
+        .filter(|i| i.is_running() && i.is_tunnel() && !is_excluded_virtual_interface(i))
     {
         for net in iface.addrs() {
             tunnel_ips.insert(net.addr().to_canonical());
@@ -1519,7 +1676,7 @@ fn order_interface_candidates(
     for iface in interfaces
         .iter()
         .copied()
-        .filter(|i| i.is_up() && !is_excluded_virtual_interface(i))
+        .filter(|i| i.is_running() && !is_excluded_virtual_interface(i))
     {
         let is_default = is_default_route_match(iface, default_route_interface);
         let is_bridge = iface.is_virtual_bridge();
@@ -3139,5 +3296,198 @@ mod tests {
         assert!(vpn_state.lan_multicast_interface_eligible(&gateway_bridge));
         assert!(!vpn_state.lan_multicast_interface_eligible(&wsl_bridge));
         assert!(!vpn_state.lan_multicast_interface_eligible(&vpn_tunnel));
+    }
+
+    #[test]
+    fn physical_bypass_for_tunnel_routed_direct_supports_public_v4_and_v6_and_skips_ula() {
+        let make_iface = |name: &str,
+                          friendly: Option<&str>,
+                          desc: Option<&str>,
+                          index: u32,
+                          kind: InterfaceKind,
+                          is_default_route: bool,
+                          addrs: Vec<IpNet>| {
+            Interface::from_spec(InterfaceSpec {
+                name: name.to_string(),
+                friendly_name: friendly.map(str::to_string),
+                description: desc.map(str::to_string),
+                index,
+                is_up: true,
+                mac_addr: None,
+                addrs,
+                kind,
+                is_default_route,
+            })
+        };
+
+        let wifi_v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 5, 165));
+        let wifi_ula_v6: IpAddr = "fd00:1234::10".parse().unwrap();
+        let wifi_global_v6: IpAddr = "240e:390:1234::10".parse().unwrap();
+        let ula_only_v6: IpAddr = "fd00:9999::20".parse().unwrap();
+        let vpn_v4 = IpAddr::V4(Ipv4Addr::new(172, 29, 0, 2));
+        let vpn_v6: IpAddr = "fd99::2".parse().unwrap();
+
+        let state = State::from_interfaces(
+            vec![
+                make_iface(
+                    "{GUID-VPN}",
+                    Some("Ethernet 2"),
+                    Some("Wintun Userspace Tunnel"),
+                    26,
+                    InterfaceKind::Tunnel,
+                    true,
+                    vec![
+                        IpNet::V4(Ipv4Net::new(Ipv4Addr::new(172, 29, 0, 2), 16).unwrap()),
+                        IpNet::V6 {
+                            net: Ipv6Net::new("fd99::2".parse().unwrap(), 64).unwrap(),
+                            scope_id: 0,
+                            flags: Default::default(),
+                        },
+                    ],
+                ),
+                make_iface(
+                    "{GUID-ULA-ONLY}",
+                    Some("Ethernet"),
+                    Some("Realtek PCIe GbE Family Controller"),
+                    9,
+                    InterfaceKind::Regular,
+                    false,
+                    vec![IpNet::V6 {
+                        net: Ipv6Net::new("fd00:9999::20".parse().unwrap(), 64).unwrap(),
+                        scope_id: 0,
+                        flags: Default::default(),
+                    }],
+                ),
+                make_iface(
+                    "{GUID-WIFI}",
+                    Some("Wi-Fi"),
+                    Some("Intel(R) Wi-Fi 6E AX211"),
+                    11,
+                    InterfaceKind::Regular,
+                    false,
+                    vec![
+                        IpNet::V4(Ipv4Net::new(Ipv4Addr::new(192, 168, 5, 165), 24).unwrap()),
+                        IpNet::V6 {
+                            net: Ipv6Net::new("fd00:1234::10".parse().unwrap(), 64).unwrap(),
+                            scope_id: 0,
+                            flags: Default::default(),
+                        },
+                        IpNet::V6 {
+                            net: Ipv6Net::new("240e:390:1234::10".parse().unwrap(), 64).unwrap(),
+                            scope_id: 0,
+                            flags: Default::default(),
+                        },
+                    ],
+                ),
+            ],
+            Some("{GUID-VPN}".to_string()),
+        );
+
+        let public_v4: SocketAddr = "93.184.216.34:41234".parse().unwrap();
+        let public_v6: SocketAddr = "[240e:390:abcd::42]:41234".parse().unwrap();
+        let private_v4: SocketAddr = "192.168.4.5:41234".parse().unwrap();
+        let overlay_v4: SocketAddr = "100.64.1.5:41234".parse().unwrap();
+
+        // Public IPv4 hijacked into full-tunnel VPN bypasses out Wi-Fi IPv4.
+        assert_eq!(
+            state.physical_bypass_for_tunnel_routed_direct_with(public_v4, |_| {
+                EgressLookup::Routed {
+                    index: 26,
+                    alias: "Ethernet 2".into(),
+                    name: "{GUID-VPN}".into(),
+                    source_ip: vpn_v4,
+                }
+            }),
+            Some((11, "{GUID-WIFI}".into(), wifi_v4))
+        );
+        // Backwards-compatible PrivateLan-only helper still returns None for Public.
+        assert_eq!(
+            state.physical_bypass_for_tunnel_routed_private_with(public_v4, |_| {
+                EgressLookup::Routed {
+                    index: 26,
+                    alias: "Ethernet 2".into(),
+                    name: "{GUID-VPN}".into(),
+                    source_ip: vpn_v4,
+                }
+            }),
+            None
+        );
+
+        // Public IPv6 hijacked into full-tunnel VPN skips ULA-only NIC (idx 9) and ULA
+        // on Wi-Fi, picking Wi-Fi's Global IPv6 address instead.
+        assert_eq!(
+            state.physical_bypass_for_tunnel_routed_direct_with(public_v6, |_| {
+                EgressLookup::Routed {
+                    index: 26,
+                    alias: "Ethernet 2".into(),
+                    name: "{GUID-VPN}".into(),
+                    source_ip: vpn_v6,
+                }
+            }),
+            Some((11, "{GUID-WIFI}".into(), wifi_global_v6))
+        );
+        assert!(state.source_routed_physical_bypass_works_for_direct_with(
+            public_v6,
+            wifi_global_v6,
+            |_, src| {
+                assert_eq!(src, Some(wifi_global_v6));
+                EgressLookup::Routed {
+                    index: 11,
+                    alias: "Wi-Fi".into(),
+                    name: "{GUID-WIFI}".into(),
+                    source_ip: wifi_global_v6,
+                }
+            },
+        ));
+        assert!(!state.source_routed_physical_bypass_works_for_direct_with(
+            public_v6,
+            wifi_ula_v6,
+            |_, _| EgressLookup::Routed {
+                index: 11,
+                alias: "Wi-Fi".into(),
+                name: "{GUID-WIFI}".into(),
+                source_ip: wifi_ula_v6,
+            },
+        ));
+        assert!(!state.source_routed_physical_bypass_works_for_direct_with(
+            public_v6,
+            ula_only_v6,
+            |_, _| EgressLookup::Routed {
+                index: 9,
+                alias: "Ethernet".into(),
+                name: "{GUID-ULA-ONLY}".into(),
+                source_ip: ula_only_v6,
+            },
+        ));
+
+        // PrivateLan still bypasses and Overlay/Excluded still return None.
+        assert_eq!(
+            state.physical_bypass_for_tunnel_routed_direct_with(private_v4, |_| {
+                EgressLookup::Routed {
+                    index: 26,
+                    alias: "Ethernet 2".into(),
+                    name: "{GUID-VPN}".into(),
+                    source_ip: vpn_v4,
+                }
+            }),
+            Some((11, "{GUID-WIFI}".into(), wifi_v4))
+        );
+        assert_eq!(
+            state.physical_bypass_for_tunnel_routed_direct_with(overlay_v4, |_| {
+                EgressLookup::Routed {
+                    index: 26,
+                    alias: "Ethernet 2".into(),
+                    name: "{GUID-VPN}".into(),
+                    source_ip: vpn_v4,
+                }
+            }),
+            None
+        );
+        assert_eq!(
+            state.physical_bypass_for_tunnel_routed_direct_with(public_v4, |_| {
+                EgressLookup::Excluded
+            }),
+            None
+        );
     }
 }

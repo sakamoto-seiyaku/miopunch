@@ -11,8 +11,8 @@ use netwatch::interfaces::is_excluded_virtual_ip;
 use serde::{Deserialize, Serialize};
 
 use super::nat_selector::{
-    Analyzer, Behavior, BehaviorId, BehaviorScore, FeatureView, LearningScope, Recommendation,
-    Role, behaviors, initial_scores,
+    Analyzer, Behavior, BehaviorId, BehaviorScore, FeatureView, LearningScope, NatType,
+    Recommendation, Role, behaviors, initial_scores,
 };
 use super::{UdpMappingSequence, UdpObservation, UdpObservationFailure};
 
@@ -70,6 +70,25 @@ impl SnapshotWire {
     pub fn view(&self) -> Option<FeatureView> {
         FeatureView::new(self.mapped.clone(), &self.local_ips)
     }
+
+    /// Resolve paired `FeatureView`s for plan selection and verification:
+    /// uses full 2+-sample classification when both peers have it, and upgrades
+    /// a 1-sample external mapping (e.g. single `HttpsObserve` under UDP STUN/QAD
+    /// filtering) to an optimistic `Easy` view ONLY when paired against a confirmed
+    /// 2+-sample `NatType::Hard` (Symmetric NAT) peer so FRP `MODE1`/`MODE2` traversal
+    /// can punch through the Hard NAT instead of falling back to 1-port `basic_plan`.
+    pub fn paired_views(c: &Self, v: &Self) -> Option<(FeatureView, FeatureView)> {
+        match (c.view(), v.view()) {
+            (Some(cv), Some(vv)) => Some((cv, vv)),
+            (None, Some(vv)) if vv.feature().nat_type == NatType::Hard && c.mapped.len() == 1 => {
+                Some((FeatureView::single_easy(c.mapped[0], &c.local_ips)?, vv))
+            }
+            (Some(cv), None) if cv.feature().nat_type == NatType::Hard && v.mapped.len() == 1 => {
+                Some((cv, FeatureView::single_easy(v.mapped[0], &v.local_ips)?))
+            }
+            _ => None,
+        }
+    }
     /// Return the first assisted address or the most recent mapped address.
     pub fn target(&self) -> Option<SocketAddr> {
         self.assisted
@@ -87,7 +106,7 @@ impl SnapshotWire {
     ) -> io::Result<(Self, Instant)> {
         let now = Instant::now();
         let mut destinations = HashSet::new();
-        let samples: Vec<_> = sequence
+        let raw_samples: Vec<_> = sequence
             .samples
             .iter()
             .filter(|s| {
@@ -95,20 +114,60 @@ impl SnapshotWire {
                     && !is_excluded_virtual_ip(s.destination.ip())
             })
             .collect();
-        if samples.is_empty()
-            || samples.len() < minimum
+        if raw_samples.is_empty()
+            || raw_samples.len() < minimum
             || sequence.samples.len() > MAX_OBSERVATIONS
             || !sequence.is_current_generation()
-            || samples.iter().enumerate().any(|(i, s)| {
+            || raw_samples.iter().enumerate().any(|(i, s)| {
                 !destinations.insert(s.destination)
                     || now
                         .checked_duration_since(s.observed_at.into())
                         .is_none_or(|age| age > SNAPSHOT_LIFETIME)
-                    || (i > 0 && s.observed_at < samples[i - 1].observed_at)
+                    || (i > 0 && s.observed_at < raw_samples[i - 1].observed_at)
             })
         {
             return Err(invalid("invalid mapping observation input"));
         }
+        // Under split-tunnel gateways (e.g. domestic DIRECT ISP vs overseas proxy/WARP),
+        // independent domestic observers report the same physical WAN IP (>= 2 samples,
+        // low RTT) while overseas observers report proxy/WARP IPs (1 outlier or high-RTT
+        // cluster). Prefer the coherent (>= 2 samples) IP cluster with the lowest wire
+        // RTT (tie-breaking by larger sample count, then earliest observation index),
+        // preserving true 2-sample `[ip1, ip2]` CGNAT sequences where no IP repeats.
+        let mut best_cluster_ip: Option<(IpAddr, std::time::Duration, usize, usize)> = None;
+        for (first_idx, candidate) in raw_samples.iter().enumerate() {
+            let ip = candidate.mapped.ip();
+            if best_cluster_ip.is_some_and(|(best_ip, _, _, _)| best_ip == ip) {
+                continue;
+            }
+            let mut count = 0usize;
+            let mut min_rtt = Option::<std::time::Duration>::None;
+            for s in &raw_samples {
+                if s.mapped.ip() == ip {
+                    count += 1;
+                    if let Some(rtt) = s.rtt {
+                        min_rtt = Some(min_rtt.map_or(rtt, |cur| cur.min(rtt)));
+                    }
+                }
+            }
+            let effective_rtt = min_rtt.unwrap_or(std::time::Duration::ZERO);
+            if count >= 2
+                && best_cluster_ip.is_none_or(|(_, best_rtt, best_count, best_first)| {
+                    (effective_rtt, std::cmp::Reverse(count), first_idx)
+                        < (best_rtt, std::cmp::Reverse(best_count), best_first)
+                })
+            {
+                best_cluster_ip = Some((ip, effective_rtt, count, first_idx));
+            }
+        }
+        let samples: Vec<_> = if let Some((dominant_ip, _, _, _)) = best_cluster_ip {
+            raw_samples
+                .into_iter()
+                .filter(|s| s.mapped.ip() == dominant_ip)
+                .collect()
+        } else {
+            raw_samples
+        };
         let observed_at = samples[0].observed_at.into();
         let mapped: Vec<_> = samples.iter().map(|sample| sample.mapped).collect();
         // The classifier only asks whether a reported IP belongs to a local
@@ -187,7 +246,7 @@ pub fn make_plan(
     c: &SnapshotWire,
     v: &SnapshotWire,
 ) -> (Plan, Option<Recommendation>) {
-    if let (Some(c), Some(v)) = (c.view(), v.view()) {
+    if let Some((c, v)) = SnapshotWire::paired_views(c, v) {
         let rec = analyzer.recommend(scope, &c, &v, Instant::now());
         (
             Plan {
@@ -243,7 +302,7 @@ pub(crate) fn basic_plan(c: &SnapshotWire, v: &SnapshotWire) -> Plan {
 
 /// Check the received legacy plan against both sides' observations and the table.
 pub fn validate_plan(plan: &Plan, c_wire: &SnapshotWire, v_wire: &SnapshotWire) -> io::Result<()> {
-    if let (Some(c), Some(v)) = (c_wire.view(), v_wire.view()) {
+    if let Some((c, v)) = SnapshotWire::paired_views(c_wire, v_wire) {
         let expected = initial_scores(c.feature(), v.feature());
         let first_maximum = plan
             .scores_before

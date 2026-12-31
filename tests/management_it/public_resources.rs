@@ -35,8 +35,8 @@ fn bundled_stun_is_observation_only_and_preserves_all_four_official_qad_nodes() 
     let udp = config.udp_stun_resources();
     assert_eq!(
         udp.len(),
-        2,
-        "usable multi-destination default backup requires two services"
+        4,
+        "usable multi-destination default backup includes cross-region global and domestic STUN services"
     );
     assert_eq!(config.tcp_stun_resources().len(), 1);
     for url in udp.iter().chain(config.tcp_stun_resources().iter()) {

@@ -79,10 +79,12 @@ use windows_sys::{
     core::{BOOL, GUID},
 };
 
+use miocube_core::virtual_network::ip_pool::{Ipv6Cidr, VirtualNetworkPool};
 use super::{
     AppliedConfig, BoxFuture, HostInterface, HostInterfaces, HostRoute, TunAddressConfig,
     TunApplied, TunConfig, TunDesired, TunDriver, TunIdentity, TunRoute, WINTUN_DLL_SHA256,
-    bump_roaming, closed, overlay_description, overlay_name,
+    bump_roaming, closed, is_miocube_interface_name, is_non_unicast_or_link_local,
+    is_transient_windows_route, overlay_description, overlay_name,
 };
 
 use crate::windows_service::config::{WintunDevice, WintunLease};
@@ -1240,6 +1242,28 @@ impl Drop for RouteTable {
     }
 }
 
+fn is_miocube_adapter(luid: &NET_LUID_LH, name: &str, description: &str) -> bool {
+    if is_miocube_interface_name(name) || description.contains("miocube") {
+        return true;
+    }
+    let mut guid = GUID::from_u128(0);
+    // SAFETY: `luid` is a live interface LUID from IP Helper and `guid` is a writable output.
+    let converted = unsafe { ConvertInterfaceLuidToGuid(luid, &mut guid) == 0 };
+    converted
+        && (guid.data1, guid.data2, guid.data3, guid.data4)
+            == (
+                ADAPTER_GUID.data1,
+                ADAPTER_GUID.data2,
+                ADAPTER_GUID.data3,
+                ADAPTER_GUID.data4,
+            )
+}
+
+fn is_own_ula_host(ip: Ipv6Addr, own_ula: Option<Ipv6Cidr>) -> bool {
+    own_ula.is_some_and(|ula| ula.contains_ip(ip))
+        || iroh::address_scope::is_excluded_virtual_ip(IpAddr::V6(ip))
+}
+
 fn adapter_addresses(exclude: NET_LUID_LH) -> io::Result<HostInterfaces> {
     let mut len = 15 * 1024;
     let mut links = HostInterfaces::new();
@@ -1286,9 +1310,7 @@ fn adapter_addresses(exclude: NET_LUID_LH) -> io::Result<HostInterfaces> {
                 String::from_utf16_lossy(unsafe { desc_ptr.as_wide() })
             };
             let description = description.to_ascii_lowercase();
-            if name.to_ascii_lowercase().starts_with("miocube")
-                || (description.contains("miocube") && description.contains("wintun"))
-            {
+            if is_miocube_adapter(&adapter.Luid, &name, &description) {
                 continue;
             }
             let v4_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
@@ -1348,7 +1370,10 @@ fn read_socket_address(address: &SOCKET_ADDRESS) -> Option<IpAddr> {
     }
 }
 
-fn host_interfaces(exclude: NET_LUID_LH) -> io::Result<HostInterfaces> {
+fn host_interfaces(
+    exclude: NET_LUID_LH,
+    own_ula: Option<Ipv6Cidr>,
+) -> io::Result<HostInterfaces> {
     let mut links = adapter_addresses(exclude)?;
     if let Some(table) = RouteTable::get()? {
         for row in table.rows() {
@@ -1369,6 +1394,22 @@ fn host_interfaces(exclude: NET_LUID_LH) -> io::Result<HostInterfaces> {
                     _ => continue,
                 }
             };
+            if is_non_unicast_or_link_local(ip)
+                || is_transient_windows_route(
+                    ip,
+                    len,
+                    row.Protocol,
+                    row.Origin,
+                    row.ValidLifetime,
+                    row.Immortal,
+                    row.AutoconfigureAddress,
+                )
+            {
+                continue;
+            }
+            if link.overlay && matches!(ip, IpAddr::V6(v6) if len == 128 && is_own_ula_host(v6, own_ula)) {
+                continue;
+            }
             let on_link = unsafe {
                 match row.NextHop.si_family {
                     AF_INET => row.NextHop.Ipv4.sin_addr.S_un.S_addr == 0,
@@ -1392,7 +1433,7 @@ fn host_interfaces(exclude: NET_LUID_LH) -> io::Result<HostInterfaces> {
 }
 
 pub(super) fn inventory() -> io::Result<HostInterfaces> {
-    host_interfaces(NET_LUID_LH::default())
+    host_interfaces(NET_LUID_LH::default(), None)
 }
 
 pub(super) struct WindowsWintun {
@@ -1416,6 +1457,7 @@ struct Control {
     roaming: Option<Roaming>,
     original_mtus: Vec<(ADDRESS_FAMILY, u32)>,
     applied: AppliedConfig,
+    applied_pool: Option<VirtualNetworkPool>,
 }
 
 impl WindowsWintun {
@@ -1451,6 +1493,7 @@ impl WindowsWintun {
                     roaming: None,
                     original_mtus: Vec::new(),
                     applied: AppliedConfig::default(),
+                    applied_pool: None,
                 }),
                 writer: Mutex::new(Some(session.clone())),
                 shutdown: watch::channel(false).0,
@@ -1478,14 +1521,21 @@ impl WindowsWintun {
         if *self.shared.shutdown.borrow() {
             return Err(closed());
         }
-        host_interfaces(self.shared.luid)
+        let own_ula = self
+            .shared
+            .control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .applied_pool
+            .map(|pool| pool.ipv6_ula);
+        host_interfaces(self.shared.luid, own_ula)
     }
 }
 
 impl Shared {
     fn close(&self) -> io::Result<()> {
-        let mut control = self.control.lock().unwrap();
-        let session = self.writer.lock().unwrap().take();
+        let mut control = self.control.lock().unwrap_or_else(|e| e.into_inner());
+        let session = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.shutdown.send_replace(true);
         let mut result = Ok(());
         if let Some(reader) = control.reader.as_mut() {
@@ -1526,6 +1576,7 @@ impl Shared {
                 failed
             });
             result.and(routes).and(addresses).and(mtus)?;
+            control.applied_pool = None;
             control.adapter.take();
         } else {
             result?;
@@ -1587,6 +1638,7 @@ impl TunDriver for WindowsWintun {
                 })?;
                 applied
                     .replace_routes(&routes, |route, add| change_route(shared.luid, route, add))?;
+                control.applied_pool = Some(desired.pool);
                 Ok(TunApplied {
                     identity: shared.identity.clone(),
                     active: true,

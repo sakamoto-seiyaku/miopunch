@@ -3287,11 +3287,12 @@ mod tests {
     }
 
     async fn grant_service(source: &NativeClient, peer: &NativeClient, service: Service) {
+        let previous = source.service_rule_status(service).await.unwrap().revision;
         source
             .set_service_rule(
                 source.status().await.node.node_id,
                 service,
-                None,
+                previous,
                 service_policy::ServiceRule {
                     allowed: [peer.status().await.node.node_id].into(),
                     ..Default::default()

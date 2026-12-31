@@ -323,6 +323,25 @@ impl FeatureView {
         Some(Self { mapped, feature })
     }
 
+    /// Synthesize an optimistic Easy (`MappingBehavior::NoChange`) view from a
+    /// single verified observation (e.g. a single `HttpsObserve` server or an
+    /// un-NATed global IPv6 interface) when paired against a multi-sample Hard NAT peer.
+    pub fn single_easy(addr: SocketAddr, local_ips: &[IpAddr]) -> Option<Self> {
+        if addr.port() == 0 || addr.ip().is_unspecified() {
+            return None;
+        }
+        Some(Self {
+            mapped: vec![addr],
+            feature: NatFeature {
+                nat_type: NatType::Easy,
+                behavior: MappingBehavior::NoChange,
+                ports_difference: 0,
+                regular_ports_change: false,
+                public_network: local_ips.contains(&addr.ip()),
+            },
+        })
+    }
+
     /// Return the observed mappings in their original order.
     pub fn mapped(&self) -> &[SocketAddr] {
         &self.mapped

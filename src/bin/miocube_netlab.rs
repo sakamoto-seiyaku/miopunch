@@ -229,6 +229,8 @@ struct RunOptions {
     prefer: Option<PathPreference>,
     relays: Vec<String>,
     tcp_stuns: Vec<String>,
+    https_observes: Vec<String>,
+    policy_relays: Vec<String>,
     json: bool,
     filter: Option<String>,
     stderr_trace: bool,
@@ -251,6 +253,8 @@ impl Default for RunOptions {
             prefer: None,
             relays: Vec::new(),
             tcp_stuns: Vec::new(),
+            https_observes: Vec::new(),
+            policy_relays: Vec::new(),
             json: false,
             filter: None,
             stderr_trace: false,
@@ -418,6 +422,18 @@ fn parse_args() -> Result<ParsedArgs, ClientError> {
                     .run
                     .tcp_stuns
                     .push(args.next().ok_or("--tcp-stun requires a value")?);
+            }
+            "--https-observe" => {
+                parsed
+                    .run
+                    .https_observes
+                    .push(args.next().ok_or("--https-observe requires a value")?);
+            }
+            "--policy-relay" => {
+                parsed
+                    .run
+                    .policy_relays
+                    .push(args.next().ok_or("--policy-relay requires a value")?);
             }
             "--no-lan" => parsed.run.no_lan = true,
             "--no-member-relay" => parsed.run.no_member_relay = true,
@@ -670,6 +686,7 @@ fn parse_alias(name: Option<&str>) -> Result<Option<DeviceAlias>, ClientError> {
 async fn build_probe_endpoint(cfg: &ResourceConfig) -> Result<(iroh::Endpoint, RelayMap), ClientError> {
     let relay_map = cfg.relay_map(ResourceUse::DataRelay)?;
     let policy_cfg = cfg.clone();
+    let stun_cfg = cfg.clone();
     let policy = RelayResourcePolicy::new(move |url, usage| {
         let mapped = match usage {
             RelayResourceUse::DataRelay => ResourceUse::DataRelay,
@@ -678,7 +695,8 @@ async fn build_probe_endpoint(cfg: &ResourceConfig) -> Result<(iroh::Endpoint, R
             RelayResourceUse::Lookup => ResourceUse::Lookup,
         };
         policy_cfg.allows(url.as_str(), mapped)
-    });
+    })
+    .with_udp_stun_observers(move || stun_cfg.udp_stun_resources());
     let ep = iroh::Endpoint::builder(presets::Minimal)
         .relay_mode(RelayMode::Custom(relay_map.clone()))
         .relay_resource_policy(policy)
@@ -1640,14 +1658,16 @@ async fn run_loop(
     };
 
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<String>(32);
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(tokio::io::stdin()).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if cmd_tx.send(line).await.is_err() {
-                break;
+    if opts.duration_secs.is_none() {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(tokio::io::stdin()).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if cmd_tx.send(line).await.is_err() {
+                    break;
+                }
             }
-        }
-    });
+        });
+    }
 
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
@@ -1777,16 +1797,12 @@ async fn apply_temporary_config(
 ) -> Result<(ResourceConfig, Option<ResourceConfig>), ClientError> {
     let node = NativeNetwork::open(canonical_dir).await?;
     let original = node.resource_configuration()?;
-    let defaults = ResourceConfig::default();
     if !has_config_override(opts) {
-        if original != defaults {
-            node.save_resource_configuration(&defaults)?;
-        }
-        return Ok((defaults, None));
+        return Ok((original, None));
     }
-    let overridden = build_resource_config(defaults.clone(), opts)?;
+    let overridden = build_resource_config(original.clone(), opts)?;
     node.save_resource_configuration(&overridden)?;
-    Ok((overridden, Some(defaults)))
+    Ok((overridden, Some(original)))
 }
 
 async fn restore_temporary_config(canonical_dir: &Path, original: Option<ResourceConfig>) {
@@ -1858,6 +1874,92 @@ async fn run_main() -> Result<(), ClientError> {
             };
             client.mark_recovery_exported().await?;
             client.acknowledge_recovery_saved().await?;
+            if !parsed.run.https_observes.is_empty() || !parsed.run.policy_relays.is_empty() {
+                let snap = serde_json::to_value(client.network_policy_snapshot().await?)?;
+                let mut policy_val = json!({
+                    "revision": snap["revision"],
+                    "updated_at_ms": snap["updated_at_ms"],
+                    "custom_nodes": snap["custom_nodes"],
+                    "data_relays": snap["data_relays"],
+                    "signaling": snap["signaling"],
+                    "observation": snap["observation"],
+                });
+                let obj = policy_val.as_object_mut().expect("policy object");
+                for (idx, url) in parsed.run.https_observes.iter().rev().enumerate() {
+                    let clean = url.trim().trim_end_matches('/').to_string();
+                    obj.get_mut("custom_nodes")
+                        .and_then(serde_json::Value::as_array_mut)
+                        .expect("custom_nodes")
+                        .push(json!({
+                            "id": format!("obs-{idx}"),
+                            "url": clean,
+                            "label": format!("obs-{idx}"),
+                            "capabilities": ["observation"],
+                        }));
+                    obj.get_mut("observation")
+                        .and_then(serde_json::Value::as_array_mut)
+                        .expect("observation")
+                        .insert(
+                            0,
+                            json!({
+                                "kind": "https_observe",
+                                "url": clean,
+                                "enabled": true,
+                            }),
+                        );
+                }
+                for (idx, url) in parsed.run.policy_relays.iter().rev().enumerate() {
+                    let clean = url.trim().trim_end_matches('/').to_string();
+                    let relay_url = format!("{clean}/");
+                    obj.get_mut("custom_nodes")
+                        .and_then(serde_json::Value::as_array_mut)
+                        .expect("custom_nodes")
+                        .push(json!({
+                            "id": format!("relay-{idx}"),
+                            "url": relay_url,
+                            "label": format!("relay-{idx}"),
+                            "capabilities": ["data_relay", "signaling", "observation"],
+                        }));
+                    obj.get_mut("data_relays")
+                        .and_then(serde_json::Value::as_array_mut)
+                        .expect("data_relays")
+                        .insert(
+                            0,
+                            json!({
+                                "kind": "external_relay",
+                                "url": relay_url,
+                                "enabled": true,
+                            }),
+                        );
+                    obj.get_mut("signaling")
+                        .and_then(serde_json::Value::as_array_mut)
+                        .expect("signaling")
+                        .insert(
+                            0,
+                            json!({
+                                "kind": "iroh_relay",
+                                "url": relay_url,
+                                "enabled": true,
+                            }),
+                        );
+                    let obs = obj
+                        .get_mut("observation")
+                        .and_then(serde_json::Value::as_array_mut)
+                        .expect("observation");
+                    let insert_at = parsed.run.https_observes.len().min(obs.len());
+                    obs.insert(
+                        insert_at,
+                        json!({
+                            "kind": "iroh_qad",
+                            "url": relay_url,
+                            "enabled": true,
+                        }),
+                    );
+                }
+                client
+                    .save_network_policy(serde_json::from_value(policy_val)?)
+                    .await?;
+            }
             tokio::time::sleep(Duration::from_secs(2)).await;
             let invitation = client
                 .issue_precode(unix_secs() + parsed.expires, parsed.max_uses)
@@ -1984,11 +2086,13 @@ fn main() -> Result<(), ClientError> {
         .name("main".into())
         .stack_size(NODE_STACK_SIZE)
         .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
+            let rt = tokio::runtime::Builder::new_multi_thread()
                 .thread_stack_size(NODE_STACK_SIZE)
                 .enable_all()
-                .build()?
-                .block_on(run_main())
+                .build()?;
+            let res = rt.block_on(run_main());
+            rt.shutdown_timeout(Duration::from_secs(2));
+            res
         })?
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
@@ -1996,12 +2100,23 @@ fn main() -> Result<(), ClientError> {
 
 #[cfg(not(windows))]
 fn main() -> Result<(), ClientError> {
-    // SAFETY: invoked at process entry before constructing the multi-threaded Tokio runtime.
+    // SAFETY: invoked at process entry before spawning any worker thread or Tokio runtime.
     unsafe {
         std::env::set_var("MIOCUBE_TRACE_PEER_IPV6", "1");
     }
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?
-        .block_on(run_main())
+    const NODE_STACK_SIZE: usize = 8 * 1024 * 1024;
+    std::thread::Builder::new()
+        .name("main".into())
+        .stack_size(NODE_STACK_SIZE)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .thread_stack_size(NODE_STACK_SIZE)
+                .enable_all()
+                .build()?;
+            let res = rt.block_on(run_main());
+            rt.shutdown_timeout(Duration::from_secs(2));
+            res
+        })?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }

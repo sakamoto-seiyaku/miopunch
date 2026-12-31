@@ -31,11 +31,12 @@ pub async fn grant_member_service(
     service: Service,
     peers: impl IntoIterator<Item = VerifyingKey>,
 ) -> Result<Hash, ClientError> {
+    let previous = provider.service_rule_status(service).await?.revision;
     provider
         .set_service_rule(
             provider.status().await.node.node_id,
             service,
-            None,
+            previous,
             ServiceRule {
                 allowed: peers.into_iter().collect(),
                 ..Default::default()

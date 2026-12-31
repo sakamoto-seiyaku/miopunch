@@ -809,6 +809,7 @@ async fn native_client_genesis_policy_sync_persistence_and_local_prefs() {
         .save_local_network_prefs(LocalNetworkPrefs {
             listen_port: None,
             pause_member_relay_on_metered: true,
+            ..Default::default()
         })
         .await
         .expect("save local network prefs");

@@ -1074,6 +1074,20 @@ impl MemberFusionEndpoint {
         self.learn_ip_candidates(target).await;
     }
 
+    /// Feed freshly supplied caller route hints into an already in-flight
+    /// shared dial for `id` so joining via [`Self::reuse_until`] immediately
+    /// races new explicit addresses instead of stalling behind stale cached ports.
+    pub fn supplement_in_flight_dial(
+        &self,
+        id: EndpointId,
+        routes: impl IntoIterator<Item = TransportAddr>,
+    ) -> bool {
+        let Some(peer) = self.inner.fusion.existing_peer(id) else {
+            return false;
+        };
+        peer.supplement_routes(routes)
+    }
+
     /// Reuse a selected connection or await an existing attempt without dialing.
     pub async fn reuse_until(
         &self,
@@ -1134,16 +1148,18 @@ impl MemberFusionEndpoint {
             options,
             DialFailurePolicy::ReturnOnDenial,
             observe,
-            |attempt| {
+            |mut attempt| {
                 let endpoint = owner.endpoint.clone();
                 let alpn = owner.alpn.clone();
                 let building = owner.fusion.building.clone();
+                let extra_routes = attempt.take_extra_routes();
                 tokio::spawn(async move {
                     let work = dial::Dial {
                         endpoint: &endpoint,
                         alpn: &alpn,
                         deadline,
                         cancel: attempt.cancel(),
+                        extra_routes,
                     };
                     let result = attempt
                         .run_build(&building, target.id, deadline, work.run(target, routes))

@@ -470,6 +470,12 @@ fn udp_route(
             &mut selected,
         )
     })?;
+    if route.Metric >= 4096 {
+        return Err(io::Error::new(
+            io::ErrorKind::NetworkUnreachable,
+            "Windows route metric >= 4096 indicates unreachable next-hop neighbor",
+        ));
+    }
     let actual = unsafe {
         match selected.si_family {
             AF_INET => std::net::IpAddr::V4(selected.Ipv4.sin_addr.into()),

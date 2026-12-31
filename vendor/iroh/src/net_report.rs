@@ -58,6 +58,14 @@ pub(crate) use self::{
     reportgen::{IfStateDetails, QuicConfig},
 };
 
+/// Pre-observed main-socket UDP external mappings discovered via canary-vetted
+/// STUN before `net_report` runs overseas QAD probes on the main QUIC port.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PreObservedUdp {
+    pub(crate) v4: Option<(std::net::SocketAddrV4, Option<bool>)>,
+    pub(crate) v6: Option<(std::net::SocketAddrV6, Option<bool>)>,
+}
+
 mod defaults;
 mod metrics;
 mod options;
@@ -329,6 +337,24 @@ impl Client {
         if_state: IfStateDetails,
         is_major: bool,
         shutdown_token: CancellationToken,
+        on_partial: impl FnMut(Report),
+    ) -> Report {
+        self.get_report_with_pre_observed(
+            if_state,
+            is_major,
+            PreObservedUdp::default(),
+            shutdown_token,
+            on_partial,
+        )
+        .await
+    }
+
+    pub(crate) async fn get_report_with_pre_observed(
+        &mut self,
+        if_state: IfStateDetails,
+        is_major: bool,
+        #[cfg_attr(wasm_browser, allow(unused_variables))] pre_observed: PreObservedUdp,
+        shutdown_token: CancellationToken,
         #[cfg_attr(wasm_browser, allow(unused_mut, unused_variables))] mut on_partial: impl FnMut(
             Report,
         ),
@@ -369,6 +395,34 @@ impl Client {
         };
 
         let mut report = Report::default();
+        #[cfg(not(wasm_browser))]
+        if let Some((addr_v4, varies_v4)) = pre_observed.v4 {
+            report.udp_v4 = true;
+            report.global_v4 = Some(addr_v4);
+            if varies_v4.is_some() {
+                report.mapping_varies_by_dest_ipv4 = varies_v4;
+            }
+        }
+        #[cfg(not(wasm_browser))]
+        if let Some((addr_v6, varies_v6)) = pre_observed.v6 {
+            report.udp_v6 = true;
+            report.global_v6 = Some(addr_v6);
+            if varies_v6.is_some() {
+                report.mapping_varies_by_dest_ipv6 = varies_v6;
+            }
+        }
+        #[cfg(not(wasm_browser))]
+        let qad_if_state = IfStateDetails {
+            have_v4: if_state.have_v4 && pre_observed.v4.is_none(),
+            have_v6: if_state.have_v6 && pre_observed.v6.is_none(),
+        };
+        #[cfg(wasm_browser)]
+        let qad_if_state = if_state.clone();
+        #[cfg(not(wasm_browser))]
+        if num_relays == 0 && (report.global_v4.is_some() || report.global_v6.is_some()) {
+            self.reports.last = Some(report.clone());
+            return report;
+        }
 
         // Start the reportgen client to start any needed probes
         let (actor, mut probe_rx) = reportgen::Client::new(
@@ -393,11 +447,25 @@ impl Client {
                 &self.socket_state,
                 &self.relay_map,
                 &self.probes,
-                &if_state,
+                &qad_if_state,
                 do_full,
                 &shutdown_token.child_token(),
                 |partial_probes| {
                     let mut preview = Report::default();
+                    if let Some((addr_v4, varies_v4)) = pre_observed.v4 {
+                        preview.udp_v4 = true;
+                        preview.global_v4 = Some(addr_v4);
+                        if varies_v4.is_some() {
+                            preview.mapping_varies_by_dest_ipv4 = varies_v4;
+                        }
+                    }
+                    if let Some((addr_v6, varies_v6)) = pre_observed.v6 {
+                        preview.udp_v6 = true;
+                        preview.global_v6 = Some(addr_v6);
+                        if varies_v6.is_some() {
+                            preview.mapping_varies_by_dest_ipv6 = varies_v6;
+                        }
+                    }
                     for r in partial_probes {
                         preview.update(r);
                     }
@@ -413,7 +481,7 @@ impl Client {
             report.update(&r);
         }
 
-        if self.have_enough_reports(&if_state, do_full, num_relays, &report) {
+        if self.have_enough_reports(&qad_if_state, do_full, num_relays, &report) {
             // check if we already have enough probes immediately after QAD returns
             trace!("have enough probe reports, aborting further probes");
             // shuts down the probes
@@ -456,7 +524,7 @@ impl Client {
                             ProbeFinished::Regular(probe) => match probe {
                                 Ok(probe) => {
                                     report.update(&probe);
-                                    if self.have_enough_reports(&if_state, do_full, num_relays, &report) {
+                                    if self.have_enough_reports(&qad_if_state, do_full, num_relays, &report) {
                                         trace!("have enough probe reports, aborting further probes");
                                         // shuts down the probes
                                         drop(actor);

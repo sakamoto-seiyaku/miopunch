@@ -845,40 +845,63 @@ impl TcpPunch {
                 );
                 let sample = async {
                     let default_port = crate::tcp_observation::default_observation_port(observer);
-                    let destination = connection
-                        .resolve_observation_addr(observer, family, default_port)
+                    let destinations = connection
+                        .resolve_observation_addrs(observer, family, default_port)
                         .await?;
-                    let round_listener = self.transport.bind_punch_listener(destination)?;
-                    let listener = round_listener.local_addr();
-                    if physical_required {
-                        if let Some(previous) = acquired_physical.take() {
-                            previous.finish();
+                    let mut last_err: Option<io::Error> = None;
+                    for destination in destinations {
+                        check()?;
+                        let round_listener = match self.transport.bind_punch_listener(destination) {
+                            Ok(listener) => listener,
+                            Err(err) => {
+                                last_err = Some(err);
+                                continue;
+                            }
+                        };
+                        let listener = round_listener.local_addr();
+                        let attempt = if physical_required {
+                            if let Some(previous) = acquired_physical.take() {
+                                previous.finish();
+                            }
+                            match connection.try_member_punching(listener, destination, true) {
+                                Ok(permit) => {
+                                    let source = permit.binding().expect("TCP physical source");
+                                    acquired_physical = Some(permit);
+                                    crate::tcp_observation::observe_on_listener(
+                                        connection,
+                                        &self.transport,
+                                        observer,
+                                        family,
+                                        destination,
+                                        round_listener,
+                                        Some(source),
+                                    )
+                                    .await
+                                }
+                                Err(err) => Err(err),
+                            }
+                        } else {
+                            crate::tcp_observation::observe_on_listener(
+                                connection,
+                                &self.transport,
+                                observer,
+                                family,
+                                destination,
+                                round_listener,
+                                None,
+                            )
+                            .await
+                        };
+                        match attempt {
+                            Ok(obs) => return Ok(obs),
+                            Err(err) => {
+                                last_err = Some(err);
+                            }
                         }
-                        let permit = connection.try_member_punching(listener, destination, true)?;
-                        let source = permit.binding().expect("TCP physical source");
-                        acquired_physical = Some(permit);
-                        crate::tcp_observation::observe_on_listener(
-                            connection,
-                            &self.transport,
-                            observer,
-                            family,
-                            destination,
-                            round_listener,
-                            Some(source),
-                        )
-                        .await
-                    } else {
-                        crate::tcp_observation::observe_on_listener(
-                            connection,
-                            &self.transport,
-                            observer,
-                            family,
-                            destination,
-                            round_listener,
-                            None,
-                        )
-                        .await
                     }
+                    Err(last_err.unwrap_or_else(|| {
+                        io::Error::other("observer has no reachable address for family")
+                    }))
                 }
                 .await;
                 match sample {

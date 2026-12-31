@@ -21,10 +21,6 @@ use crate::{
     native_client::{DeviceAlias, ViewScope},
     native_forwarding::ServeEdit,
     native_link_throughput::{LinkThroughputMode, LinkThroughputResult, LinkThroughputSample},
-    netcheck::{
-        self, NatObservation, NetcheckConfig, NetcheckProbe, NetcheckSummaryCode, NetworkProbe,
-        ObservedEndpoint, ProbeFuture,
-    },
     protocol_types::{digest, join_request_dto, member_role},
     service_policy::{self, PolicyError, Service},
     virtual_network::VirtualNetworkError,
@@ -44,20 +40,7 @@ const ACL_SERVICES: [(AclService, Service); 9] = [
     (AclService::Notifications, Service::Notifications),
 ];
 
-/// Netcheck reports evidence from the running endpoint rather than treating a
-/// successful local socket bind as proof of externally reachable UDP.
-struct HostProbe(NatObservation);
-
-impl NetcheckProbe for HostProbe {
-    fn observe_nat(&self) -> ProbeFuture<'_, NatObservation> {
-        Box::pin(async { self.0.clone() })
-    }
-
-    fn probe_relay<'a>(&'a self, url: &'a str) -> ProbeFuture<'a, netcheck::RelayProbeOutcome> {
-        static PROBE: NetworkProbe = NetworkProbe;
-        PROBE.probe_relay(url)
-    }
-}
+pub use crate::netcheck::run_host_netcheck;
 
 impl LocalApiServer {
     pub(super) async fn dispatch(
@@ -724,7 +707,7 @@ impl LocalApiServer {
 
     async fn netcheck(&self, redact_addresses: bool) -> LocalApiNetcheckDto {
         let active = self.active().await.ok();
-        build_host_netcheck(
+        crate::netcheck::build_host_netcheck(
             active.as_ref().map(|active| active.client.as_ref()),
             redact_addresses,
         )
@@ -732,186 +715,547 @@ impl LocalApiServer {
     }
 
     async fn diagnostic_log(&self, max_bytes: Option<usize>) -> Response {
-        let log = self
-            .log
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let limit = max_bytes.unwrap_or(4096);
-        let mut used = 0usize;
-        let lines: Vec<_> = log
-            .iter()
-            .rev()
-            .take_while(|line| {
-                used += line.len();
-                used <= limit
-            })
-            .collect();
-        Response::RedactedLog {
-            text: lines.into_iter().rev().map(String::as_str).collect(),
-        }
-    }
-}
-
-/// Capture host endpoint evidence and return the masked companion report.
-pub async fn run_host_netcheck(client: Option<&NativeClient>) -> NetcheckReport {
-    build_host_netcheck(client, true).await
-}
-
-async fn build_host_netcheck(
-    client: Option<&NativeClient>,
-    redact_addresses: bool,
-) -> NetcheckReport {
-    let (config, observation) = match client {
-        Some(client) => {
-            let runtime = client.runtime();
-            let config = Some(runtime.resources.config().clone());
-            let mut observation = NatObservation::from_endpoint(runtime.resources.endpoint());
-            if observation.ipv4.is_none() && observation.ipv6.is_none() {
-                // MIO-42: probe HTTPS Observation directly over the endpoint's
-                // primary UDP socket (`exchange_main_socket_h3`), keeping the
-                // real external port for main-socket HTTP/3 samples and zeroing
-                // the port only for non-main-socket ephemeral fallbacks.
-                let samples = runtime
-                    .network_policy
-                    .run_policy_https_observation_on_endpoint(runtime.resources.endpoint())
-                    .await;
-                if !samples.is_empty() {
-                    let mut main_socket_mapping_samples = Vec::new();
-                    let mut fallback_mapping_samples = Vec::new();
-                    for sample in &samples {
-                        let is_main_socket = sample.protocol
-                            == crate::https_observation::ObservedTransport::UdpHttp3;
-                        if !is_main_socket
-                            && !matches!(
-                                sample.protocol,
-                                crate::https_observation::ObservedTransport::IrohQad
-                                    | crate::https_observation::ObservedTransport::Stun
-                            )
-                        {
-                            continue;
-                        }
-                        let reported_addr = if is_main_socket {
-                            sample.observed_addr
-                        } else {
-                            SocketAddr::new(sample.observed_addr.ip(), 0)
-                        };
-                        if observation.ipv4.is_none() && sample.observed_addr.is_ipv4() {
-                            observation.ipv4 = Some(ObservedEndpoint {
-                                address: reported_addr,
-                                mapping_varies_by_dest_ip: None,
-                            });
-                        }
-                        if observation.ipv6.is_none() && sample.observed_addr.is_ipv6() {
-                            observation.ipv6 = Some(ObservedEndpoint {
-                                address: reported_addr,
-                                mapping_varies_by_dest_ip: None,
-                            });
-                        }
-                        let mapping_sample = crate::nat_mapping::MappingSample {
-                            observer: sample.remote_observer.to_string(),
-                            destination: sample.remote_observer,
-                            mapped: sample.observed_addr,
-                            observed_at: std::time::Instant::now(),
-                        };
-                        if is_main_socket {
-                            main_socket_mapping_samples.push(mapping_sample);
-                        } else {
-                            fallback_mapping_samples.push(mapping_sample);
-                        }
-                    }
-                    if observation.mapping_varies_by_dest_ip.is_none() {
-                        observation.mapping_varies_by_dest_ip =
-                            netcheck::mapping_varies_by_dest_ip(&main_socket_mapping_samples)
-                                .or_else(|| {
-                                    netcheck::mapping_varies_by_dest_ip(&fallback_mapping_samples)
-                                });
-                    }
-                }
-            }
-            (config, observation)
-        }
-        None => (None, NatObservation::default()),
-    };
-    let report = netcheck::run_netcheck(NetcheckConfig {
-        relay_urls: config
-            .and_then(|config| {
-                config
-                    .relay_map(crate::resources::ResourceUse::DataRelay)
-                    .ok()
-            })
-            .map(|relays| {
-                relays
-                    .urls::<Vec<_>>()
-                    .into_iter()
-                    .map(|url| url.to_string())
-                    .collect()
-            })
-            .unwrap_or_default(),
-        probe: Arc::new(HostProbe(observation)),
-        ..Default::default()
-    })
-    .await;
-    fn endpoint_dto(
-        mut value: ObservedEndpoint,
-        redact_addresses: bool,
-    ) -> LocalApiObservedEndpointDto {
-        if redact_addresses {
-            value.address = match value.address.ip() {
-                std::net::IpAddr::V4(ip) => {
-                    let [a, b, _, _] = ip.octets();
-                    SocketAddr::from(([a, b, 0, 0], 0))
-                }
-                std::net::IpAddr::V6(ip) => {
-                    let [a, b, c, _, _, _, _, _] = ip.segments();
-                    SocketAddr::from(([a, b, c, 0, 0, 0, 0, 0], 0))
-                }
+        let limit = max_bytes
+            .unwrap_or(DEFAULT_DIAGNOSTIC_LOG_BYTES)
+            .min(MAX_DIAGNOSTIC_LOG_BYTES);
+        if limit == 0 {
+            return Response::RedactedLog {
+                text: String::new(),
             };
         }
-        LocalApiObservedEndpointDto {
-            address: value.address,
-            mapping_varies_by_dest_ip: value.mapping_varies_by_dest_ip,
+        let audit_lines: Vec<String> = {
+            let log = self
+                .log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            log.iter().cloned().collect()
+        };
+        let data_dir = self.data_dir.clone();
+        let override_log_dir = std::env::var_os("MIOCUBE_LOG_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let override_link_log_path = std::env::var_os("MIOCUBE_LINK_LOG_PATH")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let text = tokio::task::spawn_blocking(move || {
+            collect_unified_diagnostic_log(
+                &audit_lines,
+                &data_dir,
+                limit,
+                override_log_dir.as_deref(),
+                override_link_log_path.as_deref(),
+            )
+        })
+        .await
+        .unwrap_or_default();
+        Response::RedactedLog { text }
+    }
+}
+
+const DEFAULT_DIAGNOSTIC_LOG_BYTES: usize = 32 * 1024;
+const MAX_DIAGNOSTIC_LOG_BYTES: usize = 256 * 1024;
+const MAX_TAIL_READ_BYTES: usize = 512 * 1024;
+
+fn tail_audit_lines(audit_lines: &[String], limit: usize) -> String {
+    if limit == 0 || audit_lines.is_empty() {
+        return String::new();
+    }
+    let mut used = 0usize;
+    let lines: Vec<_> = audit_lines
+        .iter()
+        .rev()
+        .take_while(|line| {
+            used += line.len();
+            used <= limit
+        })
+        .collect();
+    lines.into_iter().rev().map(String::as_str).collect()
+}
+
+fn find_latest_log_file(dirs: &[PathBuf], prefix: &str) -> Option<(PathBuf, String, u64)> {
+    let mut best: Option<(std::time::SystemTime, String, PathBuf, u64)> = None;
+    for dir in dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
+                continue;
+            };
+            if !name.starts_with(prefix) || !name.ends_with(".log") {
+                continue;
+            }
+            let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            let candidate = (modified, name.to_owned(), path, meta.len());
+            let is_newer = best.as_ref().is_none_or(|current| {
+                candidate.0 > current.0 || (candidate.0 == current.0 && candidate.1 > current.1)
+            });
+            if is_newer {
+                best = Some(candidate);
+            }
         }
     }
-    LocalApiNetcheckDto {
-        captured_at_unix_ms: report.captured_at_unix_ms,
-        udp_available: report.udp_available,
-        local_ipv4: report.local_ipv4,
-        local_ipv6: report.local_ipv6,
-        ipv4: report
-            .ipv4
-            .map(|value| endpoint_dto(value, redact_addresses)),
-        ipv6: report
-            .ipv6
-            .map(|value| endpoint_dto(value, redact_addresses)),
-        mapping_varies_by_dest_ip: report.mapping_varies_by_dest_ip,
-        hairpinning: report.hairpinning,
-        upnp: report.port_mapping.upnp,
-        nat_pmp: report.port_mapping.nat_pmp,
-        pcp: report.port_mapping.pcp,
-        preferred_relay: report.preferred_relay,
-        relays: report
-            .relays
-            .into_iter()
-            .map(|relay| LocalApiRelayLatencyDto {
-                name: relay.name,
-                url: relay.url,
-                probe: relay.probe,
-                preferred: relay.preferred,
-            })
-            .collect(),
-        captive_portal_suspected: report.captive_portal_suspected,
-        summary_zh: report.summary_zh,
-        summary_code: match report.summary_code {
-            NetcheckSummaryCode::DirectReady => LocalApiNetcheckSummary::DirectReady,
-            NetcheckSummaryCode::SymmetricNatRelayFallback => {
-                LocalApiNetcheckSummary::SymmetricNatRelayFallback
-            }
-            NetcheckSummaryCode::RelayOnly => LocalApiNetcheckSummary::RelayOnly,
-            NetcheckSummaryCode::UdpRestricted => LocalApiNetcheckSummary::UdpRestricted,
-            NetcheckSummaryCode::Offline => LocalApiNetcheckSummary::Offline,
-        },
-        diagnostics_redacted: report.diagnostics_redacted,
+    best.map(|(_, name, path, len)| (path, name, len))
+}
+
+fn read_redacted_log_tail(path: &Path, limit: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if limit == 0 {
+        return Some(String::new());
     }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let read_window = limit.saturating_mul(2).min(MAX_TAIL_READ_BYTES) as u64;
+    let start = len.saturating_sub(read_window);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut raw = Zeroizing::new(Vec::new());
+    file.take(len - start).read_to_end(&mut raw).ok()?;
+    Some(sanitize_diagnostic_log_bytes(&raw, limit, start > 0))
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    let cgnat = a == 100 && (64..=127).contains(&b);
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || cgnat)
+}
+
+fn is_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let seg0 = ip.segments()[0];
+    let unique_local = (seg0 & 0xfe00) == 0xfc00;
+    let link_local = (seg0 & 0xffc0) == 0xfe80;
+    !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || unique_local || link_local)
+}
+
+fn parse_port_digits(bytes: &[u8], start: usize) -> Option<(u16, usize)> {
+    let mut end = start;
+    while end < bytes.len() && bytes[end].is_ascii_digit() && end - start < 6 {
+        end += 1;
+    }
+    if end == start || end - start > 5 {
+        return None;
+    }
+    if end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'.') {
+        return None;
+    }
+    let port_str = std::str::from_utf8(&bytes[start..end]).ok()?;
+    let port = port_str.parse::<u16>().ok()?;
+    Some((port, end))
+}
+
+fn try_redact_ipv4_token(line: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = line.as_bytes();
+    if start > 0
+        && (bytes[start - 1].is_ascii_alphanumeric()
+            || matches!(bytes[start - 1], b'.' | b':' | b'/'))
+    {
+        return None;
+    }
+    let mut pos = start;
+    let mut dots = 0usize;
+    while pos < bytes.len() && pos - start <= 15 {
+        if bytes[pos].is_ascii_digit() {
+            pos += 1;
+        } else if bytes[pos] == b'.' && dots < 3 {
+            dots += 1;
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    if dots != 3 {
+        return None;
+    }
+    if pos < bytes.len() && bytes[pos] == b':' {
+        let ip: Ipv4Addr = line[start..pos].parse().ok()?;
+        let (_port, end) = parse_port_digits(bytes, pos + 1)?;
+        if !is_public_ipv4(ip) {
+            return None;
+        }
+        let [a, b, _, _] = ip.octets();
+        return Some((format!("{a}.{b}.x.x:0"), end));
+    }
+    // Bare public IPv4 without `:port` (exclude CIDR `/len`, dotted versions `1.2.3.4.5`, or identifiers).
+    if pos < bytes.len()
+        && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'.' | b'/' | b'_'))
+    {
+        return None;
+    }
+    let ip: Ipv4Addr = line[start..pos].parse().ok()?;
+    if !is_public_ipv4(ip) {
+        return None;
+    }
+    let [a, b, _, _] = ip.octets();
+    Some((format!("{a}.{b}.x.x"), pos))
+}
+
+fn try_redact_bare_ipv6(line: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = line.as_bytes();
+    if start > 0
+        && (bytes[start - 1].is_ascii_alphanumeric()
+            || matches!(bytes[start - 1], b':' | b'[' | b'.' | b'/'))
+    {
+        return None;
+    }
+    let mut end = start;
+    let mut colons = 0usize;
+    while end < bytes.len() && end - start <= 45 {
+        let b = bytes[end];
+        if b.is_ascii_hexdigit() {
+            end += 1;
+        } else if b == b':' {
+            colons += 1;
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    if colons < 2 {
+        return None;
+    }
+    if end < bytes.len()
+        && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'/' | b']' | b'_'))
+    {
+        return None;
+    }
+    let ip: std::net::Ipv6Addr = line[start..end].parse().ok()?;
+    if !is_public_ipv6(ip) {
+        return None;
+    }
+    let segs = ip.segments();
+    Some((format!("{:x}:{:x}:{:x}::", segs[0], segs[1], segs[2]), end))
+}
+
+fn try_redact_ipv6_socket(line: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = line.as_bytes();
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let search_end = (start + 48).min(bytes.len());
+    let close_rel = bytes[start + 1..search_end]
+        .iter()
+        .position(|&byte| byte == b']')?;
+    let close = start + 1 + close_rel;
+    let ip: std::net::Ipv6Addr = line[start + 1..close].parse().ok()?;
+    if !is_public_ipv6(ip) {
+        return None;
+    }
+    let segs = ip.segments();
+    if bytes.get(close + 1) == Some(&b':')
+        && let Some((_port, end)) = parse_port_digits(bytes, close + 2)
+    {
+        return Some((format!("[{:x}:{:x}:{:x}::]:0", segs[0], segs[1], segs[2]), end));
+    }
+    Some((format!("[{:x}:{:x}:{:x}::]", segs[0], segs[1], segs[2]), close + 1))
+}
+
+fn try_redact_opaque_secret_blob(line: &str, start: usize) -> Option<(&'static str, usize)> {
+    let bytes = line.as_bytes();
+    if start > 0 && bytes[start - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut end = start;
+    let mut has_non_hex_base64 = false;
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut has_digit = false;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_' | b'+' | b'='))
+    {
+        let b = bytes[end];
+        if !b.is_ascii_hexdigit() {
+            has_non_hex_base64 = true;
+        }
+        has_upper |= b.is_ascii_uppercase();
+        has_lower |= b.is_ascii_lowercase();
+        has_digit |= b.is_ascii_digit();
+        end += 1;
+    }
+    let len = end - start;
+    // Preserve 64-char lowercase hex public EndpointIds while scrubbing high-entropy
+    // mixed-case/base64url secret blobs (>= 40 chars) or > 64-char hex keys.
+    let is_public_endpoint_id = len == 64 && !has_non_hex_base64 && !has_upper;
+    if is_public_endpoint_id {
+        return None;
+    }
+    if (len >= 40 && has_non_hex_base64 && has_upper && has_lower && has_digit) || len > 64 && !has_non_hex_base64 {
+        return Some(("[redacted-secret]", end));
+    }
+    None
+}
+
+fn redact_public_socket_addrs(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && let Some((replacement, end)) = try_redact_ipv6_socket(line, i)
+        {
+            out.push_str(&replacement);
+            i = end;
+            continue;
+        }
+        if bytes[i].is_ascii_digit()
+            && let Some((replacement, end)) = try_redact_ipv4_token(line, i)
+        {
+            out.push_str(&replacement);
+            i = end;
+            continue;
+        }
+        if (bytes[i].is_ascii_hexdigit() || bytes[i] == b':')
+            && let Some((replacement, end)) = try_redact_bare_ipv6(line, i)
+        {
+            out.push_str(&replacement);
+            i = end;
+            continue;
+        }
+        if bytes[i].is_ascii_alphanumeric()
+            && let Some((replacement, end)) = try_redact_opaque_secret_blob(line, i)
+        {
+            out.push_str(replacement);
+            i = end;
+            continue;
+        }
+        let ch = line[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn sanitize_diagnostic_log_bytes(
+    bytes: &[u8],
+    limit: usize,
+    drop_first_partial_line: bool,
+) -> String {
+    const SENSITIVE_MARKERS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "pwd=",
+        "token",
+        "auth_token",
+        "bearer",
+        "authorization",
+        "secret",
+        "admission_secret",
+        "network_secret",
+        "credential",
+        "recovery card",
+        "recovery_card",
+        "recovery-card",
+        "recoverycard",
+        "miocube-recovery",
+        "api_key",
+        "private_key",
+        "secret_key",
+        "signing_key",
+        "genesis_key",
+        "-----begin",
+        "miocube://",
+        "miocube-onboarding://",
+        "miocube-invite",
+        "miocube-guest",
+        "precode",
+        "invitation",
+        "invite_code",
+        "invite=",
+    ];
+
+    if limit == 0 {
+        return String::new();
+    }
+    let slice = if drop_first_partial_line {
+        match bytes.iter().position(|&byte| byte == b'\n') {
+            Some(newline) => &bytes[newline + 1..],
+            None => return String::new(),
+        }
+    } else {
+        bytes
+    };
+
+    let mut sanitized_lines = Vec::new();
+    for raw in slice.split_inclusive(|&byte| byte == b'\n') {
+        let trailing_newline = raw.ends_with(b"\n");
+        let redacted_line = match std::str::from_utf8(raw) {
+            Ok(line) => {
+                let lower = Zeroizing::new(line.to_ascii_lowercase());
+                let has_sensitive_marker =
+                    SENSITIVE_MARKERS.iter().any(|marker| lower.contains(*marker));
+                let has_url_credentials = line.split("://").skip(1).any(|rest| {
+                    rest.split(|c: char| "/?#\"'<>".contains(c) || c.is_whitespace())
+                        .next()
+                        .is_some_and(|authority| authority.contains('@'))
+                });
+                if has_sensitive_marker || has_url_credentials {
+                    if trailing_newline {
+                        "[redacted]\n".to_owned()
+                    } else {
+                        "[redacted]".to_owned()
+                    }
+                } else {
+                    redact_public_socket_addrs(line)
+                }
+            }
+            Err(_) => {
+                if trailing_newline {
+                    "[redacted]\n".to_owned()
+                } else {
+                    "[redacted]".to_owned()
+                }
+            }
+        };
+        sanitized_lines.push(redacted_line);
+    }
+
+    let mut used = 0usize;
+    let kept: Vec<_> = sanitized_lines
+        .into_iter()
+        .rev()
+        .take_while(|line| {
+            used += line.len();
+            used <= limit
+        })
+        .collect();
+    kept.into_iter().rev().collect()
+}
+
+fn format_log_section(header: &str, body: String, budget: usize) -> String {
+    if body.is_empty() || budget == 0 {
+        return String::new();
+    }
+    if header.len() + body.len() <= budget {
+        let mut out = String::with_capacity(header.len() + body.len());
+        out.push_str(header);
+        out.push_str(&body);
+        out
+    } else if body.len() <= budget {
+        body
+    } else {
+        String::new()
+    }
+}
+
+fn collect_unified_diagnostic_log(
+    audit_lines: &[String],
+    data_dir: &Path,
+    limit: usize,
+    override_log_dir: Option<&Path>,
+    override_link_log_path: Option<&Path>,
+) -> String {
+    if limit == 0 {
+        return String::new();
+    }
+    let mut candidate_dirs = vec![data_dir.join("logs")];
+    if let Some(dir) = override_log_dir
+        && !candidate_dirs.iter().any(|existing| existing == dir)
+    {
+        candidate_dirs.push(dir.to_path_buf());
+    }
+
+    let runtime_file = find_latest_log_file(&candidate_dirs, "service-runtime-");
+    let link_file = override_link_log_path
+        .and_then(|path| {
+            let meta = fs::symlink_metadata(path).ok()?;
+            if !meta.file_type().is_file() {
+                return None;
+            }
+            let name = path.file_name()?.to_str()?.to_owned();
+            Some((path.to_path_buf(), name, meta.len()))
+        })
+        .or_else(|| find_latest_log_file(&candidate_dirs, "link-"));
+
+    if runtime_file.is_none() && link_file.is_none() {
+        return tail_audit_lines(audit_lines, limit);
+    }
+
+    let mut sections = Vec::new();
+    let mut remaining = limit;
+
+    if !audit_lines.is_empty() {
+        let audit_budget = (limit / 4).max(limit.min(512)).min(remaining);
+        let header = "=== local-api ===\n";
+        let body_budget = audit_budget.saturating_sub(header.len());
+        let body = if body_budget > 0 {
+            tail_audit_lines(audit_lines, body_budget)
+        } else {
+            tail_audit_lines(audit_lines, audit_budget)
+        };
+        let section = format_log_section(header, body, audit_budget);
+        if !section.is_empty() {
+            remaining = remaining.saturating_sub(section.len());
+            sections.push(section);
+        }
+    }
+
+    match (runtime_file, link_file) {
+        (Some((runtime_path, runtime_name, _)), Some((link_path, link_name, link_len))) => {
+            let runtime_header = format!("=== service-runtime ({runtime_name}) ===\n");
+            let link_header = format!("=== link ({link_name}) ===\n");
+            let link_len_usize = usize::try_from(link_len).unwrap_or(usize::MAX);
+            let link_target = (remaining * 3 / 5).min(
+                link_len_usize.saturating_add(link_header.len()),
+            );
+            let runtime_budget = remaining.saturating_sub(link_target).max(remaining * 2 / 5);
+            let runtime_body_budget = runtime_budget.saturating_sub(runtime_header.len());
+            if let Some(body) = read_redacted_log_tail(&runtime_path, runtime_body_budget) {
+                let section = format_log_section(&runtime_header, body, runtime_budget);
+                if !section.is_empty() {
+                    remaining = remaining.saturating_sub(section.len());
+                    sections.push(section);
+                }
+            }
+            let link_body_budget = remaining.saturating_sub(link_header.len());
+            if let Some(body) = read_redacted_log_tail(&link_path, link_body_budget) {
+                let section = format_log_section(&link_header, body, remaining);
+                if !section.is_empty() {
+                    sections.push(section);
+                }
+            }
+        }
+        (Some((runtime_path, runtime_name, _)), None) => {
+            let header = format!("=== service-runtime ({runtime_name}) ===\n");
+            let body_budget = remaining.saturating_sub(header.len());
+            if let Some(body) = read_redacted_log_tail(&runtime_path, body_budget) {
+                let section = format_log_section(&header, body, remaining);
+                if !section.is_empty() {
+                    sections.push(section);
+                }
+            }
+        }
+        (None, Some((link_path, link_name, _))) => {
+            let header = format!("=== link ({link_name}) ===\n");
+            let body_budget = remaining.saturating_sub(header.len());
+            if let Some(body) = read_redacted_log_tail(&link_path, body_budget) {
+                let section = format_log_section(&header, body, remaining);
+                if !section.is_empty() {
+                    sections.push(section);
+                }
+            }
+        }
+        (None, None) => {}
+    }
+
+    sections.concat()
 }
 
 pub(super) fn alias(alias: &Option<String>) -> ApiResult<Option<DeviceAlias>> {
@@ -3185,4 +3529,93 @@ async fn check_admission_decisions(b_first: bool) {
         assert_eq!(node.approve_manual_admission(&b).await.unwrap(), grant);
     }
     reopened.close().await.unwrap();
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn diagnostic_log_merges_and_redacts_runtime_and_link_tails_within_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs_dir = dir.path().join("logs");
+    fs::create_dir_all(&logs_dir).unwrap();
+
+    fs::write(
+        logs_dir.join("service-runtime-100.log"),
+        concat!(
+            "[ts=1 pid=100 level=INFO] SERVICE_RUNNING pipes bound\n",
+            "[ts=2 pid=100 level=WARN] Authorization: Bearer super-secret-bearer-xyz\n",
+            "[ts=3 pid=100 level=WARN] invite=miocube://join/INVITE-SECRET-123\n",
+            "[ts=4 pid=100 level=WARN] relay https://alice:hunter2@relay.example.com:443\n",
+            "[ts=5 pid=100 level=INFO] peer connected lan=192.168.1.20:41234 wan=203.0.113.42:51820\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        logs_dir.join("link-200-100.log"),
+        concat!(
+            "{\"event\":\"link-log-started\",\"unixMs\":200}\n",
+            "{\"event\":\"relay-config\",\"auth_token\":\"relay-tok-999\"}\n",
+            "{\"event\":\"precode-issued\",\"precode\":\"PRECODE-ABC\"}\n",
+            "{\"event\":\"recovery_card\",\"value\":\"REC-999\"}\n",
+            "{\"event\":\"member-ping\",\"lan\":\"192.168.1.20:41234\",\"wan\":\"203.0.113.42:51820\",\"wan6\":\"[2001:db8:abcd:1::9]:51820\"}\n",
+        ),
+    )
+    .unwrap();
+
+    let server = LocalApiServer::new_unconfigured(
+        dir.path().to_owned(),
+        LocalApiHostMode::WindowsService,
+        None,
+        crate::windows_service::leases::LeaseRegistry::new(),
+    );
+    super::append_log(&server.log, "ReadOnly Status ok\n".to_owned());
+
+    let grant = server
+        .control()
+        .authorize(ReadOnly, Request::ExportRedactedLog { max_bytes: Some(4096) })
+        .unwrap();
+    let Response::RedactedLog { text } = server.dispatch(grant, 1, None).await.unwrap() else {
+        panic!("expected RedactedLog response");
+    };
+
+    assert!(text.len() <= 4096);
+    assert!(text.contains("ReadOnly Status ok"));
+    assert!(text.contains("SERVICE_RUNNING pipes bound"));
+    assert!(text.contains("link-log-started"));
+    assert!(text.contains("192.168.1.20:41234"));
+    assert!(text.contains("203.0.x.x:0"));
+    assert!(text.contains("[2001:db8:abcd::]:0"));
+    assert!(text.contains("[redacted]"));
+    for forbidden in [
+        "super-secret-bearer-xyz",
+        "INVITE-SECRET-123",
+        "hunter2",
+        "relay-tok-999",
+        "PRECODE-ABC",
+        "REC-999",
+        "203.0.113.42:51820",
+        "[2001:db8:abcd:1::9]:51820",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "diagnostic log leaked sensitive value `{forbidden}` in:\n{text}"
+        );
+    }
+
+    server.shutdown().await;
+}
+
+#[cfg(test)]
+#[test]
+fn diagnostic_log_sanitization_drops_partial_first_line_and_caps_bytes() {
+    let raw = concat!(
+        "TRUNCATED_SECRET_TAIL_VALUE_DO_NOT_LEAK\n",
+        "Authorization: Bearer leaked-token-777\n",
+        "safe-old-line-0001\n",
+        "safe-newest-line-9999\n",
+    );
+    let sanitized = sanitize_diagnostic_log_bytes(raw.as_bytes(), 64, true);
+    assert!(sanitized.len() <= 64);
+    assert!(!sanitized.contains("TRUNCATED_SECRET_TAIL_VALUE_DO_NOT_LEAK"));
+    assert!(!sanitized.contains("leaked-token-777"));
+    assert!(sanitized.contains("safe-newest-line-9999"));
 }

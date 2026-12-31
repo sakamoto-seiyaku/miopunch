@@ -70,8 +70,8 @@ pub use super::socket::{
 };
 #[cfg(not(wasm_browser))]
 pub use super::socket::{
-    MainSocketH3Response, ObservationValidity, UdpMappingSample, UdpMappingSequence,
-    UdpStunObservation,
+    MainSocketH3Response, MemberHttpsUdpCodec, ObservationValidity, UdpMappingSample,
+    UdpMappingSequence, UdpStunObservation,
 };
 #[cfg(wasm_browser)]
 use crate::address_lookup::PkarrResolver;
@@ -1304,6 +1304,14 @@ impl Endpoint {
             "connecting",
         );
 
+        let mut custom_targets: Vec<iroh_base::CustomAddr> = endpoint_addr
+            .addrs
+            .iter()
+            .filter_map(|addr| match addr {
+                TransportAddr::Custom(custom) => Some(custom.clone()),
+                _ => None,
+            })
+            .collect();
         let mapped_addr = self.inner.resolve_remote(endpoint_addr).await??;
 
         let transport_config = options
@@ -1328,6 +1336,13 @@ impl Endpoint {
             control_route.as_ref(),
             mapped_addr.private_socket_addr(),
         )?;
+        if let Some(crate::socket::transports::Addr::Custom(custom)) =
+            self.to_transport_addr(dest_addr)
+            && !custom_targets.contains(&custom)
+        {
+            custom_targets.push(custom);
+        }
+        let custom_handshake = self.inner.acquire_custom_handshake(custom_targets);
         let server_name = &tls::name::encode(endpoint_id);
         #[cfg(not(wasm_browser))]
         let connect = miocube_ext::connect_with_sender(
@@ -1348,6 +1363,7 @@ impl Endpoint {
             self.clone(),
             endpoint_id,
             options.attempt,
+            custom_handshake,
         ))
     }
 

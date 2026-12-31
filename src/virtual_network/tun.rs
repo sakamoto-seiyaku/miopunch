@@ -504,29 +504,142 @@ fn local_interface_ips(interfaces: HostInterfaces) -> BTreeSet<IpAddr> {
 }
 
 #[cfg(any(target_os = "linux", windows))]
+pub(super) fn is_ipv6_link_local(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+#[cfg(any(target_os = "linux", windows))]
+pub(super) fn is_non_unicast_or_link_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ipv6_link_local(v6)
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+pub(super) fn is_miocube_interface_name(name: &str) -> bool {
+    name.trim().to_ascii_lowercase().starts_with("miocube")
+}
+
+#[cfg(any(target_os = "linux", windows, test))]
+pub(super) fn is_host_route_prefix(ip: IpAddr, len: u8) -> bool {
+    match ip {
+        IpAddr::V4(_) => len == 32,
+        IpAddr::V6(_) => len == 128,
+    }
+}
+
+/// Classifies Windows `GetIpForwardTable2` entries that represent transient
+/// stack/ICMP redirect/PMTU/neighbor host-route cache entries rather than
+/// configured interface subnets.
+#[cfg(any(windows, test))]
+pub(super) fn is_transient_windows_route(
+    ip: IpAddr,
+    len: u8,
+    protocol: i32,
+    origin: i32,
+    valid_lifetime: u32,
+    immortal: bool,
+    autoconfigure: bool,
+) -> bool {
+    // Win32 nldef.h NL_ROUTE_PROTOCOL / NL_ROUTE_ORIGIN numeric ABI values.
+    const MIB_IPPROTO_OTHER: i32 = 1;
+    const MIB_IPPROTO_LOCAL: i32 = 2;
+    const MIB_IPPROTO_ICMP: i32 = 4;
+    const NLRO_WELL_KNOWN: i32 = 1;
+    const NLRO_ROUTER_ADVERTISEMENT: i32 = 3;
+
+    if protocol == MIB_IPPROTO_ICMP {
+        return true;
+    }
+    if !is_host_route_prefix(ip, len) {
+        return false;
+    }
+    autoconfigure
+        || matches!(protocol, MIB_IPPROTO_OTHER | MIB_IPPROTO_LOCAL)
+        || matches!(origin, NLRO_WELL_KNOWN | NLRO_ROUTER_ADVERTISEMENT)
+        || (!immortal && valid_lifetime != u32::MAX)
+}
+
+#[cfg(any(target_os = "linux", windows))]
 fn overlay_interface_prefixes(interfaces: &HostInterfaces) -> Vec<(String, IpAddr, u8)> {
-    interfaces
+    let mut results = BTreeSet::new();
+    for link in interfaces
         .values()
-        .filter(|link| link.up && link.overlay && !link.loopback)
-        .flat_map(|link| {
-            link.addresses
-                .iter()
-                .copied()
-                .chain(link.routes.iter().map(|r| (r.ip, r.len)))
-                .filter_map(|(ip, len)| {
-                    if len == 0 || ip.is_loopback() {
-                        return None;
-                    }
-                    let network = match ip {
-                        IpAddr::V4(ip) => IpAddr::V4(Ipv4Cidr::new(ip, len).ok()?.addr()),
-                        IpAddr::V6(ip) => IpAddr::V6(Ipv6Cidr::new(ip, len).ok()?.addr()),
-                    };
-                    Some((link.name.clone(), network, len))
-                })
+        .filter(|link| {
+            link.up
+                && link.overlay
+                && !link.loopback
+                && !is_miocube_interface_name(&link.name)
         })
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+    {
+        let mut v4_subnets = Vec::new();
+        let mut v6_subnets = Vec::new();
+
+        // Collect genuine configured subnet prefixes (< /32 for IPv4, < /128 for IPv6)
+        // from both interface addresses and routing table entries. Single-host /32 and
+        // /128 routes in `link.routes` (e.g. per-peer Tailscale /32 routes or Windows
+        // PMTU/neighbor /128 cache entries for MioCube's own ULA VIPs) are excluded.
+        for (ip, len) in link
+            .addresses
+            .iter()
+            .copied()
+            .chain(link.routes.iter().map(|r| (r.ip, r.len)))
+        {
+            if len == 0 || is_non_unicast_or_link_local(ip) || is_host_route_prefix(ip, len) {
+                continue;
+            }
+            match ip {
+                IpAddr::V4(v4) => {
+                    if let Ok(cidr) = Ipv4Cidr::new(v4, len) {
+                        v4_subnets.push(cidr);
+                        results.insert((link.name.clone(), IpAddr::V4(cidr.addr()), len));
+                    }
+                }
+                IpAddr::V6(v6) => {
+                    if let Ok(cidr) = Ipv6Cidr::new(v6, len) {
+                        v6_subnets.push(cidr);
+                        results.insert((link.name.clone(), IpAddr::V6(cidr.addr()), len));
+                    }
+                }
+            }
+        }
+
+        // Preserve a foreign overlay's own /32 or /128 local interface address only when
+        // it is not already covered by a broader subnet on the same link and is not a
+        // MioCube own-ULA address.
+        for &(ip, len) in &link.addresses {
+            if !is_host_route_prefix(ip, len) || is_non_unicast_or_link_local(ip) {
+                continue;
+            }
+            match ip {
+                IpAddr::V4(v4) => {
+                    if !v4_subnets.iter().any(|cidr| cidr.contains_ip(v4)) {
+                        results.insert((link.name.clone(), IpAddr::V4(v4), 32));
+                    }
+                }
+                IpAddr::V6(v6) => {
+                    if !iroh::address_scope::is_excluded_virtual_ip(IpAddr::V6(v6))
+                        && !v6_subnets.iter().any(|cidr| cidr.contains_ip(v6))
+                    {
+                        results.insert((link.name.clone(), IpAddr::V6(v6), 128));
+                    }
+                }
+            }
+        }
+    }
+    results.into_iter().collect()
 }
 
 #[derive(Default)]
@@ -1231,5 +1344,229 @@ mod tests {
             io::ErrorKind::BrokenPipe
         );
         assert!(roaming.changed().await.is_err());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn overlay_prefixes_filter_own_ula_host_routes_peer_host_noise_and_own_adapter() {
+        use iroh::address_scope::{
+            VirtualNetworkExclusionSpec, register_virtual_network_exclusion,
+        };
+
+        let own_ula: Ipv6Cidr = "fd39:5434:ddb1::/48".parse().unwrap();
+        let _guard = register_virtual_network_exclusion(VirtualNetworkExclusionSpec {
+            interface_names: vec!["MioCube".into()],
+            interface_indices: vec![99],
+            ipv4_cidrs: vec![("100.64.0.0".parse().unwrap(), 10)],
+            ipv6_cidrs: vec![(own_ula.addr(), own_ula.prefix_len())],
+        });
+
+        let own_adapter = HostInterface {
+            name: "MioCube".into(),
+            index: 99,
+            up: true,
+            overlay: true,
+            addresses: vec![
+                ("100.64.0.1".parse().unwrap(), 10),
+                ("fd39:5434:ddb1::1".parse().unwrap(), 48),
+            ],
+            ..HostInterface::default()
+        };
+        let default_vpn = HostInterface {
+            name: "Ethernet 2".into(),
+            index: 12,
+            up: true,
+            overlay: true,
+            addresses: vec![
+                ("198.18.0.1".parse().unwrap(), 30),
+                ("fe80::1".parse().unwrap(), 64),
+                ("fd39:5434:ddb1::9999".parse().unwrap(), 128),
+            ],
+            routes: vec![
+                // Windows dynamic/PMTU /128 entries for MioCube's own ULA peer VIPs.
+                HostRoute {
+                    ip: "fd39:5434:ddb1::2d14:21c8:bfba:8744".parse().unwrap(),
+                    len: 128,
+                    on_link: true,
+                    metric: 10,
+                },
+                HostRoute {
+                    ip: "fd39:5434:ddb1::36be:1111:2222:3333".parse().unwrap(),
+                    len: 128,
+                    on_link: true,
+                    metric: 10,
+                },
+                // Multicast & link-local noise must also be dropped.
+                HostRoute {
+                    ip: "ff02::1".parse().unwrap(),
+                    len: 128,
+                    on_link: true,
+                    metric: 1,
+                },
+                HostRoute {
+                    ip: "224.0.0.0".parse().unwrap(),
+                    len: 4,
+                    on_link: true,
+                    metric: 1,
+                },
+            ],
+            ..HostInterface::default()
+        };
+        let tailscale_peers_only = HostInterface {
+            name: "Tailscale".into(),
+            index: 15,
+            up: true,
+            overlay: true,
+            addresses: vec![("100.77.1.2".parse().unwrap(), 32)],
+            routes: vec![
+                // Genuine subnet route covers the local /32 address and per-peer /32 routes.
+                HostRoute {
+                    ip: "100.64.0.0".parse().unwrap(),
+                    len: 10,
+                    on_link: true,
+                    metric: 5,
+                },
+                HostRoute {
+                    ip: "100.64.1.10".parse().unwrap(),
+                    len: 32,
+                    on_link: true,
+                    metric: 5,
+                },
+                HostRoute {
+                    ip: "100.125.9.8".parse().unwrap(),
+                    len: 32,
+                    on_link: true,
+                    metric: 5,
+                },
+            ],
+            ..HostInterface::default()
+        };
+        let conflicting_vpn = HostInterface {
+            name: "CorpVPN".into(),
+            index: 16,
+            up: true,
+            overlay: true,
+            routes: vec![HostRoute {
+                ip: "fd39:5434:ddb1:1::".parse().unwrap(),
+                len: 64,
+                on_link: false,
+                metric: 20,
+            }],
+            ..HostInterface::default()
+        };
+
+        let interfaces = HostInterfaces::from([
+            (99, own_adapter),
+            (12, default_vpn),
+            (15, tailscale_peers_only),
+            (16, conflicting_vpn),
+        ]);
+        let prefixes = overlay_interface_prefixes(&interfaces);
+
+        // Own adapter, own-ULA /128 host routes, multicast/link-local, and /32 peer noise are absent.
+        assert!(!prefixes.iter().any(|(name, _, _)| name == "MioCube"));
+        assert!(
+            !prefixes
+                .iter()
+                .any(|(name, _, len)| name == "Ethernet 2" && *len == 128)
+        );
+        assert!(
+            !prefixes
+                .iter()
+                .any(|(name, _, len)| name == "Tailscale" && *len == 32)
+        );
+
+        // Genuine configured overlay subnets remain intact for conflict detection.
+        assert_eq!(
+            prefixes,
+            vec![
+                ("CorpVPN".into(), "fd39:5434:ddb1:1::".parse().unwrap(), 64),
+                ("Ethernet 2".into(), "198.18.0.0".parse().unwrap(), 30),
+                ("Tailscale".into(), "100.64.0.0".parse().unwrap(), 10),
+            ]
+        );
+    }
+
+    #[test]
+    fn transient_windows_route_filter_rejects_dynamic_host_cache_but_keeps_subnets() {
+        let ula_host: IpAddr = "fd39:5434:ddb1::2d14:21c8:bfba:8744".parse().unwrap();
+        let v4_host: IpAddr = "100.64.0.5".parse().unwrap();
+        let v4_subnet: IpAddr = "100.64.0.0".parse().unwrap();
+        let v6_subnet: IpAddr = "fd39:5434:ddb1::".parse().unwrap();
+
+        // ICMP redirect routes are always transient regardless of prefix length.
+        assert!(is_transient_windows_route(
+            ula_host,
+            128,
+            4,
+            0,
+            u32::MAX,
+            true,
+            false
+        ));
+        assert!(is_transient_windows_route(
+            v4_subnet,
+            24,
+            4,
+            0,
+            u32::MAX,
+            true,
+            false
+        ));
+
+        // Finite-lifetime, local, autoconfigured, or RA-origin /128 & /32 host routes are transient.
+        assert!(is_transient_windows_route(
+            ula_host, 128, 3, 0, 3600, false, false
+        ));
+        assert!(is_transient_windows_route(
+            ula_host,
+            128,
+            2,
+            0,
+            u32::MAX,
+            true,
+            false
+        ));
+        assert!(is_transient_windows_route(
+            v4_host,
+            32,
+            3,
+            1,
+            u32::MAX,
+            true,
+            false
+        ));
+        assert!(is_transient_windows_route(
+            ula_host,
+            128,
+            3,
+            0,
+            u32::MAX,
+            true,
+            true
+        ));
+
+        // Static configured subnets and DHCP/RA subnets with finite lifetimes are preserved.
+        assert!(!is_transient_windows_route(
+            v4_subnet,
+            10,
+            3,
+            0,
+            u32::MAX,
+            true,
+            false
+        ));
+        assert!(!is_transient_windows_route(
+            v6_subnet, 64, 3, 3, 1800, false, true
+        ));
+        assert!(!is_transient_windows_route(
+            v4_host,
+            32,
+            3,
+            0,
+            u32::MAX,
+            true,
+            false
+        ));
     }
 }

@@ -1884,7 +1884,8 @@ async fn stream_row_distinguishes_eligible_session_saved_master_and_installed_ho
     let saved = row(&client, SessionKind::Headless).await;
     assert!(!saved.supported && saved.enabled);
     assert_eq!(saved.active, Some(false));
-    assert_eq!(saved.peer_rules.get(&peer), Some(&true));
+    assert!(saved.members_default_allow);
+    assert_eq!(saved.peer_rules.get(&peer), None);
     let eligible = row(&client, SessionKind::X11).await;
     assert!(eligible.supported && eligible.enabled);
     assert_eq!(eligible.active, Some(false));
@@ -1902,7 +1903,8 @@ async fn stream_row_distinguishes_eligible_session_saved_master_and_installed_ho
     let detached = row(&client, SessionKind::Headless).await;
     assert!(detached.supported && !detached.enabled);
     assert_eq!(detached.active, Some(false));
-    assert_eq!(detached.peer_rules.get(&peer), Some(&true));
+    assert!(detached.members_default_allow);
+    assert_eq!(detached.peer_rules.get(&peer), None);
     client.close().await.unwrap();
 }
 
@@ -2907,7 +2909,9 @@ async fn desktop_input_replaces_legacy_exceptions_only_for_other_members() {
             .await
             .unwrap()
             .rule;
-        assert_eq!(rule.allowed.contains(&peer), allowed);
+        assert!(rule.members);
+        assert!(rule.allowed.is_empty());
+        assert_eq!(rule.allows_member(peer), allowed);
         assert_eq!(rule.denied.contains(&peer), !allowed);
         assert!(!rule.guests);
     }

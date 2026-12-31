@@ -1167,6 +1167,13 @@ pub struct LocalApiPeerDto {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LocalApiHttpsObservationDto {
+    pub url: String,
+    pub protocol: String,
+    pub address: std::net::SocketAddr,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LocalApiNetcheckDto {
     pub captured_at_unix_ms: u64,
     pub udp_available: bool,
@@ -1181,6 +1188,8 @@ pub struct LocalApiNetcheckDto {
     pub pcp: Option<bool>,
     pub preferred_relay: Option<String>,
     pub relays: Vec<LocalApiRelayLatencyDto>,
+    #[serde(default)]
+    pub https_observations: Vec<LocalApiHttpsObservationDto>,
     pub captive_portal_suspected: Option<bool>,
     pub summary_zh: String,
     pub summary_code: LocalApiNetcheckSummary,
@@ -1200,6 +1209,14 @@ pub struct LocalApiRelayLatencyDto {
     #[serde(flatten)]
     pub probe: RelayProbeOutcome,
     pub preferred: bool,
+    /// True when this relay origin already holds an active live endpoint session
+    /// (`probe` reflects 1-RTT live session latency rather than cold setup).
+    #[serde(default)]
+    pub session_active: bool,
+    /// Optional cold TCP+TLS+HTTP first-request setup time in milliseconds when
+    /// an HTTP probe was executed, separated from calibrated steady-state `rtt_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_handshake_rtt_ms: Option<u64>,
 }
 
 /// Evidence for one origin, shared by all entries for that origin.
@@ -1557,6 +1574,8 @@ mod tests {
                 url: "https://relay.example".into(),
                 probe,
                 preferred: reachable == Some(true),
+                session_active: false,
+                cold_handshake_rtt_ms: None,
             };
             let json = serde_json::to_value(&row).unwrap();
             assert_eq!(probe.reachable(), reachable);
@@ -1717,5 +1736,39 @@ mod tests {
             ..same_provider
         };
         assert_eq!(bare.resolve(Some(a), [both]), Ok(first));
+    }
+
+    #[test]
+    fn netcheck_dto_defaults_missing_https_observations_and_round_trips() {
+        let legacy = serde_json::json!({
+            "captured_at_unix_ms": 1234,
+            "udp_available": true,
+            "local_ipv4": true,
+            "local_ipv6": false,
+            "ipv4": null,
+            "ipv6": null,
+            "mapping_varies_by_dest_ip": null,
+            "hairpinning": null,
+            "upnp": null,
+            "nat_pmp": null,
+            "pcp": null,
+            "preferred_relay": null,
+            "relays": [],
+            "captive_portal_suspected": null,
+            "summary_zh": "ok",
+            "summary_code": "direct_ready",
+            "diagnostics_redacted": true
+        });
+        let mut decoded: LocalApiNetcheckDto = serde_json::from_value(legacy).unwrap();
+        assert!(decoded.https_observations.is_empty());
+
+        decoded.https_observations.push(LocalApiHttpsObservationDto {
+            url: "https://observe.jasper1024.com".into(),
+            protocol: "udp_http3".into(),
+            address: "203.0.113.10:41641".parse().unwrap(),
+        });
+        let wire = serde_json::to_value(&decoded).unwrap();
+        let reparsed: LocalApiNetcheckDto = serde_json::from_value(wire).unwrap();
+        assert_eq!(reparsed, decoded);
     }
 }

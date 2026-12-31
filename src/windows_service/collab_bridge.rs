@@ -1800,10 +1800,632 @@ struct CollabHubState {
     handlers: Vec<Arc<dyn CollabSubsystemHandler>>,
 }
 
+/// Launch mode for the Session-N Medium-IL `UserCompanion` process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompanionLaunchMode {
+    /// Background system-tray resident companion (`--tray`), never popping the main window.
+    Tray,
+    /// Interactive desktop launch opening the main NSH window.
+    Interactive,
+}
+
+/// Builds the Windows command line for launching `MioCube-Onboarding.exe` in
+/// either tray-resident or interactive mode.
+pub fn companion_launch_command_line(
+    exe_path: &std::path::Path,
+    mode: CompanionLaunchMode,
+) -> String {
+    let raw = exe_path.to_string_lossy();
+    let mut quoted = String::with_capacity(raw.len() + 12);
+    quoted.push('"');
+    let mut backslashes = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    quoted.push('\\');
+                }
+                quoted.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    quoted.push('\\');
+                }
+                backslashes = 0;
+                quoted.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        quoted.push('\\');
+    }
+    quoted.push('"');
+    if matches!(mode, CompanionLaunchMode::Tray) {
+        quoted.push_str(" --tray");
+    }
+    quoted
+}
+
+/// Returns true only when the current process is the real Windows Session-0
+/// `MioCube-Onboarding.exe --service` host (never unit tests, CLI, or standalone).
+#[cfg(any(windows, test))]
+pub(crate) fn is_service_host_process(
+    exe_name: Option<&str>,
+    args: &[String],
+    in_session_zero: bool,
+) -> bool {
+    in_session_zero
+        && exe_name.is_some_and(|name| name.eq_ignore_ascii_case("MioCube-Onboarding.exe"))
+        && args.iter().any(|arg| arg == "--service")
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecoveryDecision {
+    WaitAttached,
+    SkipSuspended,
+    SkipNoActiveSession,
+    Backoff(Duration),
+    LaunchNow { session_id: u32 },
+}
+
+/// Deterministic backoff & eligibility policy for Session-0 automatic
+/// Session-N Medium-IL `UserCompanion --tray` recovery.
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CompanionRecoveryPolicy {
+    last_session: Option<u32>,
+    consecutive_failures: u32,
+}
+
+#[cfg(any(windows, test))]
+impl CompanionRecoveryPolicy {
+    const BASE_BACKOFF_SECS: u64 = 10;
+    const MAX_BACKOFF_SECS: u64 = 300;
+
+    pub(crate) fn evaluate(
+        &mut self,
+        attached: bool,
+        suspended_by_tray_quit: bool,
+        active_session: Option<u32>,
+        backoff_remaining: Duration,
+    ) -> RecoveryDecision {
+        if attached {
+            self.consecutive_failures = 0;
+            self.last_session = active_session;
+            return RecoveryDecision::WaitAttached;
+        }
+        if suspended_by_tray_quit {
+            return RecoveryDecision::SkipSuspended;
+        }
+        let Some(session_id) = active_session.filter(|&sid| sid != 0 && sid != u32::MAX) else {
+            self.last_session = None;
+            return RecoveryDecision::SkipNoActiveSession;
+        };
+        if self.last_session != Some(session_id) {
+            self.last_session = Some(session_id);
+            self.consecutive_failures = 0;
+            return RecoveryDecision::LaunchNow { session_id };
+        }
+        if !backoff_remaining.is_zero() {
+            return RecoveryDecision::Backoff(backoff_remaining);
+        }
+        RecoveryDecision::LaunchNow { session_id }
+    }
+
+    pub(crate) fn record_attempt_failed(&mut self) -> Duration {
+        let exp = self.consecutive_failures.min(5);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let secs = Self::BASE_BACKOFF_SECS
+            .saturating_mul(1u64 << exp)
+            .min(Self::MAX_BACKOFF_SECS);
+        Duration::from_secs(secs)
+    }
+
+    pub(crate) fn record_attached(&mut self) {
+        self.consecutive_failures = 0;
+    }
+}
+
+#[cfg(windows)]
+mod companion_launcher {
+    use super::{
+        CollabAttachment, CompanionLaunchMode, CompanionRecoveryPolicy, RecoveryDecision,
+        companion_launch_command_line, is_service_host_process,
+    };
+    use std::{
+        ffi::c_void,
+        io,
+        os::windows::ffi::OsStrExt,
+        path::{Path, PathBuf},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+    use tokio::sync::watch;
+    use tracing::{debug, info, warn};
+    use windows::{
+        Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            Security::{
+                DuplicateTokenEx, SecurityImpersonation, TOKEN_ACCESS_MASK, TokenPrimary,
+            },
+            System::{
+                RemoteDesktop::{
+                    ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
+                    WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
+                    WTSQueryUserToken,
+                },
+                SystemServices::MAXIMUM_ALLOWED,
+                Threading::{
+                    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, PROCESS_INFORMATION,
+                    STARTUPINFOW,
+                },
+            },
+        },
+        core::{PCWSTR, PWSTR},
+    };
+    use windows_sys::Win32::{
+        Security::{
+            GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION,
+            TOKEN_LINKED_TOKEN, TOKEN_MANDATORY_LABEL, TokenElevation, TokenIntegrityLevel,
+            TokenLinkedToken,
+        },
+        System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
+    };
+
+    const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
+    const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000;
+    const INITIAL_ATTACH_GRACE: Duration = Duration::from_secs(2);
+    const CONNECT_WAIT_BUDGET: Duration = Duration::from_secs(15);
+    const IDLE_SESSION_POLL: Duration = Duration::from_secs(5);
+    const SUSPENDED_POLL: Duration = Duration::from_secs(10);
+
+    struct HandleGuard(HANDLE);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` is an owned Win32 kernel handle.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct WtsMemGuard(*mut c_void);
+
+    impl Drop for WtsMemGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `WTSEnumerateSessionsW`.
+                unsafe { WTSFreeMemory(self.0) };
+            }
+        }
+    }
+
+    struct EnvBlockGuard(*mut c_void);
+
+    impl Drop for EnvBlockGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `CreateEnvironmentBlock`.
+                unsafe {
+                    let _ = DestroyEnvironmentBlock(self.0);
+                }
+            }
+        }
+    }
+
+    fn encode_wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn is_session_zero() -> bool {
+        let mut session_id = 0u32;
+        // SAFETY: queries the current process's WTS session ID.
+        unsafe {
+            ProcessIdToSessionId(std::process::id(), &mut session_id).is_ok() && session_id == 0
+        }
+    }
+
+    pub(super) fn service_host_exe_for_auto_recovery() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let exe_name = exe.file_name().and_then(|n| n.to_str());
+        let args: Vec<String> = std::env::args().collect();
+        if is_service_host_process(exe_name, &args, is_session_zero()) {
+            Some(exe)
+        } else {
+            None
+        }
+    }
+
+    fn acquire_active_user_session_token() -> io::Result<(u32, HandleGuard)> {
+        // 1. Prefer the active interactive console session.
+        // SAFETY: `WTSGetActiveConsoleSessionId` takes no arguments.
+        let console_sid = unsafe { WTSGetActiveConsoleSessionId() };
+        if console_sid != 0 && console_sid != u32::MAX {
+            let mut raw_token = HANDLE::default();
+            // SAFETY: `WTSQueryUserToken` writes an owned token handle on success.
+            if unsafe { WTSQueryUserToken(console_sid, &mut raw_token).is_ok() }
+                && !raw_token.is_invalid()
+            {
+                return Ok((console_sid, HandleGuard(raw_token)));
+            }
+        }
+
+        // 2. Fallback: first WTSActive non-Session-0 user session with a live user token.
+        let mut sessions_ptr: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
+        let mut count = 0u32;
+        // SAFETY: `WTSEnumerateSessionsW` allocates `sessions_ptr` freed by `WtsMemGuard`.
+        if unsafe {
+            WTSEnumerateSessionsW(
+                Some(WTS_CURRENT_SERVER_HANDLE),
+                0,
+                1,
+                &mut sessions_ptr,
+                &mut count,
+            )
+            .is_ok()
+        } && !sessions_ptr.is_null()
+        {
+            let _mem = WtsMemGuard(sessions_ptr.cast::<c_void>());
+            // SAFETY: `sessions_ptr` points to `count` valid `WTS_SESSION_INFOW` entries.
+            let sessions = unsafe { std::slice::from_raw_parts(sessions_ptr, count as usize) };
+            for session in sessions {
+                if session.SessionId == 0 || session.State != WTSActive {
+                    continue;
+                }
+                let mut raw_token = HANDLE::default();
+                // SAFETY: `WTSQueryUserToken` writes an owned token handle on success.
+                if unsafe { WTSQueryUserToken(session.SessionId, &mut raw_token).is_ok() }
+                    && !raw_token.is_invalid()
+                {
+                    return Ok((session.SessionId, HandleGuard(raw_token)));
+                }
+            }
+        }
+
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no active logged-in interactive Windows user session",
+        ))
+    }
+
+    fn probe_active_console_session() -> Option<u32> {
+        acquire_active_user_session_token().ok().map(|(sid, _)| sid)
+    }
+
+    fn token_is_elevated(token: HANDLE) -> io::Result<bool> {
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut needed = 0u32;
+        // SAFETY: `elevation` is a writable `TOKEN_ELEVATION` struct.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenElevation,
+                (&raw mut elevation).cast(),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(elevation.TokenIsElevated != 0)
+    }
+
+    fn token_is_medium_integrity(token: HANDLE) -> bool {
+        let mut bytes = [0usize; 64];
+        let mut len = 0u32;
+        // SAFETY: `bytes` is aligned and large enough for a mandatory integrity SID label.
+        unsafe {
+            let ok = GetTokenInformation(
+                token.0,
+                TokenIntegrityLevel,
+                bytes.as_mut_ptr().cast(),
+                std::mem::size_of_val(&bytes) as u32,
+                &mut len,
+            );
+            if ok == 0 {
+                return false;
+            }
+            let sid = (*bytes.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+            if sid.is_null() {
+                return false;
+            }
+            let count = *GetSidSubAuthorityCount(sid);
+            count > 0
+                && (SECURITY_MANDATORY_MEDIUM_RID..SECURITY_MANDATORY_HIGH_RID)
+                    .contains(&*GetSidSubAuthority(sid, u32::from(count - 1)))
+        }
+    }
+
+    fn resolve_medium_il_primary_token(user_token: HandleGuard) -> io::Result<HandleGuard> {
+        let candidate = if token_is_elevated(user_token.0)? {
+            let mut linked = TOKEN_LINKED_TOKEN {
+                LinkedToken: std::ptr::null_mut(),
+            };
+            let mut needed = 0u32;
+            // SAFETY: queries the UAC-filtered non-elevated linked token if one exists.
+            let ok = unsafe {
+                GetTokenInformation(
+                    user_token.0.0,
+                    TokenLinkedToken,
+                    (&raw mut linked).cast(),
+                    size_of::<TOKEN_LINKED_TOKEN>() as u32,
+                    &mut needed,
+                )
+            };
+            if ok == 0 || linked.LinkedToken.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing to launch elevated UserCompanion without a filtered Medium-IL token",
+                ));
+            }
+            HandleGuard(HANDLE(linked.LinkedToken))
+        } else {
+            user_token
+        };
+
+        if token_is_elevated(candidate.0)? || !token_is_medium_integrity(candidate.0) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to launch non-Medium-IL UserCompanion",
+            ));
+        }
+
+        let mut primary_raw = HANDLE::default();
+        // SAFETY: duplicates the verified Medium-IL user token into a primary token.
+        unsafe {
+            DuplicateTokenEx(
+                candidate.0,
+                TOKEN_ACCESS_MASK(MAXIMUM_ALLOWED),
+                None,
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut primary_raw,
+            )
+        }
+        .map_err(|err| io::Error::other(format!("DuplicateTokenEx(TokenPrimary) failed: {err}")))?;
+        Ok(HandleGuard(primary_raw))
+    }
+
+    /// Launches `MioCube-Onboarding.exe` (`--tray` or interactive) inside the
+    /// active logged-in interactive Windows user session strictly at Medium
+    /// Integrity Level using `WTSQueryUserToken` (never the `SYSTEM` token).
+    ///
+    /// Returns `Err(ErrorKind::NotFound)` when no interactive user is logged in.
+    pub fn launch_user_companion_in_active_session(
+        exe_path: &Path,
+        mode: CompanionLaunchMode,
+    ) -> io::Result<u32> {
+        let (session_id, user_token) = acquire_active_user_session_token()?;
+        let primary_token = resolve_medium_il_primary_token(user_token)?;
+
+        let mut env_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: builds the target user's clean environment block without inheriting SYSTEM env.
+        if unsafe { CreateEnvironmentBlock(&mut env_ptr, primary_token.0.0, 0) } == 0
+            || env_ptr.is_null()
+        {
+            return Err(io::Error::other(format!(
+                "CreateEnvironmentBlock(session={session_id}) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        let env_block = EnvBlockGuard(env_ptr);
+
+        let exe_wide: Vec<u16> = exe_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut cmdline_wide = encode_wide(&companion_launch_command_line(exe_path, mode));
+        let cwd_wide: Vec<u16> = exe_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut desktop_wide = encode_wide(r"winsta0\default");
+
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop_wide.as_mut_ptr()),
+            ..Default::default()
+        };
+        let mut process_info = PROCESS_INFORMATION::default();
+        // SAFETY: all wide buffers and handles remain live for the duration of `CreateProcessAsUserW`.
+        unsafe {
+            CreateProcessAsUserW(
+                Some(primary_token.0),
+                PCWSTR(exe_wide.as_ptr()),
+                Some(PWSTR(cmdline_wide.as_mut_ptr())),
+                None,
+                None,
+                false,
+                CREATE_UNICODE_ENVIRONMENT,
+                Some(env_block.0 as *const c_void),
+                PCWSTR(cwd_wide.as_ptr()),
+                &startup,
+                &mut process_info,
+            )
+        }
+        .map_err(|err| {
+            io::Error::other(format!(
+                "CreateProcessAsUserW(UserCompanion, session={session_id}) failed: {err}"
+            ))
+        })?;
+
+        let pid = process_info.dwProcessId;
+        let _thread = HandleGuard(process_info.hThread);
+        let _process = HandleGuard(process_info.hProcess);
+        info!(
+            pid,
+            session_id,
+            ?mode,
+            "launched Medium-IL UserCompanion in active user session"
+        );
+        Ok(pid)
+    }
+
+    pub(super) async fn companion_recovery_loop(
+        exe_path: PathBuf,
+        mut attachment_rx: watch::Receiver<Option<CollabAttachment>>,
+        notifications_suspended: Arc<AtomicBool>,
+    ) {
+        let mut policy = CompanionRecoveryPolicy::default();
+        let mut next_retry_at: Option<Instant> = None;
+
+        // Give logon autostart (`HKLM\...\Run\MioCube`) or the installer a brief
+        // head start to attach Conn #3 before Session 0 spawns a recovery `--tray`.
+        tokio::select! {
+            res = attachment_rx.changed() => {
+                if res.is_err() {
+                    return;
+                }
+            }
+            _ = tokio::time::sleep(INITIAL_ATTACH_GRACE) => {}
+        }
+
+        loop {
+            let attached = attachment_rx.borrow_and_update().is_some();
+            let suspended = notifications_suspended.load(Ordering::Acquire);
+            let active_session = if attached || suspended {
+                None
+            } else {
+                tokio::task::spawn_blocking(probe_active_console_session)
+                    .await
+                    .ok()
+                    .flatten()
+            };
+            let backoff_remaining = next_retry_at
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::ZERO);
+
+            match policy.evaluate(attached, suspended, active_session, backoff_remaining) {
+                RecoveryDecision::WaitAttached => {
+                    next_retry_at = None;
+                    if attachment_rx.changed().await.is_err() {
+                        return;
+                    }
+                }
+                RecoveryDecision::SkipSuspended => {
+                    tokio::select! {
+                        res = attachment_rx.changed() => {
+                            if res.is_err() {
+                                return;
+                            }
+                        }
+                        _ = tokio::time::sleep(SUSPENDED_POLL) => {}
+                    }
+                }
+                RecoveryDecision::SkipNoActiveSession => {
+                    next_retry_at = None;
+                    tokio::select! {
+                        res = attachment_rx.changed() => {
+                            if res.is_err() {
+                                return;
+                            }
+                        }
+                        _ = tokio::time::sleep(IDLE_SESSION_POLL) => {}
+                    }
+                }
+                RecoveryDecision::Backoff(wait) => {
+                    tokio::select! {
+                        res = attachment_rx.changed() => {
+                            if res.is_err() {
+                                return;
+                            }
+                        }
+                        _ = tokio::time::sleep(wait.min(IDLE_SESSION_POLL)) => {}
+                    }
+                }
+                RecoveryDecision::LaunchNow { session_id } => {
+                    let exe = exe_path.clone();
+                    let launch_res = tokio::task::spawn_blocking(move || {
+                        launch_user_companion_in_active_session(&exe, CompanionLaunchMode::Tray)
+                    })
+                    .await;
+                    match launch_res {
+                        Ok(Ok(pid)) => {
+                            debug!(
+                                pid,
+                                session_id,
+                                "waiting for recovered UserCompanion Conn #3 attachment"
+                            );
+                            let deadline = tokio::time::Instant::now() + CONNECT_WAIT_BUDGET;
+                            let mut connected = attachment_rx.borrow_and_update().is_some();
+                            while !connected {
+                                match tokio::time::timeout_at(deadline, attachment_rx.changed())
+                                    .await
+                                {
+                                    Ok(Ok(())) => {
+                                        connected = attachment_rx.borrow_and_update().is_some();
+                                    }
+                                    Ok(Err(_)) => return,
+                                    Err(_) => break,
+                                }
+                            }
+                            if connected {
+                                policy.record_attached();
+                                next_retry_at = None;
+                            } else {
+                                let delay = policy.record_attempt_failed();
+                                next_retry_at = Some(Instant::now() + delay);
+                                warn!(
+                                    session_id,
+                                    retry_in_secs = delay.as_secs(),
+                                    "recovered UserCompanion did not attach Conn #3 within budget"
+                                );
+                            }
+                        }
+                        Ok(Err(err)) if err.kind() == io::ErrorKind::NotFound => {
+                            next_retry_at = None;
+                            tokio::time::sleep(IDLE_SESSION_POLL).await;
+                        }
+                        Ok(Err(err)) => {
+                            let delay = policy.record_attempt_failed();
+                            next_retry_at = Some(Instant::now() + delay);
+                            warn!(
+                                session_id,
+                                error = %err,
+                                retry_in_secs = delay.as_secs(),
+                                "failed to auto-launch Medium-IL UserCompanion"
+                            );
+                        }
+                        Err(err) => {
+                            let delay = policy.record_attempt_failed();
+                            next_retry_at = Some(Instant::now() + delay);
+                            warn!(
+                                session_id,
+                                error = %err,
+                                retry_in_secs = delay.as_secs(),
+                                "UserCompanion launcher task failed"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use companion_launcher::launch_user_companion_in_active_session;
+
 /// Service-side (Session 0) manager for the active Conn #3 (`PipeRole::UserCollab`)
 /// bridge with generation-fenced attach/detach and `<= 2s` teardown.
 pub struct CollabHub {
-    notifications_suspended: AtomicBool,
+    notifications_suspended: Arc<AtomicBool>,
+    #[cfg(windows)]
+    recovery_started: AtomicBool,
     next_bridge_id: AtomicU64,
     state: Mutex<CollabHubState>,
     lifecycle: Mutex<()>,
@@ -1820,7 +2442,9 @@ impl CollabHub {
     pub fn new() -> Self {
         let (attachment_tx, _) = watch::channel(None);
         Self {
-            notifications_suspended: AtomicBool::new(false),
+            notifications_suspended: Arc::new(AtomicBool::new(false)),
+            #[cfg(windows)]
+            recovery_started: AtomicBool::new(false),
             next_bridge_id: AtomicU64::new(1),
             state: Mutex::new(CollabHubState::default()),
             lifecycle: Mutex::new(()),
@@ -1828,9 +2452,31 @@ impl CollabHub {
         }
     }
 
+    #[cfg(windows)]
+    fn maybe_start_companion_recovery(&self) {
+        if self.recovery_started.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(exe_path) = companion_launcher::service_host_exe_for_auto_recovery() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self.recovery_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let rx = self.attachment_tx.subscribe();
+        let suspended = Arc::clone(&self.notifications_suspended);
+        handle.spawn(companion_launcher::companion_recovery_loop(
+            exe_path, rx, suspended,
+        ));
+    }
+
     /// Registers a subsystem handler (`ServiceClipboardHost`, `CompanionDesktopDragHost`, etc.).
     /// If a Conn #3 bridge is already attached, immediately invokes `on_attach`.
     pub fn register_handler(&self, handler: Arc<dyn CollabSubsystemHandler>) {
+        let provides_notifications = handler.capabilities().contains(&CAP_NOTIFICATIONS_V1);
         let _lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let current = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1846,6 +2492,12 @@ impl CollabHub {
         if let Some(attachment) = current {
             handler.on_attach(&attachment);
         }
+        #[cfg(windows)]
+        if provides_notifications {
+            self.maybe_start_companion_recovery();
+        }
+        #[cfg(not(windows))]
+        let _ = provides_notifications;
     }
 
     pub(crate) fn clipboard_snapshot(&self, bridge_id: u64) -> Option<CollabControl> {
@@ -3481,5 +4133,103 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         assert_eq!(reasons, vec!["reader_error".to_owned()]);
+    }
+
+    #[test]
+    fn companion_launch_command_line_formats_tray_and_interactive_modes() {
+        let exe = std::path::Path::new(r"C:\Program Files\MioCube\MioCube-Onboarding.exe");
+        assert_eq!(
+            companion_launch_command_line(exe, CompanionLaunchMode::Tray),
+            r#""C:\Program Files\MioCube\MioCube-Onboarding.exe" --tray"#
+        );
+        assert_eq!(
+            companion_launch_command_line(exe, CompanionLaunchMode::Interactive),
+            r#""C:\Program Files\MioCube\MioCube-Onboarding.exe""#
+        );
+    }
+
+    #[test]
+    fn service_host_detection_gates_auto_recovery_to_session_zero_service_only() {
+        let svc_args = vec!["MioCube-Onboarding.exe".into(), "--service".into()];
+        let tray_args = vec!["MioCube-Onboarding.exe".into(), "--tray".into()];
+        assert!(is_service_host_process(
+            Some("MioCube-Onboarding.exe"),
+            &svc_args,
+            true
+        ));
+        assert!(is_service_host_process(
+            Some("miocube-onboarding.exe"),
+            &svc_args,
+            true
+        ));
+        assert!(!is_service_host_process(
+            Some("MioCube-Onboarding.exe"),
+            &svc_args,
+            false
+        ));
+        assert!(!is_service_host_process(
+            Some("MioCube-Onboarding.exe"),
+            &tray_args,
+            true
+        ));
+        assert!(!is_service_host_process(
+            Some("miocube-native-test.exe"),
+            &svc_args,
+            true
+        ));
+    }
+
+    #[test]
+    fn companion_recovery_policy_handles_headless_tray_quit_and_backoff_resets() {
+        let mut policy = CompanionRecoveryPolicy::default();
+
+        // Headless / no active interactive user session skips cleanly without error.
+        assert_eq!(
+            policy.evaluate(false, false, None, Duration::ZERO),
+            RecoveryDecision::SkipNoActiveSession
+        );
+        assert_eq!(
+            policy.evaluate(false, false, Some(0), Duration::ZERO),
+            RecoveryDecision::SkipNoActiveSession
+        );
+        assert_eq!(
+            policy.evaluate(false, false, Some(u32::MAX), Duration::ZERO),
+            RecoveryDecision::SkipNoActiveSession
+        );
+
+        // Explicit Quit Tray suspends auto-relaunch even when Session 1 is active.
+        assert_eq!(
+            policy.evaluate(false, true, Some(1), Duration::ZERO),
+            RecoveryDecision::SkipSuspended
+        );
+
+        // Active user session without Conn #3 launches immediately, then backs off on failure.
+        assert_eq!(
+            policy.evaluate(false, false, Some(1), Duration::ZERO),
+            RecoveryDecision::LaunchNow { session_id: 1 }
+        );
+        let d1 = policy.record_attempt_failed();
+        let d2 = policy.record_attempt_failed();
+        assert_eq!(d1, Duration::from_secs(10));
+        assert_eq!(d2, Duration::from_secs(20));
+        assert_eq!(
+            policy.evaluate(false, false, Some(1), Duration::from_secs(5)),
+            RecoveryDecision::Backoff(Duration::from_secs(5))
+        );
+
+        // Switching to a new active console session resets backoff and launches immediately.
+        assert_eq!(
+            policy.evaluate(false, false, Some(2), Duration::from_secs(15)),
+            RecoveryDecision::LaunchNow { session_id: 2 }
+        );
+
+        // Once attached, recovery stays idle and clears failure count.
+        assert_eq!(
+            policy.evaluate(true, false, Some(2), Duration::ZERO),
+            RecoveryDecision::WaitAttached
+        );
+        assert_eq!(policy.record_attempt_failed(), Duration::from_secs(10));
+        policy.record_attached();
+        assert_eq!(policy.record_attempt_failed(), Duration::from_secs(10));
     }
 }

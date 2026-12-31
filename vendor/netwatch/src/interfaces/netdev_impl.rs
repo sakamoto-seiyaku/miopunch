@@ -106,12 +106,15 @@ pub(super) fn to_interface(iface: netdev::Interface) -> Interface {
     } else {
         InterfaceKind::Regular
     };
-    let kind = InterfaceKind::classify(
+    let mut kind = InterfaceKind::classify(
         os_hint,
         &iface.name,
         friendly_name.as_deref(),
         description.as_deref(),
     );
+    if kind == InterfaceKind::Regular && super::has_only_host_scoped_overlay_addrs(&addrs) {
+        kind = InterfaceKind::Tunnel;
+    }
 
     let has_gateway_ip = iface.gateway.as_ref().is_some_and(|gw| {
         gw.ipv4.iter().copied().any(is_real_lan_gateway_v4)

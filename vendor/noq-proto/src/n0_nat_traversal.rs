@@ -606,7 +606,14 @@ impl ClientState {
         should_probe: impl Fn(SocketAddr) -> bool,
     ) -> Result<(PendingReachOutFrames, Vec<SocketAddr>), Error> {
         let in_family = |ip: IpAddr| family.is_none_or(|v6| ip.to_canonical().is_ipv6() == v6);
-        if !self.local_addresses.iter().any(|addr| in_family(addr.ip())) {
+        let has_local_in_family = self.local_addresses.iter().any(|addr| in_family(addr.ip()));
+        let has_probeable_remote_in_family = family.is_some()
+            && self.remote_addresses.values().any(|(ip_port, _)| {
+                in_family(ip_port.ip())
+                    && ip_port.as_local_socket_family(ipv6).is_some()
+                    && should_probe(ip_port.as_canonical_addr())
+            });
+        if !has_local_in_family && !has_probeable_remote_in_family {
             return Err(Error::NotEnoughAddresses);
         }
 

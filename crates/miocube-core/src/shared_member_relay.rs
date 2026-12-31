@@ -14,7 +14,10 @@ use n0_watcher::{Direct, Watchable};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -159,13 +162,66 @@ fn has_member_relay(connection: &MemberConnection) -> bool {
         .has_open_custom_path(wire::DATA_TRANSPORT_ID)
 }
 
+/// Returns `true` only for `P0 Direct` transport addresses (direct UDP IP,
+/// direct TCP, or direct WebRTC when `rtc-probe` is enabled). Strictly rejects
+/// external `iroh-relay`, nested `MID1` member-relay, and signaling carriers.
+pub(crate) fn is_p0_direct_addr(address: &iroh::TransportAddr) -> bool {
+    match address {
+        iroh::TransportAddr::Ip(_) => true,
+        iroh::TransportAddr::Custom(custom) => {
+            if custom.id() == crate::transport_ids::TCP_DATA_TRANSPORT_ID {
+                return true;
+            }
+            #[cfg(all(not(target_arch = "wasm32"), feature = "rtc-probe"))]
+            if custom.id() == crate::rtc_transport::TRANSPORT_ID {
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn outer_paths_are_p0_direct<A: std::borrow::Borrow<iroh::TransportAddr>>(
+    paths: impl IntoIterator<Item = (A, bool, bool)>,
+) -> bool {
+    let mut has_selected = false;
+    let mut selected_p0_direct = false;
+    let mut acked_p0_direct = false;
+    for (address, is_selected, has_ack) in paths {
+        let p0_direct = is_p0_direct_addr(address.borrow());
+        if is_selected {
+            has_selected = true;
+            if p0_direct {
+                selected_p0_direct = true;
+            }
+        }
+        if has_ack && p0_direct {
+            acked_p0_direct = true;
+        }
+    }
+    if has_selected {
+        selected_p0_direct
+    } else {
+        acked_p0_direct
+    }
+}
+
+/// An outer member session is eligible to carry/forward `MID1` circuits only
+/// while it is open, does not itself carry a `MID1` path, and currently runs on
+/// a healthy `P0 Direct` transport (never nested over `iroh-relay` or `MID1`).
 pub fn eligible_outer(connection: &MemberConnection) -> bool {
-    connection.close_reason().is_none()
-        && !has_member_relay(connection)
-        && connection
-            .paths()
-            .iter()
-            .any(|path| path.is_selected() || path.stats().acknowledgment.is_some())
+    if connection.close_reason().is_some() || has_member_relay(connection) {
+        return false;
+    }
+    let paths = connection.paths();
+    outer_paths_are_p0_direct(paths.iter().map(|path| {
+        (
+            path.remote_addr().clone(),
+            path.is_selected(),
+            path.stats().acknowledgment.is_some(),
+        )
+    }))
 }
 
 pub async fn read_operation(stream: &mut MemberStream) -> io::Result<u8> {
@@ -417,6 +473,7 @@ struct Shared {
     topology: watch::Sender<()>,
     budget: Semaphore,
     mappings: Arc<MappingBook>,
+    preserve_consumer_depth: AtomicUsize,
 }
 
 /// One endpoint transport whose registrations come and go with its outer sessions.
@@ -448,6 +505,7 @@ impl MemberRelay {
             topology: watch::Sender::new(()),
             budget: Semaphore::new(FIND_CONCURRENCY),
             mappings: Arc::default(),
+            preserve_consumer_depth: AtomicUsize::new(0),
         }))
     }
 
@@ -495,7 +553,28 @@ impl MemberRelay {
         self.0.state.lock().unwrap().enabled.is_some()
     }
 
+    /// Execute `f` while preserving consumer `MID1` transport state against
+    /// `set_enabled(false)` calls (e.g. when pausing third-party forwarding on
+    /// a metered network under ADR-0023/ADR-0040 without tearing down live
+    /// outbound consumer circuits).
+    pub fn with_consumer_preserved<R>(&self, preserve: bool, f: impl FnOnce() -> R) -> R {
+        struct Guard<'a>(&'a AtomicUsize);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let _guard = preserve.then(|| {
+            self.0.preserve_consumer_depth.fetch_add(1, Ordering::AcqRel);
+            Guard(&self.0.preserve_consumer_depth)
+        });
+        f()
+    }
+
     pub fn set_enabled(&self, enabled: bool) {
+        if !enabled && self.0.preserve_consumer_depth.load(Ordering::Acquire) > 0 {
+            return;
+        }
         {
             let mut state = self.0.state.lock().unwrap();
             if enabled == state.enabled.is_some() {
@@ -624,12 +703,15 @@ impl MemberRelay {
             return false;
         };
         let mut state = self.0.state.lock().unwrap();
+        let Some(tracked) = state.outers.get(via) else {
+            return false;
+        };
         if let Some(generation) = expected
-            && !state
-                .outers
-                .get(via)
-                .is_some_and(|tracked| std::ptr::eq(tracked.generation.as_ref(), generation))
+            && !std::ptr::eq(tracked.generation.as_ref(), generation)
         {
+            return false;
+        }
+        if !eligible_outer(&tracked.outer.connection) {
             return false;
         }
         let Some(link) = state.links.get(via).filter(|link| link.live()).cloned() else {
@@ -774,7 +856,7 @@ impl MemberRelay {
         generation
             .searches
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .finish(peer, address.is_some(), Instant::now());
         lookup.result.send_replace(address.clone());
         address
@@ -784,6 +866,16 @@ impl MemberRelay {
     /// open a path. The fallback stream itself carries no application bytes.
     async fn offer(&self, connection: &MemberConnection, address: &CustomAddr) -> io::Result<()> {
         let via = relay_via(address).ok_or(io::ErrorKind::InvalidData)?;
+        let outer_eligible = {
+            let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .outers
+                .get(&via)
+                .is_some_and(|tracked| eligible_outer(&tracked.outer.connection))
+        };
+        if !outer_eligible {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
         let (_, link) = self
             .link(via.as_bytes())
             .ok_or(io::ErrorKind::NotConnected)?;
@@ -1784,5 +1876,80 @@ mod receive_queue_tests {
         let mut reordered = vec![fallback_a, p0, p1, p2];
         sort_member_relay_peers(&mut reordered, &relay.preferred_peers());
         assert_eq!(reordered, vec![p2, p1, fallback_a, p0]);
+    }
+
+    #[test]
+    fn p0_direct_outer_invariant_rejects_iroh_relay_and_nested_member_relay() {
+        let ip_addr = iroh::TransportAddr::Ip("192.168.1.20:41000".parse().unwrap());
+        let tcp_addr = iroh::TransportAddr::Custom(crate::transport_ids::tcp_address(
+            "192.168.1.20:41000".parse().unwrap(),
+        ));
+        let relay_url: iroh::RelayUrl = "https://relay.example.test/".parse().unwrap();
+        let iroh_relay_addr = iroh::TransportAddr::Relay(relay_url);
+        let via = iroh::SecretKey::generate().public();
+        let nested_mid1 = iroh::TransportAddr::Custom(relay_address(via, [7; 16]));
+        let signaling = iroh::TransportAddr::Custom(CustomAddr::from_parts(
+            crate::transport_ids::MEMBER_SIGNALING_TRANSPORT_ID,
+            &[1; 16],
+        ));
+
+        assert!(is_p0_direct_addr(&ip_addr));
+        assert!(is_p0_direct_addr(&tcp_addr));
+        assert!(!is_p0_direct_addr(&iroh_relay_addr));
+        assert!(!is_p0_direct_addr(&nested_mid1));
+        assert!(!is_p0_direct_addr(&signaling));
+
+        // Healthy P0 Direct UDP or TCP selected outer path is eligible.
+        assert!(outer_paths_are_p0_direct([(&ip_addr, true, true)]));
+        assert!(outer_paths_are_p0_direct([(&tcp_addr, true, true)]));
+
+        // Relay-only outer path (iroh-relay) MUST be rejected to prevent nested relay.
+        assert!(!outer_paths_are_p0_direct([(&iroh_relay_addr, true, true)]));
+        assert!(!outer_paths_are_p0_direct([(&iroh_relay_addr, false, true)]));
+
+        // Outer degraded from P0 Direct to iroh-relay (old unselected IP still has
+        // historical ack, while selected path is now iroh-relay) MUST be rejected.
+        assert!(!outer_paths_are_p0_direct([
+            (&ip_addr, false, true),
+            (&iroh_relay_addr, true, true),
+        ]));
+
+        // Nested MID1 selected outer path MUST be rejected.
+        assert!(!outer_paths_are_p0_direct([(&nested_mid1, true, true)]));
+
+        // Before initial selection settles, only an acknowledged P0 Direct path qualifies.
+        assert!(outer_paths_are_p0_direct([(&ip_addr, false, true)]));
+        assert!(!outer_paths_are_p0_direct([(&ip_addr, false, false)]));
+    }
+
+    #[tokio::test]
+    async fn metered_forwarder_pause_preserves_consumer_mid1_over_p0_direct_outer() {
+        let (a, b, client, server) =
+            crate::member_service::tests::pair_with_receive_window(None).await;
+        assert!(eligible_outer(&client));
+        let relay = MemberRelay::new(true);
+        let _endpoint = relay.bind().unwrap();
+        let _registration = relay.track(&client);
+        let (local, _stream) = attach_packet_reader(&relay, &client, &server).await;
+        let remote = relay_address(b.id(), [9; 16]);
+        assert!(relay.claim_remote(&remote, None));
+        assert!(relay.permits_address(&remote));
+
+        // Simulates pausing third-party forwarding on a metered network: consumer
+        // transport MUST stay enabled and retain its active MID1 link & mapping.
+        relay.with_consumer_preserved(true, || {
+            relay.set_enabled(false);
+        });
+        assert!(relay.enabled());
+        assert!(relay.permits_address(&remote));
+        assert!(relay.permits_address(&local));
+
+        // Explicit consumer disable (preserve = false) still retires links cleanly.
+        relay.with_consumer_preserved(false, || {
+            relay.set_enabled(false);
+        });
+        assert!(!relay.enabled());
+        assert!(!relay.permits_address(&remote));
+        tokio::join!(a.close(), b.close());
     }
 }

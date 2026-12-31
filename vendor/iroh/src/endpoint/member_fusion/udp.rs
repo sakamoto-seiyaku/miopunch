@@ -43,11 +43,20 @@ use wire::{Hello, Round};
 const WRAP: ControlMessageFormat = ControlMessageFormat::LengthPrefixed16 { maximum: 4096 };
 const CONTROL_WAIT: Duration = Duration::from_secs(5);
 
+type MemberUdpSourcesFn =
+    Arc<dyn Fn() -> (Vec<RelayUrl>, RelayMap, Vec<RelayUrl>) + Send + Sync>;
+
 /// Native resources and ceilings for a single coordinated UDP traversal round.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MemberUdpConfig {
     /// Allow enhanced observation and coordination for this endpoint.
     pub enabled: bool,
+    /// Configured encrypted HTTP/3 (`udp_http3`) main-socket observers.
+    pub https: Vec<RelayUrl>,
+    /// Codec used to frame and decode HTTP/3 main-socket observer requests.
+    pub https_codec: Option<Arc<dyn crate::endpoint::MemberHttpsUdpCodec>>,
+    /// Optional live `(https, qad, stun)` source supplier consulted per round.
+    pub live_sources: Option<MemberUdpSourcesFn>,
     /// Configured QUIC address-discovery observers.
     pub qad: RelayMap,
     /// Configured UDP STUN observers.
@@ -62,6 +71,24 @@ pub struct MemberUdpConfig {
     pub round_interval: Duration,
     /// Local pacing for business and periodic maintenance requests.
     pub quality_interval: Duration,
+}
+
+impl std::fmt::Debug for MemberUdpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemberUdpConfig")
+            .field("enabled", &self.enabled)
+            .field("https", &self.https)
+            .field("has_https_codec", &self.https_codec.is_some())
+            .field("has_live_sources", &self.live_sources.is_some())
+            .field("qad", &self.qad)
+            .field("stun", &self.stun)
+            .field("observations", &self.observations)
+            .field("peer_datagrams", &self.peer_datagrams)
+            .field("round_timeout", &self.round_timeout)
+            .field("round_interval", &self.round_interval)
+            .field("quality_interval", &self.quality_interval)
+            .finish()
+    }
 }
 
 /// The single agreed frp plan and the local phase on the admitted original.
@@ -464,6 +491,7 @@ pub(in super::super) struct FamilyPlanning {
     maintenance: watch::Sender<Option<Instant>>,
     latest: Mutex<Option<MemberUdpPlan>>,
     last_work: Arc<Mutex<Option<(ObservationValidity, Instant)>>>,
+    round_generation: Arc<Mutex<u64>>,
     traversal: Mutex<Option<Arc<execute::Execution>>>,
 }
 
@@ -490,6 +518,7 @@ impl FamilyPlanning {
             maintenance: watch::Sender::default(),
             latest: Mutex::new(None),
             last_work: Arc::new(Mutex::new(None)),
+            round_generation: Arc::new(Mutex::new(0)),
             traversal: Mutex::new(None),
         }))
     }
@@ -504,7 +533,6 @@ impl FamilyPlanning {
             .iter()
             .any(|addr| self.family.matches(*addr))
             && self.config.enabled
-            && (!self.config.qad.is_empty() || !self.config.stun.is_empty())
     }
 
     pub(super) async fn bootstrap_requested(&self) -> bool {
@@ -740,10 +768,11 @@ impl FamilyPlanning {
     ) -> io::Result<RoundScope> {
         let sources = self.sources()?;
         let observers = sources
-            .stun
+            .https
             .iter()
             .cloned()
-            .map(|url| (url, 3478))
+            .map(|url| (url, 443))
+            .chain(sources.stun.iter().cloned().map(|url| (url, 3478)))
             .chain(sources.qad.relays::<Vec<_>>().into_iter().map(|observer| {
                 (
                     observer.url.clone(),
@@ -751,13 +780,58 @@ impl FamilyPlanning {
                 )
             }))
             .collect::<Vec<_>>();
-        let binding = super::physical::observer_binding(
-            &self.endpoint.inner,
-            self.family,
-            observers,
-            None,
-            deadline,
-        );
+        let fallback_destination = match self.family {
+            iroh_relay::ObservationFamily::Ipv4 => {
+                std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)), 443)
+            }
+            iroh_relay::ObservationFamily::Ipv6 => std::net::SocketAddr::new(
+                std::net::IpAddr::V6(std::net::Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)),
+                443,
+            ),
+        };
+        let endpoint_inner = &self.endpoint.inner;
+        let family = self.family;
+        let binding = async move {
+            if !observers.is_empty() {
+                match super::physical::observer_binding(
+                    endpoint_inner,
+                    family,
+                    observers,
+                    None,
+                    deadline,
+                )
+                .await
+                {
+                    Ok(found) => return Ok(found),
+                    Err(err) if err.kind() == io::ErrorKind::AddrNotAvailable => {
+                        let has_public_local = endpoint_inner
+                            .local_addr()
+                            .into_iter()
+                            .filter_map(|addr| match addr {
+                                crate::socket::transports::Addr::Ip(addr) => Some(addr),
+                                _ => None,
+                            })
+                            .filter(|addr| family.matches(*addr) && !addr.ip().is_unspecified())
+                            .any(|addr| {
+                                crate::address_scope::classify_ip_scope(addr.ip())
+                                    == Some(netwatch::AddressScope::Public)
+                            });
+                        if !has_public_local {
+                            return Err(err);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            let bound = time::timeout_at(
+                deadline,
+                endpoint_inner.udp_punching_binding_for(fallback_destination),
+            )
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+            endpoint_inner.punching_scope(bound, false)?;
+            Ok::<_, io::Error>((bound, fallback_destination))
+        };
         let (binding, destination) = tokio::select! { biased;
             error = revision.revoked() => return Err(error),
             result = binding => result?,
@@ -784,9 +858,13 @@ impl FamilyPlanning {
         if scope.authorization != self.scope()? {
             return Err(denied("member scope changed during UDP coordination"));
         }
-        if scope.sources.qad_urls.iter().any(|url| !self.allows(url))
-            || scope.sources.stun.iter().any(|url| !self.allows(url))
-        {
+        let had_sources = !scope.sources.https.is_empty()
+            || !scope.sources.qad_urls.is_empty()
+            || !scope.sources.stun.is_empty();
+        let any_source_allowed = scope.sources.https.iter().any(|url| self.allows(url))
+            || scope.sources.qad_urls.iter().any(|url| self.allows(url))
+            || scope.sources.stun.iter().any(|url| self.allows(url));
+        if had_sources && !any_source_allowed {
             return Err(denied("UDP observation permission changed"));
         }
         Ok(())
@@ -891,6 +969,7 @@ impl FamilyPlanning {
         check_pacing()?;
         let mut trace = RoundTrace::new(&self.connection, "initiator", kind);
         let mut exchange = exchange;
+        let plan_published = std::sync::atomic::AtomicBool::new(false);
         let work = async {
             let fusion = self
                 .endpoint
@@ -952,6 +1031,7 @@ impl FamilyPlanning {
                 )
                 .await?;
             self.publish(&plan);
+            plan_published.store(true, std::sync::atomic::Ordering::Release);
             if traverse {
                 self.execute(stream, &plan, None, &slot, kind, &mut trace)
                     .await?;
@@ -964,6 +1044,9 @@ impl FamilyPlanning {
             _ = slot.yielded().cancelled() => Err(busy()),
             result = work => result,
         };
+        if matches!(&result, Err(err) if err.kind() == io::ErrorKind::PermissionDenied) {
+            *self.last_work.lock().expect("peer UDP pacing") = None;
+        }
         trace.finish(&result);
         drop(slot);
         if let (Some(stream), Err(error)) = (exchange, &result) {
@@ -997,6 +1080,7 @@ impl FamilyPlanning {
             Priority::Business
         };
         let mut trace = RoundTrace::new(&self.connection, "responder", kind);
+        let plan_published = std::sync::atomic::AtomicBool::new(false);
         let work = async {
             let hello = if let Some(hello) = hello {
                 hello
@@ -1091,6 +1175,7 @@ impl FamilyPlanning {
                     )
                     .await?;
                 self.publish(&plan);
+                plan_published.store(true, std::sync::atomic::Ordering::Release);
                 if traverse {
                     self.execute(&stream, &plan, recommendation, &slot, kind, &mut trace)
                         .await?;
@@ -1104,6 +1189,9 @@ impl FamilyPlanning {
             }
         };
         let result = work.await;
+        if matches!(&result, Err(err) if err.kind() == io::ErrorKind::PermissionDenied) {
+            *self.last_work.lock().expect("peer UDP pacing") = None;
+        }
         trace.finish(&result);
         if let Err(error) = &result {
             let _ = time::timeout_at(deadline, report_error(&stream, error, false)).await;
@@ -1324,28 +1412,43 @@ impl FamilyPlanning {
 
     fn sources(&self) -> io::Result<Sources> {
         let limit = self.config.observations.min(MAX_OBSERVATIONS);
+        let (raw_https, raw_qad, raw_stun) = match &self.config.live_sources {
+            Some(provider) => provider(),
+            None => (
+                self.config.https.clone(),
+                self.config.qad.clone(),
+                self.config.stun.clone(),
+            ),
+        };
+        let https: Vec<_> = if self.config.https_codec.is_some() {
+            raw_https
+                .iter()
+                .filter(|url| self.allows(url))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         let qad = RelayMap::from_iter(
-            self.config
-                .qad
+            raw_qad
                 .relays::<Vec<_>>()
                 .into_iter()
                 .filter(|relay| self.allows(&relay.url)),
         );
-        let stun: Vec<_> = self
-            .config
-            .stun
+        let stun: Vec<_> = raw_stun
             .iter()
             .filter(|url| self.allows(url))
             .cloned()
             .collect();
-        let count = qad.len() + stun.len();
-        if count == 0 && (!self.config.qad.is_empty() || !self.config.stun.is_empty()) {
+        let count = https.len() + qad.len() + stun.len();
+        if count == 0 && (!raw_https.is_empty() || !raw_qad.is_empty() || !raw_stun.is_empty()) {
             return Err(denied("no configured UDP observation source is permitted"));
         }
         if limit == 0 || self.config.peer_datagrams == 0 {
             return Err(busy());
         }
         Ok(Sources {
+            https,
             qad_urls: qad.urls(),
             qad,
             stun,
@@ -1374,32 +1477,110 @@ impl FamilyPlanning {
             }
         });
         let endpoint = &self.endpoint;
-        let sequence = match endpoint
-            .inner
-            .observe_udp_mapping_round_for_family(
-                &sources.qad,
-                &sources.stun,
-                self.family,
-                &on_work,
-                Some((scope.binding, scope.generation.clone(), qad_submission)),
-                self.config.observations.min(MAX_OBSERVATIONS),
-                deadline,
-            )
-            .await
-        {
-            Ok(sequence) => Some(sequence),
-            Err(error) => ordered(Err(error))?,
-        };
-        let (mut wire, observed) = match sequence.as_ref() {
-            Some(sequence) => SnapshotWire::from_samples(sequence, 1)?,
-            None => (
-                SnapshotWire::existing_for_family(endpoint.udp_observation().get(), self.family)?,
-                StdInstant::now(),
-            ),
-        };
-        wire.assisted = endpoint
+        let local_assisted = endpoint
             .inner
             .udp_local_candidates_for_binding(self.family, scope.binding);
+        let has_loopback_ipv6_test_observer = self.family == iroh_relay::ObservationFamily::Ipv6
+            && (scope.binding.ip().is_loopback()
+                || endpoint
+                    .bound_sockets()
+                    .iter()
+                    .any(|addr| self.family.matches(*addr) && addr.ip().is_loopback())
+                || sources
+                    .https
+                    .iter()
+                    .chain(&sources.qad_urls)
+                    .chain(&sources.stun)
+                    .any(|url| {
+                        url.host_str() == Some("localhost")
+                            || matches!(url.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback())
+                    }));
+        let has_usable_ipv6_local = self.family == iroh_relay::ObservationFamily::Ipv6
+            && (has_loopback_ipv6_test_observer
+                || local_assisted.iter().any(|addr| {
+                    addr.ip().is_loopback()
+                        || endpoint.classify_ip_scope(addr.ip()) == Some(crate::AddressScope::Public)
+                }));
+        let has_existing_fallback =
+            SnapshotWire::existing_for_family(endpoint.udp_observation().get(), self.family)
+                .is_ok_and(|w| !w.mapped.is_empty())
+                || has_usable_ipv6_local;
+        if self.family == iroh_relay::ObservationFamily::Ipv6 && !has_existing_fallback {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "no global or loopback IPv6 interface for enhanced UDP traversal",
+            ));
+        }
+        let sequence =
+            if sources.https.is_empty() && sources.qad.is_empty() && sources.stun.is_empty() {
+                None
+            } else {
+                let now = Instant::now();
+                let total_remaining = deadline.saturating_duration_since(now);
+                // Reserve ample round budget (>= 2.5s when available) for control offer/choose
+                // and punch execution so blocked QAD/STUN servers (e.g. transparent proxy TUN)
+                // cannot starve `HttpsObserve` / global-IPv6 fallback candidates.
+                let max_obs_budget = if has_existing_fallback {
+                    (total_remaining / 2).min(Duration::from_millis(2800))
+                } else if total_remaining > Duration::from_secs(5) {
+                    total_remaining
+                        .saturating_sub(Duration::from_millis(2500))
+                        .max(total_remaining / 2)
+                        .min(Duration::from_millis(3200))
+                } else {
+                    total_remaining
+                };
+                let obs_deadline = (now + max_obs_budget).min(deadline);
+                match endpoint
+                    .inner
+                    .observe_udp_mapping_round_for_family_with_https(
+                        &sources.https,
+                        self.config.https_codec.as_deref(),
+                        &sources.qad,
+                        &sources.stun,
+                        self.family,
+                        &on_work,
+                        Some((
+                            scope.binding,
+                            scope.generation.clone(),
+                            qad_submission,
+                            Some(&self.round_generation),
+                        )),
+                        self.config.observations.min(MAX_OBSERVATIONS),
+                        obs_deadline,
+                    )
+                    .await
+                {
+                    Ok(sequence) => Some(sequence),
+                    Err(error) => ordered(Err(error))?,
+                }
+            };
+        let (mut wire, observed) = match sequence.as_ref() {
+            Some(sequence) => SnapshotWire::from_samples(sequence, 1)?,
+            None => {
+                let mut fallback = SnapshotWire::existing_for_family(
+                    endpoint.udp_observation().get(),
+                    self.family,
+                )?;
+                if fallback.mapped.is_empty()
+                    && self.family == iroh_relay::ObservationFamily::Ipv6
+                {
+                    for candidate in &local_assisted {
+                        if endpoint.classify_ip_scope(candidate.ip())
+                            == Some(crate::AddressScope::Public)
+                        {
+                            fallback.mapped.push(*candidate);
+                            if !fallback.local_ips.contains(&candidate.ip()) {
+                                fallback.local_ips.push(candidate.ip());
+                            }
+                            break;
+                        }
+                    }
+                }
+                (fallback, StdInstant::now())
+            }
+        };
+        wire.assisted = local_assisted;
         wire.validate()?;
         trace.samples(sequence.as_ref());
         tracing::debug!(
@@ -1571,6 +1752,7 @@ struct RoundScope {
 
 #[derive(Debug, Clone)]
 struct Sources {
+    https: Vec<RelayUrl>,
     qad_urls: Vec<RelayUrl>,
     qad: RelayMap,
     stun: Vec<RelayUrl>,
@@ -1615,8 +1797,14 @@ fn phases(
     v_wire: &SnapshotWire,
     coordinator: bool,
 ) -> io::Result<(PhasePlan, PhasePlan, bool, bool)> {
-    let c_feature = c_wire.view().map(|view| view.feature());
-    let v_feature = v_wire.view().map(|view| view.feature());
+    let paired = SnapshotWire::paired_views(c_wire, v_wire);
+    let (c_feature, v_feature) = match &paired {
+        Some((cv, vv)) => (Some(cv.feature()), Some(vv.feature())),
+        None => (
+            c_wire.view().map(|view| view.feature()),
+            v_wire.view().map(|view| view.feature()),
+        ),
+    };
     let (c, v, fallback, disabled) = match (c_feature, v_feature) {
         (Some(c), Some(v)) => {
             if !initial_scores(c, v).iter().any(|entry| entry.id == id) {

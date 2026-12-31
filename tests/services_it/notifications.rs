@@ -1328,7 +1328,8 @@ async fn a_redeemed_web_guest_cannot_request_or_open_notifications() {
     )
     .await
     .unwrap();
-    a.set_service_rule(provider, Service::Web, None, guest_rule())
+    let prev_web = a.service_rule_status(Service::Web).await.unwrap().revision;
+    a.set_service_rule(provider, Service::Web, prev_web, guest_rule())
         .await
         .unwrap();
     let invite = a

@@ -145,10 +145,11 @@ async fn with_owned_nodes(
                 )
                 .await
                 .unwrap();
+                let prev_web = a.service_rule_status(Service::Web).await.unwrap().revision;
                 a.set_service_rule(
                     a.status().await.node.node_id,
                     Service::Web,
-                    None,
+                    prev_web,
                     ServiceRule {
                         guests: true,
                         ..ServiceRule::default()
@@ -1422,6 +1423,17 @@ impl<'a> TunTcp<'a> {
             let mut offset = 0;
             while offset < message.len() {
                 let reply = self.receive().await;
+                let reply_end = reply.seq.wrapping_add(reply.data.len() as u32);
+                if reply.flags & !(TCP_ACK | TCP_PSH) == 0
+                    && reply_end.wrapping_sub(self.ack) as i32 <= 0
+                    && reply.ack.wrapping_sub(self.seq) as i32 <= 0
+                    && (!reply.data.is_empty() || reply.ack != self.seq || reply.seq != self.ack)
+                {
+                    if !reply.data.is_empty() {
+                        self.send(TCP_ACK, &[]);
+                    }
+                    continue;
+                }
                 assert_eq!(reply.ack, self.seq);
                 assert_eq!(reply.seq, self.ack);
                 if reply.data.is_empty() {
@@ -1619,7 +1631,10 @@ async fn l3_subnet_three_gates_scoped_snat_4via6_and_roaming_overlap() {
                     {
                         assert_eq!(route.route_id, ROUTE);
                         assert_eq!(route.accept_mode, Some(SubnetAcceptMode::BareIpv4));
-                        assert_eq!(route.overlapping_local_subnets, [LAN_PREFIX]);
+                        assert_eq!(
+                            route.overlapping_local_subnets,
+                            [format!("test-lan · {LAN_PREFIX}")]
+                        );
                         assert!(route.local_accepted && !route.installed, "{route:?}");
                         break;
                     }

@@ -219,6 +219,10 @@ pub struct ContactListenerConfig {
     /// Optional per-node target blinding for MQTT contact topics (`None` = network-wide contact topic).
     pub target_node: Option<NodeId>,
     pub tls_config: Option<Arc<rustls::ClientConfig>>,
+    /// Whether the listener may hold an active resident broker connection.
+    /// When `false`, the listener stays in [`ContactListenerPhase::Idle`] with
+    /// zero TCP connections until promoted via `set_residency_enabled(true)`.
+    pub residency_enabled: bool,
 }
 
 impl Default for ContactListenerConfig {
@@ -231,6 +235,7 @@ impl Default for ContactListenerConfig {
             irc_profile: IrcProfile::default(),
             target_node: None,
             tls_config: None,
+            residency_enabled: true,
         }
     }
 }
@@ -243,6 +248,7 @@ impl std::fmt::Debug for ContactListenerConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("probe_timeout", &self.probe_timeout)
             .field("target_node", &self.target_node)
+            .field("residency_enabled", &self.residency_enabled)
             .finish()
     }
 }
@@ -253,11 +259,17 @@ enum ListenerCommand {
         custom_nodes: Vec<CustomNodeSpec>,
         ack: oneshot::Sender<()>,
     },
+    SetResidencyEnabled {
+        enabled: bool,
+        ack: oneshot::Sender<()>,
+    },
     PublishReply {
         payload: ContactPayload,
         ack: oneshot::Sender<io::Result<()>>,
     },
-    Shutdown,
+    Shutdown {
+        ack: oneshot::Sender<()>,
+    },
 }
 
 enum ActiveSession {
@@ -369,6 +381,20 @@ impl ContactListenerControl {
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "contact listener stopped"))
     }
 
+    pub async fn set_residency_enabled(&self, enabled: bool) -> io::Result<()> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ListenerCommand::SetResidencyEnabled {
+                enabled,
+                ack: ack_tx,
+            })
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "contact listener stopped"))?;
+        ack_rx
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "contact listener stopped"))
+    }
+
     pub async fn publish_on_active(&self, payload: ContactPayload) -> io::Result<()> {
         let (ack_tx, ack_rx) = oneshot::channel();
         self.cmd_tx
@@ -387,8 +413,20 @@ impl ContactListenerControl {
         self.status_rx.borrow().clone()
     }
 
+    pub fn subscribe_status(&self) -> watch::Receiver<ContactListenerStatus> {
+        self.status_rx.clone()
+    }
+
     pub async fn shutdown(&self) {
-        let _ = self.cmd_tx.send(ListenerCommand::Shutdown).await;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ListenerCommand::Shutdown { ack: ack_tx })
+            .await
+            .is_ok()
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(1), ack_rx).await;
+        }
     }
 }
 
@@ -425,8 +463,10 @@ impl ContactListenerHandle {
         let (incoming_tx, incoming_rx) = mpsc::channel(INCOMING_QUEUE_CAPACITY);
         let (status_tx, status_rx) = watch::channel(ContactListenerStatus::default());
 
+        let residency_enabled = config.residency_enabled;
         let actor = ListenerActor {
             rules: resolve_side_channel_rules(&rules, &custom_nodes),
+            residency_enabled,
             key,
             config,
             backoffs: HashMap::new(),
@@ -495,9 +535,33 @@ impl ContactListenerHandle {
         self.status_rx.clone()
     }
 
+    /// Enable or pause resident broker connections. Pausing cleanly closes any
+    /// active session and returns to [`ContactListenerPhase::Idle`] with zero TCP connections.
+    pub async fn set_residency_enabled(&self, enabled: bool) -> io::Result<()> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ListenerCommand::SetResidencyEnabled {
+                enabled,
+                ack: ack_tx,
+            })
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "contact listener stopped"))?;
+        ack_rx
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "contact listener stopped"))
+    }
+
     /// Cleanly stop the listener and close any resident broker connection.
     pub async fn shutdown(&self) {
-        let _ = self.cmd_tx.send(ListenerCommand::Shutdown).await;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ListenerCommand::Shutdown { ack: ack_tx })
+            .await
+            .is_ok()
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(1), ack_rx).await;
+        }
     }
 }
 
@@ -523,6 +587,7 @@ struct ActiveResident {
 
 struct ListenerActor {
     rules: Vec<ResolvedSideChannelRule>,
+    residency_enabled: bool,
     key: SideChannelKey,
     config: ContactListenerConfig,
     backoffs: HashMap<BrokerKey, DiscoveryBackoff>,
@@ -630,7 +695,7 @@ impl ListenerActor {
         custom_nodes: Vec<CustomNodeSpec>,
     ) {
         self.rules = resolve_side_channel_rules(&new_rules, &custom_nodes);
-        if self.rules.is_empty() {
+        if !self.residency_enabled || self.rules.is_empty() {
             self.drop_active().await;
             self.publish_status(ContactListenerPhase::Idle);
             return;
@@ -656,9 +721,10 @@ impl ListenerActor {
 
     async fn handle_command(&mut self, cmd: ListenerCommand) -> bool {
         match cmd {
-            ListenerCommand::Shutdown => {
+            ListenerCommand::Shutdown { ack } => {
                 self.drop_active().await;
                 self.publish_status(ContactListenerPhase::Stopped);
+                let _ = ack.send(());
                 false
             }
             ListenerCommand::UpdateRules {
@@ -667,6 +733,23 @@ impl ListenerActor {
                 ack,
             } => {
                 self.apply_rules_update(rules, custom_nodes).await;
+                let _ = ack.send(());
+                true
+            }
+            ListenerCommand::SetResidencyEnabled { enabled, ack } => {
+                if !enabled {
+                    self.residency_enabled = false;
+                    self.drop_active().await;
+                    self.publish_status(ContactListenerPhase::Idle);
+                } else if !self.residency_enabled {
+                    self.residency_enabled = true;
+                    if self.rules.is_empty() {
+                        self.publish_status(ContactListenerPhase::Idle);
+                    } else if self.active.is_none() {
+                        self.backoffs.clear();
+                        self.publish_status(ContactListenerPhase::Connecting);
+                    }
+                }
                 let _ = ack.send(());
                 true
             }
@@ -688,7 +771,7 @@ impl ListenerActor {
     /// Returns `false` if Shutdown was received during connect.
     async fn establish_residency(&mut self, cmd_rx: &mut mpsc::Receiver<ListenerCommand>) -> bool {
         loop {
-            if self.rules.is_empty() {
+            if !self.residency_enabled || self.rules.is_empty() {
                 self.publish_status(ContactListenerPhase::Idle);
                 return true;
             }
@@ -835,7 +918,7 @@ impl ListenerActor {
 
     async fn run(mut self, mut cmd_rx: mpsc::Receiver<ListenerCommand>) {
         loop {
-            if self.rules.is_empty() {
+            if !self.residency_enabled || self.rules.is_empty() {
                 self.drop_active().await;
                 self.publish_status(ContactListenerPhase::Idle);
                 let Some(cmd) = cmd_rx.recv().await else {
@@ -1255,5 +1338,102 @@ mod tests {
         assert_eq!(resolved[1].kind, SideChannelKind::Irc);
         assert_eq!(resolved[1].index, 3);
         assert!(resolved[1].auth_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn idle_residency_makes_zero_tcp_connections_until_enabled_and_cleanly_closes_on_disable() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let saw_quit_or_eof = Arc::new(AtomicBool::new(false));
+
+        let accepted_srv = Arc::clone(&accepted);
+        let saw_quit_srv = Arc::clone(&saw_quit_or_eof);
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                let saw_quit = Arc::clone(&saw_quit_srv);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    let mut nick = String::from("mio");
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if let Some(rest) = line.strip_prefix("NICK ") {
+                            nick = rest.trim().to_owned();
+                            let _ = writer
+                                .write_all(format!(":mock 001 {nick} :Welcome\r\n").as_bytes())
+                                .await;
+                        } else if let Some(rest) = line.strip_prefix("JOIN ") {
+                            let chan = rest.trim();
+                            let _ = writer
+                                .write_all(
+                                    format!(
+                                        ":{nick}!u@h JOIN :{chan}\r\n:mock 366 {nick} {chan} :End of /NAMES list.\r\n"
+                                    )
+                                    .as_bytes(),
+                                )
+                                .await;
+                        } else if line.starts_with("QUIT") {
+                            saw_quit.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                    saw_quit.store(true, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let rules = vec![SignalingRule {
+            kind: SignalingTransportKind::Irc,
+            url: Some(format!("irc://{addr}")),
+            enabled: true,
+        }];
+        let key = SideChannelKey::derive(&[0x5a; 32], &[0x7b; 32], 1);
+        let mut cfg = ContactListenerConfig::default();
+        cfg.residency_enabled = false;
+        cfg.connect_timeout = Duration::from_secs(2);
+        cfg.probe_timeout = Duration::from_secs(2);
+        cfg.backoff_schedule = vec![Duration::from_millis(100)];
+
+        let handle = OrderedContactListener::spawn(rules, Vec::new(), key, cfg);
+        let mut status_rx = handle.subscribe_status();
+
+        // While residency is disabled, listener remains Idle with zero TCP dials.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(handle.status().phase, ContactListenerPhase::Idle);
+        assert!(handle.status().active_rule.is_none());
+        assert_eq!(accepted.load(Ordering::SeqCst), 0);
+
+        // Promote to active residency -> connects to mock IRC server cleanly.
+        handle.set_residency_enabled(true).await.unwrap();
+        let became_resident = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if status_rx.borrow().phase == ContactListenerPhase::Resident {
+                    break;
+                }
+                if status_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        assert!(became_resident.is_ok(), "listener should reach Resident");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        assert!(handle.status().active_rule.is_some());
+
+        // Demote back to Idle -> sends QUIT + clean TCP shutdown and makes zero new dials.
+        handle.set_residency_enabled(false).await.unwrap();
+        assert_eq!(handle.status().phase, ContactListenerPhase::Idle);
+        assert!(handle.status().active_rule.is_none());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(saw_quit_or_eof.load(Ordering::SeqCst));
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        handle.shutdown().await;
+        assert_eq!(handle.status().phase, ContactListenerPhase::Stopped);
+        server_task.abort();
     }
 }

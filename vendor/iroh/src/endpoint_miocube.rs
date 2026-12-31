@@ -88,6 +88,7 @@ pub struct RelayResourcePolicy {
     pub(crate) independent_uses: bool,
     observation_addresses: Arc<dyn Fn(&RelayUrl) -> ObservationDialAddresses + Send + Sync>,
     signaling_priority: Arc<dyn Fn(&RelayUrl) -> Option<usize> + Send + Sync>,
+    udp_stun_observers: Arc<dyn Fn() -> Vec<RelayUrl> + Send + Sync>,
 }
 
 impl std::fmt::Debug for RelayResourcePolicy {
@@ -104,6 +105,7 @@ impl Default for RelayResourcePolicy {
             independent_uses: false,
             observation_addresses: Arc::new(|_| Default::default()),
             signaling_priority: Arc::new(|_| None),
+            udp_stun_observers: Arc::new(Vec::new),
         }
     }
 }
@@ -119,7 +121,29 @@ impl RelayResourcePolicy {
             independent_uses: true,
             observation_addresses: Arc::new(|_| Default::default()),
             signaling_priority: Arc::new(|_| None),
+            udp_stun_observers: Arc::new(Vec::new),
         }
+    }
+
+    /// Configured `stun://` UDP observation resources in policy priority order.
+    ///
+    /// Supplying this lets startup and periodic main-socket observation run
+    /// disposable canary egress scouting and coherent-cluster STUN pinning
+    /// before overseas QAD probes can pin transparent proxy/TPROXY ports.
+    pub fn with_udp_stun_observers(
+        mut self,
+        observers: impl Fn() -> Vec<RelayUrl> + Send + Sync + 'static,
+    ) -> Self {
+        self.udp_stun_observers = Arc::new(observers);
+        self
+    }
+
+    pub(crate) fn udp_stun_observers(&self) -> Vec<RelayUrl> {
+        let observers = (self.udp_stun_observers)();
+        observers
+            .into_iter()
+            .filter(|url| self.allows(url, RelayResourceUse::Observation))
+            .collect()
     }
 
     /// Optional signaling priority group rank for Home Relay selection.
@@ -637,6 +661,23 @@ impl Endpoint {
             .await
     }
 
+    /// Returns whether the host has a running non-tunnel global (`Public`) IPv6 interface
+    /// suitable for public WAN IPv6 observation on a wildcard socket.
+    #[cfg(not(wasm_browser))]
+    pub fn has_wan_ipv6_observation_interface(&self) -> bool {
+        !self.is_closed() && self.inner.has_wan_ipv6_observation_interface()
+    }
+
+    /// Scouts disposable canary sockets across `stun_observers` and primes the primary
+    /// UDP socket on the fastest coherent direct WAN egress before mixed foreign/domestic
+    /// observers touch `<main_port>`.
+    #[cfg(not(wasm_browser))]
+    pub async fn prime_main_socket_coherent_stun(&self, stun_observers: &[RelayUrl]) {
+        if !self.is_closed() {
+            self.inner.prime_main_socket_coherent_stun(stun_observers).await;
+        }
+    }
+
     /// Atomically replace this endpoint's QAD observation servers, filtered by
     /// the configured [`RelayResourcePolicy`] for observation use.
     ///
@@ -659,6 +700,19 @@ impl Endpoint {
     ) -> std::io::Result<std::net::SocketAddr> {
         self.inner
             .resolve_observation_addr(observer, family, default_port)
+            .await
+    }
+
+    /// Resolve up to two distinct observer addresses for `family` (e.g. Anycast POPs).
+    #[cfg(not(wasm_browser))]
+    pub async fn resolve_observation_addrs(
+        &self,
+        observer: &RelayUrl,
+        family: ObservationFamily,
+        default_port: u16,
+    ) -> std::io::Result<Vec<std::net::SocketAddr>> {
+        self.inner
+            .resolve_observation_addrs(observer, family, default_port)
             .await
     }
 
@@ -786,6 +840,17 @@ impl Endpoint {
         self.inner.binding_route_generation(binding, destination)
     }
 
+    /// Resolve a configured (potentially unspecified) binding to the actual local
+    /// source socket address for `destination`, honoring `physical_egress_preferred`.
+    #[cfg(not(wasm_browser))]
+    pub fn route_direct_binding(
+        &self,
+        configured: std::net::SocketAddr,
+        destination: std::net::SocketAddr,
+    ) -> std::io::Result<std::net::SocketAddr> {
+        self.inner.route_direct_binding(configured, destination)
+    }
+
     /// Wait for a network notification while this binding remains current.
     #[cfg(not(wasm_browser))]
     pub async fn wait_network_generation_change(&self, observed: &ObservationValidity) {
@@ -815,6 +880,26 @@ impl Endpoint {
     /// this endpoint's live interface snapshot (detecting local virtual tunnel subnets).
     pub fn classify_ip_scope(&self, ip: std::net::IpAddr) -> Option<crate::AddressScope> {
         self.inner.classify_ip_scope(ip)
+    }
+
+    /// Sets whether physical uplinks are preferred over third-party system VPN/TUN routes.
+    pub fn set_physical_egress_preferred(&self, preferred: bool) {
+        self.inner.set_physical_egress_preferred(preferred);
+    }
+
+    /// Returns whether physical uplinks are preferred over third-party system VPN/TUN routes.
+    pub fn physical_egress_preferred(&self) -> bool {
+        self.inner.physical_egress_preferred()
+    }
+
+    /// Sets whether home-relay signaling coordination is enabled on this endpoint.
+    pub fn set_home_relay_signaling_enabled(&self, enabled: bool) {
+        self.inner.set_home_relay_signaling_enabled(enabled);
+    }
+
+    /// Returns whether home-relay signaling coordination is enabled on this endpoint.
+    pub fn home_relay_signaling_enabled(&self) -> bool {
+        self.inner.home_relay_signaling_enabled()
     }
 }
 

@@ -155,6 +155,11 @@ pub(in crate::interfaces) async fn interface_snapshot() -> Result<Vec<Interface>
     }
     for link in links.values_mut() {
         link.addrs.sort_by_key(IpNet::addr);
+        if link.kind == InterfaceKind::Regular
+            && crate::interfaces::has_only_host_scoped_overlay_addrs(&link.addrs)
+        {
+            link.kind = InterfaceKind::Tunnel;
+        }
     }
     Ok(links.into_values().collect())
 }

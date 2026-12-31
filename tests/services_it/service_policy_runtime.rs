@@ -1144,11 +1144,12 @@ async fn paged_guest_redeems_once_and_uses_its_service_after_reopen() -> Result<
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let url = format!("http://{}", listener.local_addr()?);
     issuer.enable_web(vec![url.clone()], vec![]).await?;
+    let prev_web = issuer.service_rule_status(Service::Web).await?.revision;
     issuer
         .set_service_rule(
             issuer.status().await.node.node_id,
             Service::Web,
-            None,
+            prev_web,
             ServiceRule {
                 guests: true,
                 ..Default::default()

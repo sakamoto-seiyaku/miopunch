@@ -341,6 +341,10 @@ impl PeerState {
             };
         }
         // Reserve the first waiter even if shutdown races token creation.
+        #[cfg(not(wasm_browser))]
+        const SUPPLEMENTAL_ROUTE_CAP: usize = 16;
+        #[cfg(not(wasm_browser))]
+        let (extra_tx, extra_rx) = mpsc::channel(SUPPLEMENTAL_ROUTE_CAP);
         let dial = Arc::new(Dial {
             state: Mutex::new(DialState {
                 waiters: 1,
@@ -348,6 +352,8 @@ impl PeerState {
             }),
             cancel: shutdown.child_token(),
             options,
+            #[cfg(not(wasm_browser))]
+            extra_routes: Mutex::new(Some(extra_tx)),
         });
         self.dial = Some(dial.clone());
         DialClaim {
@@ -359,6 +365,8 @@ impl PeerState {
             attempt: Some(DialAttempt {
                 peer: peer.clone(),
                 dial,
+                #[cfg(not(wasm_browser))]
+                extra_routes: Some(extra_rx),
             }),
         }
     }
@@ -438,6 +446,8 @@ struct Dial {
     state: Mutex<DialState>,
     cancel: CancellationToken,
     options: DialOptions,
+    #[cfg(not(wasm_browser))]
+    extra_routes: Mutex<Option<mpsc::Sender<TransportAddr>>>,
 }
 
 #[derive(Debug, Default)]
@@ -451,11 +461,18 @@ struct DialState {
 pub(super) struct DialAttempt {
     peer: Arc<Peer>,
     dial: Arc<Dial>,
+    #[cfg(not(wasm_browser))]
+    extra_routes: Option<mpsc::Receiver<TransportAddr>>,
 }
 
 impl DialAttempt {
     pub(super) fn cancel(&self) -> &CancellationToken {
         &self.dial.cancel
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(super) fn take_extra_routes(&mut self) -> Option<mpsc::Receiver<TransportAddr>> {
+        self.extra_routes.take()
     }
 
     /// Only the shared outbound attempt waits for a position; joiners and
@@ -485,6 +502,14 @@ impl DialAttempt {
     }
 
     pub(super) fn complete(self, result: io::Result<()>) {
+        #[cfg(not(wasm_browser))]
+        {
+            self.dial
+                .extra_routes
+                .lock()
+                .expect("member extra routes lock")
+                .take();
+        }
         let mut state = self.peer.state.lock().expect("member peer lock");
         self.dial.state.lock().expect("member dial lock").result = Some(result.map_err(Arc::new));
         // A cancelled attempt can finish after the next caller claimed the slot.
@@ -496,6 +521,33 @@ impl DialAttempt {
             state.dial = None;
         }
         self.peer.changed.send_modify(|_| {});
+    }
+}
+
+impl Peer {
+    #[cfg(not(wasm_browser))]
+    pub(super) fn supplement_routes(
+        &self,
+        routes: impl IntoIterator<Item = TransportAddr>,
+    ) -> bool {
+        let state = self.state.lock().expect("member peer lock");
+        let Some(dial) = state.dial.as_ref() else {
+            return false;
+        };
+        if dial.cancel.is_cancelled() {
+            return false;
+        }
+        let guard = dial.extra_routes.lock().expect("member extra routes lock");
+        let Some(tx) = guard.as_ref() else {
+            return false;
+        };
+        let mut sent = false;
+        for route in routes {
+            if tx.try_send(route).is_ok() {
+                sent = true;
+            }
+        }
+        sent
     }
 }
 

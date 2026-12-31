@@ -3302,6 +3302,8 @@ impl Ui {
     fn present_main_window(self) {
         #[cfg(windows)]
         node::TRAY_HIDDEN.store(false, std::sync::atomic::Ordering::Release);
+        set_main_window_focused(true);
+        wake_node_presentation();
         if !self.main_window_open.get_untracked() {
             self.main_window_open.set(true);
         } else if let Some(window) = self.main_window_ref.get_untracked() {
@@ -3312,6 +3314,7 @@ impl Ui {
     #[cfg(windows)]
     fn hide_main_window(self) {
         node::TRAY_HIDDEN.store(true, std::sync::atomic::Ordering::Release);
+        set_main_window_focused(false);
         if let Some(window) = self.main_window_ref.get_untracked() {
             window.hide();
         }
@@ -3729,14 +3732,21 @@ pub fn App(_props: AppProps) -> impl IntoElement {
     let mut updates = node::view_updates().subscribe();
     spawn(async move {
         loop {
-            element::next_frame().await;
             updates.borrow_and_update();
-            let next = ui.state.with_untracked(|current| {
-                let published = ui.worker.state.lock().expect("onboarding view state");
-                (current != &*published).then(|| published.clone())
+            let dirty = ui.state.with_untracked(|current| {
+                let published = ui.worker.state.lock().unwrap_or_else(|e| e.into_inner());
+                current != &*published
             });
-            if let Some(next) = next {
-                ui.apply_snapshot(next);
+            if dirty {
+                element::next_frame().await;
+                updates.borrow_and_update();
+                let next = ui.state.with_untracked(|current| {
+                    let published = ui.worker.state.lock().unwrap_or_else(|e| e.into_inner());
+                    (current != &*published).then(|| published.clone())
+                });
+                if let Some(next) = next {
+                    ui.apply_snapshot(next);
+                }
             }
             if updates.changed().await.is_err() {
                 break;
@@ -3804,13 +3814,16 @@ pub fn App(_props: AppProps) -> impl IntoElement {
                 element::cleanup(move || {
                     ui.main_window_ref.try_set(None);
                 });
+                win.on_focus_change(move |focused| {
+                    set_main_window_focused(focused);
+                    if focused {
+                        #[cfg(windows)]
+                        node::TRAY_HIDDEN.store(false, std::sync::atomic::Ordering::Release);
+                        wake_node_presentation();
+                    }
+                });
                 #[cfg(windows)]
                 {
-                    win.on_focus_change(move |focused| {
-                        if focused {
-                            node::TRAY_HIDDEN.store(false, std::sync::atomic::Ordering::Release);
-                        }
-                    });
                     theme_v4::sync_native_window_theme(ui.palette_and_dark().0);
                 }
                 let win_for_size = win.clone();
@@ -3920,6 +3933,34 @@ pub fn tray_menu_labels(background_controls: bool, paused: bool) -> Vec<&'static
         .collect()
 }
 
+#[cfg(any(windows, test, all(target_os = "linux", feature = "linux-gui")))]
+static MAIN_WINDOW_FOCUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(any(windows, test, all(target_os = "linux", feature = "linux-gui")))]
+#[allow(dead_code)]
+pub(crate) fn main_window_focused() -> bool {
+    MAIN_WINDOW_FOCUSED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(any(windows, test, all(target_os = "linux", feature = "linux-gui")))]
+#[allow(dead_code)]
+pub(crate) fn set_main_window_focused(focused: bool) {
+    MAIN_WINDOW_FOCUSED.store(focused, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(feature = "host-runtime")]
+pub(crate) fn presentation_wake() -> &'static tokio::sync::Notify {
+    static WAKE: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+    WAKE.get_or_init(tokio::sync::Notify::new)
+}
+
+#[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
+fn wake_node_presentation() {
+    #[cfg(feature = "host-runtime")]
+    presentation_wake().notify_one();
+}
+
 #[cfg(any(windows, all(target_os = "linux", feature = "linux-gui")))]
 static INITIAL_WINDOW_HIDDEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -3933,6 +3974,7 @@ fn initial_window_hidden() -> bool {
 pub fn set_initial_window_hidden(hidden: bool) {
     INITIAL_WINDOW_HIDDEN.store(hidden, std::sync::atomic::Ordering::Release);
     node::TRAY_HIDDEN.store(hidden, std::sync::atomic::Ordering::Release);
+    set_main_window_focused(!hidden);
 }
 
 #[cfg(windows)]

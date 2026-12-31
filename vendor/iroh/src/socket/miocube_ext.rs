@@ -56,6 +56,57 @@ impl Socket {
     }
 
     #[cfg(not(wasm_browser))]
+    pub(crate) fn route_direct_binding(
+        &self,
+        configured: SocketAddr,
+        remote: SocketAddr,
+    ) -> io::Result<SocketAddr> {
+        if self.physical_egress_preferred()
+            && configured.ip().is_unspecified()
+            && !remote.ip().is_loopback()
+            && configured.is_ipv6() == remote.is_ipv6()
+        {
+            let bypass = self
+                .network_bindings
+                .lock()
+                .expect("network bindings")
+                .state()
+                .physical_bypass_for_tunnel_routed_direct(remote);
+            if let Some((_, _, phys_src_ip)) = bypass {
+                let phys_src_ip = phys_src_ip.to_canonical();
+                if !phys_src_ip.is_unspecified()
+                    && !is_excluded_virtual_ip(phys_src_ip)
+                    && phys_src_ip.is_ipv6() == configured.is_ipv6()
+                {
+                    return Ok(SocketAddr::new(phys_src_ip, configured.port()));
+                }
+            }
+        }
+        crate::socket::binding_scope::BindingScope::route_binding(configured, remote)
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn physical_bypass_source_for_direct_udp(
+        &self,
+        remote: SocketAddr,
+    ) -> Option<IpAddr> {
+        if !self.physical_egress_preferred() || remote.ip().is_loopback() {
+            return None;
+        }
+        let (_, _, phys_src_ip) = self
+            .network_bindings
+            .lock()
+            .expect("network bindings")
+            .state()
+            .physical_bypass_for_tunnel_routed_direct(remote)?;
+        let phys_src_ip = phys_src_ip.to_canonical();
+        (!phys_src_ip.is_unspecified()
+            && !is_excluded_virtual_ip(phys_src_ip)
+            && phys_src_ip.is_ipv6() == remote.is_ipv6())
+        .then_some(phys_src_ip)
+    }
+
+    #[cfg(not(wasm_browser))]
     pub(super) async fn send_udp_probe(&self, remote: SocketAddr) -> io::Result<()> {
         const PROBE: &[u8] = b"\0MIOCUBE27";
         check_physical_udp(remote, None)?;
@@ -65,8 +116,7 @@ impl Socket {
         let binding = sender
             .ip_binding_for(None, remote)
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
-        let source =
-            crate::socket::binding_scope::BindingScope::route_binding(binding, remote)?.ip();
+        let source = self.route_direct_binding(binding, remote)?.ip();
         let path = transports::FourTuple::Ip {
             remote,
             local: Some(source),
@@ -224,6 +274,25 @@ impl Socket {
             let _ = time::timeout(Duration::from_secs(1), handler.close()).await;
         }
     }
+
+    pub(crate) fn set_physical_egress_preferred(&self, preferred: bool) {
+        self.physical_egress_preferred
+            .store(preferred, Ordering::Release);
+    }
+
+    pub(crate) fn physical_egress_preferred(&self) -> bool {
+        self.physical_egress_preferred.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_home_relay_signaling_enabled(&self, enabled: bool) {
+        self.home_relay_signaling_enabled
+            .store(enabled, Ordering::Release);
+        self.relay_watch.set_signaling_enabled(enabled);
+    }
+
+    pub(crate) fn home_relay_signaling_enabled(&self) -> bool {
+        self.home_relay_signaling_enabled.load(Ordering::Acquire)
+    }
 }
 
 impl EndpointInner {
@@ -278,6 +347,15 @@ impl EndpointInner {
     }
 
     #[cfg(not(wasm_browser))]
+    pub(crate) fn route_direct_binding(
+        &self,
+        configured: SocketAddr,
+        remote: SocketAddr,
+    ) -> io::Result<SocketAddr> {
+        self.sock.route_direct_binding(configured, remote)
+    }
+
+    #[cfg(not(wasm_browser))]
     pub(crate) fn udp_punching_scope_for(
         &self,
         remote: SocketAddr,
@@ -294,7 +372,7 @@ impl EndpointInner {
         let configured = sender
             .ip_binding_for(None, remote)
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
-        let routed = crate::socket::binding_scope::BindingScope::route_binding(configured, remote)?;
+        let routed = self.route_direct_binding(configured, remote)?;
         check_physical_udp(remote, Some(routed.ip()))?;
         Ok((
             self.punching_scope(routed, false)?,
@@ -315,8 +393,7 @@ impl EndpointInner {
             .await
             .ip_binding_for(None, remote)
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
-        let binding =
-            crate::socket::binding_scope::BindingScope::route_binding(configured, remote)?;
+        let binding = self.route_direct_binding(configured, remote)?;
         check_physical_udp(remote, Some(binding.ip()))?;
         Ok(binding)
     }
@@ -495,9 +572,7 @@ impl EndpointInner {
         } else {
             SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
         };
-        let Ok(routed) =
-            crate::socket::binding_scope::BindingScope::route_binding(unspecified, remote)
-        else {
+        let Ok(routed) = self.route_direct_binding(unspecified, remote) else {
             return false;
         };
         let routed_ip = routed.ip().to_canonical();
@@ -712,6 +787,7 @@ impl EndpointInner {
                     destination: sample.destination,
                     mapped: sample.mapped,
                     observed_at: sample.observed_at,
+                    rtt: None,
                 })
                 .collect(),
             valid_until: last + Duration::from_secs(2),
@@ -1374,6 +1450,8 @@ pub struct UdpMappingSample {
     pub mapped: SocketAddr,
     /// Local time at which the QAD result was received.
     pub observed_at: Instant,
+    /// Wire round-trip latency of this individual observation exchange when known.
+    pub rtt: Option<Duration>,
 }
 
 /// A short-lived batch of UDP mapping observations.
@@ -2087,7 +2165,7 @@ impl UdpTraversalSender {
                         .map(|socket| socket.binding().local_addr)
                 }
                 .ok_or(io::ErrorKind::AddrNotAvailable)?;
-                crate::socket::binding_scope::BindingScope::route_binding(binding, remote)?.ip()
+                self.socket.route_direct_binding(binding, remote)?.ip()
             }
         };
         check_physical_udp(remote, Some(source))?;
@@ -2354,15 +2432,45 @@ impl EndpointInner {
             return false;
         }
         let mut report = self.sock.net_report.get().0.unwrap_or_default();
+        let mut updated = false;
         if let Some(v4) = ipv4 {
-            report.global_v4 = Some(v4);
-            report.udp_v4 = true;
-            report.mapping_varies_by_dest_ipv4 = mapping_varies_by_dest_ipv4;
+            let preserve_coherent_v4 = report.global_v4.is_some_and(|existing| {
+                (report.mapping_varies_by_dest_ipv4.is_some()
+                    && mapping_varies_by_dest_ipv4.is_none())
+                    || (report.mapping_varies_by_dest_ipv4 == Some(false)
+                        && mapping_varies_by_dest_ipv4 != Some(false)
+                        && existing.ip() != v4.ip()
+                        && self
+                            .sock
+                            .has_current_coherent_stun(iroh_relay::ObservationFamily::Ipv4))
+            });
+            if !preserve_coherent_v4 {
+                report.global_v4 = Some(v4);
+                report.udp_v4 = true;
+                report.mapping_varies_by_dest_ipv4 = mapping_varies_by_dest_ipv4;
+                updated = true;
+            }
         }
         if let Some(v6) = ipv6 {
-            report.global_v6 = Some(v6);
-            report.udp_v6 = true;
-            report.mapping_varies_by_dest_ipv6 = mapping_varies_by_dest_ipv6;
+            let preserve_coherent_v6 = report.global_v6.is_some_and(|existing| {
+                (report.mapping_varies_by_dest_ipv6.is_some()
+                    && mapping_varies_by_dest_ipv6.is_none())
+                    || (report.mapping_varies_by_dest_ipv6 == Some(false)
+                        && mapping_varies_by_dest_ipv6 != Some(false)
+                        && existing.ip() != v6.ip()
+                        && self
+                            .sock
+                            .has_current_coherent_stun(iroh_relay::ObservationFamily::Ipv6))
+            });
+            if !preserve_coherent_v6 {
+                report.global_v6 = Some(v6);
+                report.udp_v6 = true;
+                report.mapping_varies_by_dest_ipv6 = mapping_varies_by_dest_ipv6;
+                updated = true;
+            }
+        }
+        if !updated {
+            return false;
         }
         filter_observation_report(&mut report);
         if report.global_v4.is_none() && report.global_v6.is_none() {
@@ -2376,11 +2484,80 @@ impl EndpointInner {
             .net_report
             .set((Some(report), UpdateReason::Periodic))
             .ok();
-        let _ = self
-            .actor_sender
+        self.actor_sender
             .send(ActorMessage::DirectAddrRefresh)
-            .await;
+            .await
+            .ok();
         true
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(crate) fn has_wan_ipv6_observation_interface(&self) -> bool {
+        let state = self.sock.local_interfaces_watcher.clone().get();
+        state.interfaces.values().any(|iface| {
+            iface.is_running()
+                && !iface.is_tunnel()
+                && iface.addrs().any(|ip_net| match ip_net.addr() {
+                    IpAddr::V6(v6) => {
+                        crate::address_scope::classify_ip_scope(IpAddr::V6(v6))
+                            == Some(crate::AddressScope::Public)
+                    }
+                    IpAddr::V4(_) => false,
+                })
+        })
+    }
+
+    #[cfg(not(wasm_browser))]
+    pub(crate) async fn prime_main_socket_coherent_stun(&self, stun_observers: &[RelayUrl]) {
+        if self.is_closed() || stun_observers.len() < 2 {
+            return;
+        }
+        let existing = self.sock.net_report.get().0;
+        let has_wan_v4 = self
+            .sock
+            .ip_bind_addrs
+            .iter()
+            .any(|a| a.is_ipv4() && !a.ip().is_loopback());
+        let v4_ready = !has_wan_v4
+            || (self
+                .sock
+                .has_current_coherent_stun(iroh_relay::ObservationFamily::Ipv4)
+                && existing.as_ref().and_then(|r| r.global_v4).is_some());
+        let v6_needed = self
+            .sock
+            .ip_bind_addrs
+            .iter()
+            .any(|a| a.is_ipv6() && !a.ip().is_loopback())
+            && self.has_wan_ipv6_observation_interface();
+        let v6_ready = !v6_needed
+            || (self
+                .sock
+                .has_current_coherent_stun(iroh_relay::ObservationFamily::Ipv6)
+                && existing.as_ref().and_then(|r| r.global_v6).is_some());
+        if v4_ready && v6_ready {
+            return;
+        }
+        let if_state = net_report::IfStateDetails {
+            have_v4: !v4_ready && has_wan_v4,
+            have_v6: !v6_ready && v6_needed,
+        };
+        if !if_state.have_v4 && !if_state.have_v6 {
+            return;
+        }
+        let token = tokio_util::sync::CancellationToken::new();
+        let pre = self
+            .sock
+            .pre_observe_coherent_stun(stun_observers, &if_state, true, &token)
+            .await;
+        if pre.v4.is_some() || pre.v6.is_some() {
+            self.publish_main_socket_observation(
+                pre.v4.map(|(addr, _)| addr),
+                pre.v6.map(|(addr, _)| addr),
+                pre.v4.and_then(|(_, varies)| varies),
+                pre.v6.and_then(|(_, varies)| varies),
+            )
+            .await;
+        }
     }
 }
 
@@ -2642,6 +2819,8 @@ impl Actor {
         let maybe_port_mapped = *portmap_watcher.borrow();
         if let Some(portmap_ext) = maybe_port_mapped.map(SocketAddr::V4)
             && netwatch::interfaces::is_advertisable_ip(portmap_ext.ip())
+            && crate::address_scope::classify_ip_scope(portmap_ext.ip())
+                == Some(crate::AddressScope::Public)
         {
             addrs
                 .entry(portmap_ext)
@@ -2753,7 +2932,9 @@ impl Actor {
             .any(|(_, local)| local.ip().is_unspecified())
         {
             for ip in netmon_state.ordered_local_ips() {
-                if !netwatch::interfaces::is_advertisable_ip(ip) {
+                if !netwatch::interfaces::is_advertisable_ip(ip)
+                    || !netmon_state.is_live_global_ip_routable(ip)
+                {
                     continue;
                 }
                 let port_if_unspecified = match ip {

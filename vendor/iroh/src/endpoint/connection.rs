@@ -467,6 +467,7 @@ pub struct Connecting {
     /// `Some(remote_id)` if this is an outgoing connection, `None` if this is an incoming conn
     remote_endpoint_id: EndpointId,
     pub(super) attempt: AttemptOptions,
+    custom_handshake: Option<crate::socket::remote_map::CustomHandshakeGuard>,
 }
 
 type RegisterWithSocketFut = BoxFuture<Result<RegisteredConnection, ConnectingError>>;
@@ -483,6 +484,7 @@ pub struct Accepting {
     #[debug("{}", register_with_socket.as_ref().map(|_| "Some(RegisterWithSocketFut)").unwrap_or("None"))]
     register_with_socket: Option<RegisterWithSocketFut>,
     ep: Endpoint,
+    custom_handshake: Option<crate::socket::remote_map::CustomHandshakeGuard>,
 }
 
 #[stack_error(add_meta, derive, from_sources)]
@@ -543,6 +545,7 @@ impl Connecting {
         ep: Endpoint,
         remote_endpoint_id: EndpointId,
         attempt: AttemptOptions,
+        custom_handshake: Option<crate::socket::remote_map::CustomHandshakeGuard>,
     ) -> Self {
         Self {
             inner,
@@ -550,6 +553,7 @@ impl Connecting {
             remote_endpoint_id,
             attempt,
             register_with_socket: None,
+            custom_handshake,
         }
     }
 
@@ -590,16 +594,25 @@ impl Connecting {
     /// [`RecvStream::is_0rtt`]: noq::RecvStream::is_0rtt
     #[allow(clippy::result_large_err)]
     pub fn into_0rtt(self) -> Result<OutgoingZeroRttConnection, Connecting> {
-        match self.inner.into_0rtt() {
+        let Self {
+            inner,
+            register_with_socket,
+            ep,
+            remote_endpoint_id,
+            attempt,
+            custom_handshake,
+        } = self;
+        match inner.into_0rtt() {
             Ok((noq_conn, zrtt_accepted)) => {
                 let accepted: BoxFuture<_> = Box::pin({
                     let noq_conn = noq_conn.clone();
                     async move {
+                        let _custom_handshake = custom_handshake;
                         let accepted = zrtt_accepted.await;
                         let conn = conn_from_noq_conn(
                             noq_conn,
-                            &self.ep,
-                            self.attempt.clone(),
+                            &ep,
+                            attempt.clone(),
                             |_, _| {},
                         )?
                         .await?
@@ -616,7 +629,14 @@ impl Connecting {
                     data: OutgoingZeroRttData { accepted },
                 })
             }
-            Err(inner) => Err(Self { inner, ..self }),
+            Err(inner) => Err(Self {
+                inner,
+                register_with_socket,
+                ep,
+                remote_endpoint_id,
+                attempt,
+                custom_handshake,
+            }),
         }
     }
 
@@ -647,11 +667,19 @@ impl Future for Connecting {
 
 impl Accepting {
     pub(super) fn new(inner: noq::Connecting, ep: Endpoint, attempt: AttemptOptions) -> Self {
+        let custom_handshake = ep
+            .to_transport_addr(inner.remote_address())
+            .and_then(|addr| match addr {
+                transports::Addr::Custom(custom) => Some(vec![custom]),
+                _ => None,
+            })
+            .and_then(|addrs| ep.inner.acquire_custom_handshake(addrs));
         Self {
             inner,
             ep,
             attempt,
             register_with_socket: None,
+            custom_handshake,
         }
     }
 
@@ -683,16 +711,23 @@ impl Accepting {
     ///
     /// [`RecvStream::is_0rtt`]: crate::endpoint::RecvStream::is_0rtt
     pub fn into_0rtt(self) -> IncomingZeroRttConnection {
-        let (noq_conn, zrtt_accepted) = self
-            .inner
+        let Self {
+            inner,
+            attempt,
+            register_with_socket: _,
+            ep,
+            custom_handshake,
+        } = self;
+        let (noq_conn, zrtt_accepted) = inner
             .into_0rtt()
             .expect("incoming connections can always be converted to 0-RTT");
 
         let accepted: BoxFuture<_> = Box::pin({
             let noq_conn = noq_conn.clone();
             async move {
+                let _custom_handshake = custom_handshake;
                 let _ = zrtt_accepted.await;
-                conn_from_noq_conn(noq_conn, &self.ep, self.attempt.clone(), |_, _| {})?
+                conn_from_noq_conn(noq_conn, &ep, attempt.clone(), |_, _| {})?
                     .await?
                     .into_business()
             }
@@ -1794,8 +1829,10 @@ mod tests {
             }
             // The requested response prefix is complete, but neither side
             // has seen EOF. The provider only confirms after consuming FIN.
+            // Use cancel-safe `read_chunk` so polling `None` does not switch
+            // the stream into unordered mode and poison subsequent `read_to_end`.
             request.finish().unwrap();
-            assert!(now_or_never(response.read_to_end(1)).is_none());
+            assert!(now_or_never(response.read_chunk(1)).is_none());
             assert_eq!(incoming.read_to_end(32).await.unwrap(), b"request");
             reply.finish().unwrap();
             assert!(response.read_to_end(1).await.unwrap().is_empty());

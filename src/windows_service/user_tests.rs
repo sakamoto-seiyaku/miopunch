@@ -5287,6 +5287,7 @@ async fn conn1_timed_guests_and_remote_provider_policy_survive_native_reload()
         .iter()
         .find(|row| row.service == AclService::Files)
         .unwrap();
+    assert!(!files.members_default_allow);
     assert_eq!(files.peer_rules.get(&member_id), Some(&true));
     assert_eq!(features.guests.as_ref(), Some(&expected));
     assert!(!serde_json::to_string(features)?.contains(invitation_text.as_str()));
@@ -5736,11 +5737,15 @@ async fn conn3_receive_stays_live_through_repeated_provider_off_and_popup_refres
         sink.request_admission(&invite).await?,
         crate::manual_admission::AdmissionStage::Complete
     );
+    let prev_notif_rev = source
+        .service_rule_status(Service::Notifications)
+        .await?
+        .revision;
     source
         .set_service_rule(
             source.status().await.node.node_id,
             Service::Notifications,
-            None,
+            prev_notif_rev,
             ServiceRule {
                 allowed: [sink.status().await.node.node_id].into_iter().collect(),
                 ..Default::default()

@@ -17,6 +17,8 @@ pub const OFFICIAL_IROH_REGIONAL_RELAY_URLS: [&str; 4] = [
     "https://usw1-1.relay.n0.iroh.link.",
 ];
 pub const OFFICIAL_CLOUDFLARE_STUN_URL: &str = "stun://stun.cloudflare.com:3478";
+pub const OFFICIAL_MIWIFI_STUN_URL: &str = "stun://stun.miwifi.com:3478";
+pub const OFFICIAL_BILIBILI_STUN_URL: &str = "stun://stun.chat.bilibili.com:3478";
 pub const OFFICIAL_MQTT_SIGNALING_URL: &str = "mqtts://broker.emqx.io:8883";
 pub const OFFICIAL_IRC_SIGNALING_URL: &str = "ircs://irc.ergo.chat:6697";
 
@@ -200,6 +202,16 @@ impl NetworkAccessPolicy {
                 ObservationRule {
                     kind: ObservationTransportKind::Stun,
                     url: OFFICIAL_CLOUDFLARE_STUN_URL.to_owned(),
+                    enabled: true,
+                },
+                ObservationRule {
+                    kind: ObservationTransportKind::Stun,
+                    url: OFFICIAL_MIWIFI_STUN_URL.to_owned(),
+                    enabled: true,
+                },
+                ObservationRule {
+                    kind: ObservationTransportKind::Stun,
+                    url: OFFICIAL_BILIBILI_STUN_URL.to_owned(),
                     enabled: true,
                 },
             ],
@@ -476,8 +488,25 @@ impl NetworkPolicySnapshotDto {
     }
 }
 
-/// Device-local network settings (never synced across the network).
+/// Local egress routing strategy when a third-party system VPN/TUN interface is active.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalEgressMode {
+    /// Prefer physical network interfaces and bypass system VPN/TUN routes when available.
+    #[default]
+    PhysicalPreferred,
+    /// Strictly follow the system routing table (including any active VPN/TUN tunnel).
+    StrictSystemTunnel,
+}
+
+impl LocalEgressMode {
+    pub fn prefers_physical_uplink(self) -> bool {
+        matches!(self, Self::PhysicalPreferred)
+    }
+}
+
+/// Device-local network settings (never synced across the network).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LocalNetworkPrefs {
     /// Optional fixed local listen port applied simultaneously to UDP and TCP.
@@ -486,6 +515,19 @@ pub struct LocalNetworkPrefs {
     pub listen_port: Option<u16>,
     /// Pause acting as a member data-relay hop when the local default route is metered.
     pub pause_member_relay_on_metered: bool,
+    /// Local egress preference when a third-party system VPN/TUN interface is present.
+    #[serde(default)]
+    pub egress_mode: LocalEgressMode,
+}
+
+impl Default for LocalNetworkPrefs {
+    fn default() -> Self {
+        Self {
+            listen_port: None,
+            pause_member_relay_on_metered: true,
+            egress_mode: LocalEgressMode::PhysicalPreferred,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -562,5 +604,33 @@ mod tests {
         let secret = token.expect("token extracted");
         assert_eq!(secret.as_str(), "my-secret-123");
         assert_eq!(format!("{secret:?}"), "[REDACTED]");
+    }
+
+    #[test]
+    fn local_network_prefs_legacy_json_defaults_egress_mode_and_round_trips() {
+        let legacy = r#"{"listen_port":null,"pause_member_relay_on_metered":true}"#;
+        let decoded: LocalNetworkPrefs = serde_json::from_str(legacy).unwrap();
+        assert_eq!(decoded.listen_port, None);
+        assert!(decoded.pause_member_relay_on_metered);
+        assert_eq!(decoded.egress_mode, LocalEgressMode::PhysicalPreferred);
+        assert!(decoded.egress_mode.prefers_physical_uplink());
+        assert_eq!(decoded, LocalNetworkPrefs::default());
+
+        let encoded = serde_json::to_string(&decoded).unwrap();
+        let reparsed: LocalNetworkPrefs = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(reparsed, decoded);
+
+        let strict = LocalNetworkPrefs {
+            listen_port: Some(41641),
+            pause_member_relay_on_metered: false,
+            egress_mode: LocalEgressMode::StrictSystemTunnel,
+        };
+        assert!(!strict.egress_mode.prefers_physical_uplink());
+        let strict_json = serde_json::to_value(strict).unwrap();
+        assert_eq!(strict_json["egress_mode"], "strict_system_tunnel");
+        assert_eq!(
+            serde_json::from_value::<LocalNetworkPrefs>(strict_json).unwrap(),
+            strict
+        );
     }
 }

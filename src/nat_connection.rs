@@ -145,12 +145,14 @@ impl NatConnector {
     ) -> io::Result<iroh::endpoint::MemberUdpConfig> {
         use crate::resources::ResourceUse;
 
+        let https = resources.https_observer_resources();
         let qad = match &self.observers {
             Some(observers) => observers.clone(),
             None => resources.relay_map(ResourceUse::Observation)?,
         };
         let stun = resources.udp_stun_resources();
-        let sources_disabled = qad.is_empty()
+        let sources_disabled = https.is_empty()
+            && qad.is_empty()
             && stun.is_empty()
             && resources
                 .replacement
@@ -164,11 +166,33 @@ impl NatConnector {
                             .parse::<iroh::RelayUrl>()
                             .is_ok_and(|url| matches!(url.scheme(), "http" | "https" | "stun"))
                 });
+        let live_resources = resources.clone();
+        let explicit_observers = self.observers.clone();
+        let live_sources: Option<
+            Arc<
+                dyn Fn() -> (Vec<iroh::RelayUrl>, iroh::RelayMap, Vec<iroh::RelayUrl>)
+                    + Send
+                    + Sync,
+            >,
+        > = Some(Arc::new(move || {
+            let live_https = live_resources.https_observer_resources();
+            let live_qad = match &explicit_observers {
+                Some(observers) => observers.clone(),
+                None => live_resources
+                    .relay_map(ResourceUse::Observation)
+                    .unwrap_or_else(|_| iroh::RelayMap::empty()),
+            };
+            let live_stun = live_resources.udp_stun_resources();
+            (live_https, live_qad, live_stun)
+        }));
         Ok(iroh::endpoint::MemberUdpConfig {
             enabled: self.max_rounds != 0
                 && !resources.udp_direct_disabled
                 && !resources.disabled_uses.contains(&ResourceUse::Observation)
                 && !sources_disabled,
+            https,
+            https_codec: crate::https_observation::default_member_https_udp_codec(),
+            live_sources,
             qad,
             stun,
             observations: self.observation_limit,

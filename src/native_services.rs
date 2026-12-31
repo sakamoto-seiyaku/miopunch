@@ -2528,26 +2528,50 @@ impl crate::native_client::NativeClientRuntime {
     ) -> Result<(), ClientError> {
         self.require_ready()?;
         let deadline = self.resources.contact_deadline();
-        let (connection, attempt) = self
-            .resources
-            .connect_data_attempt(address, crate::service_policy::POLICY_ALPN, class, deadline)
-            .await?;
-        let result = sync_member(
-            &connection,
-            &self.policy,
-            MemberSyncMode::Full,
-            deadline.into(),
-            &self.removal_commits,
-        )
-        .await;
-        connection.close(0u32.into(), b"service policy exchange ended");
-        match &result {
-            Ok(()) => attempt.succeeded(),
-            Err(error) => {
-                attempt.failed(error.to_string());
+        let max_attempts = if class == crate::resources::ContactClass::Foreground {
+            4
+        } else {
+            1
+        };
+        let mut attempt_idx = 0usize;
+        loop {
+            attempt_idx += 1;
+            let (connection, attempt) = self
+                .resources
+                .connect_data_attempt(
+                    address.clone(),
+                    crate::service_policy::POLICY_ALPN,
+                    class,
+                    deadline,
+                )
+                .await?;
+            let result = sync_member(
+                &connection,
+                &self.policy,
+                MemberSyncMode::Full,
+                deadline.into(),
+                &self.removal_commits,
+            )
+            .await;
+            connection.close(0u32.into(), b"service policy exchange ended");
+            let retryable_race = attempt_idx < max_attempts
+                && result.as_ref().err().is_some_and(|e| {
+                    e.to_string()
+                        .contains("management changed during policy exchange")
+                });
+            if retryable_race {
+                attempt.succeeded();
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                continue;
             }
+            match &result {
+                Ok(()) => attempt.succeeded(),
+                Err(error) => {
+                    attempt.failed(error.to_string());
+                }
+            }
+            return result;
         }
-        result
     }
 }
 

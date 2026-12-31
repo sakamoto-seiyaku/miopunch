@@ -135,6 +135,10 @@ impl Bindings {
         }
     }
 
+    pub(super) fn state(&self) -> &State {
+        &self.state
+    }
+
     pub(super) fn capture_route(
         &mut self,
         ip: IpAddr,
@@ -143,7 +147,9 @@ impl Bindings {
         changed: &tokio::sync::Notify,
     ) -> io::Result<ObservationValidity> {
         let current = binding(state, ip).ok_or(io::ErrorKind::AddrNotAvailable)?;
-        let route_source = destination.map(route_source).transpose()?;
+        let route_source = destination
+            .map(|dest| route_source_for(ip, dest, state))
+            .transpose()?;
         let key = (ip, destination);
         if let Some(generation) = self.generations.get(&key)
             && generation.binding == current
@@ -249,7 +255,7 @@ impl Bindings {
             if forced
                 || binding(&state, *ip).as_ref() != Some(&generation.binding)
                 || destination.is_some_and(|destination| {
-                    route_source(destination).ok() != generation.route_source
+                    route_source_for(*ip, destination, &state).ok() != generation.route_source
                 })
                 || (destination.is_none()
                     && self.state.default_route_interface != state.default_route_interface)
@@ -316,7 +322,23 @@ impl Bindings {
 }
 
 #[cfg(not(wasm_browser))]
-fn route_source(destination: std::net::SocketAddr) -> io::Result<IpAddr> {
+fn route_source_for(
+    ip: IpAddr,
+    destination: std::net::SocketAddr,
+    state: &State,
+) -> io::Result<IpAddr> {
+    if !ip.is_unspecified() {
+        let bound = std::net::SocketAddr::new(ip, 0);
+        if let Ok(socket) = std::net::UdpSocket::bind(bound)
+            && socket.connect(destination).is_ok()
+            && let Ok(local) = socket.local_addr()
+        {
+            return Ok(local.ip());
+        }
+        if binding(state, ip).is_some() {
+            return Ok(ip);
+        }
+    }
     let source = if destination.is_ipv6() {
         "[::]:0"
     } else {

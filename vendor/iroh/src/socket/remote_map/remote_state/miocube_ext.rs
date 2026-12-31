@@ -370,7 +370,17 @@ impl RemoteStateActor {
                     conn.restrict_paths(move |address| {
                         mapped.to_transport_addr(address).is_some_and(|path| {
                             let path: TransportAddr = path.into();
+                            let wildcard_custom = matches!(
+                                &path,
+                                TransportAddr::Custom(actual)
+                                    if allowed.iter().any(|entry| matches!(
+                                        entry,
+                                        TransportAddr::Custom(pattern)
+                                            if pattern.id() == actual.id() && pattern.data().is_empty()
+                                    ))
+                            );
                             allowed.contains(&path)
+                                || wildcard_custom
                                 || released.as_ref().is_some_and(|flag| {
                                     flag.load(std::sync::atomic::Ordering::Acquire)
                                 })
@@ -1006,13 +1016,43 @@ impl RemoteStateActor {
             interfaces.as_ref(),
             Some(&local_reflexive_ips),
         );
+        let physical_egress_preferred = self.state.physical_egress_preferred();
+        #[cfg(not(wasm_browser))]
+        let physical_bypass_verified: BTreeSet<SocketAddr> = state
+            .paths
+            .iter()
+            .filter_map(|(path_id, binding)| {
+                if state.suspect_paths.contains_key(path_id) || conn.path(*path_id).is_none() {
+                    return None;
+                }
+                let transports::FourTuple::Ip { local, remote } = &binding.address else {
+                    return None;
+                };
+                let pinned = state.pinned_interface_index_for_binding(binding).is_some();
+                let source_routed = local.is_some_and(|src| {
+                    interfaces.as_ref().is_some_and(|ifs| {
+                        ifs.source_routed_physical_bypass_works_for_direct(*remote, src)
+                    })
+                });
+                (pinned || source_routed).then_some(*remote)
+            })
+            .collect();
         let member = state
             .member_paths
             .as_mut()
             .expect("checked member connection");
+        member
+            .udp_probes
+            .set_physical_egress_preferred(physical_egress_preferred);
+        #[cfg(not(wasm_browser))]
+        member
+            .udp_probes
+            .set_physical_bypass_verified(physical_bypass_verified.clone());
         let ready_direct = direct.ready.len();
         let verified = &direct.verified;
-        let mut all_candidates = physical_candidates(self.state.local_candidates());
+        let raw_physical_candidates = physical_candidates(self.state.local_candidates());
+        let raw_has_local_v4 = raw_physical_candidates.iter().any(|addr| addr.is_ipv4());
+        let mut all_candidates = raw_physical_candidates;
         let advertised_remote = conn
             .get_remote_nat_traversal_addresses()
             .map(|mut addresses| {
@@ -1053,38 +1093,42 @@ impl RemoteStateActor {
             )
             .collect();
         #[cfg(not(wasm_browser))]
-        let bypass_seed_targets: Vec<(SocketAddr, bool)> = if !direct.good_private_lan_udp {
-            let mut seen = BTreeSet::new();
-            known
-                .iter()
-                .chain(verified.iter())
-                .chain(sibling_validated_ips.iter())
-                .copied()
-                .filter(|remote| seen.insert(*remote))
-                .filter_map(|remote| {
-                    if is_excluded_virtual_ip(remote.ip())
-                        || !member.policy.permits(transports::Addr::Ip(remote))
-                        || (!conn.side().is_server()
-                            && !member
-                                .udp_probes
-                                .has_physical_bypass_attempts_remaining(&remote))
-                    {
-                        return None;
-                    }
-                    let ifs = interfaces.as_ref()?;
-                    let (_, _, phys_src_ip) = ifs.physical_bypass_for_tunnel_routed_private(remote)?;
-                    let source_routed =
-                        ifs.source_routed_physical_bypass_works(remote, phys_src_ip);
-                    Some((remote, source_routed))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let bypass_seed_targets: Vec<(SocketAddr, bool)> =
+            if physical_egress_preferred && !direct.good_private_lan_udp {
+                let mut seen = BTreeSet::new();
+                known
+                    .iter()
+                    .chain(verified.iter())
+                    .chain(sibling_validated_ips.iter())
+                    .copied()
+                    .filter(|remote| seen.insert(*remote))
+                    .filter_map(|remote| {
+                        if is_excluded_virtual_ip(remote.ip())
+                            || physical_bypass_verified.contains(&remote)
+                            || !member.policy.permits(transports::Addr::Ip(remote))
+                            || (!conn.side().is_server()
+                                && !member
+                                    .udp_probes
+                                    .has_physical_bypass_attempts_remaining(&remote))
+                        {
+                            return None;
+                        }
+                        let ifs = interfaces.as_ref()?;
+                        let (_, _, phys_src_ip) =
+                            ifs.physical_bypass_for_tunnel_routed_direct(remote)?;
+                        let source_routed =
+                            ifs.source_routed_physical_bypass_works_for_direct(remote, phys_src_ip);
+                        Some((remote, source_routed))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         #[cfg(not(wasm_browser))]
         {
-            // Release unused physical-bypass PoolSockets once PrivateLan UDP is healthy.
-            if direct.good_private_lan_udp
+            // Release unused physical-bypass PoolSockets once PrivateLan UDP is healthy
+            // or when StrictSystemTunnel disables physical bypass.
+            if (!physical_egress_preferred || direct.good_private_lan_udp)
                 && state.udp_sockets.iter().any(|s| s.physical_bypass)
             {
                 let live_bindings: BTreeSet<transports::LocalSocketId> = conn
@@ -1111,7 +1155,7 @@ impl RemoteStateActor {
                 }
             }
             let bypass_locals = state.live_physical_bypass_addrs();
-            all_candidates.extend(bypass_locals.iter().copied());
+            all_candidates.extend(bypass_locals);
         }
         #[cfg(not(wasm_browser))]
         let physical_bypass_locals = state.live_physical_bypass_addrs();
@@ -1165,9 +1209,41 @@ impl RemoteStateActor {
         let pending_overlay_followup = member
             .udp_probes
             .pending_overlay_followup_families(&private_lan_input, &pre_update);
-        let pending_public_upgrade = member
+        let qnt_pending_public_upgrade = member
             .udp_probes
             .pending_public_upgrade_families(&private_lan_input, &pre_update);
+        let is_usable_enhanced_v6 = |addr: &SocketAddr| match addr.ip() {
+            IpAddr::V4(_) => false,
+            IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || member_udp::scope_with_state(None, IpAddr::V6(v6), interfaces.as_ref())
+                        == Some(netwatch::AddressScope::Public)
+            }
+        };
+        let has_local_family = [
+            raw_has_local_v4
+                || all_candidates.iter().any(|addr| addr.is_ipv4())
+                || known.iter().any(|addr| addr.is_ipv4()),
+            all_candidates.iter().any(is_usable_enhanced_v6)
+                || known
+                    .iter()
+                    .any(|addr| addr.ip().is_loopback() && addr.is_ipv6())
+                || advertised_remote
+                    .as_ref()
+                    .is_ok_and(|addrs| addrs.iter().any(|a| a.ip().is_loopback() && a.is_ipv6())),
+        ];
+        let overlay_enhanced_upgrade = if member.policy.checks_enhanced_udp() {
+            member.udp_probes.initial_overlay_public_enhanced(
+                has_local_family,
+                direct.needs_public_upgrade(),
+                now,
+            )
+        } else {
+            [false; 2]
+        };
+        let pending_public_upgrade = std::array::from_fn(|family| {
+            qnt_pending_public_upgrade[family] || overlay_enhanced_upgrade[family]
+        });
         #[cfg(not(wasm_browser))]
         let server_replying_scope_upgrade = conn.side().is_server()
             && ready_direct != 0
@@ -1178,8 +1254,6 @@ impl RemoteStateActor {
         #[cfg(wasm_browser)]
         let server_replying_scope_upgrade = false;
         let concurrent = member.policy.has_concurrent_business();
-        let has_local_family =
-            [false, true].map(|ipv6| all_candidates.iter().any(|addr| addr.is_ipv6() == ipv6));
         let gates = ScopeUpgradeGates::compute(
             ready_direct,
             conn.side().is_server(),
@@ -1193,7 +1267,8 @@ impl RemoteStateActor {
             has_local_family,
             server_replying_scope_upgrade,
         );
-        if !active && !enhanced && !gates.protect_scope_upgrade {
+        if !active && !enhanced && !gates.protect_scope_upgrade
+        {
             #[cfg(not(wasm_browser))]
             {
                 if member.policy.building.is_some() {
@@ -1227,11 +1302,14 @@ impl RemoteStateActor {
         #[cfg(not(wasm_browser))]
         let mut bypass_targets: Vec<SocketAddr> = Vec::new();
         #[cfg(not(wasm_browser))]
-        if conn.side().is_client() && !direct.good_private_lan_udp && member.policy.building.is_none()
+        if physical_egress_preferred
+            && conn.side().is_client()
+            && !direct.good_private_lan_udp
+            && member.policy.building.is_none()
         {
-            // If a PrivateLan remote is tunnel-hijacked (either already verified via an
-            // unpinned VPN/Overlay route, learned via a sibling connection, or suppressed
-            // on PRIMARY), retry physical-bypass probing up to the bounded upgrade cap.
+            // If a PrivateLan or Public direct remote is tunnel-hijacked (either already
+            // verified via an unpinned VPN/Overlay route, learned via a sibling connection,
+            // or suppressed on PRIMARY), retry physical-bypass probing up to the bounded cap.
             for remote in verified
                 .iter()
                 .chain(known.iter())
@@ -1239,12 +1317,13 @@ impl RemoteStateActor {
                 .copied()
             {
                 if !is_excluded_virtual_ip(remote.ip())
+                    && !physical_bypass_verified.contains(&remote)
                     && member.policy.permits(transports::Addr::Ip(remote))
                     && member.udp_probes.can_attempt_physical_bypass(&remote, now)
                     && !bypass_targets.contains(&remote)
                     && interfaces
                         .as_ref()
-                        .and_then(|ifs| ifs.physical_bypass_for_tunnel_routed_private(remote))
+                        .and_then(|ifs| ifs.physical_bypass_for_tunnel_routed_direct(remote))
                         .is_some()
                 {
                     bypass_targets.push(remote);
@@ -1303,7 +1382,23 @@ impl RemoteStateActor {
         let local_candidates = member
             .udp_probes
             .local_window(&all_candidates, limit, &update);
-        if local_candidates.is_empty() {
+        let has_outbound_only_remote = known.iter().any(|addr| {
+            if addr.is_ipv6() {
+                member_udp::has_viable_ipv6_probe_egress(*addr, interfaces.as_ref())
+            } else {
+                raw_has_local_v4
+            }
+        }) || advertised_remote.as_ref().is_ok_and(|addrs| {
+            addrs.iter().any(|addr| {
+                member.policy.permits(transports::Addr::Ip(*addr))
+                    && if addr.is_ipv6() {
+                        member_udp::has_viable_ipv6_probe_egress(*addr, interfaces.as_ref())
+                    } else {
+                        raw_has_local_v4
+                    }
+            })
+        });
+        if local_candidates.is_empty() && !has_outbound_only_remote {
             if trace_ipv6 {
                 eprintln!(
                     "PEER_IPV6 member-qnt-skipped stable_id={} reason=no-local-candidates",
@@ -1414,7 +1509,10 @@ impl RemoteStateActor {
             }
             return;
         }
-        let fallback = member.udp_probes.enhanced_fallback(needs_enhanced, now);
+        let mut fallback = member.udp_probes.enhanced_fallback(needs_enhanced, now);
+        for family in 0..2 {
+            fallback[family] |= overlay_enhanced_upgrade[family];
+        }
         if conn.side().is_server() {
             // At first activation prefer local probes. Only advertise when a
             // local path could not be verified or none can be attempted here.
@@ -1488,22 +1586,36 @@ impl RemoteStateActor {
                     id.0
                 );
             }
-            if exchange.is_ok() {
-                started[usize::from(ipv6)] = true;
-                self.state.metrics.holepunch_attempts.inc();
+            if let Ok(probed) = &exchange {
+                if !probed.is_empty() {
+                    started[usize::from(ipv6)] = true;
+                    self.state.metrics.holepunch_attempts.inc();
+                }
                 #[cfg(not(wasm_browser))]
-                for target in attempt.remote_candidates.iter().copied() {
-                    if member_udp::private_lan_target(target.ip(), interfaces.as_ref())
-                        && (!verified.contains(&target)
-                            || interfaces.as_ref().is_some_and(|ifs| {
-                                ifs.physical_bypass_for_tunnel_routed_private(target).is_some()
-                            }))
-                        && !bypass_targets.contains(&target)
-                        && member
-                            .udp_probes
-                            .has_physical_bypass_attempts_remaining(&target)
-                    {
-                        bypass_targets.push(target);
+                if physical_egress_preferred {
+                    for target in attempt.remote_candidates.iter().copied() {
+                        let target_scope =
+                            member_udp::scope_with_state(None, target.ip(), interfaces.as_ref());
+                        let is_direct_target = matches!(
+                            target_scope,
+                            Some(
+                                netwatch::AddressScope::PrivateLan
+                                    | netwatch::AddressScope::Public
+                            )
+                        );
+                        if is_direct_target
+                            && !physical_bypass_verified.contains(&target)
+                            && (!verified.contains(&target)
+                                || interfaces.as_ref().is_some_and(|ifs| {
+                                    ifs.physical_bypass_for_tunnel_routed_direct(target).is_some()
+                                }))
+                            && !bypass_targets.contains(&target)
+                            && member
+                                .udp_probes
+                                .has_physical_bypass_attempts_remaining(&target)
+                        {
+                            bypass_targets.push(target);
+                        }
                     }
                 }
                 let has_private_lan_target = attempt.remote_candidates.iter().any(|target| {
@@ -1511,10 +1623,12 @@ impl RemoteStateActor {
                         && (!verified.contains(target) || {
                             #[cfg(not(wasm_browser))]
                             {
-                                interfaces.as_ref().is_some_and(|ifs| {
-                                    ifs.physical_bypass_for_tunnel_routed_private(*target)
-                                        .is_some()
-                                })
+                                physical_egress_preferred
+                                    && !physical_bypass_verified.contains(target)
+                                    && interfaces.as_ref().is_some_and(|ifs| {
+                                        ifs.physical_bypass_for_tunnel_routed_private(*target)
+                                            .is_some()
+                                    })
                             }
                             #[cfg(wasm_browser)]
                             {
@@ -1549,7 +1663,7 @@ impl RemoteStateActor {
         member
             .policy
             .needs_enhanced_udp(std::array::from_fn(|family| {
-                !started[family] && fallback[family]
+                overlay_enhanced_upgrade[family] || (!started[family] && fallback[family])
             }));
         #[cfg(not(wasm_browser))]
         if member.policy.building.is_none() {
@@ -1803,13 +1917,19 @@ impl State {
             .collect()
     }
 
+    pub(super) fn physical_egress_preferred(&self) -> bool {
+        self.physical_egress_preferred.load(Ordering::Acquire)
+    }
+
     /// Ensures a connection-owned interface-pinned physical-bypass `PoolSocket`
     /// exists for the physical NIC that bypasses a tunnel-hijacked `PrivateLan`
-    /// target (for both QUIC client and server roles so its local port can be
-    /// advertised in QNT `ADD_ADDRESS` / `REACH_OUT` and punched by the peer).
+    /// or `Public` direct target (for both QUIC client and server roles so its
+    /// local port can be advertised in QNT `ADD_ADDRESS` / `REACH_OUT` and
+    /// punched by the peer).
     ///
     /// Strictly capped to at most 2 physical-bypass `PoolSocket`s per connection
-    /// (at most 1 IPv4 + 1 IPv6).
+    /// (at most 1 IPv4 + 1 IPv6). Always binds an ephemeral port (`0`) on the
+    /// physical NIC IP so a fixed main listen port never hits `AddrInUse`.
     #[cfg(not(wasm_browser))]
     pub(super) fn ensure_physical_bypass_socket(
         &mut self,
@@ -1819,11 +1939,14 @@ impl State {
         remote: SocketAddr,
         interfaces: Option<&netwatch::interfaces::State>,
     ) -> Option<(Arc<transports::PoolSocket>, u32, IpAddr)> {
-        if conn.close_reason().is_some() || is_excluded_virtual_ip(remote.ip()) {
+        if !self.physical_egress_preferred()
+            || conn.close_reason().is_some()
+            || is_excluded_virtual_ip(remote.ip())
+        {
             return None;
         }
         let (if_idx, if_name, phys_src_ip) =
-            interfaces.and_then(|ifs| ifs.physical_bypass_for_tunnel_routed_private(remote))?;
+            interfaces.and_then(|ifs| ifs.physical_bypass_for_tunnel_routed_direct(remote))?;
         let phys_src_ip = phys_src_ip.to_canonical();
         if phys_src_ip.is_unspecified()
             || is_excluded_virtual_ip(phys_src_ip)
@@ -1895,10 +2018,11 @@ impl State {
         Some((socket, if_idx, phys_src_ip))
     }
 
-    /// When the OS routing table hijacks a `PrivateLan` target (e.g. `192.168.4.5`) into a
-    /// `Tunnel` (Tailscale / Cisco AnyConnect) while an active physical NIC is present,
-    /// open a secondary connection-owned interface-pinned `PoolSocket` path directly out the
-    /// physical NIC alongside the normal OS-routed probe.
+    /// When the OS routing table hijacks a `PrivateLan` or `Public` direct target
+    /// into a `Tunnel` (e.g. Tailscale / full-tunnel VPN) while an active physical
+    /// NIC is present and `physical_egress_preferred` is `true`, open a secondary
+    /// connection-owned interface-pinned `PoolSocket` (or source-routed primary
+    /// socket) path directly out the physical NIC alongside the normal OS-routed probe.
     ///
     /// Strictly capped to at most 2 physical-bypass `PoolSocket`s per connection (1 IPv4 + 1 IPv6).
     #[cfg(not(wasm_browser))]
@@ -1910,7 +2034,8 @@ impl State {
         remote: SocketAddr,
         interfaces: Option<&netwatch::interfaces::State>,
     ) -> bool {
-        if !conn.side().is_client()
+        if !self.physical_egress_preferred()
+            || !conn.side().is_client()
             || conn.close_reason().is_some()
             || is_excluded_virtual_ip(remote.ip())
         {
@@ -1920,7 +2045,7 @@ impl State {
             return false;
         };
         let Some((if_idx, _if_name, phys_src_ip)) =
-            ifs.physical_bypass_for_tunnel_routed_private(remote)
+            ifs.physical_bypass_for_tunnel_routed_direct(remote)
         else {
             return false;
         };
@@ -1938,7 +2063,7 @@ impl State {
         // stateful router pinhole punched by the peer (including older servers)
         // matches without allocating an unpunched ephemeral port.
         let (phys_binding, local_socket_id) =
-            if ifs.source_routed_physical_bypass_works(remote, phys_src_ip) {
+            if ifs.source_routed_physical_bypass_works_for_direct(remote, phys_src_ip) {
                 (
                     transports::PathBinding::new(
                         transports::FourTuple::Ip {
@@ -2477,6 +2602,9 @@ impl ConnectionState {
                         self.is_member_direct_path(binding),
                         confirmation_received,
                         stats.ack_pending_since.map(Instant::from),
+                        stats
+                            .acknowledgment
+                            .map(|ack| Instant::from(ack.received_at)),
                         stats.probe_timeout,
                         now,
                         interval,
@@ -3116,6 +3244,8 @@ pub(super) struct MemberPaths {
     pub(super) network_change_generation: u64,
     pub(super) new_path_probes: FxHashMap<PathId, (Instant, noq::PathProbe)>,
     pub(super) business_idle_since: Option<Instant>,
+    pub(super) last_primary_switch: Option<Instant>,
+    pub(super) direct_primary_stable_since: Option<(PathId, Instant)>,
 }
 
 impl MemberPaths {
@@ -3144,6 +3274,8 @@ impl MemberPaths {
             network_change_generation: 0,
             new_path_probes: FxHashMap::default(),
             business_idle_since,
+            last_primary_switch: None,
+            direct_primary_stable_since: None,
         }
     }
 
@@ -4185,14 +4317,19 @@ impl RemoteStateActor {
             let handoff = routing.handoff(conn_state);
             let mut activated = false;
             // Closed paths stay registered until QUIC reports abandonment.
-            // A suspect path must not justify closing the last healthy IP path.
+            // Track both total open paths (never violate noq's `LastOpenPath`)
+            // and IP paths (a suspect path must not close the last healthy IP).
+            let mut remaining_open_paths = 0usize;
             let mut remaining_ip_paths = 0usize;
             let mut healthy_ip_paths = 0usize;
             for (id, binding) in &conn_state.paths {
-                if binding.is_ip() && !conn_state.forbids(binding) && conn.path(*id).is_some() {
-                    remaining_ip_paths += 1;
-                    if !conn_state.suspect_paths.contains_key(id) {
-                        healthy_ip_paths += 1;
+                if !conn_state.forbids(binding) && conn.path(*id).is_some() {
+                    remaining_open_paths += 1;
+                    if binding.is_ip() {
+                        remaining_ip_paths += 1;
+                        if !conn_state.suspect_paths.contains_key(id) {
+                            healthy_ip_paths += 1;
+                        }
                     }
                 }
             }
@@ -4204,12 +4341,15 @@ impl RemoteStateActor {
                     && (path_fourtuple.is_custom() || path_fourtuple.is_relay()))
                     || conn_state.forbids(path_fourtuple)
                 {
-                    let _ = path.close();
+                    if path.close().is_ok() {
+                        remaining_open_paths = remaining_open_paths.saturating_sub(1);
+                    }
                     continue;
                 }
 
                 // Keep paths with business or validation work. A healthy
-                // direct standby needs only its selected IP binding.
+                // direct standby or stabilized P0 Direct primary only needs
+                // its selected binding plus any active split-stream paths.
                 let keep_member_path = routing.keep_path(
                     conn_state,
                     &conn,
@@ -4221,26 +4361,30 @@ impl RemoteStateActor {
                 // Keep a health-demoted original binding until it proves recovery
                 // or QUIC retires it.
                 //
-                // Relay and member-relay paths are kept open. Secondary direct IP
-                // paths and idle secondary direct custom (TCP) paths after the
-                // standby recycle grace period are closed by the client only, to
-                // avoid the client and server racing to abandon the last path.
+                // Secondary direct IP paths, idle direct custom (TCP) paths, and
+                // redundant relay / member-relay QUIC subflows (after P0 Direct
+                // primary stabilization) are closed by the client only, to avoid
+                // the client and server racing to abandon the last open path.
                 let suspect = conn_state.suspect_paths.get(path_id);
                 let healthy = suspect.is_none();
                 let close_idle_direct_custom =
                     routing.should_recycle_direct_custom(conn_state, path_fourtuple);
+                let close_redundant_relay =
+                    routing.should_recycle_redundant_relay(conn_state, *path_id, path_fourtuple);
                 let has_candidate_lease = conn_state
                     .candidate_leases
                     .lock()
                     .expect("candidate leases")
                     .get(path_id)
                     .is_some_and(|lease| lease.strong_count() > 0);
-                let (should_close, close_secondary_ip) = should_close_direct_path(
+                let (should_close, close_secondary_ip) = should_close_redundant_path(
                     conn.side().is_client(),
                     path_fourtuple,
+                    remaining_open_paths,
                     remaining_ip_paths,
                     healthy_ip_paths,
                     close_idle_direct_custom,
+                    close_redundant_relay,
                     keep_member_path,
                     has_candidate_lease,
                     handoff == Some(*path_id),
@@ -4249,7 +4393,14 @@ impl RemoteStateActor {
                     routing.is_selected(conn_state, *path_id, path_fourtuple),
                 );
                 if should_close {
-                    trace!(?path_fourtuple, %conn_id, %path_id, "closing direct path");
+                    trace!(
+                        ?path_fourtuple,
+                        %conn_id,
+                        %path_id,
+                        close_secondary_ip,
+                        close_redundant_relay,
+                        "closing redundant path"
+                    );
                     if std::env::var_os("MIOCUBE_TRACE_PEER_IPV6").is_some()
                         && matches!(path_fourtuple.remote(), transports::Addr::Ip(addr) if addr.ip().to_canonical().is_ipv6())
                     {
@@ -4269,6 +4420,7 @@ impl RemoteStateActor {
                             error!("could not close last open path");
                         }
                         Ok(()) | Err(noq_proto::ClosePathError::ClosedPath) => {
+                            remaining_open_paths = remaining_open_paths.saturating_sub(1);
                             if close_secondary_ip {
                                 remaining_ip_paths -= 1;
                                 if healthy {
@@ -4792,6 +4944,7 @@ fn evaluate_member_path_health(
     member_direct: bool,
     confirmation_received: Option<Instant>,
     ack_pending_since: Option<Instant>,
+    last_ack_received_at: Option<Instant>,
     probe_timeout: Duration,
     now: Instant,
     interval: Duration,
@@ -4806,9 +4959,18 @@ fn evaluate_member_path_health(
     } else {
         interval
     };
-    let stalled = ack_pending_since.is_some_and(|since| {
-        now.saturating_duration_since(since) >= stall_interval.max(2 * probe_timeout)
-    });
+    let stall_window = stall_interval.max(2 * probe_timeout);
+    // ADR-0019 / ADR-0026: On an active P0 Direct path, transient RTT spikes or
+    // congestion bursts while ACKs are still advancing within `stall_window`
+    // MUST NOT count as a send-side stall. Only sustained unacknowledged flight
+    // with no fresh ACK progress for >= `stall_window` (>= 1.8s) marks the path
+    // stalled so it can downgrade to relay.
+    let fresh_ack_advancing = member_direct
+        && last_ack_received_at
+            .is_some_and(|received| now.saturating_duration_since(received) < stall_window);
+    let stalled = !fresh_ack_advancing
+        && ack_pending_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= stall_window);
     PathHealthEval {
         progress,
         member_direct,
@@ -4925,6 +5087,52 @@ pub(super) fn should_close_direct_path(
     (should_close, close_secondary_ip)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn should_close_redundant_path(
+    is_client: bool,
+    binding: &transports::PathBinding,
+    remaining_open_paths: usize,
+    remaining_ip_paths: usize,
+    healthy_ip_paths: usize,
+    close_idle_direct_custom: bool,
+    close_redundant_relay: bool,
+    keep_member_path: bool,
+    has_candidate_lease: bool,
+    is_handoff: bool,
+    suspect: Option<&SuspectPath>,
+    has_selected: bool,
+    is_selected: bool,
+) -> (bool, bool) {
+    if remaining_open_paths <= 1 {
+        return (false, false);
+    }
+    let (close_direct, close_secondary_ip) = should_close_direct_path(
+        is_client,
+        binding,
+        remaining_ip_paths,
+        healthy_ip_paths,
+        close_idle_direct_custom,
+        keep_member_path,
+        has_candidate_lease,
+        is_handoff,
+        suspect,
+        has_selected,
+        is_selected,
+    );
+    if close_direct {
+        return (true, close_secondary_ip);
+    }
+    let close_relay = is_client
+        && close_redundant_relay
+        && !keep_member_path
+        && !has_candidate_lease
+        && !is_handoff
+        && !suspect.is_some_and(|suspect| suspect.retained_for_recovery)
+        && has_selected
+        && !is_selected;
+    (close_relay, false)
+}
+
 #[cfg_attr(wasm_browser, allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ScopeUpgradeGates {
@@ -4981,13 +5189,14 @@ impl ScopeUpgradeGates {
                 || direct.only_hairpin_public
                 || direct.needs_public_upgrade());
         let needs_enhanced = std::array::from_fn(|family| {
-            refresh_families[family]
-                || (scope_upgrade_pending_families[family]
-                    && (!direct.good_udp
-                        || direct.only_hairpin_public
-                        || pending_public_upgrade[family]))
-                || (direct.only_hairpin_public && has_local_family[family])
-                || (!direct.healthy_tcp && direct.verified.is_empty())
+            has_local_family[family]
+                && (refresh_families[family]
+                    || (scope_upgrade_pending_families[family]
+                        && (!direct.good_udp
+                            || direct.only_hairpin_public
+                            || pending_public_upgrade[family]))
+                    || (direct.only_hairpin_public
+                        || (!direct.healthy_tcp && direct.verified.is_empty())))
         });
         Self {
             protect_scope_upgrade,
@@ -5130,6 +5339,7 @@ mod member_relay_policy_tests {
             policy.is_member_direct_path(&member_relay),
             None,
             None,
+            None,
             pto,
             now,
             interval,
@@ -5145,6 +5355,7 @@ mod member_relay_policy_tests {
         let tcp_eval_no_confirm = evaluate_member_path_health(
             policy.is_member_managed_path(&direct_custom),
             policy.is_member_direct_path(&direct_custom),
+            None,
             None,
             None,
             pto,
@@ -5170,6 +5381,7 @@ mod member_relay_policy_tests {
             policy.is_member_direct_path(&member_relay),
             Some(t1 - Duration::from_millis(50)),
             Some(t1 - Duration::from_millis(80)),
+            None,
             pto,
             t1,
             interval,
@@ -5430,5 +5642,170 @@ mod overlay_public_upgrade_gate_tests {
             Some(AddressScope::PrivateLan),
             None,
         ));
+    }
+
+    #[test]
+    fn direct_path_holds_during_transient_rtt_spike_with_advancing_acks_and_stalls_after_floor() {
+        let now = Instant::now() + Duration::from_secs(10);
+        let interval = MEMBER_REEVALUATION_INTERVAL;
+        let pto = Duration::from_millis(300);
+
+        // 1. Transient RTT spike: older packet has been in flight for 2.2s,
+        //    but fresh ACKs arrived 400ms ago (< 1.8s stall floor) -> NOT stalled.
+        let advancing = evaluate_member_path_health(
+            true,
+            true,
+            None,
+            Some(now - Duration::from_millis(2_200)),
+            Some(now - Duration::from_millis(400)),
+            pto,
+            now,
+            interval,
+        );
+        assert!(
+            !advancing.stalled,
+            "direct path with advancing ACKs must not be marked stalled during RTT spike"
+        );
+
+        // 2. Unacked flight for 1.2s (< 1.8s MEMBER_DIRECT_ACK_STALL_MIN) with no recent ACK -> NOT stalled yet.
+        let sub_floor = evaluate_member_path_health(
+            true,
+            true,
+            None,
+            Some(now - Duration::from_millis(1_200)),
+            Some(now - Duration::from_millis(1_200)),
+            pto,
+            now,
+            interval,
+        );
+        assert!(
+            !sub_floor.stalled,
+            "direct path must tolerate transient bursts below 1.8s stall floor"
+        );
+
+        // 3. Sustained send-side stall: no ACK progress for >= 1.8s -> stalled = true.
+        let stalled = evaluate_member_path_health(
+            true,
+            true,
+            None,
+            Some(now - Duration::from_millis(1_900)),
+            Some(now - Duration::from_millis(1_900)),
+            pto,
+            now,
+            interval,
+        );
+        assert!(
+            stalled.stalled,
+            "direct path must mark stalled once unacked flight and ACK gap reach >= 1.8s"
+        );
+    }
+
+    #[test]
+    fn redundant_relay_and_member_relay_close_after_direct_stabilization_respecting_invariants() {
+        let peer_id = iroh_base::SecretKey::from_bytes(&[7u8; 32]).public();
+        let relay_binding = transports::PathBinding::from_remote(transports::Addr::Relay(
+            "https://relay.example.com".parse().unwrap(),
+            peer_id,
+        ));
+        let member_relay = transports::PathBinding::from_remote(transports::Addr::Custom(
+            iroh_base::CustomAddr::from_parts(2, b"member-relay"),
+        ));
+
+        // 1. After P0 Direct stabilizes (`close_redundant_relay = true`), idle non-selected
+        //    iroh-relay and member-relay subflows close on the client when >1 paths are open.
+        assert_eq!(
+            should_close_redundant_path(
+                true,
+                &relay_binding,
+                3,
+                1,
+                1,
+                false,
+                true,
+                false,
+                false,
+                false,
+                None,
+                true,
+                false,
+            ),
+            (true, false)
+        );
+        assert_eq!(
+            should_close_redundant_path(
+                true,
+                &member_relay,
+                2,
+                1,
+                1,
+                false,
+                true,
+                false,
+                false,
+                false,
+                None,
+                true,
+                false,
+            ),
+            (true, false)
+        );
+
+        // 2. Never close the last open path (`remaining_open_paths == 1`),
+        //    never close on server side, and never close when `keep_member_path` is true
+        //    (e.g., active business stream or in-flight handoff / candidate lease).
+        assert_eq!(
+            should_close_redundant_path(
+                true,
+                &relay_binding,
+                1,
+                0,
+                0,
+                false,
+                true,
+                false,
+                false,
+                false,
+                None,
+                true,
+                false,
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            should_close_redundant_path(
+                false,
+                &relay_binding,
+                3,
+                1,
+                1,
+                false,
+                true,
+                false,
+                false,
+                false,
+                None,
+                true,
+                false,
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            should_close_redundant_path(
+                true,
+                &relay_binding,
+                3,
+                1,
+                1,
+                false,
+                true,
+                true,
+                false,
+                false,
+                None,
+                true,
+                false,
+            ),
+            (false, false)
+        );
     }
 }

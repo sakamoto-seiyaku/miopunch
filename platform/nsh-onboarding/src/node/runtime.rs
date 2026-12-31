@@ -232,6 +232,132 @@ pub(super) fn spawn_selection_scan(
     })
 }
 
+const FOCUSED_IDLE_BACKOFF_TICKS: u32 = 5;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PresentationPollInput {
+    tray_hidden: bool,
+    can_park_presentation: bool,
+    window_focused: bool,
+    viewer_active: bool,
+    has_active_transfer: bool,
+    has_pending_activity: bool,
+    unchanged_idle_ticks: u32,
+}
+
+fn next_clock_delay(base_period: Duration, input: PresentationPollInput) -> Duration {
+    if input.viewer_active || input.has_active_transfer || input.has_pending_activity {
+        return base_period;
+    }
+    if input.tray_hidden {
+        return if input.can_park_presentation {
+            base_period * 15
+        } else {
+            base_period * 8
+        };
+    }
+    if !input.window_focused {
+        return base_period * 5;
+    }
+    if input.unchanged_idle_ticks >= FOCUSED_IDLE_BACKOFF_TICKS {
+        return base_period * 5 / 2;
+    }
+    base_period
+}
+
+struct SnapshotPublisher {
+    last_published: Option<Snapshot>,
+    unchanged_idle_ticks: u32,
+}
+
+impl SnapshotPublisher {
+    fn new() -> Self {
+        Self {
+            last_published: None,
+            unchanged_idle_ticks: 0,
+        }
+    }
+
+    fn publish_if_changed(&mut self, state: &Mutex<Snapshot>, notify: impl FnOnce()) -> bool {
+        let changed = {
+            let current = state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.last_published.as_ref() != Some(&*current) {
+                self.last_published = Some(current.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.unchanged_idle_ticks = 0;
+            notify();
+        }
+        changed
+    }
+
+    fn note_idle_tick(&mut self, changed: bool) {
+        if changed {
+            self.unchanged_idle_ticks = 0;
+        } else {
+            self.unchanged_idle_ticks = self.unchanged_idle_ticks.saturating_add(1);
+        }
+    }
+
+    fn reset_idle(&mut self) {
+        self.unchanged_idle_ticks = 0;
+    }
+}
+
+fn snapshot_poll_input(
+    state: &Mutex<Snapshot>,
+    viewer_active: bool,
+    can_park_presentation: bool,
+    unchanged_idle_ticks: u32,
+) -> PresentationPollInput {
+    #[cfg(windows)]
+    let tray_hidden = super::TRAY_HIDDEN.load(std::sync::atomic::Ordering::Acquire);
+    #[cfg(not(windows))]
+    let tray_hidden = false;
+
+    #[cfg(any(windows, test, all(target_os = "linux", feature = "linux-gui")))]
+    let window_focused = crate::main_window_focused();
+    #[cfg(not(any(windows, test, all(target_os = "linux", feature = "linux-gui"))))]
+    let window_focused = true;
+
+    let (has_active_transfer, has_pending_activity) = {
+        let snapshot = state.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(any(windows, target_os = "android", test, not(feature = "host-runtime")))]
+        let active_transfer = snapshot.files.active_transfer_count() > 0;
+        #[cfg(not(any(windows, target_os = "android", test, not(feature = "host-runtime"))))]
+        let active_transfer = false;
+
+        let pending = !matches!(
+            snapshot.stage,
+            Stage::Ready
+                | Stage::New
+                | Stage::Down
+                | Stage::Unavailable
+                | Stage::Removed
+                | Stage::Rejected
+                | Stage::GuestEnded
+        ) || snapshot.exit_pending
+            || matches!(snapshot.netcheck, super::NetcheckState::Running)
+            || matches!(snapshot.backup_export, super::BackupExportState::Saving)
+            || snapshot.recovery_verification_running;
+        (active_transfer, pending)
+    };
+
+    PresentationPollInput {
+        tray_hidden,
+        can_park_presentation,
+        window_focused,
+        viewer_active,
+        has_active_transfer,
+        has_pending_activity,
+        unchanged_idle_ticks,
+    }
+}
+
 impl Worker {
     #[cfg(test)]
     pub(crate) fn start_with_service_control_for_test(
@@ -244,6 +370,7 @@ impl Worker {
             base,
             WorkerOptions::from_service_config(&config, false),
             Some(control),
+            None,
             Default::default(),
         )
     }
@@ -255,6 +382,8 @@ pub fn worker(base: PathBuf) -> &'static Worker {
         start_worker(
             base,
             configured_worker_options(),
+            #[cfg(test)]
+            None,
             #[cfg(test)]
             None,
             Default::default(),
@@ -269,6 +398,8 @@ pub(super) fn standalone_worker(base: PathBuf, state: Arc<Mutex<Snapshot>>) -> W
         configured_worker_options(),
         #[cfg(test)]
         None,
+        #[cfg(test)]
+        None,
         state,
     )
 }
@@ -277,10 +408,12 @@ fn start_worker(
     base: PathBuf,
     options: WorkerOptions,
     #[cfg(test)] test_control: Option<UserControlClient>,
+    #[cfg(test)] test_notify_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
     state: Arc<Mutex<Snapshot>>,
 ) -> Worker {
     let (sender, receiver) = unbounded_channel();
     let view = state.clone();
+    let published_view = view.clone();
     #[cfg(windows)]
     let active_client = ActiveClient::default();
     #[cfg(windows)]
@@ -356,8 +489,16 @@ fn start_worker(
                     };
 
                     let mut driver = Driver::<JobResult>::new(receiver);
-                    let mut clock = tokio::time::interval(period);
-                    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    let mut publisher = SnapshotPublisher::new();
+                    let notify_view = || {
+                        super::view_updates().send_replace(());
+                        #[cfg(test)]
+                        if let Some(counter) = &test_notify_count {
+                            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    };
+                    let next_tick = tokio::time::sleep(period);
+                    tokio::pin!(next_tick);
                     #[cfg(windows)]
                     let mut stream_clock = {
                         let mut timer = tokio::time::interval(Duration::from_millis(500));
@@ -365,7 +506,12 @@ fn start_worker(
                         timer
                     };
                     loop {
-                        super::view_updates().send_replace(());
+                        if publisher.publish_if_changed(&published_view, &notify_view) {
+                            let active_deadline = tokio::time::Instant::now() + period;
+                            if next_tick.deadline() > active_deadline {
+                                next_tick.as_mut().reset(active_deadline);
+                            }
+                        }
                         #[cfg(any(windows, test, feature = "linux-gui"))]
                         if node.commands.exit_only() {
                             // Do not reconnect or refresh an already suspended service.
@@ -383,6 +529,12 @@ fn start_worker(
                         }
                         #[cfg(windows)]
                         let viewer_active = node.viewer_active();
+                        #[cfg(not(windows))]
+                        let viewer_active = false;
+                        #[cfg(windows)]
+                        let can_park = node.can_park_presentation();
+                        #[cfg(not(windows))]
+                        let can_park = false;
                         tokio::select! {
                             control = async {
                                 #[cfg(windows)]
@@ -401,6 +553,24 @@ fn start_worker(
                                 #[cfg(target_os = "android")]
                                 node.refresh_android_attachment().await;
                                 node.finish_feature(result);
+                            }
+                            _ = crate::presentation_wake().notified() => {
+                                publisher.reset_idle();
+                                node.refresh_inventory().await;
+                                #[cfg(windows)]
+                                if !viewer_active {
+                                    node.refresh_stream().await;
+                                }
+                                let delay = next_clock_delay(
+                                    period,
+                                    snapshot_poll_input(
+                                        &published_view,
+                                        viewer_active,
+                                        can_park,
+                                        publisher.unchanged_idle_ticks,
+                                    ),
+                                );
+                                next_tick.as_mut().reset(tokio::time::Instant::now() + delay);
                             }
                             _ = async {
                                 #[cfg(windows)]
@@ -467,6 +637,7 @@ fn start_worker(
                                 let (): () = call;
                             }
                             event = driver.next(&mut node.commands) => {
+                                publisher.reset_idle();
                                 if matches!(event, Event::Closed | Event::Dispatch(Dispatch::Shutdown(_))) {
                                     node.retire_waiters().cancel_and_join().await;
                                 }
@@ -541,25 +712,42 @@ fn start_worker(
                                 #[cfg(windows)]
                                 node.refresh_stream().await;
                             }
-                            _ = clock.tick() => {
+                            _ = &mut next_tick => {
                                 node.advance().await;
-                                // The Android host and receipt exporter outlive the Activity.
-                                // Retire session work above, but skip the unobserved UI inventory.
-                                #[cfg(target_os = "android")]
-                                if super::view_updates().receiver_count() == 0 {
-                                    continue;
+                                let parked = {
+                                    // The Android host and receipt exporter outlive the Activity.
+                                    // Retire session work above, but skip the unobserved UI inventory.
+                                    #[cfg(target_os = "android")]
+                                    let android_unobserved = super::view_updates().receiver_count() == 0;
+                                    #[cfg(not(target_os = "android"))]
+                                    let android_unobserved = false;
+                                    #[cfg(windows)]
+                                    let tray_parked =
+                                        super::TRAY_HIDDEN.load(std::sync::atomic::Ordering::Acquire)
+                                            && can_park;
+                                    #[cfg(not(windows))]
+                                    let tray_parked = false;
+                                    android_unobserved || tray_parked
+                                };
+                                if !parked {
+                                    node.refresh_inventory().await;
+                                    #[cfg(windows)]
+                                    if !viewer_active {
+                                        node.refresh_stream().await;
+                                    }
                                 }
-                                #[cfg(windows)]
-                                if super::TRAY_HIDDEN.load(std::sync::atomic::Ordering::Acquire)
-                                    && node.can_park_presentation()
-                                {
-                                    continue;
-                                }
-                                node.refresh_inventory().await;
-                                #[cfg(windows)]
-                                if !viewer_active {
-                                    node.refresh_stream().await;
-                                }
+                                let changed = publisher.publish_if_changed(&published_view, &notify_view);
+                                publisher.note_idle_tick(changed);
+                                let delay = next_clock_delay(
+                                    period,
+                                    snapshot_poll_input(
+                                        &published_view,
+                                        viewer_active,
+                                        can_park,
+                                        publisher.unchanged_idle_ticks,
+                                    ),
+                                );
+                                next_tick.as_mut().reset(tokio::time::Instant::now() + delay);
                             }
                         }
                     }
@@ -658,6 +846,7 @@ mod tests {
                     pcp: None,
                     preferred_relay: None,
                     relays: Vec::new(),
+                    https_observations: Vec::new(),
                     captive_portal_suspected: None,
                     summary_zh: message,
                     summary_code: LocalApiNetcheckSummary::Offline,
@@ -1081,6 +1270,163 @@ mod tests {
         .await
         .expect("feature requests and quit must not wait for obsolete control replies");
         stop.await;
+    }
+
+    #[test]
+    fn presentation_clock_relaxes_when_idle_unfocused_or_tray_hidden() {
+        let base = Duration::from_secs(2);
+        let active = PresentationPollInput {
+            tray_hidden: false,
+            can_park_presentation: true,
+            window_focused: true,
+            viewer_active: false,
+            has_active_transfer: false,
+            has_pending_activity: false,
+            unchanged_idle_ticks: 0,
+        };
+        assert_eq!(next_clock_delay(base, active), Duration::from_secs(2));
+        assert_eq!(
+            next_clock_delay(
+                base,
+                PresentationPollInput {
+                    unchanged_idle_ticks: FOCUSED_IDLE_BACKOFF_TICKS,
+                    ..active
+                }
+            ),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            next_clock_delay(
+                base,
+                PresentationPollInput {
+                    window_focused: false,
+                    ..active
+                }
+            ),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            next_clock_delay(
+                base,
+                PresentationPollInput {
+                    tray_hidden: true,
+                    can_park_presentation: false,
+                    ..active
+                }
+            ),
+            Duration::from_secs(16)
+        );
+        assert_eq!(
+            next_clock_delay(
+                base,
+                PresentationPollInput {
+                    tray_hidden: true,
+                    can_park_presentation: true,
+                    ..active
+                }
+            ),
+            Duration::from_secs(30)
+        );
+        // Active stream or transfer always stays at responsive base cadence.
+        assert_eq!(
+            next_clock_delay(
+                base,
+                PresentationPollInput {
+                    tray_hidden: true,
+                    viewer_active: true,
+                    ..active
+                }
+            ),
+            base
+        );
+        assert_eq!(
+            next_clock_delay(
+                base,
+                PresentationPollInput {
+                    window_focused: false,
+                    has_active_transfer: true,
+                    ..active
+                }
+            ),
+            base
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_clock_ticks_without_state_mutation_do_not_spam_view_updates() {
+        let host = Arc::new(Control {
+            generation: AtomicU8::new(0),
+            exit_errors: Mutex::default(),
+            writes: unbounded_channel().0,
+            features: unbounded_channel().0,
+        });
+        let name = "MioCubeIdleViewUpdatesTest".to_owned();
+        let hub = UserBridgeHub::new(
+            ServiceConfig::new(Some(name.clone()), None).unwrap(),
+            AgentBridgeHub::new(host.clone()),
+            LeaseRegistry::new(),
+            Default::default(),
+            host.clone(),
+            host.clone(),
+        );
+        let stop = CancellationToken::new();
+        let (control, server) = hub
+            .connect_control_duplex(5209, 1, stop.clone())
+            .await
+            .unwrap();
+        let base = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let config = ServiceConfig::new(Some(name), None).expect("valid test service name");
+        let notify_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker = start_worker(
+            base,
+            WorkerOptions::from_service_config(&config, false),
+            Some(control),
+            Some(notify_count.clone()),
+            Default::default(),
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            wait_for_snapshot(&worker, "0").await;
+            // Allow any initial in-flight poll to settle, then snapshot the count.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let settled = notify_count.load(Ordering::Acquire);
+            assert!(settled >= 1, "initial snapshot must notify UI");
+
+            // Span multiple 200ms idle clock ticks without mutating host state.
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            assert_eq!(
+                notify_count.load(Ordering::Acquire),
+                settled,
+                "idle clock ticks with unchanged snapshot must not emit view_updates"
+            );
+
+            // Real backend mutation must immediately trigger a view_updates notification.
+            host.generation.store(2, Ordering::Release);
+            wait_for_snapshot(&worker, "2").await;
+            let after_mutation = notify_count.load(Ordering::Acquire);
+            assert!(
+                after_mutation > settled,
+                "state mutation must emit a view_updates notification"
+            );
+
+            // Subsequent idle ticks after mutation must again emit zero notifications.
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            assert_eq!(
+                notify_count.load(Ordering::Acquire),
+                after_mutation,
+                "subsequent idle ticks must remain silent"
+            );
+
+            let (done, closed) = oneshot::channel();
+            worker
+                .submit(worker.observed_scope(), Action::Quit(done))
+                .unwrap();
+            closed.await.unwrap().unwrap();
+        })
+        .await
+        .expect("idle view_updates test must complete promptly");
+        stop.cancel();
+        let _ = server.await.unwrap();
     }
 }
 

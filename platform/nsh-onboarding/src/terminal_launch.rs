@@ -29,7 +29,9 @@ fn is_valid_terminal_arg(raw: &str) -> bool {
     !trimmed.is_empty() && !trimmed.starts_with('-') && !trimmed.chars().any(char::is_control)
 }
 
-/// Format the real CLI command documented in `docs/specs/services/terminal.md`.
+/// Format the real CLI command (`miocube ssh <peer> [--workspace <name>]`;
+/// see `docs/adr/0031-unified-local-api-and-cross-platform-cli.md` and
+/// `docs/adr/0021-business-channel-continuity.md`).
 pub fn ssh_command_string(peer: &str, workspace: Option<&str>) -> String {
     let peer_trimmed = peer.trim();
     if !is_valid_terminal_arg(peer_trimmed) {

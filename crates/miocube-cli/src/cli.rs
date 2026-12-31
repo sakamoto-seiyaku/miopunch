@@ -687,6 +687,21 @@ pub(crate) enum NetworkPolicyCmd {
     },
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+pub(crate) enum EgressMode {
+    PhysicalPreferred,
+    StrictSystemTunnel,
+}
+
+impl From<EgressMode> for miocube_types::network_policy::LocalEgressMode {
+    fn from(mode: EgressMode) -> Self {
+        match mode {
+            EgressMode::PhysicalPreferred => Self::PhysicalPreferred,
+            EgressMode::StrictSystemTunnel => Self::StrictSystemTunnel,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub(crate) enum NetworkPrefsCmd {
     /// Show local-only network preferences.
@@ -697,6 +712,8 @@ pub(crate) enum NetworkPrefsCmd {
         listen_port: Option<u16>,
         #[arg(long, value_enum)]
         pause_member_relay_on_metered: Option<Switch>,
+        #[arg(long, value_enum)]
+        egress_mode: Option<EgressMode>,
     },
 }
 

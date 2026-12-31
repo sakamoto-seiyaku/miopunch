@@ -45,6 +45,13 @@ The fork's earlier changes and their contracts are recorded in [UPSTREAM.md](UPS
   discards pure MTUD probes before `on_msg_too_big`, and
   `Bbr3::on_packet_discarded` decrements `in_flight` to prevent phantom
   congestion or underflow.
+- In `send_off_path_response`, reciprocal off-path `PATH_CHALLENGE` probes on
+  the QUIC Client are gated against synthetic mapped custom-transport prefixes
+  (`fd15:070a:510b::/48`), remote endpoints whose paths have already been
+  abandoned on this connection (`abandoned_paths`), and `nat_traversal_probe_gate`
+  so legitimate 1-RTT peer-reflexive (`prflx`) bindings across NAT66 or
+  downstream LAN routers promote into `open_nat_traversed_paths` while closed
+  `Overlay` paths never self-reopen on late probe frames.
 
 ## Upstream protocol fixes
 

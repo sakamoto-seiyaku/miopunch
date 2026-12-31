@@ -4686,7 +4686,8 @@ mod guest_resume_tests {
             let directory = root.path().join("received");
             std::fs::create_dir(&directory)?;
             node.enable_files(&directory).await?;
-            node.set_service_rule(node.status().await.node.node_id, Service::Files, None, rule)
+            let previous = node.service_rule_status(Service::Files).await?.revision;
+            node.set_service_rule(node.status().await.node.node_id, Service::Files, previous, rule)
                 .await?;
             let invitation = node.issue_guest(node.address(), expires).await?;
             (Receiver::Native(node), invitation)

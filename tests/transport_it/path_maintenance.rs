@@ -2342,11 +2342,16 @@ async fn disabled_relay_is_never_opened_or_selected_even_with_explicit_relay_pre
     pair.reconfigure(vec![relay_resource(&url)]).await;
     let (client, server) = pair.business().await;
     let ids = (client.stable_id(), server.stable_id());
-    pair.client
+    let err = pair
+        .client
         .endpoint()
         .open_data_transport_path(&client, TransportAddr::Relay(url))
         .await
-        .unwrap();
+        .expect_err("disabled DataRelay must be rejected when opening a data path");
+    assert!(
+        err.to_string().contains("forbidden"),
+        "unexpected disabled DataRelay error: {err}"
+    );
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(client.paths().iter().all(|p| !p.is_relay()));
     assert_eq!(

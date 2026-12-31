@@ -34,7 +34,6 @@ use crate::{
     },
     native_client::{ClientError, ClientStatus, MembershipStage, NativeClient, ViewScope},
     native_pairing::{NativePairing, PairingProfile, PairingReceipt},
-    resources::ContactClass,
 };
 
 mod commands;
@@ -267,7 +266,9 @@ use LocalApiStage as Stage;
 
 const BIND: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
 const OPERATOR_SETTINGS: &str = "localapi-operator.json";
+#[cfg(test)]
 const MEMBER_SYNC_CONCURRENCY: usize = 4;
+#[cfg(test)]
 const MEMBER_SYNC_PEER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
@@ -2150,102 +2151,51 @@ async fn generation_work(active: Active) {
 }
 
 async fn sync_member_services(Active { client, cancel, .. }: &Active) {
-    use std::collections::{BTreeMap, BTreeSet};
-    use tokio::time::Instant;
-
-    // Notifications invalidate *all* prior successes. Failed or timed out
-    // contacts stay on the short retry interval without driving healthy peers.
-    const RETRY: Duration = Duration::from_secs(4);
-    const RECONCILE: Duration = Duration::from_secs(30);
-    let mut due = BTreeMap::new();
+    // ADR-0026: NativeClient::sync_member_management owns single-session member
+    // management + full service convergence. LocalApiServer attaches an
+    // auto-service-sync lease on the active runtime and watches runtime state
+    // transitions to publish external file availability without spinning a
+    // parallel non-fused POLICY_ALPN dial loop.
     let mut changes = client.state_changes();
-    let mut expiry = None;
     loop {
+        let runtime = client.runtime();
+        let _auto_sync = runtime.attach_auto_service_sync();
         let status = tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
             status = client.status() => status,
         };
-
-        let runtime = client.runtime();
-        let notify = runtime.service_sync_notify();
-        let mut wake = Instant::now() + RETRY;
         if status.member_ready() {
-            let prepare = async {
-                if runtime.files.has_external_backend()
-                    && let Err(error) = runtime.policy.refresh_external_file_receiver().await
-                {
-                    tracing::warn!(%error, "could not publish live Files availability");
-                }
-                let peers = client.member_contact_peers().await;
-                let node = runtime.node.lock().await;
-                let services = runtime.services.lock().await;
-                let now = crate::service_policy::now();
-                let next = services
-                    .access_shared(&node)
-                    .ok()
-                    .and_then(|access| access.ledger.next_guest_expiry(now));
-                (peers, now, next)
-            };
-            let (mut peers, now, next) = tokio::select! {
+            let refreshed = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
-                result = prepare => result,
-            };
-            if expiry != next {
-                due.clear();
-                expiry = next;
-            }
-            if let Some(deadline) = next {
-                wake = wake.min(Instant::now() + Duration::from_secs((deadline - now).min(4)));
-            }
-            let admitted: BTreeSet<_> = peers.iter().copied().collect();
-            due.retain(|peer, _| admitted.contains(peer));
-            let start = Instant::now();
-            peers.retain(|peer| due.get(peer).is_none_or(|deadline| *deadline <= start));
-            let mut exchanges = JoinSet::new();
-            let results = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return,
-                _ = notify.notified() => None,
-                _ = changes.changed() => None,
-                result = sync_member_peers(&mut exchanges, peers, move |peer| {
-                    let runtime = Arc::clone(&runtime);
-                    async move {
-                        runtime
-                            .sync_full_services(iroh::EndpointAddr::new(peer), ContactClass::Background)
-                            .await
-                            .is_ok()
+                result = async {
+                    if runtime.files.has_external_backend() {
+                        if let Err(error) = runtime.policy.refresh_external_file_receiver().await {
+                            tracing::warn!(%error, "could not publish live Files availability");
+                        }
                     }
-                }) => Some(result),
+                } => result,
             };
-            let Some(results) = results else {
-                exchanges.shutdown().await;
-                due.clear();
-                continue;
-            };
-            for (peer, completed, success) in results {
-                due.insert(peer, completed + if success { RECONCILE } else { RETRY });
-            }
-            if let Some(earliest) = due.values().min() {
-                wake = wake.min(*earliest);
-            }
-        } else {
-            due.clear();
+            let () = refreshed;
+            runtime.notify_service_sync();
         }
-
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
-            _ = notify.notified() => due.clear(),
-            _ = changes.changed() => due.clear(),
-            _ = tokio::time::sleep_until(wake) => {}
+            changed = changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
         }
     }
 }
 
+#[cfg(test)]
 type SyncResult<P> = (P, tokio::time::Instant, bool);
 
+#[cfg(test)]
 async fn sync_member_peers<P, F>(
     exchanges: &mut JoinSet<SyncResult<P>>,
     peers: Vec<P>,

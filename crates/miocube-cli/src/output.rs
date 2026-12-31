@@ -1236,7 +1236,20 @@ fn render_response(
                     ]
                 }),
                 "No relay measurements.",
-            )
+            )?;
+            if !report.https_observations.is_empty() {
+                writeln!(out, "HTTPS observations:")?;
+                for obs in &report.https_observations {
+                    writeln!(
+                        out,
+                        "  {} [{}] -> {}",
+                        terminal_text(&obs.url),
+                        terminal_text(&obs.protocol),
+                        obs.address,
+                    )?;
+                }
+            }
+            Ok(())
         }
         LocalApiResponse::Links { links } => {
             writeln!(
@@ -1619,11 +1632,19 @@ fn render_response(
         }
         LocalApiResponse::NetworkPrefs { prefs } => writeln!(
             out,
-            "listen_port={} pause_member_relay_on_metered={}",
+            "listen_port={} pause_member_relay_on_metered={} egress_mode={}",
             prefs
                 .listen_port
                 .map_or_else(|| "auto".to_owned(), |p| p.to_string()),
             prefs.pause_member_relay_on_metered,
+            match prefs.egress_mode {
+                miocube_types::network_policy::LocalEgressMode::PhysicalPreferred => {
+                    "physical_preferred"
+                }
+                miocube_types::network_policy::LocalEgressMode::StrictSystemTunnel => {
+                    "strict_system_tunnel"
+                }
+            },
         ),
         LocalApiResponse::DailySubprefs { subprefs } => writeln!(
             out,

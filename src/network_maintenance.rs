@@ -786,7 +786,8 @@ impl Coordinator {
             .status
             .max_in_flight
             .max(dials.len() + self.standby.len());
-        if !dials.is_empty() {
+        let had_dials = !dials.is_empty();
+        if had_dials {
             self.last_attempt_at = Some(Instant::now());
         }
         let activity = self.activity.clone();
@@ -824,7 +825,38 @@ impl Coordinator {
                 return Ok(());
             }
         }
-        self.explore_at = Instant::now() + self.floor();
+        let now = Instant::now();
+        let default_next = now + self.floor();
+        let floor_at = if had_dials {
+            default_next
+        } else {
+            self.last_attempt_at
+                .map_or(now, |at| at + self.floor())
+                .max(now)
+        };
+        let neighbor_due = self.neighbors.values().map(|peer| peer.sync_at).min();
+        let candidate_due = self
+            .candidates
+            .iter()
+            .filter_map(|(&id, candidate)| {
+                if self.neighbors.contains_key(&id)
+                    || (candidate.verified && !self.member(id))
+                    || !self.permitted(candidate)
+                {
+                    return None;
+                }
+                self.resources
+                    .contact_ready_at(id, ContactClass::Background, now)
+                    .map(|ready_at| ready_at.max(floor_at))
+            })
+            .min();
+        self.explore_at = match (neighbor_due, candidate_due) {
+            (Some(n), Some(c)) => n.min(c).min(default_next),
+            (Some(n), None) => n.min(default_next),
+            (None, Some(c)) => c.min(default_next),
+            (None, None) => default_next,
+        }
+        .max(now);
         self.schedule_standby();
         if self.neighbors.is_empty()
             && self.status.state != MaintenanceState::WaitingForDependencies

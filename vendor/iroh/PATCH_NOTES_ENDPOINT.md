@@ -63,3 +63,28 @@ and QAD/STUN fallback). `replace_observation_servers` supports live updates when
 explicit observation servers are configured. In `member_fusion/direct.rs`,
 `schedule_verified_direct_redials` suppresses `business_reopened` Direct TCP
 ping-pong whenever an equal-or-better direct path is already live.
+
+In `member_fusion/{session.rs,dial.rs}` and `member_fusion.rs`,
+`MemberFusionEndpoint::supplement_in_flight_dial` feeds fresh caller route hints
+into an already-running `Dial` over a bounded 16-slot channel (capped to 16
+supplemental routes per attempt) so a foreground dial never stalls behind a
+background stale-cache attempt. `MemberDialOptions` also supports unified
+`with_relay_route_rank` (ordering `ExternalRelay` and `MID1` `MemberRelay`
+routes together by 0-based `policy.data_relays` rank),
+`with_signaling_route_rank`, `with_restricted_immediate`, and
+`with_contact_lookup_immediate` so initiator signaling and data-relay scheduling
+strictly obey user policy table order.
+
+`Endpoint::prime_main_socket_coherent_stun` /
+`RestrictedEndpoint::prime_main_socket_coherent_stun` and
+`has_wan_ipv6_observation_interface` allow synchronous multi-provider main-socket
+UDP STUN priming before mixed `HttpsObserve`/`IrohQad` waves and skip doomed WAN
+IPv6 observation on ULA-only hosts; `publish_main_socket_observation` protects
+same-generation multi-sample Cone-coherent `global_v4`/`global_v6` mappings from
+being overwritten by single-target foreign split-tunnel proxy addresses.
+`SnapshotWire::from_samples` (`endpoint/nat_plan.rs`) ranks `>= 2`-sample IP
+clusters by minimum wire RTT and upgrades 1-sample peers against Symmetric
+(`NatType::Hard`) remotes to FRP (`nat_selector.rs`). `Connecting` and `Accepting`
+(`endpoint.rs`, `endpoint/connection.rs`) hold a reference-counted
+`CustomHandshakeGuard` across QUIC handshakes so delayed `Draining` retirement
+of an earlier connection never abandons an active custom carrier mid-handshake.

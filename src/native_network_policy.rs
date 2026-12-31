@@ -10,12 +10,14 @@ use std::{
     path::Path,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use futures_util::StreamExt as _;
 use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
+use n0_watcher::Watcher as _;
 use miocube_core::{
     admission_proof::{AdmissionScope, AdmissionSecret},
     client_invitation::BootstrapSignaling,
@@ -40,12 +42,13 @@ use zeroize::Zeroizing;
 
 use crate::{
     contact_listener::{
-        ContactListenerConfig, ContactListenerControl, OrderedContactListener,
-        SideChannelCircuitBreaker, SideChannelDialConfig, dial_ordered_side_channel_reply,
-        resolve_side_channel_rules,
+        ContactListenerConfig, ContactListenerControl, ContactListenerPhase,
+        OrderedContactListener, SideChannelCircuitBreaker, SideChannelDialConfig,
+        dial_ordered_side_channel_reply, resolve_side_channel_rules,
     },
     https_observation::{
-        ObservedExternalAddr, OrderedObservationConfig, run_ordered_observation,
+        ObservedExternalAddr, OrderedObservationConfig, RecordedObservationSample,
+        run_ordered_observation,
     },
     mqtt_discovery::{ContactMessageKind, ContactPayload},
     native_client::ClientError,
@@ -335,16 +338,235 @@ pub(crate) struct ProjectedNetworkConfig {
 
 type ResealedBroadcastHook = Arc<dyn Fn(SignedNetworkPolicy) + Send + Sync>;
 
+/// Grace window before promoting a lower-ranked external signaling transport
+/// (`Mqtt`/`Irc` or fallback `IrohRelay`) when all higher-ranked external
+/// entries remain disconnected/unreachable.
+const SIGNALING_FAILOVER_GRACE: Duration = Duration::from_secs(12);
+
+/// Highest-ranked enabled external signaling transport in `policy.signaling`
+/// (`MemberRelay` is peer-assisted over existing fused member sessions and is
+/// excluded from external server residency).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopExternalSignaling {
+    IrohRelay,
+    SideChannel,
+    None,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExternalSignalingTopology {
+    top: TopExternalSignaling,
+    /// Normalized origins of enabled `IrohRelay` entries ranked ahead of the
+    /// first enabled `Mqtt`/`Irc` entry.
+    higher_iroh_origins: BTreeSet<String>,
+    has_any_iroh: bool,
+    has_any_side_channel: bool,
+}
+
+impl ExternalSignalingTopology {
+    fn from_policy(policy: &NetworkAccessPolicy) -> Self {
+        let custom_by_id: BTreeMap<&str, &CustomNodeSpec> = policy
+            .custom_nodes
+            .iter()
+            .map(|n| (n.id.as_str(), n))
+            .collect();
+        let resolve_custom = |target: &str| -> Option<&CustomNodeSpec> {
+            let trimmed = target.trim();
+            custom_by_id.get(trimmed).copied().or_else(|| {
+                let norm = normalize_relay_url_string(trimmed);
+                policy.custom_nodes.iter().find(|n| {
+                    n.url.trim().eq_ignore_ascii_case(trimmed)
+                        || (norm.is_some() && normalize_relay_url_string(&n.url) == norm)
+                })
+            })
+        };
+
+        let mut top = TopExternalSignaling::None;
+        let mut higher_iroh_origins = BTreeSet::new();
+        let mut has_any_iroh = false;
+        let mut has_any_side_channel = false;
+
+        for rule in &policy.signaling {
+            if !rule.enabled {
+                continue;
+            }
+            match rule.kind {
+                SignalingTransportKind::MemberRelay => {}
+                SignalingTransportKind::IrohRelay => {
+                    let raw = rule
+                        .url
+                        .as_deref()
+                        .filter(|u| !u.trim().is_empty())
+                        .unwrap_or(OFFICIAL_IROH_RELAY_URL);
+                    let target = resolve_custom(raw).map_or(raw, |n| n.url.as_str());
+                    let mut added_any = false;
+                    for expanded in expand_policy_relay_targets(target) {
+                        if let Some(canonical) = normalize_relay_url_string(&expanded)
+                            && let Some(origin) = crate::resources::resource_origin(&canonical)
+                        {
+                            if !has_any_side_channel {
+                                higher_iroh_origins.insert(origin);
+                            }
+                            added_any = true;
+                        }
+                    }
+                    if added_any {
+                        has_any_iroh = true;
+                        if top == TopExternalSignaling::None {
+                            top = TopExternalSignaling::IrohRelay;
+                        }
+                    }
+                }
+                SignalingTransportKind::Mqtt | SignalingTransportKind::Irc => {
+                    let url_opt = rule
+                        .url
+                        .as_deref()
+                        .and_then(resolve_custom)
+                        .map(|n| n.url.as_str())
+                        .or(rule.url.as_deref())
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty());
+                    if url_opt.is_some() {
+                        has_any_side_channel = true;
+                        if top == TopExternalSignaling::None {
+                            top = TopExternalSignaling::SideChannel;
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            top,
+            higher_iroh_origins,
+            has_any_iroh,
+            has_any_side_channel,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExternalSignalingResidencyDecision {
+    home_relay_signaling_enabled: bool,
+    side_channel_residency_enabled: bool,
+}
+
+/// Pure protocol-neutral single-active external signaling residency state machine
+/// (ADR-0039 / ADR-0040): keeps at most ONE external responder transport active
+/// at steady state, holding lower-ranked transports at 0 TCP connections unless
+/// all higher-ranked entries fail beyond `failover_grace`.
+fn evaluate_external_signaling_residency(
+    topology: &ExternalSignalingTopology,
+    higher_iroh_connected: bool,
+    side_channel_phase: Option<ContactListenerPhase>,
+    unhealthy_since: &mut Option<Instant>,
+    now: Instant,
+    failover_grace: Duration,
+) -> ExternalSignalingResidencyDecision {
+    match topology.top {
+        TopExternalSignaling::IrohRelay => {
+            if !topology.has_any_side_channel {
+                *unhealthy_since = None;
+                return ExternalSignalingResidencyDecision {
+                    home_relay_signaling_enabled: true,
+                    side_channel_residency_enabled: false,
+                };
+            }
+            if higher_iroh_connected {
+                *unhealthy_since = None;
+                ExternalSignalingResidencyDecision {
+                    home_relay_signaling_enabled: true,
+                    side_channel_residency_enabled: false,
+                }
+            } else {
+                let since = *unhealthy_since.get_or_insert(now);
+                let promote_side_channel = now.saturating_duration_since(since) >= failover_grace;
+                ExternalSignalingResidencyDecision {
+                    // Keep Home Relay enabled so iroh continues reconnecting and
+                    // immediately demotes MQTT/IRC back to Idle on recovery.
+                    home_relay_signaling_enabled: true,
+                    side_channel_residency_enabled: promote_side_channel,
+                }
+            }
+        }
+        TopExternalSignaling::SideChannel => {
+            if !topology.has_any_iroh {
+                *unhealthy_since = None;
+                return ExternalSignalingResidencyDecision {
+                    home_relay_signaling_enabled: false,
+                    side_channel_residency_enabled: true,
+                };
+            }
+            if matches!(side_channel_phase, Some(ContactListenerPhase::Resident)) {
+                *unhealthy_since = None;
+                ExternalSignalingResidencyDecision {
+                    home_relay_signaling_enabled: false,
+                    side_channel_residency_enabled: true,
+                }
+            } else {
+                let since = *unhealthy_since.get_or_insert(now);
+                let promote_iroh = now.saturating_duration_since(since) >= failover_grace;
+                ExternalSignalingResidencyDecision {
+                    home_relay_signaling_enabled: promote_iroh,
+                    side_channel_residency_enabled: true,
+                }
+            }
+        }
+        TopExternalSignaling::None => {
+            *unhealthy_since = None;
+            ExternalSignalingResidencyDecision {
+                home_relay_signaling_enabled: false,
+                side_channel_residency_enabled: false,
+            }
+        }
+    }
+}
+
+fn any_higher_iroh_connected(
+    endpoint: &iroh::endpoint::RestrictedEndpoint,
+    higher_iroh_origins: &BTreeSet<String>,
+) -> bool {
+    if higher_iroh_origins.is_empty() {
+        return false;
+    }
+    let home = endpoint.home_relay_status().get();
+    if home.iter().any(|status| {
+        status.is_connected()
+            && crate::resources::resource_origin(status.url().as_str())
+                .is_some_and(|origin| higher_iroh_origins.contains(&origin))
+    }) {
+        return true;
+    }
+    let statuses = endpoint.relay_statuses().get();
+    statuses.values().any(|status| {
+        status.is_connected()
+            && crate::resources::resource_origin(status.url().as_str())
+                .is_some_and(|origin| higher_iroh_origins.contains(&origin))
+    })
+}
+
+fn policy_drives_ordered_observation(
+    policy: &NetworkAccessPolicy,
+    has_signed_policy: bool,
+    official_bundled_relay: bool,
+) -> bool {
+    (has_signed_policy || official_bundled_relay)
+        && policy.observation.iter().any(|rule| rule.enabled)
+}
+
 /// Live network-policy & local-preferences state attached to [`NativeClientRuntime`].
 pub(crate) struct NetworkPolicyRuntime {
     register: Mutex<NetworkPolicyRegister>,
     local_prefs: RwLock<LocalNetworkPrefs>,
     daily_subprefs: RwLock<PersistedDailySubprefs>,
     contact_listener: Mutex<Option<(u64, ContactListenerControl)>>,
+    residency_monitor: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    last_observation_records: RwLock<Option<(Instant, Vec<RecordedObservationSample>)>>,
+    background_qad_cleared: AtomicBool,
     side_channel_breaker: Arc<SideChannelCircuitBreaker>,
     on_resealed_broadcast: std::sync::Mutex<Option<ResealedBroadcastHook>>,
-    last_metered_state: std::sync::atomic::AtomicBool,
-    pending_generation_mismatch: std::sync::atomic::AtomicBool,
+    last_metered_state: AtomicBool,
+    pending_generation_mismatch: AtomicBool,
 }
 
 pub(crate) async fn ensure_policy_table(pool: &SqlitePool) -> Result<(), sqlx::Error> {
@@ -620,7 +842,13 @@ pub(crate) fn project_network_config(
     let mut bootstrap_signaling = Vec::new();
     let mut any_member_signaling = false;
     let mut signaling_relay_groups: BTreeMap<String, usize> = BTreeMap::new();
+    let mut first_side_channel_group: Option<usize> = None;
     let mut next_signaling_group = 0usize;
+    let mut next_table_signaling_rank = 0usize;
+    let mut member_signaling_table_rank: Option<usize> = None;
+    let mut iroh_signaling_table_rank: Option<usize> = None;
+    let mut side_channel_signaling_table_rank: Option<usize> = None;
+    let mut signaling_relay_table_ranks: BTreeMap<String, usize> = BTreeMap::new();
     for rule in &policy.signaling {
         if !rule.enabled {
             continue;
@@ -636,22 +864,28 @@ pub(crate) fn project_network_config(
                 let target = resolved.map_or(raw, |n| n.url.as_str());
                 let matching_tok = resolved.and_then(|n| n.auth_token.as_ref().map(|s| s.as_str()));
                 let group_idx = next_signaling_group;
+                let table_idx = next_table_signaling_rank;
                 let mut assigned_any = false;
                 for expanded in expand_policy_relay_targets(target) {
                     if let Some(canonical) =
                         upsert_resource(&expanded, ResourceUse::Signaling, matching_tok)
                         && let Some(origin) = crate::resources::resource_origin(&canonical)
                     {
-                        signaling_relay_groups.entry(origin).or_insert(group_idx);
+                        signaling_relay_groups.entry(origin.clone()).or_insert(group_idx);
+                        signaling_relay_table_ranks.entry(origin).or_insert(table_idx);
                         assigned_any = true;
                     }
                 }
                 if assigned_any {
+                    iroh_signaling_table_rank.get_or_insert(table_idx);
                     next_signaling_group = next_signaling_group.saturating_add(1);
+                    next_table_signaling_rank = next_table_signaling_rank.saturating_add(1);
                 }
             }
             SignalingTransportKind::MemberRelay => {
                 any_member_signaling = true;
+                member_signaling_table_rank.get_or_insert(next_table_signaling_rank);
+                next_table_signaling_rank = next_table_signaling_rank.saturating_add(1);
             }
             SignalingTransportKind::Mqtt | SignalingTransportKind::Irc => {
                 let resolved_node = rule
@@ -664,6 +898,10 @@ pub(crate) fn project_network_config(
                     .map(str::trim)
                     .filter(|u| !u.is_empty());
                 if let Some(url) = url_opt {
+                    first_side_channel_group.get_or_insert(next_signaling_group);
+                    side_channel_signaling_table_rank.get_or_insert(next_table_signaling_rank);
+                    next_signaling_group = next_signaling_group.saturating_add(1);
+                    next_table_signaling_rank = next_table_signaling_rank.saturating_add(1);
                     let entry = if rule.kind == SignalingTransportKind::Mqtt {
                         BootstrapSignaling::Mqtt {
                             url: url.to_owned(),
@@ -741,8 +979,13 @@ pub(crate) fn project_network_config(
     cfg.bootstrap_signaling = bootstrap_signaling;
     cfg.relay_priority = RelayPriorityPolicy::from_ordered_relays(relay_priority_entries);
     cfg.signaling_relay_groups = signaling_relay_groups;
-    // Signaling-only member relay must never silently enable member DataRelay.
-    let _ = any_member_signaling;
+    cfg.side_channel_signaling_rank = first_side_channel_group;
+    cfg.member_signaling_table_rank = member_signaling_table_rank;
+    cfg.iroh_signaling_table_rank = iroh_signaling_table_rank;
+    cfg.side_channel_signaling_table_rank = side_channel_signaling_table_rank;
+    cfg.signaling_relay_table_ranks = signaling_relay_table_ranks;
+    // MemberRelay in `policy.signaling` and `policy.data_relay` remain strictly independent.
+    cfg.member_signaling_disabled = !any_member_signaling;
     cfg.member_data_relay_disabled = !any_preferred_peer_or_member_relay;
 
     Ok(ProjectedNetworkConfig {
@@ -857,12 +1100,13 @@ impl NetworkPolicyRuntime {
                 local_prefs: RwLock::new(local_prefs),
                 daily_subprefs: RwLock::new(daily_subprefs),
                 contact_listener: Mutex::new(None),
+                residency_monitor: Mutex::new(None),
+                last_observation_records: RwLock::new(None),
+                background_qad_cleared: AtomicBool::new(false),
                 side_channel_breaker: Arc::new(SideChannelCircuitBreaker::default()),
                 on_resealed_broadcast: std::sync::Mutex::new(None),
-                last_metered_state: std::sync::atomic::AtomicBool::new(initial_metered),
-                pending_generation_mismatch: std::sync::atomic::AtomicBool::new(
-                    generation_mismatch,
-                ),
+                last_metered_state: AtomicBool::new(initial_metered),
+                pending_generation_mismatch: AtomicBool::new(generation_mismatch),
             }),
             projected,
         ))
@@ -945,20 +1189,36 @@ impl NetworkPolicyRuntime {
         Ok(next)
     }
 
-    /// Runs the active ordered observation rules directly over the live
-    /// `endpoint`'s primary UDP socket (`exchange_main_socket_h3`) per bound IP
-    /// family, preserving QAD/STUN fallbacks and never touching TCP ports or
-    /// mutating side-channel `ContactPayload.direct_addrs` (MIO-42).
-    pub(crate) async fn run_policy_https_observation_on_endpoint(
+    /// Returns cached main-socket table-ordered observation records if captured
+    /// within `max_age`.
+    pub(crate) fn cached_observation_records(
+        &self,
+        max_age: Duration,
+    ) -> Option<Vec<RecordedObservationSample>> {
+        let guard = self
+            .last_observation_records
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let (captured_at, records) = guard.as_ref()?;
+        if captured_at.elapsed() <= max_age {
+            Some(records.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Runs the active `policy.observation` table strictly in configured user
+    /// order across `HttpsObserve`, `IrohQad`, and `Stun` independently for
+    /// each bound IP family (IPv4 and IPv6) directly over `endpoint`'s real
+    /// hole-punching QUIC UDP socket (never binding an ephemeral socket or
+    /// letting IPv4 early-stop starve IPv6).
+    pub(crate) async fn run_policy_observation_records_on_endpoint(
         &self,
         endpoint: &iroh::endpoint::RestrictedEndpoint,
-    ) -> Vec<ObservedExternalAddr> {
+    ) -> Vec<RecordedObservationSample> {
         let (policy, _) = self.current_policy_and_signed().await;
         let rules = materialize_observation_rules(&policy);
-        if !rules
-            .iter()
-            .any(|r| r.enabled && r.kind == ObservationTransportKind::HttpsObserve)
-        {
+        if !rules.iter().any(|r| r.enabled) {
             return Vec::new();
         }
         let bound_sockets = endpoint.bound_sockets();
@@ -967,32 +1227,85 @@ impl NetworkPolicyRuntime {
             families.push(crate::https_observation::ObservationAddressFamily::Ipv4);
         }
         if bound_sockets.iter().any(|addr| addr.is_ipv6()) {
-            families.push(crate::https_observation::ObservationAddressFamily::Ipv6);
+            let has_loopback_v6_target = bound_sockets
+                .iter()
+                .any(|addr| addr.is_ipv6() && addr.ip().is_loopback())
+                || rules.iter().any(|r| {
+                    r.enabled
+                        && (r.url.contains("localhost")
+                            || r.url.contains("[::1]")
+                            || r.url.trim_start_matches("stun://").starts_with("::1"))
+                });
+            if has_loopback_v6_target || endpoint.has_wan_ipv6_observation_interface() {
+                families.push(crate::https_observation::ObservationAddressFamily::Ipv6);
+            }
         }
         if families.is_empty() {
             return Vec::new();
         }
-        let mut samples = Vec::new();
+        let has_non_stun_rule = rules.iter().any(|r| {
+            r.enabled
+                && matches!(
+                    r.kind,
+                    miocube_types::network_policy::ObservationTransportKind::HttpsObserve
+                        | miocube_types::network_policy::ObservationTransportKind::IrohQad
+                )
+        });
+        if has_non_stun_rule {
+            let stun_urls: Vec<iroh::RelayUrl> = rules
+                .iter()
+                .filter(|r| {
+                    r.enabled
+                        && r.kind == miocube_types::network_policy::ObservationTransportKind::Stun
+                })
+                .filter_map(|r| r.url.trim().parse::<iroh::RelayUrl>().ok())
+                .collect();
+            if stun_urls.len() >= 2 {
+                endpoint.prime_main_socket_coherent_stun(&stun_urls).await;
+            }
+        }
+        let mut records = Vec::new();
         for family in families {
             let cfg = policy_observation_config_for_endpoint(endpoint, family);
             match run_ordered_observation(&rules, &cfg).await {
-                Ok(outcome) => samples.extend(outcome.samples),
+                Ok(outcome) => records.extend(outcome.records),
                 Err(err) => {
                     tracing::debug!(
                         ?family,
                         %err,
-                        "ordered main-socket HTTPS observation did not complete"
+                        "ordered main-socket observation did not complete"
                     );
                 }
             }
         }
-        samples
+        if !records.is_empty() {
+            *self
+                .last_observation_records
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), records.clone()));
+        }
+        records
     }
 
-    /// Probes active HTTPS HTTP/3 observers over `endpoint`'s primary UDP
-    /// socket and publishes only `ObservedTransport::UdpHttp3` samples into the
-    /// endpoint's runtime `udp_observation` / `direct_addrs` state (never
-    /// mixing TCP or ephemeral-socket ports).
+    /// Runs the active ordered observation rules directly over the live
+    /// `endpoint`'s primary UDP socket (`exchange_main_socket_h3`, main-socket
+    /// QAD, and main-socket STUN) per bound IP family, never touching TCP ports
+    /// or mutating side-channel `ContactPayload.direct_addrs` (MIO-42 / MIO-83).
+    pub(crate) async fn run_policy_https_observation_on_endpoint(
+        &self,
+        endpoint: &iroh::endpoint::RestrictedEndpoint,
+    ) -> Vec<ObservedExternalAddr> {
+        self.run_policy_observation_records_on_endpoint(endpoint)
+            .await
+            .into_iter()
+            .map(|record| record.sample)
+            .collect()
+    }
+
+    /// Probes active `policy.observation` rules in user table order over
+    /// `endpoint`'s primary UDP socket and publishes main-socket UDP samples
+    /// (`UdpHttp3`, `IrohQad`, `Stun`) into the endpoint's runtime
+    /// `udp_observation` / `direct_addrs` state (never mixing TCP ports).
     pub(crate) async fn refresh_main_socket_https_observation(
         &self,
         endpoint: &iroh::endpoint::RestrictedEndpoint,
@@ -1089,32 +1402,83 @@ impl NetworkPolicyRuntime {
         (reg.policy().clone(), reg.signed().cloned())
     }
 
-    /// Starts or hot-updates the single-resident [`OrderedContactListener`] for
-    /// backup MQTT / IRC side-channel signaling when admission credentials are
-    /// available and either a signed policy is active or bundled official
-    /// defaults are in use.
+    /// Reconciles local egress preference, ordered background observation
+    /// ownership, and protocol-neutral single-active external signaling
+    /// residency (`IrohRelay` vs `OrderedContactListener` MQTT/IRC).
     pub(crate) async fn reconcile_side_channel_listener(
         &self,
         node: &NativeNetwork,
         resources: &Arc<ResourceEndpoint>,
     ) {
-        let Some((scope, secret)) = node.current_admission_scope_and_secret() else {
-            return;
-        };
+        // Apply physical-NIC egress preference immediately on startup and policy updates.
+        let local_prefs = self.local_network_prefs();
+        resources
+            .endpoint()
+            .set_physical_egress_preferred(local_prefs.egress_mode.prefers_physical_uplink());
+
         let (policy, signed) = self.current_policy_and_signed().await;
         let base_cfg = match node.resource_configuration() {
             Ok(c) => c,
             Err(_) => return,
         };
-        let should_run = signed.is_some() || config_uses_official_bundled_relay(&base_cfg);
+        let official_bundled = config_uses_official_bundled_relay(&base_cfg);
+        let should_run = signed.is_some() || official_bundled;
+
+        if policy_drives_ordered_observation(&policy, signed.is_some(), official_bundled)
+            && !self.background_qad_cleared.swap(true, Ordering::AcqRel)
+        {
+            resources
+                .endpoint()
+                .replace_observation_servers(iroh::RelayMap::empty())
+                .await;
+            if let Some(cached) = self.cached_observation_records(Duration::from_secs(60)) {
+                let cached_samples: Vec<ObservedExternalAddr> =
+                    cached.into_iter().map(|r| r.sample).collect();
+                let _ = publish_main_socket_h3_samples(resources.endpoint(), &cached_samples).await;
+            }
+        }
+
         if !should_run {
             resources.config().live_override.set_side_channel_dialer(None);
+            if let Some(handle) = self.residency_monitor.lock().await.take() {
+                handle.abort();
+            }
+            if let Some((_, existing)) = self.contact_listener.lock().await.take() {
+                existing.shutdown().await;
+            }
             return;
         }
+
+        let topology = ExternalSignalingTopology::from_policy(&policy);
+        let initial_higher_iroh_connected =
+            any_higher_iroh_connected(resources.endpoint(), &topology.higher_iroh_origins);
+        let mut initial_unhealthy_since = None;
+        let existing_phase = {
+            let guard = self.contact_listener.lock().await;
+            guard.as_ref().map(|(_, ctrl)| ctrl.status().phase)
+        };
+        let initial_decision = evaluate_external_signaling_residency(
+            &topology,
+            initial_higher_iroh_connected,
+            existing_phase,
+            &mut initial_unhealthy_since,
+            Instant::now(),
+            SIGNALING_FAILOVER_GRACE,
+        );
+        resources
+            .endpoint()
+            .set_home_relay_signaling_enabled(initial_decision.home_relay_signaling_enabled);
+
+        let Some((scope, secret)) = node.current_admission_scope_and_secret() else {
+            return;
+        };
         let rules = materialize_signaling_rules(&policy);
         let custom_nodes = policy.custom_nodes.clone();
         if resolve_side_channel_rules(&rules, &custom_nodes).is_empty() {
             resources.config().live_override.set_side_channel_dialer(None);
+            if let Some(handle) = self.residency_monitor.lock().await.take() {
+                handle.abort();
+            }
             if let Some((_, existing)) = self.contact_listener.lock().await.take() {
                 existing.shutdown().await;
             }
@@ -1182,72 +1546,206 @@ impl NetworkPolicyRuntime {
             .live_override
             .set_side_channel_dialer(Some(side_dialer));
 
-        let mut guard = self.contact_listener.lock().await;
-        if let Some((bound_generation, existing)) = guard.as_ref() {
-            if *bound_generation == current_generation {
-                let _ = existing.update_rules(rules, custom_nodes).await;
-                return;
+        let control = {
+            let mut guard = self.contact_listener.lock().await;
+            if let Some((bound_generation, existing)) = guard.as_ref() {
+                if *bound_generation == current_generation {
+                    let _ = existing.update_rules(rules, custom_nodes).await;
+                    let _ = existing
+                        .set_residency_enabled(initial_decision.side_channel_residency_enabled)
+                        .await;
+                    existing.clone()
+                } else {
+                    // Secret generation rotated: shut down the old listener so revoked
+                    // SideChannelKey material is never retained.
+                    if let Some((_, old_control)) = guard.take() {
+                        old_control.shutdown().await;
+                    }
+                    let mut listener_cfg = ContactListenerConfig::default();
+                    listener_cfg.target_node = Some(local_node_id);
+                    listener_cfg.residency_enabled =
+                        initial_decision.side_channel_residency_enabled;
+                    let handle =
+                        OrderedContactListener::spawn(rules, custom_nodes, key, listener_cfg);
+                    let (control, mut incoming_rx) = handle.split();
+                    let responder_control = control.clone();
+                    let weak_resources = Arc::downgrade(resources);
+                    tokio::spawn(async move {
+                        while let Some(msg) = incoming_rx.recv().await {
+                            let Some(resources_clone) = weak_resources.upgrade() else {
+                                break;
+                            };
+                            if msg.payload.sender == local_node_id {
+                                continue;
+                            }
+                            if msg
+                                .payload
+                                .target
+                                .is_some_and(|expected| expected != local_node_id)
+                            {
+                                continue;
+                            }
+                            let Ok(peer_id) = EndpointId::from_bytes(msg.payload.sender.as_bytes())
+                            else {
+                                continue;
+                            };
+                            let now_ms = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis() as u64)
+                                .unwrap_or(0);
+                            let _ = ingest_side_channel_contact_wakeup(
+                                &resources_clone,
+                                peer_id,
+                                &msg.payload,
+                                now_ms,
+                            );
+                            if matches!(
+                                msg.payload.kind,
+                                ContactMessageKind::Query | ContactMessageKind::Offer
+                            ) {
+                                let local_addr = resources_clone.endpoint().addr();
+                                drop(resources_clone);
+                                let reply = build_side_channel_contact_payload(
+                                    ContactMessageKind::Reply,
+                                    local_node_id,
+                                    Some(msg.payload.sender),
+                                    &local_addr,
+                                    msg.payload.nonce,
+                                    now_ms,
+                                );
+                                let _ = responder_control.publish_on_active(reply).await;
+                            }
+                        }
+                    });
+                    *guard = Some((current_generation, control.clone()));
+                    control
+                }
+            } else {
+                let mut listener_cfg = ContactListenerConfig::default();
+                listener_cfg.target_node = Some(local_node_id);
+                listener_cfg.residency_enabled = initial_decision.side_channel_residency_enabled;
+                let handle = OrderedContactListener::spawn(rules, custom_nodes, key, listener_cfg);
+                let (control, mut incoming_rx) = handle.split();
+                let responder_control = control.clone();
+                let weak_resources = Arc::downgrade(resources);
+                tokio::spawn(async move {
+                    while let Some(msg) = incoming_rx.recv().await {
+                        let Some(resources_clone) = weak_resources.upgrade() else {
+                            break;
+                        };
+                        if msg.payload.sender == local_node_id {
+                            continue;
+                        }
+                        if msg
+                            .payload
+                            .target
+                            .is_some_and(|expected| expected != local_node_id)
+                        {
+                            continue;
+                        }
+                        let Ok(peer_id) = EndpointId::from_bytes(msg.payload.sender.as_bytes())
+                        else {
+                            continue;
+                        };
+                        let now_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        let _ = ingest_side_channel_contact_wakeup(
+                            &resources_clone,
+                            peer_id,
+                            &msg.payload,
+                            now_ms,
+                        );
+                        if matches!(
+                            msg.payload.kind,
+                            ContactMessageKind::Query | ContactMessageKind::Offer
+                        ) {
+                            let local_addr = resources_clone.endpoint().addr();
+                            drop(resources_clone);
+                            let reply = build_side_channel_contact_payload(
+                                ContactMessageKind::Reply,
+                                local_node_id,
+                                Some(msg.payload.sender),
+                                &local_addr,
+                                msg.payload.nonce,
+                                now_ms,
+                            );
+                            let _ = responder_control.publish_on_active(reply).await;
+                        }
+                    }
+                });
+                *guard = Some((current_generation, control.clone()));
+                control
             }
-            // Secret generation rotated: shut down the old listener so revoked
-            // SideChannelKey material is never retained.
-            if let Some((_, old_control)) = guard.take() {
-                old_control.shutdown().await;
-            }
-        }
+        };
 
-        let mut listener_cfg = ContactListenerConfig::default();
-        listener_cfg.target_node = Some(local_node_id);
-        let handle = OrderedContactListener::spawn(rules, custom_nodes, key, listener_cfg);
-        let (control, mut incoming_rx) = handle.split();
-        let responder_control = control.clone();
-        let weak_resources = Arc::downgrade(resources);
-        tokio::spawn(async move {
-            while let Some(msg) = incoming_rx.recv().await {
-                let Some(resources_clone) = weak_resources.upgrade() else {
-                    break;
+        // Spawn/replace the residency monitor when both IrohRelay and SideChannel
+        // coexist so automatic failover & clean failback run autonomously.
+        let mut mon_guard = self.residency_monitor.lock().await;
+        if let Some(prev) = mon_guard.take() {
+            prev.abort();
+        }
+        if topology.has_any_iroh && topology.has_any_side_channel {
+            let weak_resources = Arc::downgrade(resources);
+            let mon_control = control.clone();
+            let mon_topology = topology;
+            let mon_task = tokio::spawn(async move {
+                let Some(init_res) = weak_resources.upgrade() else {
+                    return;
                 };
-                if msg.payload.sender == local_node_id {
-                    continue;
-                }
-                if msg
-                    .payload
-                    .target
-                    .is_some_and(|expected| expected != local_node_id)
-                {
-                    continue;
-                }
-                let Ok(peer_id) = EndpointId::from_bytes(msg.payload.sender.as_bytes()) else {
-                    continue;
-                };
-                let now_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                let _ = ingest_side_channel_contact_wakeup(
-                    &resources_clone,
-                    peer_id,
-                    &msg.payload,
-                    now_ms,
-                );
-                if matches!(
-                    msg.payload.kind,
-                    ContactMessageKind::Query | ContactMessageKind::Offer
-                ) {
-                    let local_addr = resources_clone.endpoint().addr();
-                    drop(resources_clone);
-                    let reply = build_side_channel_contact_payload(
-                        ContactMessageKind::Reply,
-                        local_node_id,
-                        Some(msg.payload.sender),
-                        &local_addr,
-                        msg.payload.nonce,
-                        now_ms,
+                let mut home_stream = init_res.endpoint().home_relay_status().stream();
+                let mut relay_stream = init_res.endpoint().relay_statuses().stream();
+                drop(init_res);
+                let mut listener_rx = mon_control.subscribe_status();
+                let mut unhealthy_since = initial_unhealthy_since;
+                let mut last_decision = initial_decision;
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                loop {
+                    tokio::select! {
+                        _ = home_stream.next() => {}
+                        _ = relay_stream.next() => {}
+                        changed = listener_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                        _ = tick.tick() => {}
+                    }
+                    let Some(res) = weak_resources.upgrade() else {
+                        break;
+                    };
+                    let higher_connected =
+                        any_higher_iroh_connected(res.endpoint(), &mon_topology.higher_iroh_origins);
+                    let phase = Some(listener_rx.borrow().phase);
+                    let decision = evaluate_external_signaling_residency(
+                        &mon_topology,
+                        higher_connected,
+                        phase,
+                        &mut unhealthy_since,
+                        Instant::now(),
+                        SIGNALING_FAILOVER_GRACE,
                     );
-                    let _ = responder_control.publish_on_active(reply).await;
+                    if decision.home_relay_signaling_enabled
+                        != last_decision.home_relay_signaling_enabled
+                    {
+                        res.endpoint()
+                            .set_home_relay_signaling_enabled(decision.home_relay_signaling_enabled);
+                    }
+                    if decision.side_channel_residency_enabled
+                        != last_decision.side_channel_residency_enabled
+                    {
+                        let _ = mon_control
+                            .set_residency_enabled(decision.side_channel_residency_enabled)
+                            .await;
+                    }
+                    last_decision = decision;
                 }
-            }
-        });
-        *guard = Some((current_generation, control));
+            });
+            *mon_guard = Some(mon_task);
+        }
     }
 
     pub(crate) async fn stop(&self, resources: &ResourceEndpoint) {
@@ -1256,6 +1754,9 @@ impl NetworkPolicyRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         resources.config().live_override.set_side_channel_dialer(None);
+        if let Some(handle) = self.residency_monitor.lock().await.take() {
+            handle.abort();
+        }
         if let Some((_, control)) = self.contact_listener.lock().await.take() {
             control.shutdown().await;
         }
@@ -1266,6 +1767,9 @@ impl NetworkPolicyRuntime {
             .on_resealed_broadcast
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        if let Some(handle) = self.residency_monitor.lock().await.take() {
+            handle.abort();
+        }
         if let Some((_, control)) = self.contact_listener.lock().await.take() {
             control.shutdown().await;
         }
@@ -1412,6 +1916,7 @@ impl NetworkPolicyRuntime {
         let (policy, signed) = self.current_policy_and_signed().await;
         let local_prefs = self.local_network_prefs();
         let base = node.resource_configuration()?;
+        let official_bundled = config_uses_official_bundled_relay(&base);
         let projected =
             project_network_config(&base, &policy, &local_prefs, signed.is_some())?;
         // Never write projected custom policy relay URLs back to plaintext
@@ -1424,13 +1929,32 @@ impl NetworkPolicyRuntime {
                 projected.member_relay_forwarding_enabled,
             )
             .await?;
-        let observation_servers = projected
-            .resource_config
-            .relay_map(ResourceUse::Observation)?;
         resources
             .endpoint()
-            .replace_observation_servers(observation_servers)
-            .await;
+            .set_physical_egress_preferred(local_prefs.egress_mode.prefers_physical_uplink());
+        if policy_drives_ordered_observation(&policy, signed.is_some(), official_bundled) {
+            if !self.background_qad_cleared.swap(true, Ordering::AcqRel) {
+                resources
+                    .endpoint()
+                    .replace_observation_servers(iroh::RelayMap::empty())
+                    .await;
+                if let Some(cached) = self.cached_observation_records(Duration::from_secs(60)) {
+                    let cached_samples: Vec<ObservedExternalAddr> =
+                        cached.into_iter().map(|r| r.sample).collect();
+                    let _ =
+                        publish_main_socket_h3_samples(resources.endpoint(), &cached_samples).await;
+                }
+            }
+        } else {
+            self.background_qad_cleared.store(false, Ordering::Release);
+            let observation_servers = projected
+                .resource_config
+                .relay_map(ResourceUse::Observation)?;
+            resources
+                .endpoint()
+                .replace_observation_servers(observation_servers)
+                .await;
+        }
         self.reconcile_side_channel_listener(node, resources).await;
         Ok(())
     }
@@ -1443,11 +1967,13 @@ async fn publish_main_socket_h3_samples(
     let mut sample_count = 0usize;
     let mut ipv4: Option<std::net::SocketAddrV4> = None;
     let mut ipv6: Option<std::net::SocketAddrV6> = None;
-    let now = std::time::Instant::now();
+    let now = Instant::now();
     let mut v4_mapping_samples = Vec::new();
     let mut v6_mapping_samples = Vec::new();
     for sample in samples {
-        if sample.protocol != crate::https_observation::ObservedTransport::UdpHttp3 {
+        // Publish all main-socket UDP observations (HTTP/3, main-socket QAD,
+        // main-socket STUN), while still rejecting TCP HTTP/1.1 samples.
+        if !sample.protocol.is_udp() {
             continue;
         }
         sample_count += 1;
@@ -1492,7 +2018,7 @@ async fn publish_main_socket_h3_samples(
         has_ipv6 = ipv6.is_some(),
         ?mapping_varies_by_dest_ipv4,
         ?mapping_varies_by_dest_ipv6,
-        "published main-socket HTTPS HTTP/3 UDP observation"
+        "published main-socket UDP observation"
     );
     sample_count
 }
@@ -1507,6 +2033,20 @@ fn policy_observation_config_for_endpoint(
     cfg.local_bind = None;
     cfg.main_socket_h3 = Some(
         crate::https_observation::main_socket_h3_probe_for_endpoint(endpoint.clone()),
+    );
+    cfg.qad_probe = Some(
+        crate::https_observation::main_socket_qad_probe_for_endpoint(
+            endpoint.clone(),
+            family,
+            cfg.probe_timeout,
+        ),
+    );
+    cfg.stun_probe = Some(
+        crate::https_observation::main_socket_stun_probe_for_endpoint(
+            endpoint.clone(),
+            family,
+            cfg.probe_timeout,
+        ),
     );
     cfg
 }
@@ -1948,15 +2488,15 @@ mod tests {
         assert_eq!(cfg_v4.local_bind, None);
         assert_eq!(cfg_v4.family, ObservationAddressFamily::Ipv4);
         assert!(cfg_v4.main_socket_h3.is_some());
+        assert!(cfg_v4.qad_probe.is_some());
+        assert!(cfg_v4.stun_probe.is_some());
 
         let root = VerifyingKeyId::from_bytes([0x11; 32]);
         let genesis = miocube_types::DigestId::from_bytes([0x22; 32]);
         let network_id = NetworkId { root, genesis };
         let mut policy = NetworkAccessPolicy::default_official();
         for rule in &mut policy.observation {
-            if rule.kind == ObservationTransportKind::HttpsObserve {
-                rule.enabled = false;
-            }
+            rule.enabled = false;
         }
         let register = NetworkPolicyRegister::new(network_id, root, policy)
             .expect("register init");
@@ -1965,10 +2505,13 @@ mod tests {
             local_prefs: RwLock::new(LocalNetworkPrefs::default()),
             daily_subprefs: RwLock::new(PersistedDailySubprefs::default()),
             contact_listener: Mutex::new(None),
+            residency_monitor: Mutex::new(None),
+            last_observation_records: RwLock::new(None),
+            background_qad_cleared: AtomicBool::new(false),
             side_channel_breaker: Arc::new(SideChannelCircuitBreaker::default()),
             on_resealed_broadcast: std::sync::Mutex::new(None),
-            last_metered_state: std::sync::atomic::AtomicBool::new(false),
-            pending_generation_mismatch: std::sync::atomic::AtomicBool::new(false),
+            last_metered_state: AtomicBool::new(false),
+            pending_generation_mismatch: AtomicBool::new(false),
         };
 
         let samples = runtime
@@ -2095,7 +2638,7 @@ mod tests {
         assert_eq!(
             publish_main_socket_h3_samples(endpoint, &mixed_samples).await,
             2,
-            "only UdpHttp3 samples must be counted and published"
+            "only main-socket UDP samples must be counted and published (TcpHttp1 excluded)"
         );
 
         let nat = crate::netcheck::NatObservation::from_endpoint(endpoint);
@@ -2108,6 +2651,33 @@ mod tests {
             Some(SocketAddr::V6(v6_addr))
         );
         assert_eq!(nat.mapping_varies_by_dest_ip, Some(true));
+
+        // Main-socket IrohQad and Stun samples are also published when returned
+        // by table-ordered observation on the endpoint's real UDP socket.
+        let v4_qad: std::net::SocketAddrV4 = "198.51.100.42:41000".parse().unwrap();
+        let v4_stun: std::net::SocketAddrV4 = "198.51.100.42:41000".parse().unwrap();
+        let qad_and_stun_samples = vec![
+            ObservedExternalAddr {
+                remote_observer: "203.0.113.10:7842".parse().unwrap(),
+                observed_addr: SocketAddr::V4(v4_qad),
+                protocol: crate::https_observation::ObservedTransport::IrohQad,
+            },
+            ObservedExternalAddr {
+                remote_observer: "192.0.2.20:3478".parse().unwrap(),
+                observed_addr: SocketAddr::V4(v4_stun),
+                protocol: crate::https_observation::ObservedTransport::Stun,
+            },
+        ];
+        assert_eq!(
+            publish_main_socket_h3_samples(endpoint, &qad_and_stun_samples).await,
+            2
+        );
+        let nat_after = crate::netcheck::NatObservation::from_endpoint(endpoint);
+        assert_eq!(
+            nat_after.ipv4.as_ref().map(|e| e.address),
+            Some(SocketAddr::V4(v4_qad))
+        );
+        assert_eq!(nat_after.mapping_varies_by_dest_ip, Some(false));
 
         resources.close().await;
         node.close().await;
@@ -2374,5 +2944,260 @@ mod tests {
             .into_inner()
             .close()
             .await;
+    }
+
+    #[test]
+    fn signaling_residency_state_machine_enforces_single_active_across_all_three_topologies() {
+        let grace = Duration::from_secs(12);
+        let t0 = Instant::now();
+
+        // Topology 1: Default `IrohRelay > MemberRelay > Mqtt > Irc`.
+        let default_policy = NetworkAccessPolicy::default_official();
+        let topo_default = ExternalSignalingTopology::from_policy(&default_policy);
+        assert_eq!(topo_default.top, TopExternalSignaling::IrohRelay);
+        assert!(!topo_default.higher_iroh_origins.is_empty());
+        assert!(topo_default.has_any_iroh);
+        assert!(topo_default.has_any_side_channel);
+
+        let mut unhealthy = None;
+        // Healthy IrohRelay -> 0 MQTT/IRC TCP connections (Idle).
+        let d1 = evaluate_external_signaling_residency(
+            &topo_default,
+            true,
+            Some(ContactListenerPhase::Idle),
+            &mut unhealthy,
+            t0,
+            grace,
+        );
+        assert_eq!(
+            d1,
+            ExternalSignalingResidencyDecision {
+                home_relay_signaling_enabled: true,
+                side_channel_residency_enabled: false,
+            }
+        );
+        assert!(unhealthy.is_none());
+
+        // IrohRelay drops -> stays Idle during grace, promotes MQTT/IRC after grace.
+        let d_grace = evaluate_external_signaling_residency(
+            &topo_default,
+            false,
+            Some(ContactListenerPhase::Idle),
+            &mut unhealthy,
+            t0 + Duration::from_secs(5),
+            grace,
+        );
+        assert!(!d_grace.side_channel_residency_enabled);
+        assert!(d_grace.home_relay_signaling_enabled);
+
+        let d_failover = evaluate_external_signaling_residency(
+            &topo_default,
+            false,
+            Some(ContactListenerPhase::Idle),
+            &mut unhealthy,
+            t0 + Duration::from_secs(18),
+            grace,
+        );
+        assert!(d_failover.home_relay_signaling_enabled);
+        assert!(d_failover.side_channel_residency_enabled);
+
+        // IrohRelay recovers -> cleanly demotes MQTT/IRC back to Idle (0 TCP connections).
+        let d_recover = evaluate_external_signaling_residency(
+            &topo_default,
+            true,
+            Some(ContactListenerPhase::Resident),
+            &mut unhealthy,
+            t0 + Duration::from_secs(30),
+            grace,
+        );
+        assert!(d_recover.home_relay_signaling_enabled);
+        assert!(!d_recover.side_channel_residency_enabled);
+        assert!(unhealthy.is_none());
+
+        // Topology 2: Inverted `Mqtt > IrohRelay`.
+        let mut inverted_policy = NetworkAccessPolicy::default_official();
+        inverted_policy.signaling = vec![
+            SignalingRule {
+                kind: SignalingTransportKind::Mqtt,
+                url: Some("mqtts://broker.example.test:8883".into()),
+                enabled: true,
+            },
+            SignalingRule {
+                kind: SignalingTransportKind::IrohRelay,
+                url: Some(OFFICIAL_IROH_RELAY_URL.into()),
+                enabled: true,
+            },
+        ];
+        let topo_inv = ExternalSignalingTopology::from_policy(&inverted_policy);
+        assert_eq!(topo_inv.top, TopExternalSignaling::SideChannel);
+        assert!(topo_inv.higher_iroh_origins.is_empty());
+        assert!(topo_inv.has_any_iroh);
+        assert!(topo_inv.has_any_side_channel);
+
+        let mut inv_unhealthy = None;
+        // Startup / Resident MQTT -> home_relay_signaling_enabled == false (0 Home Relay conns).
+        let d_inv_start = evaluate_external_signaling_residency(
+            &topo_inv,
+            false,
+            Some(ContactListenerPhase::Connecting),
+            &mut inv_unhealthy,
+            t0,
+            grace,
+        );
+        assert!(!d_inv_start.home_relay_signaling_enabled);
+        assert!(d_inv_start.side_channel_residency_enabled);
+
+        let d_inv_res = evaluate_external_signaling_residency(
+            &topo_inv,
+            false,
+            Some(ContactListenerPhase::Resident),
+            &mut inv_unhealthy,
+            t0 + Duration::from_secs(2),
+            grace,
+        );
+        assert!(!d_inv_res.home_relay_signaling_enabled);
+        assert!(d_inv_res.side_channel_residency_enabled);
+        assert!(inv_unhealthy.is_none());
+
+        // MQTT cools down past grace -> fallback IrohRelay promoted.
+        let _ = evaluate_external_signaling_residency(
+            &topo_inv,
+            false,
+            Some(ContactListenerPhase::CoolingDown),
+            &mut inv_unhealthy,
+            t0 + Duration::from_secs(10),
+            grace,
+        );
+        let d_inv_fb = evaluate_external_signaling_residency(
+            &topo_inv,
+            false,
+            Some(ContactListenerPhase::CoolingDown),
+            &mut inv_unhealthy,
+            t0 + Duration::from_secs(23),
+            grace,
+        );
+        assert!(d_inv_fb.home_relay_signaling_enabled);
+        assert!(d_inv_fb.side_channel_residency_enabled);
+
+        // MQTT recovers -> Home Relay disabled back to 0 connections.
+        let d_inv_rec = evaluate_external_signaling_residency(
+            &topo_inv,
+            true,
+            Some(ContactListenerPhase::Resident),
+            &mut inv_unhealthy,
+            t0 + Duration::from_secs(30),
+            grace,
+        );
+        assert!(!d_inv_rec.home_relay_signaling_enabled);
+        assert!(d_inv_rec.side_channel_residency_enabled);
+
+        // Topology 3: IrohRelay removed (`Mqtt > Irc` only).
+        let mut no_iroh_policy = NetworkAccessPolicy::default_official();
+        no_iroh_policy.signaling = vec![
+            SignalingRule {
+                kind: SignalingTransportKind::Mqtt,
+                url: Some("mqtts://broker.example.test:8883".into()),
+                enabled: true,
+            },
+            SignalingRule {
+                kind: SignalingTransportKind::Irc,
+                url: Some("ircs://irc.example.test:6697".into()),
+                enabled: true,
+            },
+        ];
+        let topo_no_iroh = ExternalSignalingTopology::from_policy(&no_iroh_policy);
+        assert_eq!(topo_no_iroh.top, TopExternalSignaling::SideChannel);
+        assert!(!topo_no_iroh.has_any_iroh);
+        assert!(topo_no_iroh.has_any_side_channel);
+
+        let mut no_iroh_unhealthy = None;
+        let d_no_iroh = evaluate_external_signaling_residency(
+            &topo_no_iroh,
+            false,
+            Some(ContactListenerPhase::CoolingDown),
+            &mut no_iroh_unhealthy,
+            t0 + Duration::from_secs(60),
+            grace,
+        );
+        assert!(!d_no_iroh.home_relay_signaling_enabled);
+        assert!(d_no_iroh.side_channel_residency_enabled);
+    }
+
+    #[test]
+    fn project_network_config_wires_member_signaling_switch_and_side_channel_rank() {
+        // Default: IrohRelay (group 0), MemberRelay enabled, Mqtt (group 1), Irc (group 2).
+        let default_policy = NetworkAccessPolicy::default_official();
+        let proj_default = project_network_config(
+            &ResourceConfig::default(),
+            &default_policy,
+            &LocalNetworkPrefs::default(),
+            true,
+        )
+        .unwrap();
+        assert!(!proj_default.resource_config.member_signaling_disabled);
+        assert_eq!(proj_default.resource_config.side_channel_signaling_rank, Some(1));
+        assert!(!proj_default.resource_config.side_channel_signaling_precedes_iroh());
+
+        // Disable MemberRelay in signaling only -> member_signaling_disabled = true,
+        // while member_data_relay_disabled stays false (controlled by data_relay).
+        let mut no_member_sig = default_policy.clone();
+        for rule in &mut no_member_sig.signaling {
+            if rule.kind == SignalingTransportKind::MemberRelay {
+                rule.enabled = false;
+            }
+        }
+        let proj_no_member = project_network_config(
+            &ResourceConfig::default(),
+            &no_member_sig,
+            &LocalNetworkPrefs::default(),
+            true,
+        )
+        .unwrap();
+        assert!(proj_no_member.resource_config.member_signaling_disabled);
+        assert!(!proj_no_member.resource_config.member_data_relay_disabled);
+
+        // Inverted: Mqtt ranked #0 ahead of IrohRelay #1 -> precedes_iroh == true.
+        let mut inverted = default_policy.clone();
+        inverted.signaling = vec![
+            SignalingRule {
+                kind: SignalingTransportKind::Mqtt,
+                url: Some("mqtts://broker.example.test:8883".into()),
+                enabled: true,
+            },
+            SignalingRule {
+                kind: SignalingTransportKind::IrohRelay,
+                url: Some(OFFICIAL_IROH_RELAY_URL.into()),
+                enabled: true,
+            },
+        ];
+        let proj_inv = project_network_config(
+            &ResourceConfig::default(),
+            &inverted,
+            &LocalNetworkPrefs::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(proj_inv.resource_config.side_channel_signaling_rank, Some(0));
+        assert!(proj_inv.resource_config.side_channel_signaling_precedes_iroh());
+
+        // IrohRelay removed -> precedes_iroh == true.
+        let mut mqtt_only = default_policy;
+        mqtt_only.signaling = vec![SignalingRule {
+            kind: SignalingTransportKind::Mqtt,
+            url: Some("mqtts://broker.example.test:8883".into()),
+            enabled: true,
+        }];
+        let proj_mqtt_only = project_network_config(
+            &ResourceConfig::default(),
+            &mqtt_only,
+            &LocalNetworkPrefs::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            proj_mqtt_only.resource_config.side_channel_signaling_rank,
+            Some(0)
+        );
+        assert!(proj_mqtt_only.resource_config.side_channel_signaling_precedes_iroh());
     }
 }

@@ -4534,17 +4534,9 @@ impl NativeVirtualNetwork {
                         }
                     }
                 };
-                push_overlaps(
-                    route
-                        .map(|r| &r.bare_ipv4_preflight)
-                        .unwrap_or(&bare_ipv4_preflight),
-                );
+                push_overlaps(&bare_ipv4_preflight);
                 if accepted.is_some_and(|choice| choice.mode == SubnetAcceptMode::Via6) {
-                    push_overlaps(
-                        route
-                            .map(|r| &r.via6_preflight)
-                            .unwrap_or(&via6_preflight),
-                    );
+                    push_overlaps(&via6_preflight);
                 }
                 SubnetRouteViewDto {
                     site_id,

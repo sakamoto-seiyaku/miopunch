@@ -1,11 +1,12 @@
-#[cfg(not(wasm_browser))]
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{BTreeSet, HashSet, VecDeque},
     future::Future,
     net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     task::Poll,
 };
 
@@ -90,7 +91,7 @@ fn new_path_probe_budget(
         base
     }
 }
-const MEMBER_DIRECT_ACK_STALL_MIN: Duration = Duration::from_secs(1);
+const MEMBER_DIRECT_ACK_STALL_MIN: Duration = Duration::from_millis(1800);
 const LOCAL_PROBE_GRACE: Duration = Duration::from_millis(250);
 
 /// A connection-specific retry is needed after noq issues further path IDs.
@@ -184,6 +185,8 @@ struct State {
     mapped_addrs: MappedAddrs,
     /// Address lookup service, cloned from the socket.
     address_lookup: AddressLookupServices,
+    /// Whether physical uplinks are preferred over third-party system VPN/TUN routes.
+    physical_egress_preferred: Arc<AtomicBool>,
 
     // Internal state - Noq Connections we are managing.
     //
@@ -254,6 +257,7 @@ impl RemoteStateActor {
         address_lookup: AddressLookupServices,
         path_selector: Arc<dyn PathSelector>,
         connection_path_selector: Option<Arc<dyn ConnectionPathSelector>>,
+        physical_egress_preferred: Arc<AtomicBool>,
     ) -> Self {
         let reevaluation_interval = connection_path_selector
             .as_ref()
@@ -279,6 +283,7 @@ impl RemoteStateActor {
                 interface_state,
                 mapped_addrs,
                 address_lookup,
+                physical_egress_preferred,
                 connections_close: Default::default(),
                 path_events: Default::default(),
                 addr_events: Default::default(),
@@ -1243,6 +1248,12 @@ impl ConnectionState {
         if let Some(member) = &mut self.member_paths {
             member.new_path_probes.remove(path_id);
             member.network_changed_at.remove(path_id);
+            if member
+                .direct_primary_stable_since
+                .is_some_and(|(id, _)| id == *path_id)
+            {
+                member.direct_primary_stable_since = None;
+            }
         }
         self.path_state.record_abandoned(*path_id, conn);
         Some(addr)
@@ -1473,6 +1484,7 @@ pub struct PathSelection {
     selection: Option<transports::PathBinding>,
     original: Option<(usize, PathId)>,
     pub(crate) stream_paths: Vec<(usize, PathId)>,
+    pub(crate) priority_upgrade: bool,
 }
 
 #[cfg_attr(not(feature = "unstable-custom-transports"), allow(unreachable_pub))]
@@ -1483,7 +1495,16 @@ impl PathSelection {
             selection: None,
             original: None,
             stream_paths: Vec::new(),
+            priority_upgrade: false,
         }
+    }
+
+    /// Marks this selection as an explicit policy priority upgrade (such as a
+    /// strictly higher-ranked `policy.data_relays` relay) that should bypass
+    /// lateral RTT-jitter hold-down.
+    pub fn with_priority_upgrade(mut self, priority_upgrade: bool) -> Self {
+        self.priority_upgrade = priority_upgrade;
+        self
     }
 
     /// Sets the path as the selected path.

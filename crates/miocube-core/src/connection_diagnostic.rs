@@ -31,6 +31,10 @@ mod link_log {
     use serde_json::{Value, json};
 
     const QUEUE_CAPACITY: usize = 1024;
+    /// Maximum size (`8 MiB`) of a single `link-*.log` file before in-flight rotation.
+    const MAX_LINK_LOG_BYTES: u64 = 8 * 1024 * 1024;
+    /// Maximum retained `link-*.log*` files per log directory (`<= 40 MiB` total).
+    const MAX_RETAINED_LINK_LOGS: usize = 5;
     struct Sender {
         channel: mpsc::SyncSender<Value>,
         dropped: Arc<AtomicUsize>,
@@ -75,8 +79,69 @@ mod link_log {
     impl LinkLog {
         /// Open a new file and enable logging before starting the node.
         pub fn start(path: impl AsRef<Path>) -> io::Result<Self> {
-            Self::start_with(path.as_ref(), |path| {
-                OpenOptions::new().create_new(true).write(true).open(path)
+            let path = path.as_ref();
+            prune_old_link_logs(path, MAX_RETAINED_LINK_LOGS.saturating_sub(1));
+            Self::start_rotating_file(path, MAX_LINK_LOG_BYTES, MAX_RETAINED_LINK_LOGS)
+        }
+
+        fn start_rotating_file(
+            path: &Path,
+            max_file_bytes: u64,
+            max_retained_files: usize,
+        ) -> io::Result<Self> {
+            struct RotatingLinkFile {
+                path: PathBuf,
+                file: std::fs::File,
+                written: u64,
+                max_file_bytes: u64,
+                max_retained_files: usize,
+                generation: u32,
+            }
+
+            impl Write for RotatingLinkFile {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    if self.written > 0
+                        && self.written.saturating_add(buf.len() as u64) > self.max_file_bytes
+                    {
+                        let _ = self.file.flush();
+                        self.generation = self.generation.saturating_add(1);
+                        let rotated = PathBuf::from(format!(
+                            "{}.{}",
+                            self.path.display(),
+                            self.generation
+                        ));
+                        let _ = std::fs::rename(&self.path, &rotated);
+                        prune_old_link_logs(&self.path, self.max_retained_files.saturating_sub(1));
+                        if let Ok(fresh) = OpenOptions::new()
+                            .create(true)
+                            .truncate(true)
+                            .write(true)
+                            .open(&self.path)
+                        {
+                            self.file = fresh;
+                            self.written = 0;
+                        }
+                    }
+                    let n = self.file.write(buf)?;
+                    self.written = self.written.saturating_add(n as u64);
+                    Ok(n)
+                }
+
+                fn flush(&mut self) -> io::Result<()> {
+                    self.file.flush()
+                }
+            }
+
+            Self::start_with(path, |target| {
+                let file = OpenOptions::new().create_new(true).write(true).open(target)?;
+                Ok(RotatingLinkFile {
+                    path: target.to_path_buf(),
+                    file,
+                    written: 0,
+                    max_file_bytes,
+                    max_retained_files,
+                    generation: 0,
+                })
             })
         }
 
@@ -205,6 +270,41 @@ mod link_log {
                 .as_millis() as u64
         );
         report
+    }
+
+    fn prune_old_link_logs(active_path: &Path, keep_siblings: usize) {
+        let Some(parent) = active_path.parent() else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(parent) else {
+            return;
+        };
+        let mut siblings: Vec<(SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let candidate = entry.path();
+                if candidate == active_path {
+                    return None;
+                }
+                let name = candidate.file_name()?.to_str()?;
+                if !(name.starts_with("link-") && name.contains(".log")) {
+                    return None;
+                }
+                let meta = entry.metadata().ok()?;
+                if !meta.is_file() {
+                    return None;
+                }
+                let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+                Some((modified, candidate))
+            })
+            .collect();
+        if siblings.len() <= keep_siblings {
+            return;
+        }
+        siblings.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, stale) in siblings.into_iter().skip(keep_siblings) {
+            let _ = std::fs::remove_file(stale);
+        }
     }
 
     fn write_record(file: &mut impl Write, report: Value) -> io::Result<()> {
@@ -349,7 +449,7 @@ pub(crate) fn emit(report: Value) {
     {
         if matches!(
             report["source"].as_str(),
-            Some("member_fusion" | "member_fusion_repair" | "member_fusion_tcp")
+            Some("member_fusion" | "member_fusion_repair" | "member_fusion_tcp" | "connect")
         ) {
             link_log::emit(&report);
         }
@@ -366,9 +466,22 @@ pub(crate) fn emit(report: Value) {
     }
 }
 
+/// Allocates a strictly monotonic `localAttemptId` for an actual connection attempt.
 pub fn next_id() -> usize {
-    static NEXT: AtomicUsize = AtomicUsize::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    static NEXT_ATTEMPT_ID: AtomicUsize = AtomicUsize::new(1);
+    NEXT_ATTEMPT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Allocates a phase identifier independent from `localAttemptId`.
+pub fn next_phase_id() -> usize {
+    static NEXT_PHASE_ID: AtomicUsize = AtomicUsize::new(1);
+    NEXT_PHASE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Allocates a ping trace request identifier independent from `localAttemptId`.
+pub fn next_ping_id() -> usize {
+    static NEXT_PING_ID: AtomicUsize = AtomicUsize::new(1);
+    NEXT_PING_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -388,8 +501,12 @@ pub struct AttemptLog {
 
 impl AttemptLog {
     pub fn new(role: AttemptRole, source: &'static str) -> Self {
+        Self::with_local_id(next_id(), role, source)
+    }
+
+    pub fn with_local_id(local_id: usize, role: AttemptRole, source: &'static str) -> Self {
         Self {
-            local_id: next_id(),
+            local_id,
             route_phase_id: None,
             shared_id: None,
             round: None,
@@ -404,12 +521,14 @@ impl AttemptLog {
     }
 
     pub(crate) fn for_dial(role: AttemptRole, dial: Option<(usize, usize)>) -> Self {
-        let mut log = Self::new(role, "connect");
-        if let Some((attempt, route)) = dial {
-            log.local_id = attempt;
-            log.route_phase_id = Some(route);
+        match dial {
+            Some((attempt, route)) => {
+                let mut log = Self::with_local_id(attempt, role, "connect");
+                log.route_phase_id = Some(route);
+                log
+            }
+            None => Self::new(role, "connect"),
         }
-        log
     }
 
     pub fn with_shared(mut self, id: [u8; 16]) -> Self {
@@ -476,7 +595,7 @@ impl AttemptLog {
 
     pub fn phase(self, name: &'static str, detail: Value) -> Phase {
         let start = Instant::now();
-        let id = next_id();
+        let id = next_phase_id();
         self.report(name, "started", 0, json!({"phaseId":id,"input":detail}));
         Phase {
             log: self,
@@ -537,5 +656,45 @@ impl Drop for Phase {
         if !self.finished {
             self.report("cancelled", Value::Null);
         }
+    }
+}
+
+#[cfg(test)]
+mod counter_tests {
+    use super::*;
+
+    #[test]
+    fn with_local_id_phases_and_pings_do_not_advance_local_attempt_id() {
+        let before = next_id();
+        let phase_before = next_phase_id();
+        let ping_before = next_ping_id();
+
+        for idx in 0..256 {
+            let reused =
+                AttemptLog::with_local_id(before, AttemptRole::Initiator, "member_fusion");
+            assert_eq!(reused.local_id, before);
+
+            let dial_reused = AttemptLog::for_dial(AttemptRole::Initiator, Some((before, idx)));
+            assert_eq!(dial_reused.local_id, before);
+            assert_eq!(dial_reused.route_phase_id, Some(idx));
+
+            assert!(next_phase_id() > phase_before);
+            assert!(next_ping_id() > ping_before);
+        }
+
+        let reused = AttemptLog::with_local_id(before, AttemptRole::Initiator, "member_fusion");
+        let p1 = reused.phase("stage-a", json!({}));
+        let p2 = reused.phase("stage-b", json!({}));
+        assert!(p1.id() > phase_before);
+        assert!(p2.id() > p1.id());
+        p1.finish("succeeded");
+        p2.finish("succeeded");
+
+        let after = next_id();
+        assert!(
+            after - before < 128,
+            "AttemptLog::with_local_id, for_dial(Some), phase(), and next_ping_id() must never consume localAttemptId values (delta={})",
+            after - before
+        );
     }
 }

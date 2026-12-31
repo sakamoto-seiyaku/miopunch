@@ -10,6 +10,7 @@ use miocube_types::{
     NodeId, VerifyingKeyId,
     device::DeviceAction,
     host_ipc::{LocalApiNetcheckSummary, LocalApiSecret, RelayProbeOutcome, ServeRuleProtocol},
+    network_policy::LocalEgressMode,
     virtual_network::{
         SubnetOfferApproval, VirtualNetworkProto, VirtualNetworkRuleEffect,
         VirtualNetworkSelectorDto,
@@ -3971,6 +3972,41 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                             let mut prefs =
                                 state.with_untracked(|s| s.effective_local_network_prefs());
                             prefs.pause_member_relay_on_metered = next;
+                            ui.send(Action::SaveLocalNetworkPrefs(prefs));
+                        },
+                        p,
+                    )
+                })),
+        )
+        .child(
+            apple_list_row(p, true)
+                .child(
+                    view()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(row_title("优先直连物理网卡", p))
+                        .child(
+                            text("优先经物理网卡直连与探测，绕过系统全局 VPN。")
+                                .text_size(px(11.5))
+                                .text_color(p.text_2),
+                        ),
+                )
+                .child(dynamic(move || {
+                    let prefers_physical = local_prefs.get().egress_mode.prefers_physical_uplink();
+                    policy_switch(
+                        "优先直连物理网卡",
+                        prefers_physical,
+                        false,
+                        move |next| {
+                            let mut prefs =
+                                state.with_untracked(|s| s.effective_local_network_prefs());
+                            prefs.egress_mode = if next {
+                                LocalEgressMode::PhysicalPreferred
+                            } else {
+                                LocalEgressMode::StrictSystemTunnel
+                            };
                             ui.send(Action::SaveLocalNetworkPrefs(prefs));
                         },
                         p,

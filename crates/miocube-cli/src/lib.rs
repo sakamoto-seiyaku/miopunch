@@ -578,10 +578,14 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
             cli::NetworkPrefsCmd::Set {
                 listen_port,
                 pause_member_relay_on_metered,
+                egress_mode,
             } => {
-                if listen_port.is_none() && pause_member_relay_on_metered.is_none() {
+                if listen_port.is_none()
+                    && pause_member_relay_on_metered.is_none()
+                    && egress_mode.is_none()
+                {
                     return Err(CliError::usage(
-                        "specify --listen-port and/or --pause-member-relay-on-metered",
+                        "specify --listen-port, --pause-member-relay-on-metered, and/or --egress-mode",
                     ));
                 }
                 let LocalApiResponse::NetworkPrefs { mut prefs } =
@@ -594,6 +598,9 @@ async fn dispatch(cli: Cli, out: &mut Output<'_>) -> Result<i32> {
                 }
                 if let Some(sw) = pause_member_relay_on_metered {
                     prefs.pause_member_relay_on_metered = matches!(sw, Switch::On);
+                }
+                if let Some(mode) = egress_mode {
+                    prefs.egress_mode = mode.into();
                 }
                 Request::NetworkPrefsSet { prefs }
             }

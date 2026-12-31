@@ -7,13 +7,13 @@
 //! `X-Observed-Protocol` response headers.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     future::Future,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::NonZeroUsize,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -81,6 +81,23 @@ pub enum ObservedTransport {
     Stun,
 }
 
+impl ObservedTransport {
+    /// Canonical lowercase wire label used in IPC / CLI diagnostic DTOs.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UdpHttp3 => "udp_http3",
+            Self::TcpHttp1 => "tcp_http1",
+            Self::IrohQad => "iroh_qad",
+            Self::Stun => "stun",
+        }
+    }
+
+    /// Returns whether this transport observes the endpoint's UDP hole-punching mapping.
+    pub fn is_udp(self) -> bool {
+        matches!(self, Self::UdpHttp3 | Self::IrohQad | Self::Stun)
+    }
+}
+
 /// Single observed external socket address reported by a remote observer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservedExternalAddr {
@@ -92,11 +109,21 @@ pub struct ObservedExternalAddr {
     pub protocol: ObservedTransport,
 }
 
+/// One accepted observation sample paired with the observer rule kind and URL that produced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedObservationSample {
+    pub kind: ObservationTransportKind,
+    pub url: String,
+    pub sample: ObservedExternalAddr,
+}
+
 /// Output of [`run_ordered_observation`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderedObservationResult {
     /// Accepted samples deduplicated by distinct canonical remote `IpAddr`, in probe order.
     pub samples: Vec<ObservedExternalAddr>,
+    /// Accepted samples paired with their observer URL, in the same order as `samples`.
+    pub records: Vec<RecordedObservationSample>,
     /// Number of enabled rules attempted before early-stop or exhaustion.
     pub rules_attempted: usize,
     /// True when the runner stopped early upon collecting `sample_target` distinct remote IPs.
@@ -482,6 +509,248 @@ pub fn main_socket_h3_probe_for_endpoint(
                 )
                 .await?;
             Ok(resp.raw_h3_stream)
+        })
+    })
+}
+
+#[derive(Debug)]
+struct DefaultMemberHttpsUdpCodec {
+    tls: Arc<rustls::ClientConfig>,
+}
+
+impl iroh::endpoint::MemberHttpsUdpCodec for DefaultMemberHttpsUdpCodec {
+    fn tls_config(&self) -> Arc<rustls::ClientConfig> {
+        self.tls.clone()
+    }
+
+    fn encode_request(
+        &self,
+        observer: &iroh::RelayUrl,
+        destination: SocketAddr,
+    ) -> io::Result<(String, Vec<u8>)> {
+        let parsed = parse_observer_url(observer.as_str(), 443)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+        let authority = format_authority(&parsed.host, destination.port());
+        let frame = encode_h3_get_request_frame(&authority, &parsed.path);
+        Ok((parsed.host, frame))
+    }
+
+    fn decode_response(
+        &self,
+        raw_h3_stream: &[u8],
+        destination: SocketAddr,
+    ) -> io::Result<SocketAddr> {
+        match try_extract_h3_response(raw_h3_stream, destination) {
+            Ok(Some(obs)) => Ok(obs.observed_addr),
+            Ok(None) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP/3 observer response missing observed address headers",
+            )),
+            Err(err) => Err(io::Error::new(io::ErrorKind::InvalidData, err.to_string())),
+        }
+    }
+}
+
+/// Returns a shared [`iroh::endpoint::MemberHttpsUdpCodec`] backed by MioCube's
+/// WebPKI roots and RFC 9114 QPACK HTTP/3 observer parser.
+pub fn default_member_https_udp_codec() -> Option<Arc<dyn iroh::endpoint::MemberHttpsUdpCodec>> {
+    let tls = prepare_tls_config(None, b"h3").ok()?;
+    Some(Arc::new(DefaultMemberHttpsUdpCodec { tls }))
+}
+
+fn to_iroh_observation_family(
+    family: ObservationAddressFamily,
+) -> iroh::endpoint::ObservationFamily {
+    match family {
+        ObservationAddressFamily::Ipv4 => iroh::endpoint::ObservationFamily::Ipv4,
+        ObservationAddressFamily::Ipv6 => iroh::endpoint::ObservationFamily::Ipv6,
+    }
+}
+
+fn parse_qad_relay_url(raw: &str) -> Result<iroh::RelayUrl, HttpsObservationError> {
+    let trimmed = raw.trim();
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("https://{trimmed}")
+    };
+    candidate
+        .parse::<iroh::RelayUrl>()
+        .map_err(|err| HttpsObservationError::InvalidUrl {
+            url: raw.to_owned(),
+            reason: err.to_string(),
+        })
+}
+
+fn parse_udp_stun_observer_url(raw: &str) -> Result<iroh::RelayUrl, HttpsObservationError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(HttpsObservationError::InvalidUrl {
+            url: raw.to_owned(),
+            reason: "empty STUN observer URL".to_owned(),
+        });
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("stun+tcp://") || lower.starts_with("stuns://") {
+        return Err(HttpsObservationError::InvalidUrl {
+            url: raw.to_owned(),
+            reason: "non-UDP STUN scheme is not valid for main-socket UDP observation".to_owned(),
+        });
+    }
+    let normalized = if lower.starts_with("stun://") {
+        trimmed.to_owned()
+    } else if let Some(rest) = trimmed
+        .strip_prefix("stun:")
+        .or_else(|| trimmed.strip_prefix("STUN:"))
+    {
+        format!("stun://{}", rest.trim_start_matches('/'))
+    } else {
+        format!("stun://{trimmed}")
+    };
+    let parsed = parse_observer_url(&normalized, 3478)?;
+    let host_part = if parsed.host.contains(':') && !parsed.host.starts_with('[') {
+        format!("[{}]", parsed.host)
+    } else {
+        parsed.host
+    };
+    let canonical = format!("stun://{host_part}:{}/", parsed.port);
+    canonical
+        .parse::<iroh::RelayUrl>()
+        .map_err(|err| HttpsObservationError::InvalidUrl {
+            url: raw.to_owned(),
+            reason: err.to_string(),
+        })
+}
+
+/// Builds a [`ProbeTargetFn`] that probes QUIC Address Discovery (QAD) directly
+/// over `endpoint`'s real hole-punching QUIC UDP socket for `family`.
+pub fn main_socket_qad_probe_for_endpoint(
+    endpoint: iroh::endpoint::RestrictedEndpoint,
+    family: ObservationAddressFamily,
+    probe_timeout: Duration,
+) -> ProbeTargetFn {
+    let iroh_family = to_iroh_observation_family(family);
+    Arc::new(move |target_url, remote| {
+        let endpoint = endpoint.clone();
+        Box::pin(async move {
+            let relay_url = parse_qad_relay_url(&target_url)?;
+            let mut relay = iroh::RelayConfig::from(relay_url);
+            if let Some(quic) = &mut relay.quic {
+                quic.port = remote.port();
+                match remote.ip().to_canonical() {
+                    IpAddr::V4(v4) => {
+                        quic.dial_addresses.ipv4 = Some(v4);
+                        quic.dial_addresses.ipv6 = None;
+                    }
+                    IpAddr::V6(v6) => {
+                        quic.dial_addresses.ipv4 = None;
+                        quic.dial_addresses.ipv6 = Some(v6);
+                    }
+                }
+            }
+            let qad_map = iroh::RelayMap::from_iter([relay]);
+            let deadline = tokio::time::Instant::now() + probe_timeout;
+            let seq = endpoint
+                .observe_udp_mapping_round_for_family_until(&qad_map, &[], iroh_family, deadline)
+                .await
+                .map_err(map_main_socket_h3_io_err)?;
+            let sample = seq
+                .samples
+                .into_iter()
+                .find(|s| family.matches_ip(s.mapped.ip()) && is_valid_observed_addr(s.mapped))
+                .ok_or(HttpsObservationError::MissingObservedHeaders)?;
+            Ok(ObservedExternalAddr {
+                remote_observer: sample.destination,
+                observed_addr: sample.mapped,
+                protocol: ObservedTransport::IrohQad,
+            })
+        })
+    })
+}
+
+/// Builds a [`ProbeTargetFn`] that probes UDP STUN directly over `endpoint`'s
+/// real hole-punching QUIC UDP socket for `family` (never binding an ephemeral
+/// socket). A per-run sample cache keyed by normalized STUN URL avoids double
+/// wire probes when `run_ordered_observation` iterates up to 2 Anycast IPs of
+/// the same STUN rule.
+pub fn main_socket_stun_probe_for_endpoint(
+    endpoint: iroh::endpoint::RestrictedEndpoint,
+    family: ObservationAddressFamily,
+    probe_timeout: Duration,
+) -> ProbeTargetFn {
+    let iroh_family = to_iroh_observation_family(family);
+    let cached_rounds: Arc<Mutex<HashMap<String, Vec<(SocketAddr, SocketAddr)>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    Arc::new(move |target_url, remote| {
+        let endpoint = endpoint.clone();
+        let cached_rounds = Arc::clone(&cached_rounds);
+        Box::pin(async move {
+            let stun_url = parse_udp_stun_observer_url(&target_url)?;
+            let cache_key = stun_url.to_string();
+            let remote_ip = remote.ip().to_canonical();
+
+            let take_cached = || -> Option<Option<(SocketAddr, SocketAddr)>> {
+                let mut guard = cached_rounds.lock().unwrap_or_else(|e| e.into_inner());
+                let entries = guard.get_mut(&cache_key)?;
+                if let Some(idx) = entries
+                    .iter()
+                    .position(|(dest, _)| dest.ip().to_canonical() == remote_ip)
+                {
+                    return Some(Some(entries.remove(idx)));
+                }
+                if !entries.is_empty() {
+                    return Some(Some(entries.remove(0)));
+                }
+                Some(None)
+            };
+
+            if let Some(cached) = take_cached() {
+                let (destination, mapped) =
+                    cached.ok_or(HttpsObservationError::MissingObservedHeaders)?;
+                return Ok(ObservedExternalAddr {
+                    remote_observer: destination,
+                    observed_addr: mapped,
+                    protocol: ObservedTransport::Stun,
+                });
+            }
+
+            let deadline = tokio::time::Instant::now() + probe_timeout;
+            let seq = endpoint
+                .observe_udp_mapping_round_for_family_until(
+                    &iroh::RelayMap::empty(),
+                    &[stun_url],
+                    iroh_family,
+                    deadline,
+                )
+                .await
+                .map_err(map_main_socket_h3_io_err)?;
+            let mut valid: Vec<(SocketAddr, SocketAddr)> = seq
+                .samples
+                .into_iter()
+                .filter(|s| family.matches_ip(s.mapped.ip()) && is_valid_observed_addr(s.mapped))
+                .map(|s| (s.destination, s.mapped))
+                .collect();
+            let chosen = if let Some(idx) = valid
+                .iter()
+                .position(|(dest, _)| dest.ip().to_canonical() == remote_ip)
+            {
+                Some(valid.remove(idx))
+            } else if !valid.is_empty() {
+                Some(valid.remove(0))
+            } else {
+                None
+            };
+            cached_rounds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(cache_key, valid);
+            let (destination, mapped) =
+                chosen.ok_or(HttpsObservationError::MissingObservedHeaders)?;
+            Ok(ObservedExternalAddr {
+                remote_observer: destination,
+                observed_addr: mapped,
+                protocol: ObservedTransport::Stun,
+            })
         })
     })
 }
@@ -1207,6 +1476,7 @@ pub async fn run_ordered_observation(
     let mut shared_udp: Option<UdpSocket> = None;
 
     let mut samples: Vec<ObservedExternalAddr> = Vec::with_capacity(target);
+    let mut records: Vec<RecordedObservationSample> = Vec::with_capacity(target);
     let mut seen_remote_ips: HashSet<IpAddr> = HashSet::with_capacity(target);
     let mut rules_attempted: usize = 0;
 
@@ -1214,6 +1484,7 @@ pub async fn run_ordered_observation(
         if samples.len() >= target {
             return Ok(OrderedObservationResult {
                 samples,
+                records,
                 rules_attempted,
                 stopped_early: true,
             });
@@ -1346,6 +1617,11 @@ pub async fn run_ordered_observation(
                     },
                     ObservationTransportKind::Stun => match &config.stun_probe {
                         Some(probe) => (probe)(target_url.clone(), remote).await,
+                        None if config.main_socket_h3.is_some() => {
+                            // Never bind an ephemeral UDP socket when operating in
+                            // main-socket endpoint mode without a main-socket STUN probe.
+                            continue;
+                        }
                         None => {
                             let udp = match &shared_udp {
                                 Some(sock) => sock,
@@ -1375,10 +1651,16 @@ pub async fn run_ordered_observation(
                 {
                     let canonical_remote = sample.remote_observer.ip().to_canonical();
                     if seen_remote_ips.insert(canonical_remote) {
+                        records.push(RecordedObservationSample {
+                            kind: rule.kind,
+                            url: target_url.clone(),
+                            sample: sample.clone(),
+                        });
                         samples.push(sample);
                         if samples.len() >= target {
                             return Ok(OrderedObservationResult {
                                 samples,
+                                records,
                                 rules_attempted,
                                 stopped_early: true,
                             });
@@ -1392,6 +1674,7 @@ pub async fn run_ordered_observation(
     let stopped_early = samples.len() >= target;
     Ok(OrderedObservationResult {
         samples,
+        records,
         rules_attempted,
         stopped_early,
     })
@@ -2139,5 +2422,188 @@ mod tests {
         let official_custom =
             parse_observer_url("https://observe.jasper1024.com/custom/obs", 443).unwrap();
         assert_eq!(official_custom.path, "/custom/obs");
+    }
+
+    #[tokio::test]
+    async fn ordered_observation_follows_arbitrary_table_order_and_skips_ephemeral_stun_in_main_socket_mode() {
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let resolver: ResolveFn = Arc::new(|host, port, family| {
+            Box::pin(async move {
+                let addrs: Vec<SocketAddr> = match (host.as_str(), family) {
+                    ("obs.example", ObservationAddressFamily::Ipv4) => vec![
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), port),
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)), port),
+                    ],
+                    ("qad.example", ObservationAddressFamily::Ipv4) => vec![
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), port),
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 11)), port),
+                    ],
+                    ("stun.example", ObservationAddressFamily::Ipv4) => vec![
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20)), port),
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 21)), port),
+                    ],
+                    ("obs.example", ObservationAddressFamily::Ipv6) => vec![
+                        SocketAddr::new(
+                            IpAddr::V6("2001:db8:1::1".parse::<Ipv6Addr>().unwrap()),
+                            port,
+                        ),
+                        SocketAddr::new(
+                            IpAddr::V6("2001:db8:1::2".parse::<Ipv6Addr>().unwrap()),
+                            port,
+                        ),
+                    ],
+                    _ => Vec::new(),
+                };
+                Ok(addrs)
+            })
+        });
+
+        // Case 1: Stun > IrohQad > HttpsObserve — STUN is #1 and stops early after 2 distinct IPs
+        // without touching IrohQad or HttpsObserve.
+        let log_qad = Arc::clone(&log);
+        let log_stun = Arc::clone(&log);
+        let cfg_stun_first = OrderedObservationConfig {
+            family: ObservationAddressFamily::Ipv4,
+            resolver: Some(Arc::clone(&resolver)),
+            qad_probe: Some(Arc::new(move |url, remote| {
+                let log_qad = Arc::clone(&log_qad);
+                Box::pin(async move {
+                    log_qad.lock().unwrap().push(format!("qad:{url}:{remote}"));
+                    Ok(ObservedExternalAddr {
+                        remote_observer: remote,
+                        observed_addr: "198.51.100.99:51000".parse().unwrap(),
+                        protocol: ObservedTransport::IrohQad,
+                    })
+                })
+            })),
+            stun_probe: Some(Arc::new(move |url, remote| {
+                let log_stun = Arc::clone(&log_stun);
+                Box::pin(async move {
+                    log_stun.lock().unwrap().push(format!("stun:{url}:{remote}"));
+                    Ok(ObservedExternalAddr {
+                        remote_observer: remote,
+                        observed_addr: "198.51.100.99:51000".parse().unwrap(),
+                        protocol: ObservedTransport::Stun,
+                    })
+                })
+            })),
+            ..OrderedObservationConfig::default()
+        };
+        let rules_stun_first = vec![
+            ObservationRule {
+                kind: ObservationTransportKind::Stun,
+                url: "stun://stun.example:3478".into(),
+                enabled: true,
+            },
+            ObservationRule {
+                kind: ObservationTransportKind::IrohQad,
+                url: "https://qad.example".into(),
+                enabled: true,
+            },
+            ObservationRule {
+                kind: ObservationTransportKind::HttpsObserve,
+                url: "https://obs.example".into(),
+                enabled: true,
+            },
+        ];
+        let res = run_ordered_observation(&rules_stun_first, &cfg_stun_first)
+            .await
+            .unwrap();
+        assert!(res.stopped_early);
+        assert_eq!(res.rules_attempted, 1);
+        assert_eq!(res.samples.len(), 2);
+        assert_eq!(res.records.len(), 2);
+        assert!(res
+            .records
+            .iter()
+            .all(|r| r.url == "stun://stun.example:3478"
+                && r.sample.protocol == ObservedTransport::Stun));
+        assert_eq!(log.lock().unwrap().len(), 2);
+        assert!(log.lock().unwrap().iter().all(|s| s.starts_with("stun:")));
+
+        // Case 2: IrohQad > Stun where IrohQad yields 1 sample and Stun fills the 2nd.
+        log.lock().unwrap().clear();
+        let log_qad2 = Arc::clone(&log);
+        let log_stun2 = Arc::clone(&log);
+        let cfg_qad_then_stun = OrderedObservationConfig {
+            family: ObservationAddressFamily::Ipv4,
+            resolver: Some(Arc::clone(&resolver)),
+            qad_probe: Some(Arc::new(move |url, remote| {
+                let log_qad2 = Arc::clone(&log_qad2);
+                Box::pin(async move {
+                    log_qad2.lock().unwrap().push(format!("qad:{url}:{remote}"));
+                    if remote.ip() == IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)) {
+                        Ok(ObservedExternalAddr {
+                            remote_observer: remote,
+                            observed_addr: "198.51.100.88:52000".parse().unwrap(),
+                            protocol: ObservedTransport::IrohQad,
+                        })
+                    } else {
+                        Err(HttpsObservationError::Timeout)
+                    }
+                })
+            })),
+            stun_probe: Some(Arc::new(move |url, remote| {
+                let log_stun2 = Arc::clone(&log_stun2);
+                Box::pin(async move {
+                    log_stun2
+                        .lock()
+                        .unwrap()
+                        .push(format!("stun:{url}:{remote}"));
+                    Ok(ObservedExternalAddr {
+                        remote_observer: remote,
+                        observed_addr: "198.51.100.88:52000".parse().unwrap(),
+                        protocol: ObservedTransport::Stun,
+                    })
+                })
+            })),
+            ..OrderedObservationConfig::default()
+        };
+        let rules_qad_then_stun = vec![
+            ObservationRule {
+                kind: ObservationTransportKind::IrohQad,
+                url: "https://qad.example".into(),
+                enabled: true,
+            },
+            ObservationRule {
+                kind: ObservationTransportKind::Stun,
+                url: "stun://stun.example:3478".into(),
+                enabled: true,
+            },
+        ];
+        let res2 = run_ordered_observation(&rules_qad_then_stun, &cfg_qad_then_stun)
+            .await
+            .unwrap();
+        assert!(res2.stopped_early);
+        assert_eq!(res2.rules_attempted, 2);
+        assert_eq!(res2.records.len(), 2);
+        assert_eq!(res2.records[0].sample.protocol, ObservedTransport::IrohQad);
+        assert_eq!(res2.records[0].url, "https://qad.example");
+        assert_eq!(res2.records[1].sample.protocol, ObservedTransport::Stun);
+        assert_eq!(res2.records[1].url, "stun://stun.example:3478");
+
+        // Case 3: Main-socket mode with `stun_probe: None` MUST NOT bind an ephemeral UDP socket.
+        let cfg_main_no_stun = OrderedObservationConfig {
+            family: ObservationAddressFamily::Ipv4,
+            resolver: Some(Arc::clone(&resolver)),
+            main_socket_h3: Some(Arc::new(|_, _, _, _, _| {
+                Box::pin(async { Err(io::Error::new(io::ErrorKind::Other, "unused")) })
+            })),
+            stun_probe: None,
+            ..OrderedObservationConfig::default()
+        };
+        let res3 = run_ordered_observation(
+            &[ObservationRule {
+                kind: ObservationTransportKind::Stun,
+                url: "stun://stun.example:3478".into(),
+                enabled: true,
+            }],
+            &cfg_main_no_stun,
+        )
+        .await
+        .unwrap();
+        assert!(res3.samples.is_empty());
+        assert!(res3.records.is_empty());
     }
 }

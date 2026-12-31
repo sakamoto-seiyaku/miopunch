@@ -242,6 +242,21 @@ pub struct ResourceConfig {
     /// Forbid ordinary-member data circuits independently of signaling.
     #[serde(default)]
     pub member_data_relay_disabled: bool,
+    /// Forbid member-assisted FIND signaling independently of data relay.
+    #[serde(default)]
+    pub member_signaling_disabled: bool,
+    /// 0-based `policy.signaling` external group index of the highest enabled MQTT/IRC side channel.
+    #[serde(skip)]
+    pub side_channel_signaling_rank: Option<usize>,
+    /// Unified 0-based `policy.signaling` table ranks across all 4 signaling kinds.
+    #[serde(skip)]
+    pub member_signaling_table_rank: Option<usize>,
+    #[serde(skip)]
+    pub iroh_signaling_table_rank: Option<usize>,
+    #[serde(skip)]
+    pub side_channel_signaling_table_rank: Option<usize>,
+    #[serde(skip)]
+    pub signaling_relay_table_ranks: BTreeMap<String, usize>,
     #[serde(default)]
     pub disabled_tcp_addresses: BTreeSet<std::net::SocketAddr>,
     #[serde(default)]
@@ -376,6 +391,16 @@ impl Default for ResourceConfig {
                         url: "stun://stun.cloudflare.com:3478/".into(),
                         uses: BTreeSet::from([ResourceUse::Observation]),
                         limitation: "Cloudflare documented public STUN/UDP Binding; best effort observation only, no TURN allocation or data relay".into(),
+                    },
+                    Resource {
+                        url: "stun://stun.miwifi.com:3478/".into(),
+                        uses: BTreeSet::from([ResourceUse::Observation]),
+                        limitation: "Xiaomi public STUN/UDP Binding; best effort observation only, no TURN allocation or data relay".into(),
+                    },
+                    Resource {
+                        url: "stun://stun.chat.bilibili.com:3478/".into(),
+                        uses: BTreeSet::from([ResourceUse::Observation]),
+                        limitation: "Bilibili public STUN/UDP Binding; best effort observation only, no TURN allocation or data relay".into(),
                     },
                     Resource {
                         url: "stun://global.stun.twilio.com:3478/".into(),
@@ -524,6 +549,12 @@ impl ResourceConfig {
             direct_ip_family: DirectIpFamily::Dual,
             direct_public_only: false,
             member_data_relay_disabled: false,
+            member_signaling_disabled: false,
+            side_channel_signaling_rank: None,
+            member_signaling_table_rank: None,
+            iroh_signaling_table_rank: None,
+            side_channel_signaling_table_rank: None,
+            signaling_relay_table_ranks: BTreeMap::new(),
             disabled_tcp_addresses: BTreeSet::new(),
             path_selection: Default::default(),
             relay_priority: Default::default(),
@@ -559,15 +590,113 @@ impl ResourceConfig {
             .unwrap_or(u16::MAX)
     }
 
+    pub fn data_relay_route_rank(&self, address: &iroh::TransportAddr) -> u16 {
+        if let Some(snapshot) = self.live_override.read_snapshot().as_ref() {
+            return snapshot
+                .config
+                .relay_priority
+                .relay_rank(address)
+                .unwrap_or(u16::MAX);
+        }
+        self.relay_priority.relay_rank(address).unwrap_or(u16::MAX)
+    }
+
+    pub(crate) fn signaling_route_table_rank(&self, address: &iroh::TransportAddr) -> usize {
+        if let Some(snapshot) = self.live_override.read_snapshot().as_ref() {
+            return snapshot.config.signaling_route_table_rank_direct(address);
+        }
+        self.signaling_route_table_rank_direct(address)
+    }
+
+    fn signaling_route_table_rank_direct(&self, address: &iroh::TransportAddr) -> usize {
+        match address {
+            iroh::TransportAddr::Relay(url) => resource_origin(url.as_str())
+                .and_then(|origin| self.signaling_relay_table_ranks.get(&origin).copied())
+                .or_else(|| self.signaling_relay_group(url.as_str()))
+                .unwrap_or(usize::MAX),
+            iroh::TransportAddr::Custom(_) => self.member_signaling_table_rank.unwrap_or(usize::MAX),
+            _ => usize::MAX,
+        }
+    }
+
+    pub(crate) fn restricted_signaling_is_rank_zero(&self) -> bool {
+        if let Some(snapshot) = self.live_override.read_snapshot().as_ref() {
+            return snapshot.config.restricted_signaling_is_rank_zero_direct();
+        }
+        self.restricted_signaling_is_rank_zero_direct()
+    }
+
+    fn restricted_signaling_is_rank_zero_direct(&self) -> bool {
+        self.member_signaling_table_rank == Some(0)
+            || (self.iroh_signaling_table_rank == Some(0)
+                && self.relay_priority.external_relay_ranks.is_empty())
+    }
+
+    /// Order `DataRelay` and `Signaling` fallback URLs primarily by user
+    /// `policy.data_relays` rank (0-based), using peer-hint / connected state
+    /// and `signaling_relay_group` only as tie-breakers among relays sharing the
+    /// same `relay_priority_rank`. Unranked signaling-only relays follow
+    /// `policy.signaling` table order before connected-state tie-breaking.
+    pub(crate) fn sort_relay_fallbacks(
+        &self,
+        fallbacks: &mut [RelayUrl],
+        connected_relays: &[RelayUrl],
+        peer_hint_relays: &BTreeSet<RelayUrl>,
+    ) {
+        fallbacks.sort_by_key(|url| {
+            let data_rank = self.relay_priority_rank(url);
+            let not_peer_hint = !peer_hint_relays.contains(url);
+            let not_connected = !connected_relays.iter().any(|connected| connected == url);
+            let signaling_group = self
+                .signaling_relay_group(url.as_str())
+                .unwrap_or(usize::MAX);
+            if data_rank < u16::MAX {
+                (
+                    data_rank,
+                    0usize,
+                    not_peer_hint,
+                    not_connected,
+                    signaling_group,
+                )
+            } else {
+                (
+                    data_rank,
+                    signaling_group,
+                    not_peer_hint,
+                    not_connected,
+                    signaling_group,
+                )
+            }
+        });
+    }
+
     fn allows_direct(&self, url: &str, usage: ResourceUse) -> bool {
         let Some(origin) = ResourceOrigin::native(url) else {
             return false;
         };
-        self.permits_use(&origin, usage)
-            && self.configured_resources().iter().any(|resource| {
-                ResourceOrigin::native(&resource.url)
-                    .is_some_and(|grant| grant.grants(&resource.uses, &origin, usage))
-            })
+        if !self.permits_use(&origin, usage) {
+            return false;
+        }
+        if self.configured_resources().iter().any(|resource| {
+            ResourceOrigin::native(&resource.url)
+                .is_some_and(|grant| grant.grants(&resource.uses, &origin, usage))
+        }) {
+            return true;
+        }
+        if usage == ResourceUse::Observation
+            && !self.disabled_uses.contains(&ResourceUse::Observation)
+        {
+            let origin_key = origin.to_string();
+            return self.https_observers.iter().any(|raw| {
+                raw.trim()
+                    .parse::<iroh::RelayUrl>()
+                    .ok()
+                    .filter(crate::tcp_observation::is_https_observer_url)
+                    .and_then(|parsed| ResourceOrigin::native(parsed.as_str()))
+                    .is_some_and(|configured| configured.to_string() == origin_key)
+            });
+        }
+        false
     }
 
     fn configured_resources(&self) -> &[Resource] {
@@ -604,7 +733,8 @@ impl ResourceConfig {
     }
 
     fn preparse_allowed_origins(&self) -> Vec<(ResourceOrigin, BTreeSet<ResourceUse>)> {
-        self.configured_resources()
+        let mut allowed: Vec<(ResourceOrigin, BTreeSet<ResourceUse>)> = self
+            .configured_resources()
             .iter()
             .filter_map(|resource| {
                 let origin = ResourceOrigin::native(&resource.url)?;
@@ -616,7 +746,17 @@ impl ResourceConfig {
                     .collect();
                 (!uses.is_empty()).then_some((origin, uses))
             })
-            .collect()
+            .collect();
+        for observer in &self.https_observers {
+            if let Some(origin) = ResourceOrigin::native(observer)
+                && self.permits_use(&origin, ResourceUse::Observation)
+            {
+                let mut uses = BTreeSet::new();
+                uses.insert(ResourceUse::Observation);
+                allowed.push((origin, uses));
+            }
+        }
+        allowed
     }
 
     pub(crate) fn install_live_override(&self, mut next: ResourceConfig) {
@@ -643,6 +783,35 @@ impl ResourceConfig {
             return snapshot.config.signaling_relay_groups.get(&origin).copied();
         }
         self.signaling_relay_groups.get(&origin).copied()
+    }
+
+    pub(crate) fn is_member_signaling_disabled(&self) -> bool {
+        if let Some(snapshot) = self.live_override.read_snapshot().as_ref() {
+            return snapshot.config.member_signaling_disabled;
+        }
+        self.member_signaling_disabled
+    }
+
+    pub(crate) fn side_channel_signaling_precedes_iroh(&self) -> bool {
+        if let Some(snapshot) = self.live_override.read_snapshot().as_ref() {
+            return snapshot
+                .config
+                .side_channel_signaling_rank
+                .is_some_and(|sc_rank| {
+                    snapshot
+                        .config
+                        .signaling_relay_groups
+                        .values()
+                        .min()
+                        .is_none_or(|&iroh_min| sc_rank < iroh_min)
+                });
+        }
+        self.side_channel_signaling_rank.is_some_and(|sc_rank| {
+            self.signaling_relay_groups
+                .values()
+                .min()
+                .is_none_or(|&iroh_min| sc_rank < iroh_min)
+        })
     }
 
     pub(crate) fn observation_dial_addresses(
@@ -1017,6 +1186,7 @@ impl ResourceConfig {
         let observation_config = self.clone();
         let custom_config = self.clone();
         let signaling_config = self.clone();
+        let stun_config = self.clone();
         Ok((
             builder.relay_resource_policy(
                 iroh::endpoint::RelayResourcePolicy::new(move |url, usage| {
@@ -1048,7 +1218,8 @@ impl ResourceConfig {
                 })
                 .with_signaling_priority(move |url| {
                     signaling_config.signaling_relay_group(url.as_str())
-                }),
+                })
+                .with_udp_stun_observers(move || stun_config.udp_stun_resources()),
             ),
             tcp,
         ))
@@ -1091,7 +1262,7 @@ impl ResourceConfig {
                 if address.id() == crate::member_transport::DATA_TRANSPORT_ID
                     && let Some(relay) = relay
                 {
-                    return relay.permits_address(address);
+                    return self.allows_member_data_relay() && relay.permits_address(address);
                 }
                 matches!(
                     address.id(),
@@ -1117,13 +1288,15 @@ impl ResourceConfig {
 
     pub(crate) fn allows_member_contact_carrier(&self, address: &iroh_base::CustomAddr) -> bool {
         if let Some(snapshot) = self.live_override.read_snapshot().as_ref() {
-            return !snapshot
-                .config
-                .disabled_uses
-                .contains(&ResourceUse::Signaling)
+            return !snapshot.config.member_signaling_disabled
+                && !snapshot
+                    .config
+                    .disabled_uses
+                    .contains(&ResourceUse::Signaling)
                 && Self::is_restricted_contact_carrier(address.id());
         }
-        !self.disabled_uses.contains(&ResourceUse::Signaling)
+        !self.member_signaling_disabled
+            && !self.disabled_uses.contains(&ResourceUse::Signaling)
             && Self::is_restricted_contact_carrier(address.id())
     }
 
@@ -1145,7 +1318,7 @@ fn same_contact_origin(left: &str, right: &str) -> bool {
 }
 
 const CONTACT_BACKOFF_CAP_SECS: u64 = 300;
-const CONTACT_BACKOFF_JITTER_PERCENT: u8 = 20;
+const CONTACT_BACKOFF_JITTER_PERCENT: u8 = 10;
 const CONTACT_SWEEP_IDLE_WINDOW: Duration = Duration::from_secs(900);
 
 #[derive(Default)]
@@ -1300,6 +1473,7 @@ pub(crate) struct ContactAttempt {
     id: iroh::EndpointId,
     class: ContactClass,
     deadline: n0_future::time::Instant,
+    resolved: std::sync::atomic::AtomicBool,
 }
 impl ContactAttempt {
     fn begin(
@@ -1342,6 +1516,7 @@ impl ContactAttempt {
             id,
             class,
             deadline,
+            resolved: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1354,6 +1529,8 @@ impl ContactAttempt {
     }
 
     pub(crate) fn succeeded(&self) {
+        self.resolved
+            .store(true, std::sync::atomic::Ordering::Release);
         self.states
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1361,6 +1538,8 @@ impl ContactAttempt {
     }
 
     pub(crate) fn failed(&self, cause: String) -> ResourceContactError {
+        self.resolved
+            .store(true, std::sync::atomic::Ordering::Release);
         self.states
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1369,6 +1548,11 @@ impl ContactAttempt {
             .or_default()
             .failed(cause)
     }
+
+    fn release_without_backoff(&self) {
+        self.resolved
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 impl Drop for ContactAttempt {
     fn drop(&mut self) {
@@ -1376,7 +1560,22 @@ impl Drop for ContactAttempt {
         let key = (self.id, self.class);
         if let Some(state) = budget.contacts.get_mut(&key) {
             state.in_flight = false;
-            if state.retry_at.is_none() {
+            if !self.resolved.load(std::sync::atomic::Ordering::Acquire) {
+                // Dropping an unfinished background ContactAttempt for an already-failing
+                // offline peer (e.g. caller task cancelled via tokio::select!) must NOT
+                // reset its existing offline backoff to immediate retry. Foreground/Recovery
+                // callers and fresh peers (failures == 0) remain eligible for immediate
+                // caller-budgeted retries.
+                let now = Instant::now();
+                if self.class == ContactClass::Background
+                    && state.failures > 0
+                    && state.retry_at.is_none_or(|at| at <= now)
+                {
+                    let _ = state.failed("contact attempt cancelled before completion".into());
+                } else if state.failures == 0 && state.retry_at.is_none() {
+                    budget.contacts.remove(&key);
+                }
+            } else if state.failures == 0 && state.retry_at.is_none() {
                 budget.contacts.remove(&key);
             }
             budget.changes.send_replace(());
@@ -1668,7 +1867,20 @@ impl ResourceEndpoint {
             let _ = self.endpoint.remove_relay(stale_url).await;
         }
         if let Some(provider) = &self.member_relay {
-            provider.set_enabled(member_relay_forwarding_enabled);
+            // ADR-0023 / ADR-0040: `pause_member_relay_on_metered` only declines
+            // acting as an opportunistic third-party MID1 forwarder (`forwarder`);
+            // it MUST NEVER disable consuming member-relay as a client over a P0
+            // Direct outer link (`transport`).
+            let consumer_enabled = next.allows_member_data_relay() && provider.resource_allowed();
+            let forwarder_enabled = consumer_enabled && member_relay_forwarding_enabled;
+            provider
+                .transport
+                .with_consumer_preserved(consumer_enabled, || {
+                    provider.set_enabled(forwarder_enabled);
+                });
+            if consumer_enabled && !forwarder_enabled {
+                provider.transport.set_enabled(true);
+            }
             provider.transport.set_preferred_peers(preferred_peers);
         }
         #[cfg(feature = "rtc-probe")]
@@ -1799,8 +2011,7 @@ impl ResourceEndpoint {
         if permitted & TCP != 0 {
             contact_ids.push(crate::tcp_transport::DATA_TRANSPORT_ID);
         }
-        if !self.config.member_data_relay_disabled
-            && !self.config.disabled_uses.contains(&ResourceUse::DataRelay)
+        if self.config.allows_member_data_relay()
             && self
                 .endpoint
                 .custom_addrs()
@@ -2288,9 +2499,6 @@ impl ResourceEndpoint {
         class: ContactClass,
         observe: Option<&mut (dyn FnMut(iroh::endpoint::MemberAcquisition) + Send)>,
     ) -> std::io::Result<iroh::endpoint::MemberConnection> {
-        if class == ContactClass::Foreground {
-            self.wake_peer_background_backoff(target.id);
-        }
         let deadline = deadline.min(self.contact_deadline());
         if crate::connection_budget::remaining_at(deadline, tokio::time::Instant::now()).is_none() {
             return Err(std::io::ErrorKind::TimedOut.into());
@@ -2318,6 +2526,17 @@ impl ResourceEndpoint {
         class: ContactClass,
         mut observe: Option<&mut (dyn FnMut(iroh::endpoint::MemberAcquisition) + Send)>,
     ) -> std::io::Result<iroh::endpoint::MemberConnection> {
+        if !target.addrs.is_empty() {
+            let supplemental: Vec<_> = target
+                .addrs
+                .iter()
+                .filter(|addr| self.allows_data_path(addr))
+                .cloned()
+                .collect();
+            if !supplemental.is_empty() {
+                owner.supplement_in_flight_dial(target.id, supplemental);
+            }
+        }
         let reused = match &mut observe {
             Some(observe) => {
                 owner
@@ -2331,17 +2550,37 @@ impl ResourceEndpoint {
             if !restricted.is_empty() {
                 connection.learn_repair_contacts(restricted);
             }
-            let _ = tokio::time::timeout_at(deadline, owner.learn_path_candidates(target)).await;
+            let mut learn_target = target;
+            if !connection.has_qualified_direct()
+                && let Ok(map) = self.config.relay_map_for_transport()
+            {
+                for url in map.urls::<Vec<_>>() {
+                    if self.config.allows(url.as_str(), ResourceUse::DataRelay) {
+                        learn_target.addrs.insert(iroh::TransportAddr::Relay(url));
+                    }
+                }
+            }
+            let _ =
+                tokio::time::timeout_at(deadline, owner.learn_path_candidates(learn_target)).await;
             self.ensure_member_session_mounted(&connection);
             return Ok(connection);
+        }
+        if class == ContactClass::Foreground {
+            self.wake_peer_background_backoff(target.id);
         }
         use iroh::endpoint::MemberDialSource;
         let peer = target.id;
         let mut candidates = self.contact_candidates(target, class).await?;
         let restricted =
             self.restricted_member_contacts(candidates.iter().map(|(address, _)| address));
+        let mut peer_hint_relays = BTreeSet::new();
         candidates.retain(|(address, _)| match address {
-            iroh::TransportAddr::Relay(url) => self.config.allows_relay_transport(url.as_str()),
+            iroh::TransportAddr::Relay(url) => {
+                if self.config.allows_relay_transport(url.as_str()) {
+                    peer_hint_relays.insert(url.clone());
+                }
+                false
+            }
             _ => self.allows_data_path(address),
         });
         if !self.config.udp_direct_disabled
@@ -2361,18 +2600,19 @@ impl ResourceEndpoint {
         }
         use n0_watcher::Watcher;
         let local = self.endpoint.home_relay_status().get();
+        let connected: Vec<RelayUrl> = local
+            .iter()
+            .filter(|status| status.is_connected())
+            .map(|status| status.url().clone())
+            .collect();
         let mut fallbacks: Vec<_> = self.config.relay_map_for_transport()?.urls();
-        fallbacks.sort_by_key(|url| {
-            (
-                !local
-                    .iter()
-                    .any(|status| status.is_connected() && status.url() == url),
-                self.config.relay_priority_rank(url),
-                self.config
-                    .signaling_relay_group(url.as_str())
-                    .unwrap_or(usize::MAX),
-            )
-        });
+        for url in &peer_hint_relays {
+            if !fallbacks.contains(url) {
+                fallbacks.push(url.clone());
+            }
+        }
+        self.config
+            .sort_relay_fallbacks(&mut fallbacks, &connected, &peer_hint_relays);
         use crate::connection_coordinator::{AttemptRole, connection_diagnostic::AttemptLog};
         let log = AttemptLog::new(AttemptRole::Initiator, "member_fusion")
             .with_round(1)
@@ -2448,10 +2688,11 @@ impl ResourceEndpoint {
         } else {
             routes.with_ip_discovery()
         };
-        let routes = if let Some(candidates) = self
-            .member_relay
-            .as_ref()
-            .and_then(|relay| relay.transport.candidates(peer))
+        let routes = if self.config.allows_member_data_relay()
+            && let Some(candidates) = self
+                .member_relay
+                .as_ref()
+                .and_then(|relay| relay.transport.candidates(peer))
         {
             use futures_util::StreamExt;
             // FIND only supplies addresses. Fusion schedules them alongside
@@ -2460,54 +2701,64 @@ impl ResourceEndpoint {
         } else {
             routes
         };
+        let rank_config = self.config.clone();
+        let sig_config = self.config.clone();
+        let routes = routes
+            .with_relay_route_rank(move |addr| rank_config.data_relay_route_rank(addr))
+            .with_signaling_route_rank(move |addr| sig_config.signaling_route_table_rank(addr))
+            .with_restricted_immediate(self.config.restricted_signaling_is_rank_zero());
         let routes = if let Some(dial_side_channel) = self.config.live_override.side_channel_dialer()
         {
             let lookup_config = self.config.clone();
             let lookup_contacts = self.contacts.clone();
-            routes.with_contact_lookup(move |lookup_peer, lookup_deadline| async move {
-                let remaining =
-                    lookup_deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining < Duration::from_millis(250) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "insufficient dial budget for backup signaling",
-                    ));
-                }
-                let max_lookup = Duration::from_millis(
-                    lookup_config.maintenance.contact_timeout_ms.clamp(600, 3500),
-                );
-                let sc_budget = (remaining * 2 / 3)
-                    .max(Duration::from_millis(350))
-                    .min(max_lookup)
-                    .min(remaining);
-                let (direct_addrs, home_relay) = dial_side_channel(lookup_peer, sc_budget).await?;
-                let mut learned = Vec::new();
-                for addr in direct_addrs {
-                    if !lookup_config.udp_direct_disabled
-                        && lookup_config.allows_direct_socket_addr(&addr)
-                    {
-                        learned.push(iroh::TransportAddr::Ip(addr));
-                    }
-                    if !lookup_config.tcp_direct_disabled
-                        && lookup_config.allows_direct_socket_addr(&addr)
-                    {
-                        learned.push(iroh::TransportAddr::Custom(
-                            crate::tcp_transport::TcpTransport::address(addr),
+            routes
+                .with_contact_lookup(move |lookup_peer, lookup_deadline| async move {
+                    let remaining =
+                        lookup_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining < Duration::from_millis(250) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "insufficient dial budget for backup signaling",
                         ));
                     }
-                }
-                if let Some(relay_url) = home_relay
-                    && lookup_config.allows_relay_transport(relay_url.as_str())
-                {
-                    learned.push(iroh::TransportAddr::Relay(relay_url));
-                }
-                if !learned.is_empty() {
-                    lookup_contacts.add_endpoint_info(iroh::address_lookup::EndpointInfo::from(
-                        iroh::EndpointAddr::new(lookup_peer).with_addrs(learned.iter().cloned()),
-                    ));
-                }
-                Ok(learned)
-            })
+                    let max_lookup = Duration::from_millis(
+                        lookup_config.maintenance.contact_timeout_ms.clamp(600, 3500),
+                    );
+                    let sc_budget = (remaining * 2 / 3)
+                        .max(Duration::from_millis(350))
+                        .min(max_lookup)
+                        .min(remaining);
+                    let (direct_addrs, home_relay) =
+                        dial_side_channel(lookup_peer, sc_budget).await?;
+                    let mut learned = Vec::new();
+                    for addr in direct_addrs {
+                        if !lookup_config.udp_direct_disabled
+                            && lookup_config.allows_direct_socket_addr(&addr)
+                        {
+                            learned.push(iroh::TransportAddr::Ip(addr));
+                        }
+                        if !lookup_config.tcp_direct_disabled
+                            && lookup_config.allows_direct_socket_addr(&addr)
+                        {
+                            learned.push(iroh::TransportAddr::Custom(
+                                crate::tcp_transport::TcpTransport::address(addr),
+                            ));
+                        }
+                    }
+                    if let Some(relay_url) = home_relay
+                        && lookup_config.allows_relay_transport(relay_url.as_str())
+                    {
+                        learned.push(iroh::TransportAddr::Relay(relay_url));
+                    }
+                    if !learned.is_empty() {
+                        lookup_contacts.add_endpoint_info(iroh::address_lookup::EndpointInfo::from(
+                            iroh::EndpointAddr::new(lookup_peer)
+                                .with_addrs(learned.iter().cloned()),
+                        ));
+                    }
+                    Ok(learned)
+                })
+                .with_contact_lookup_immediate(self.config.side_channel_signaling_precedes_iroh())
         } else {
             routes
         };
@@ -2539,6 +2790,148 @@ impl ResourceEndpoint {
             "could not save member data path",
         );
         Ok(connection)
+    }
+
+    /// Bounded cold-start candidate readiness gate (`MIO-82` / `P6`):
+    /// When the node has just booted with configured external signaling relays,
+    /// zero cached direct IP routes for `eligible` peers, and neither a connected
+    /// Home Relay nor an observed UDP sample yet, wait up to `1200ms` for external
+    /// signaling or observation readiness before firing the first background dial.
+    pub(crate) async fn wait_cold_start_background_readiness(
+        &self,
+        eligible: &std::collections::BTreeSet<iroh::EndpointId>,
+    ) {
+        use n0_watcher::Watcher;
+        if !self.endpoint.home_relay_signaling_enabled() {
+            return;
+        }
+        let configured_relays = self
+            .config
+            .relay_map_for_transport()
+            .map(|m| !m.urls::<Vec<_>>().is_empty())
+            .unwrap_or(false);
+        if !configured_relays {
+            return;
+        }
+        for &peer in eligible {
+            if self
+                .endpoint
+                .remote_info(peer)
+                .await
+                .is_some_and(|info| info.addrs().any(|e| e.addr().is_ip()))
+            {
+                return;
+            }
+            if let Some(contacts) = &self.member_contacts
+                && contacts
+                    .candidates(peer)
+                    .await
+                    .is_ok_and(|list| list.iter().any(|(addr, _)| addr.is_ip()))
+            {
+                return;
+            }
+        }
+        let mut relay_watch = self.endpoint.home_relay_status();
+        let mut obs_watch = self.endpoint.udp_observation();
+        if relay_watch.get().iter().any(|s| s.is_connected())
+            || matches!(
+                &obs_watch.get(),
+                iroh::endpoint::UdpObservation::Fresh { addresses, .. } if !addresses.is_empty()
+            )
+        {
+            return;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(1200), async {
+            loop {
+                tokio::select! {
+                    changed = relay_watch.updated() => {
+                        if changed.is_err() || relay_watch.get().iter().any(|s| s.is_connected()) {
+                            break;
+                        }
+                    }
+                    changed = obs_watch.updated() => {
+                        if changed.is_err()
+                            || matches!(
+                                &obs_watch.get(),
+                                iroh::endpoint::UdpObservation::Fresh { addresses, .. }
+                                    if !addresses.is_empty()
+                            )
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+    }
+
+    /// Periodically feed permitted higher-ranked `DataRelay` candidates (`ExternalRelay`
+    /// and `MID1` `PreferredPeer` / `MemberOpportunistic`) into live relay-only sessions
+    /// so sessions autonomously upgrade to higher-priority `policy.data_relays` entries
+    /// as they come online (`MIO-87`).
+    pub(crate) async fn nudge_relay_only_data_upgrades(&self) {
+        use futures_util::StreamExt;
+        let Some((owner, gate)) = &self.member_fusion else {
+            return;
+        };
+        let relay_only: Vec<_> = gate
+            .live_member_connections()
+            .into_iter()
+            .filter(|conn| {
+                !conn
+                    .paths()
+                    .iter()
+                    .any(|p| p.remote_addr().is_ip() && p.stats().acknowledgment.is_some())
+            })
+            .collect();
+        if relay_only.is_empty() {
+            return;
+        }
+        let external_relays: Vec<RelayUrl> = self
+            .config
+            .relay_map_for_transport()
+            .map(|m| {
+                m.urls::<Vec<_>>()
+                    .into_iter()
+                    .filter(|u| self.config.allows(u.as_str(), ResourceUse::DataRelay))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for conn in relay_only {
+            let peer = conn.remote_id();
+            let mut candidates: Vec<iroh::TransportAddr> = external_relays
+                .iter()
+                .cloned()
+                .map(iroh::TransportAddr::Relay)
+                .collect();
+            if self.config.allows_member_data_relay()
+                && let Some(mut stream) = self
+                    .member_relay
+                    .as_ref()
+                    .and_then(|relay| relay.transport.candidates(peer))
+            {
+                let _ = tokio::time::timeout(Duration::from_millis(150), async {
+                    while candidates.len() < external_relays.len() + 4 {
+                        let Some(addr) = stream.next().await else {
+                            break;
+                        };
+                        candidates.push(iroh::TransportAddr::Custom(addr));
+                    }
+                })
+                .await;
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+            candidates.sort_by_key(|addr| self.config.data_relay_route_rank(addr));
+            let target = iroh::EndpointAddr::new(peer).with_addrs(candidates);
+            let _ = tokio::time::timeout(
+                Duration::from_millis(800),
+                owner.learn_path_candidates(target),
+            )
+            .await;
+        }
     }
 
     fn restricted_member_contacts<'a>(
@@ -2831,6 +3224,7 @@ impl ResourceEndpoint {
         {
             Ok(connection) => Ok((connection, attempt)),
             Err(ContactDeliveryError::PathBudget(error)) => {
+                attempt.release_without_backoff();
                 Err(ResourceContactError::PathBudget(error))
             }
             Err(ContactDeliveryError::AdmissionDeadline(error)) => {
@@ -2839,6 +3233,7 @@ impl ResourceEndpoint {
             }
             Err(ContactDeliveryError::Failed(cause)) => Err(attempt.failed(cause)),
             Err(ContactDeliveryError::Configuration(error)) => {
+                attempt.release_without_backoff();
                 Err(ResourceContactError::Configuration(error))
             }
         }
@@ -2904,19 +3299,18 @@ impl ResourceEndpoint {
             if race_relays {
                 use n0_watcher::Watcher;
                 let current = self.endpoint.home_relay_status().get();
+                let connected: Vec<RelayUrl> = current
+                    .iter()
+                    .filter(|status| status.is_connected())
+                    .map(|status| status.url().clone())
+                    .collect();
                 let mut fallbacks: Vec<_> = self
                     .config
                     .relay_map_for_transport()
                     .map_err(ContactDeliveryError::Configuration)?
                     .urls();
-                fallbacks.sort_by_key(|url| {
-                    (
-                        !current
-                            .iter()
-                            .any(|status| status.is_connected() && status.url() == url),
-                        self.config.relay_priority_rank(url),
-                    )
-                });
+                self.config
+                    .sort_relay_fallbacks(&mut fallbacks, &connected, &BTreeSet::new());
                 coordinator = coordinator.with_member_relay_fallbacks(
                     fallbacks
                         .into_iter()
@@ -3133,6 +3527,36 @@ impl ResourceEndpoint {
         bg_waiting || standby_backing_off
     }
 
+    pub(crate) fn next_background_retry_delay(
+        &self,
+        peers: &BTreeSet<iroh::EndpointId>,
+    ) -> Option<Duration> {
+        if peers.is_empty() {
+            return None;
+        }
+        let mut budget = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        budget.sweep(now);
+        let elapsed = budget.started.elapsed();
+        let mut shortest: Option<Duration> = None;
+        for &peer in peers {
+            if let Some(at) = budget
+                .contacts
+                .get(&(peer, ContactClass::Background))
+                .and_then(|state| state.retry_at)
+                .filter(|&at| at > now)
+            {
+                let delay = at.saturating_duration_since(now);
+                shortest = Some(shortest.map_or(delay, |cur| cur.min(delay)));
+            }
+            if let Some(at) = budget.standby.retry_at(peer).filter(|&at| at > elapsed) {
+                let delay = at.saturating_sub(elapsed);
+                shortest = Some(shortest.map_or(delay, |cur| cur.min(delay)));
+            }
+        }
+        shortest
+    }
+
     pub(crate) fn last_contact_cause(
         &self,
         id: iroh::EndpointId,
@@ -3205,6 +3629,25 @@ impl ResourceEndpoint {
         })
     }
 
+    pub(crate) fn contact_ready_at(
+        &self,
+        id: iroh::EndpointId,
+        class: ContactClass,
+        now: n0_future::time::Instant,
+    ) -> Option<n0_future::time::Instant> {
+        let now_std: Instant = now.into();
+        let budget = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        match budget.contacts.get(&(id, class)) {
+            None => Some(now),
+            Some(state) if state.in_flight => None,
+            Some(state) => Some(
+                state
+                    .retry_at
+                    .map_or(now, |at| n0_future::time::Instant::from_std(at.max(now_std))),
+            ),
+        }
+    }
+
     pub async fn close(self) {
         self.endpoint.close().await;
         if let Some(contacts) = &self.member_contacts
@@ -3264,8 +3707,192 @@ mod tests {
             .sweep(Instant::now() + Duration::from_secs(960));
         assert_eq!(states.lock().unwrap().contacts.len(), 1);
         assert!(begin(1).is_err());
+        live.succeeded();
         drop(live);
         assert!(states.lock().unwrap().contacts.is_empty());
+    }
+
+    #[test]
+    fn cancelled_contact_attempt_drop_preserves_and_advances_offline_backoff() {
+        use super::{ContactAttempt, ContactBudget, ContactClass};
+        use std::{
+            sync::{Arc, Mutex},
+            time::Instant,
+        };
+
+        let states = Arc::new(Mutex::new(ContactBudget::new(None)));
+        let peer_existing = iroh::SecretKey::from_bytes(&[41; 32]).public();
+        let peer_first = iroh::SecretKey::from_bytes(&[42; 32]).public();
+        let begin = |peer| {
+            ContactAttempt::begin(
+                &states,
+                peer,
+                ContactClass::Background,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+        };
+
+        // 1. Peer already had an offline failure; its retry timer elapsed so a
+        // new attempt begins, then gets cancelled (dropped without succeeded/failed).
+        let first = begin(peer_existing).unwrap();
+        let _ = first.failed("offline".into());
+        drop(first);
+        {
+            let mut budget = states.lock().unwrap();
+            let entry = budget
+                .contacts
+                .get_mut(&(peer_existing, ContactClass::Background))
+                .expect("backoff entry retained");
+            assert_eq!(entry.failures, 1);
+            entry.retry_at = Some(Instant::now() - Duration::from_secs(1));
+        }
+
+        let cancelled = begin(peer_existing).unwrap();
+        drop(cancelled);
+        {
+            let budget = states.lock().unwrap();
+            let entry = budget
+                .contacts
+                .get(&(peer_existing, ContactClass::Background))
+                .expect("cancelled attempt must not remove backoff entry");
+            assert!(!entry.in_flight);
+            assert_eq!(entry.failures, 2);
+            assert!(
+                entry.retry_at.is_some_and(|at| at > Instant::now()),
+                "cancelled attempt must re-arm future retry_at instead of resetting backoff"
+            );
+        }
+        assert!(
+            begin(peer_existing).is_err(),
+            "immediate retry after cancelled attempt must be blocked by backoff"
+        );
+
+        // 2. First attempt for a fresh peer (failures == 0) or Foreground class
+        // cancelled before completion does NOT falsely poison immediate retries.
+        let initial_cancelled = begin(peer_first).unwrap();
+        drop(initial_cancelled);
+        assert!(
+            begin(peer_first).is_ok(),
+            "fresh peer with failures == 0 must remain eligible after preempted initial attempt"
+        );
+        let fg = ContactAttempt::begin(
+            &states,
+            peer_existing,
+            ContactClass::Foreground,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        drop(fg);
+        assert!(
+            ContactAttempt::begin(
+                &states,
+                peer_existing,
+                ContactClass::Foreground,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .is_ok(),
+            "cancelled Foreground attempt must not arm backoff"
+        );
+    }
+
+    #[test]
+    fn sort_relay_fallbacks_enforces_data_relay_rank_over_connected_signaling_relay() {
+        use iroh::RelayUrl;
+        use miocube_core::path_selection::{RelayPriorityEntry, RelayPriorityPolicy};
+        use std::collections::BTreeSet;
+
+        let custom_data: RelayUrl = "https://custom-data.example.test/".parse().unwrap();
+        let pool_ap: RelayUrl = "https://ap.official.example.test/".parse().unwrap();
+        let pool_us: RelayUrl = "https://us.official.example.test/".parse().unwrap();
+        let sig_only_primary: RelayUrl = "https://sig-primary.example.test/".parse().unwrap();
+        let sig_only_backup: RelayUrl = "https://sig-backup.example.test/".parse().unwrap();
+
+        let mut config = ResourceConfig::default();
+        config.relay_priority = RelayPriorityPolicy::from_ordered_relays([
+            RelayPriorityEntry::ExternalRelay(custom_data.clone()),
+            RelayPriorityEntry::ExternalRelayGroup(vec![pool_ap.clone(), pool_us.clone()]),
+        ]);
+        config.signaling_relay_groups.insert(
+            resource_origin(sig_only_primary.as_str()).unwrap(),
+            0,
+        );
+        config.signaling_relay_groups.insert(
+            resource_origin(sig_only_backup.as_str()).unwrap(),
+            1,
+        );
+
+        // Even though `sig_only_backup` and `pool_ap` are already connected while
+        // `custom_data` is NOT connected yet, `custom_data` (rank 0) MUST come first,
+        // followed by rank-1 pool (with already-connected `pool_ap` ahead of `pool_us`),
+        // followed by signaling-only relays in `signaling_relay_group` table order.
+        let connected = vec![sig_only_backup.clone(), pool_ap.clone()];
+        let mut fallbacks = vec![
+            sig_only_backup.clone(),
+            pool_us.clone(),
+            sig_only_primary.clone(),
+            pool_ap.clone(),
+            custom_data.clone(),
+        ];
+        config.sort_relay_fallbacks(&mut fallbacks, &connected, &BTreeSet::new());
+        assert_eq!(
+            fallbacks,
+            vec![
+                custom_data.clone(),
+                pool_ap.clone(),
+                pool_us.clone(),
+                sig_only_primary.clone(),
+                sig_only_backup.clone(),
+            ]
+        );
+
+        // Among relays sharing the same rank (official pool), a peer-advertised hint
+        // wins before another unconnected peer in the same rank, without preempting rank 0.
+        let mut peer_hints = BTreeSet::new();
+        peer_hints.insert(pool_us.clone());
+        let mut with_hints = vec![pool_ap.clone(), pool_us.clone(), custom_data.clone()];
+        config.sort_relay_fallbacks(&mut with_hints, &connected, &peer_hints);
+        assert_eq!(with_hints, vec![custom_data, pool_us, pool_ap]);
+    }
+
+    #[test]
+    fn member_signaling_and_side_channel_precedence_respect_policy_table_order() {
+        let config = ResourceConfig::default();
+        let member_sig_addr =
+            iroh_base::CustomAddr::from_parts(crate::member_transport::TRANSPORT_ID, &[1; 16]);
+        assert!(config.allows_member_contact_carrier(&member_sig_addr));
+        assert!(config.allows_member_data_relay());
+
+        // Disabling MemberRelay in policy.signaling stops member signaling carriers
+        // while keeping MemberRelay DataRelay governed independently.
+        let mut live_next = config.clone();
+        live_next.member_signaling_disabled = true;
+        live_next.member_data_relay_disabled = false;
+        live_next.side_channel_signaling_rank = Some(0);
+        live_next
+            .signaling_relay_groups
+            .insert("https://relay.example.test".into(), 1);
+        config.install_live_override(live_next);
+
+        assert!(config.is_member_signaling_disabled());
+        assert!(!config.allows_member_contact_carrier(&member_sig_addr));
+        assert!(config.allows_member_data_relay());
+        assert!(
+            config.side_channel_signaling_precedes_iroh(),
+            "side-channel at rank 0 must precede Iroh relay at rank 1"
+        );
+
+        // When Iroh signaling precedes side-channel, immediate side-channel lookup is false.
+        let mut iroh_first = ResourceConfig::default();
+        iroh_first.side_channel_signaling_rank = Some(2);
+        iroh_first
+            .signaling_relay_groups
+            .insert("https://relay.example.test".into(), 0);
+        assert!(!iroh_first.side_channel_signaling_precedes_iroh());
+
+        // When no Iroh signaling relay is configured, side-channel is immediate.
+        let mut side_channel_only = ResourceConfig::default();
+        side_channel_only.side_channel_signaling_rank = Some(0);
+        assert!(side_channel_only.side_channel_signaling_precedes_iroh());
     }
 
     #[test]

@@ -576,7 +576,12 @@ impl Sender {
                 let socket_addr = canonical_socket_addr(socket_addr);
                 let local = noq_transmit.src_ip;
                 #[cfg(not(wasm_browser))]
-                let local = self.qad.as_ref().and_then(|qad| qad.source_ip).or(local);
+                let local = self
+                    .qad
+                    .as_ref()
+                    .and_then(|qad| qad.source_ip)
+                    .or(local)
+                    .or_else(|| self.sock.physical_bypass_source_for_direct_udp(socket_addr));
                 FourTuple::Ip {
                     remote: socket_addr,
                     local,

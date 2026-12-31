@@ -12,6 +12,7 @@ use futures_util::{
     Stream, StreamExt,
     stream::{BoxStream, FuturesUnordered},
 };
+use n0_watcher::Watcher;
 use tokio::sync::{oneshot, watch};
 use tokio::time::{self, Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -36,6 +37,8 @@ type ContactBudget =
 type ContactLookupFuture =
     std::pin::Pin<Box<dyn Future<Output = io::Result<Vec<TransportAddr>>> + Send>>;
 type ContactLookup = dyn FnOnce(EndpointId, Instant) -> ContactLookupFuture + Send;
+type RelayRouteRank = dyn Fn(&TransportAddr) -> u16 + Send + Sync;
+type SignalingRouteRank = dyn Fn(&TransportAddr) -> usize + Send + Sync;
 
 /// Why this address is available to the member's first dial.
 #[derive(Debug, Clone, Copy)]
@@ -60,6 +63,10 @@ pub struct MemberDialOptions {
     restricted: Vec<iroh_base::CustomAddr>,
     contact_budget: Option<Box<ContactBudget>>,
     contact_lookup: Option<Box<ContactLookup>>,
+    contact_lookup_immediate: bool,
+    restricted_immediate: bool,
+    relay_route_rank: Option<Arc<RelayRouteRank>>,
+    signaling_route_rank: Option<Box<SignalingRouteRank>>,
     pub(super) local_attempt_id: Option<usize>,
 }
 
@@ -202,6 +209,42 @@ impl MemberDialOptions {
         self
     }
 
+    /// Launch the configured out-of-band contact lookup immediately rather than
+    /// waiting behind Iroh relay pacing (used when MQTT/IRC precedes Iroh in
+    /// `policy.signaling` or no Iroh signaling relay is configured).
+    pub fn with_contact_lookup_immediate(mut self, immediate: bool) -> Self {
+        self.contact_lookup_immediate = immediate;
+        self
+    }
+
+    /// Launch restricted signaling routes immediately at `t = 0` without waiting
+    /// behind `DataRelay` pacing (used when `MemberRelay` or a signaling-only
+    /// `IrohRelay` holds rank 0 in `policy.signaling`).
+    pub fn with_restricted_immediate(mut self, immediate: bool) -> Self {
+        self.restricted_immediate = immediate;
+        self
+    }
+
+    /// Supply a unified 0-based `policy.data_relays` rank scorer across both
+    /// external `RelayUrl` and `MID1` custom member-relay routes.
+    pub fn with_relay_route_rank(
+        mut self,
+        scorer: impl Fn(&TransportAddr) -> u16 + Send + Sync + 'static,
+    ) -> Self {
+        self.relay_route_rank = Some(Arc::new(scorer));
+        self
+    }
+
+    /// Supply a unified 0-based `policy.signaling` rank scorer across restricted
+    /// signaling routes (`MemberRelay` custom routes and signaling-only `IrohRelay`).
+    pub fn with_signaling_route_rank(
+        mut self,
+        scorer: impl Fn(&TransportAddr) -> usize + Send + Sync + 'static,
+    ) -> Self {
+        self.signaling_route_rank = Some(Box::new(scorer));
+        self
+    }
+
     pub(super) fn relay_fallbacks(&self) -> &[RelayUrl] {
         &self.relay_fallbacks
     }
@@ -212,6 +255,7 @@ pub(super) struct Dial<'a> {
     pub(super) alpn: &'a [u8],
     pub(super) deadline: Instant,
     pub(super) cancel: &'a CancellationToken,
+    pub(super) extra_routes: Option<tokio::sync::mpsc::Receiver<TransportAddr>>,
 }
 
 struct RouteProgress<'a> {
@@ -274,10 +318,11 @@ impl Drop for ReleaseRelay {
 
 impl Dial<'_> {
     pub(super) async fn run(
-        self,
+        mut self,
         mut target: EndpointAddr,
         options: Option<MemberDialOptions>,
     ) -> io::Result<()> {
+        let extra_routes = self.extra_routes.take();
         let Some(options) = options else {
             return self
                 .connect(target, self.opts())
@@ -285,6 +330,14 @@ impl Dial<'_> {
                 .map(drop)
                 .map_err(dial_error);
         };
+        let mut seen_extra = target.addrs.clone();
+        seen_extra.extend(options.priority.keys().cloned());
+        for relay in &options.relay_fallbacks {
+            seen_extra.insert(TransportAddr::Relay(relay.clone()));
+        }
+        for route in &options.restricted {
+            seen_extra.insert(TransportAddr::Custom(route.clone()));
+        }
         let lookup = options
             .discover_ip
             .then(|| self.endpoint.address_lookup().ok())
@@ -392,7 +445,16 @@ impl Dial<'_> {
                 restricted.push(route);
             }
         }
+        if let Some(sig_rank) = options.signaling_route_rank.as_deref() {
+            restricted.sort_by_key(|route| sig_rank(route));
+        }
+        if let Some(relay_rank) = options.relay_route_rank.as_deref() {
+            relays.sort_by_key(|route| relay_rank(route));
+        }
+        let relay_route_rank = options.relay_route_rank;
         let contact_lookup = options.contact_lookup;
+        let contact_lookup_immediate = options.contact_lookup_immediate;
+        let restricted_immediate = options.restricted_immediate;
         let has_contact = !restricted.is_empty() || contact_lookup.is_some();
         let combined = has_contact && !relays.is_empty();
         let contact_budget = options.contact_budget.as_deref();
@@ -431,6 +493,7 @@ impl Dial<'_> {
             let relay_race = schedule_relays(
                 relays,
                 discovered,
+                relay_route_rank,
                 end,
                 self.deadline,
                 &pacing,
@@ -446,50 +509,32 @@ impl Dial<'_> {
                         if !has_contact {
                             return static_drained.await;
                         }
-                        race(static_drained, async {
-                            if combined {
-                                pacing.contact_ready().await;
-                                if progress.authenticated.load(Ordering::Acquire) {
-                                    return Err(io::ErrorKind::NotConnected.into());
-                                }
-                            }
-                            let has_lookup = contact_lookup.is_some();
-                            let mut contact_failure = None;
-                            if !restricted.is_empty() {
-                                match self
-                                    .contact(
-                                        id,
-                                        restricted,
-                                        end,
-                                        &progress,
-                                        contact_budget,
-                                        has_lookup,
-                                    )
-                                    .await
-                                {
-                                    Err(error) if !stops_dial(&error) => {
-                                        contact_failure = Some(error);
-                                    }
-                                    result => return result,
-                                }
-                            }
-                            if let Some(lookup) = contact_lookup {
-                                if progress.authenticated.load(Ordering::Acquire) {
-                                    return Err(io::ErrorKind::NotConnected.into());
-                                }
-                                match self
-                                    .contact_lookup_and_dial(id, lookup, self.deadline, &progress)
-                                    .await
-                                {
-                                    Err(error) if !stops_dial(&error) => {
-                                        return Err(prefer_error(contact_failure, error));
-                                    }
-                                    result => return result,
-                                }
-                            }
-                            Err(contact_failure
-                                .unwrap_or_else(|| io::ErrorKind::NotConnected.into()))
-                        })
+                        let has_lookup = contact_lookup.is_some();
+                        let restricted_future = (!restricted.is_empty()).then(|| {
+                            self.contact(
+                                id,
+                                restricted,
+                                end,
+                                &progress,
+                                contact_budget,
+                                has_lookup,
+                            )
+                        });
+                        let lookup_future = contact_lookup.map(|lookup| {
+                            self.contact_lookup_and_dial(id, lookup, self.deadline, &progress)
+                        });
+                        race(
+                            static_drained,
+                            schedule_contact_lane(
+                                combined,
+                                contact_lookup_immediate,
+                                restricted_immediate,
+                                &pacing,
+                                &progress.authenticated,
+                                restricted_future,
+                                lookup_future,
+                            ),
+                        )
                         .await
                     };
                     let primary = async {
@@ -533,15 +578,63 @@ impl Dial<'_> {
             });
             race(relay_race, ordinary).await
         };
-        match lookup {
-            Some(lookup) => {
-                race(
-                    routes,
-                    self.discover(id, lookup, known_ips, &progress, None),
-                )
-                .await
+        let main_work = async {
+            match lookup {
+                Some(lookup) => {
+                    race(
+                        routes,
+                        self.discover(id, lookup, known_ips, &progress, None),
+                    )
+                    .await
+                }
+                None => routes.await,
             }
-            None => routes.await,
+        };
+        let Some(mut extra_rx) = extra_routes else {
+            return main_work.await;
+        };
+        tokio::pin!(main_work);
+        let mut flying = FuturesUnordered::new();
+        let mut main_error: Option<io::Error> = None;
+        let mut intake_open = true;
+        let mut supplemental_budget: usize = 16;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut main_work, if main_error.is_none() => match result {
+                    Err(error) if !stops_dial(&error) => {
+                        main_error = Some(error);
+                        extra_rx.close();
+                    }
+                    result => return result,
+                },
+                maybe_route = extra_rx.recv(), if intake_open => match maybe_route {
+                    Some(route) => {
+                        if supplemental_budget > 0 && seen_extra.insert(route.clone()) {
+                            supplemental_budget -= 1;
+                            flying.push(self.route(id, route, self.deadline, &progress, None, None));
+                        }
+                    }
+                    None => {
+                        intake_open = false;
+                        if let Some(err) = main_error.take() {
+                            if flying.is_empty() {
+                                return Err(err);
+                            }
+                            main_error = Some(err);
+                        }
+                    }
+                },
+                Some(result) = flying.next(), if !flying.is_empty() => match result {
+                    Err(error) if !stops_dial(&error) => {
+                        main_error = Some(prefer_error(main_error, error));
+                    }
+                    result => return result,
+                },
+                else => {
+                    return Err(main_error.unwrap_or_else(|| io::ErrorKind::NotConnected.into()));
+                }
+            }
         }
     }
 
@@ -931,20 +1024,130 @@ impl Dial<'_> {
     }
 }
 
-/// One queue and one in-flight set for all first-dial data relays.
+/// Coordinate restricted signaling routes and out-of-band contact lookup.
+///
+/// When `contact_lookup_immediate` is `true` (e.g., MQTT/IRC precedes Iroh in
+/// `policy.signaling` or no Iroh relay is configured), `contact_lookup` runs
+/// immediately at `t = 0` without waiting behind `RelayPacing`.
+async fn schedule_contact_lane<R, L>(
+    combined: bool,
+    contact_lookup_immediate: bool,
+    restricted_immediate: bool,
+    pacing: &RelayPacing,
+    authenticated: &AtomicBool,
+    restricted: Option<R>,
+    contact_lookup: Option<L>,
+) -> io::Result<()>
+where
+    R: Future<Output = io::Result<()>>,
+    L: Future<Output = io::Result<()>>,
+{
+    if contact_lookup_immediate {
+        let lookup_done = CancellationToken::new();
+        let lookup_done_signal = lookup_done.clone();
+        let lookup_lane = async move {
+            let res = match contact_lookup {
+                Some(lookup) => lookup.await,
+                None => Err(io::ErrorKind::NotConnected.into()),
+            };
+            lookup_done_signal.cancel();
+            res
+        };
+        let restricted_lane = async move {
+            let Some(restricted) = restricted else {
+                return Err(io::ErrorKind::NotConnected.into());
+            };
+            if combined && !restricted_immediate {
+                pacing.contact_ready().await;
+            } else if !restricted_immediate {
+                // MQTT/IRC outranks restricted signaling and no data relay is pacing:
+                // give contact_lookup a bounded head-start (250ms or until it finishes).
+                tokio::select! {
+                    _ = lookup_done.cancelled() => {}
+                    _ = time::sleep(Duration::from_millis(250)) => {}
+                }
+            }
+            if authenticated.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            restricted.await
+        };
+        return race(lookup_lane, restricted_lane).await;
+    }
+
+    if combined && !restricted_immediate {
+        pacing.contact_ready().await;
+        if authenticated.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+    }
+    let mut contact_failure = None;
+    if let Some(restricted) = restricted {
+        match restricted.await {
+            Err(error) if !stops_dial(&error) => {
+                contact_failure = Some(error);
+            }
+            result => return result,
+        }
+    }
+    if let Some(lookup) = contact_lookup {
+        if authenticated.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        match lookup.await {
+            Err(error) if !stops_dial(&error) => {
+                return Err(prefer_error(contact_failure, error));
+            }
+            result => return result,
+        }
+    }
+    Err(contact_failure.unwrap_or_else(|| io::ErrorKind::NotConnected.into()))
+}
+
+/// One queue and one in-flight set for all first-dial data relays, strictly
+/// ordered by unified `policy.data_relays` 0-based `rank` across both static
+/// external relays and discovered `MID1` member-relay candidates.
 async fn schedule_relays<F: Future<Output = io::Result<()>>>(
     initial: Vec<TransportAddr>,
     mut discovery: Option<impl Stream<Item = TransportAddr> + Unpin>,
+    relay_rank: Option<Arc<RelayRouteRank>>,
     static_end: Instant,
     deadline: Instant,
     pacing: &RelayPacing,
     mut dial: impl FnMut(TransportAddr, Instant) -> F,
 ) -> io::Result<()> {
+    let rank_of = |route: &TransportAddr| {
+        relay_rank
+            .as_ref()
+            .map_or(u16::MAX, |scorer| scorer(route))
+    };
     let mut seen: BTreeSet<_> = initial.iter().cloned().collect();
     pacing.candidates.store(seen.len(), Ordering::Relaxed);
     let mut static_pending = initial.len();
-    let mut initial = initial.into_iter();
-    let mut discovered = VecDeque::new();
+    let mut seq = 0usize;
+    let mut queue: BTreeMap<(u16, usize), (TransportAddr, bool)> = BTreeMap::new();
+    for route in initial {
+        queue.insert((rank_of(&route), seq), (route, true));
+        seq += 1;
+    }
+    // Drain any immediately-ready member-relay candidates before claiming slot 1
+    // so a rank-0 PreferredPeer MID1 route precedes a rank-1 ExternalRelay at t=0.
+    if let Some(stream) = discovery.as_mut() {
+        while let Some(maybe_route) = futures_util::FutureExt::now_or_never(stream.next()) {
+            match maybe_route {
+                Some(route) if seen.insert(route.clone()) => {
+                    pacing.candidates.fetch_add(1, Ordering::Relaxed);
+                    queue.insert((rank_of(&route), seq), (route, false));
+                    seq += 1;
+                }
+                None => {
+                    discovery = None;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
     let mut flying = FuturesUnordered::new();
     let mut failure = None;
     let mut clock = pacing.first.subscribe();
@@ -957,13 +1160,14 @@ async fn schedule_relays<F: Future<Output = io::Result<()>>>(
     let mut slots = 1;
     loop {
         while flying.len() < slots {
-            let (route, until, is_static) = if let Some(route) = initial.next() {
-                let share = split_deadline(static_end, (initial.len() + 1).div_ceil(2) as u32);
-                (route, share, true)
-            } else if let Some(route) = discovered.pop_front() {
-                (route, deadline, false)
-            } else {
+            let Some((_, (route, is_static))) = queue.pop_first() else {
                 break;
+            };
+            let until = if is_static {
+                let remaining_static = queue.values().filter(|(_, s)| *s).count();
+                split_deadline(static_end, (remaining_static + 1).div_ceil(2) as u32)
+            } else {
+                deadline
             };
             let dial = dial(route, until);
             flying.push(async move { (is_static, dial.await) });
@@ -971,7 +1175,7 @@ async fn schedule_relays<F: Future<Output = io::Result<()>>>(
         if static_pending == 0 {
             pacing.static_drained.cancel();
         }
-        if flying.is_empty() && initial.len() == 0 && discovered.is_empty() {
+        if flying.is_empty() && queue.is_empty() {
             pacing.idle.cancel();
             if discovery.is_none() {
                 return Err(failure.unwrap_or_else(|| io::ErrorKind::NotConnected.into()));
@@ -994,11 +1198,17 @@ async fn schedule_relays<F: Future<Output = io::Result<()>>>(
                 result => return result,
             },
             _ = &mut second, if slots < 2 => slots = 2,
-            route = async { discovery.as_mut().expect("discovery is open").next().await }, if discovery.is_some() => {
+            route = async {
+                match discovery.as_mut() {
+                    Some(stream) => stream.next().await,
+                    None => None,
+                }
+            }, if discovery.is_some() => {
                 match route {
                     Some(route) if seen.insert(route.clone()) => {
                         pacing.candidates.fetch_add(1, Ordering::Relaxed);
-                        discovered.push_back(route);
+                        queue.insert((rank_of(&route), seq), (route, false));
+                        seq += 1;
                     }
                     None => discovery = None,
                     _ => {},
@@ -1169,6 +1379,7 @@ mod tests {
                     .take(public_count)
                     .collect(),
                 Some(discovery),
+                None,
                 deadline,
                 deadline,
                 &pacing,
@@ -1291,5 +1502,72 @@ mod tests {
         assert!(futures_util::poll!(ready2.as_mut()).is_pending());
         pacing2.idle.cancel();
         assert!(futures_util::poll!(ready2.as_mut()).is_ready());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn contact_lookup_immediate_launches_at_t0_without_waiting_for_relay_pacing() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(4);
+        let authenticated = AtomicBool::new(false);
+
+        // Immediate mode: contact_lookup starts immediately at t = 0 even before
+        // RelayPacing has received a relay start or finished its stagger window.
+        let pacing_immediate = RelayPacing::default();
+        pacing_immediate.candidates.store(2, Ordering::Relaxed);
+        let lookup_started = std::cell::Cell::new(None);
+        let restricted_started = std::cell::Cell::new(None);
+        let lane = schedule_contact_lane(
+            true,
+            true,
+            false,
+            &pacing_immediate,
+            &authenticated,
+            Some(async {
+                restricted_started.set(Some(Instant::now() - now));
+                std::future::pending::<io::Result<()>>().await
+            }),
+            Some(async {
+                lookup_started.set(Some(Instant::now() - now));
+                Ok(())
+            }),
+        );
+        tokio::pin!(lane);
+        assert!(futures_util::poll!(lane.as_mut()).is_ready());
+        assert_eq!(lookup_started.get(), Some(Duration::ZERO));
+        assert_eq!(
+            restricted_started.get(),
+            None,
+            "restricted Iroh lane should stay behind pacing when immediate lookup wins at t=0"
+        );
+
+        // Staggered mode (contact_lookup_immediate = false): contact_lookup waits
+        // behind RelayPacing stagger before starting.
+        let pacing_staggered = RelayPacing::default();
+        pacing_staggered.candidates.store(1, Ordering::Relaxed);
+        let staggered_started = std::cell::Cell::new(None);
+        let lane2 = schedule_contact_lane(
+            true,
+            false,
+            false,
+            &pacing_staggered,
+            &authenticated,
+            None::<std::future::Pending<io::Result<()>>>,
+            Some(async {
+                staggered_started.set(Some(Instant::now() - now));
+                Ok(())
+            }),
+        );
+        tokio::pin!(lane2);
+        assert!(futures_util::poll!(lane2.as_mut()).is_pending());
+        assert_eq!(staggered_started.get(), None);
+
+        pacing_staggered.started(now, deadline);
+        time::advance(Duration::from_millis(499)).await;
+        assert!(futures_util::poll!(lane2.as_mut()).is_pending());
+        assert_eq!(staggered_started.get(), None);
+
+        time::advance(Duration::from_millis(2)).await;
+        assert!(futures_util::poll!(lane2.as_mut()).is_ready());
+        assert_eq!(staggered_started.get(), Some(Duration::from_millis(501)));
     }
 }

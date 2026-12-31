@@ -504,6 +504,26 @@ impl RestrictedEndpoint {
     pub fn classify_ip_scope(&self, ip: std::net::IpAddr) -> Option<crate::AddressScope> {
         self.inner.classify_ip_scope(ip)
     }
+
+    /// Sets whether physical uplinks are preferred over third-party system VPN/TUN routes.
+    pub fn set_physical_egress_preferred(&self, preferred: bool) {
+        self.inner.set_physical_egress_preferred(preferred);
+    }
+
+    /// Returns whether physical uplinks are preferred over third-party system VPN/TUN routes.
+    pub fn physical_egress_preferred(&self) -> bool {
+        self.inner.physical_egress_preferred()
+    }
+
+    /// Sets whether home-relay signaling coordination is enabled on this endpoint.
+    pub fn set_home_relay_signaling_enabled(&self, enabled: bool) {
+        self.inner.set_home_relay_signaling_enabled(enabled);
+    }
+
+    /// Returns whether home-relay signaling coordination is enabled on this endpoint.
+    pub fn home_relay_signaling_enabled(&self) -> bool {
+        self.inner.home_relay_signaling_enabled()
+    }
     /// Read the endpoint's actual transport metrics.
     #[cfg(feature = "metrics")]
     pub fn metrics(&self) -> &crate::metrics::EndpointMetrics {
@@ -639,6 +659,19 @@ impl RestrictedEndpoint {
     ) -> io::Result<std::net::SocketAddr> {
         self.inner
             .resolve_observation_addr(observer, family, default_port)
+            .await
+    }
+
+    /// Resolve up to two distinct observer addresses for `family`.
+    #[cfg(not(wasm_browser))]
+    pub async fn resolve_observation_addrs(
+        &self,
+        observer: &crate::RelayUrl,
+        family: super::ObservationFamily,
+        default_port: u16,
+    ) -> io::Result<Vec<std::net::SocketAddr>> {
+        self.inner
+            .resolve_observation_addrs(observer, family, default_port)
             .await
     }
 
@@ -804,6 +837,17 @@ impl RestrictedEndpoint {
         self.inner.binding_route_generation(binding, destination)
     }
 
+    /// Resolve a configured (potentially unspecified) binding to the actual local
+    /// source socket address for `destination`, honoring `physical_egress_preferred`.
+    #[cfg(not(wasm_browser))]
+    pub fn route_direct_binding(
+        &self,
+        configured: std::net::SocketAddr,
+        destination: std::net::SocketAddr,
+    ) -> std::io::Result<std::net::SocketAddr> {
+        self.inner.route_direct_binding(configured, destination)
+    }
+
     /// Wait for a network notification while this binding remains current.
     #[cfg(not(wasm_browser))]
     pub async fn wait_network_generation_change(&self, observed: &super::ObservationValidity) {
@@ -866,6 +910,21 @@ impl RestrictedEndpoint {
                 mapping_varies_by_dest_ipv6,
             )
             .await
+    }
+
+    /// Returns whether the host has a running non-tunnel global (`Public`) IPv6 interface
+    /// suitable for public WAN IPv6 observation on a wildcard socket.
+    #[cfg(not(wasm_browser))]
+    pub fn has_wan_ipv6_observation_interface(&self) -> bool {
+        self.inner.has_wan_ipv6_observation_interface()
+    }
+
+    /// Scouts disposable canary sockets across `stun_observers` and primes the primary
+    /// UDP socket on the fastest coherent direct WAN egress before mixed foreign/domestic
+    /// observers touch `<main_port>`.
+    #[cfg(not(wasm_browser))]
+    pub async fn prime_main_socket_coherent_stun(&self, stun_observers: &[crate::RelayUrl]) {
+        self.inner.prime_main_socket_coherent_stun(stun_observers).await;
     }
 
     /// Atomically replace this endpoint's QAD observation servers, filtered by
@@ -1353,8 +1412,7 @@ impl ControlHandle {
         destination: std::net::SocketAddr,
         tcp: bool,
     ) -> io::Result<super::member_fusion::MemberPunching> {
-        let binding =
-            crate::socket::binding_scope::BindingScope::route_binding(binding, destination)?;
+        let binding = self.endpoint.inner.route_direct_binding(binding, destination)?;
         let scope = self.endpoint.inner.punching_scope(binding, tcp)?;
         let validity = self
             .endpoint
@@ -1568,6 +1626,19 @@ impl ControlHandle {
             .await
     }
 
+    /// Resolve up to two distinct observer addresses for `family`.
+    #[cfg(not(wasm_browser))]
+    pub async fn resolve_observation_addrs(
+        &self,
+        observer: &crate::RelayUrl,
+        family: super::ObservationFamily,
+        default_port: u16,
+    ) -> io::Result<Vec<std::net::SocketAddr>> {
+        self.endpoint
+            .resolve_observation_addrs(observer, family, default_port)
+            .await
+    }
+
     /// Resolve observation facilities using this endpoint's configured resolver.
     #[cfg(not(wasm_browser))]
     pub fn dns_resolver(&self) -> Result<&crate::dns::DnsResolver, super::EndpointError> {
@@ -1596,6 +1667,17 @@ impl ControlHandle {
         destination: std::net::SocketAddr,
     ) -> std::io::Result<super::ObservationValidity> {
         self.endpoint.binding_route_generation(binding, destination)
+    }
+
+    /// Resolve a configured (potentially unspecified) binding to the actual local
+    /// source socket address for `destination`, honoring `physical_egress_preferred`.
+    #[cfg(not(wasm_browser))]
+    pub fn route_direct_binding(
+        &self,
+        configured: std::net::SocketAddr,
+        destination: std::net::SocketAddr,
+    ) -> std::io::Result<std::net::SocketAddr> {
+        self.endpoint.route_direct_binding(configured, destination)
     }
 
     /// Wait for a network notification while this binding remains current.
@@ -2698,6 +2780,9 @@ mod custom_data_limit_tests {
     fn custom_data_limit_forwards_member_policies_and_enforces_allowed_ids() {
         let udp = super::super::MemberUdpConfig {
             enabled: true,
+            https: Vec::new(),
+            https_codec: None,
+            live_sources: None,
             qad: crate::RelayMap::empty(),
             stun: Vec::new(),
             observations: 2,

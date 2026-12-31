@@ -7,7 +7,9 @@
 
 use std::{collections::BTreeSet, rc::Rc};
 
-use miocube_types::{NodeId, VerifyingKeyId, host_ipc::LocalApiSecret};
+use miocube_types::{
+    NodeId, VerifyingKeyId, host_ipc::LocalApiSecret, network_policy::LocalEgressMode,
+};
 use nsh_base::{button, input};
 use nsh_core::{
     Color,
@@ -3389,6 +3391,49 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
             )),
     );
 
+    let egress_mode_card = fluent_card(p).child(
+        fluent_card_header_row()
+            .child(
+                view()
+                    .flex_row()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(fluent_icon_slot(UiIcon::Network, p))
+                    .child(
+                        view()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(fluent_card_title("优先直连物理网卡", p))
+                            .child(
+                                text("优先经物理网卡直连与探测，绕过系统全局 VPN；关闭后遵循系统隧道。")
+                                    .text_size(px(12.0))
+                                    .text_color(p.text_2),
+                            ),
+                    ),
+            )
+            .child(fluent_toggle_switch(
+                Some(SharedString::from("优先直连物理网卡")),
+                move || local_prefs.get().egress_mode.prefers_physical_uplink(),
+                false,
+                true,
+                move |next| {
+                    let mut prefs: LocalNetworkPrefs =
+                        state.with_untracked(|s| s.effective_local_network_prefs());
+                    prefs.egress_mode = if next {
+                        LocalEgressMode::PhysicalPreferred
+                    } else {
+                        LocalEgressMode::StrictSystemTunnel
+                    };
+                    ui.send(Action::SaveLocalNetworkPrefs(prefs));
+                },
+                p,
+            )),
+    );
+
     let member_relay_card = if !member_relay_supported() {
         fluent_card(p).child(
             fluent_card_header_row().child(
@@ -3511,6 +3556,7 @@ fn render_relay_page_shell(ui: Ui, page: SettingsSheetPage, p: UiPalette) -> Any
             fluent_card_stack()
                 .child(local_port_card)
                 .child(metered_relay_card)
+                .child(egress_mode_card)
                 .child(member_relay_card)
                 .child(netcheck_card),
         );

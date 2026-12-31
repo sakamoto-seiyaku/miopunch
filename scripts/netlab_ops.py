@@ -286,8 +286,18 @@ if (Test-Path -LiteralPath {ps_quote(win_data)}) {{ Remove-Item -Recurse -Force 
         raise RuntimeError(f"reset {name} failed: {decode_out(r.stderr)}")
 
 
-def start_genesis_init(name: str, serve_secs: int) -> tuple[subprocess.Popen, str]:
+def start_genesis_init(
+    name: str,
+    serve_secs: int,
+    https_observes: list[str] | None = None,
+    policy_relays: list[str] | None = None,
+) -> tuple[subprocess.Popen, str]:
     cfg = host_cfg(name)
+    extra_cli: list[str] = []
+    for u in https_observes or []:
+        extra_cli.extend(["--https-observe", u])
+    for u in policy_relays or []:
+        extra_cli.extend(["--policy-relay", u])
     if cfg["kind"] == "local-linux":
         exe = Path(cfg["dir"]) / "miocube-netlab"
         data = Path(cfg["dir"]) / "data"
@@ -308,6 +318,7 @@ def start_genesis_init(name: str, serve_secs: int) -> tuple[subprocess.Popen, st
                 "--duration",
                 str(serve_secs),
                 "--no-ping",
+                *extra_cli,
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -330,10 +341,11 @@ def start_genesis_init(name: str, serve_secs: int) -> tuple[subprocess.Popen, st
     win_exe = f"{win_dir}\\miocube-netlab.exe"
     win_data = f"{win_dir}\\data"
     win_inv = f"{win_dir}\\invite.txt"
+    extra_ps = (" " + " ".join(ps_quote(a) for a in extra_cli)) if extra_cli else ""
     ps_serve = f"""
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Remove-Item -Force -LiteralPath {ps_quote(win_inv)} -ErrorAction SilentlyContinue
-& {ps_quote(win_exe)} init --dir {ps_quote(win_data)} --name {ps_quote(cfg['alias'])} --invite-out {ps_quote(win_inv)} --serve --duration {ps_quote(str(serve_secs))} --no-ping
+& {ps_quote(win_exe)} init --dir {ps_quote(win_data)} --name {ps_quote(cfg['alias'])} --invite-out {ps_quote(win_inv)} --serve --duration {ps_quote(str(serve_secs))} --no-ping{extra_ps}
 """
     enc = base64.b64encode(ps_serve.encode("utf-16le")).decode("ascii")
     proc = subprocess.Popen(
@@ -431,7 +443,12 @@ def cmd_bootstrap(args: argparse.Namespace) -> int:
             reset_data_dir(h)
 
     print(f"[bootstrap] initializing genesis on {args.genesis}...", flush=True)
-    proc, invite = start_genesis_init(args.genesis, serve_secs=90)
+    proc, invite = start_genesis_init(
+        args.genesis,
+        serve_secs=90,
+        https_observes=args.https_observe,
+        policy_relays=args.policy_relay,
+    )
     print(f"[bootstrap] invite issued ({len(invite)} chars)", flush=True)
     inv_cache = STAGE_DIR / "last-invite.txt"
     STAGE_DIR.mkdir(parents=True, exist_ok=True)
@@ -707,6 +724,8 @@ def main() -> int:
     p_boot.add_argument("--genesis", default="laptop")
     p_boot.add_argument("--peers", default="u22sz-ts,main-wsl")
     p_boot.add_argument("--reset", action="store_true")
+    p_boot.add_argument("--https-observe", action="append", default=[])
+    p_boot.add_argument("--policy-relay", action="append", default=[])
 
     p_cap = sub.add_parser("capture")
     p_cap.add_argument("--hosts", default="laptop,u22sz-ts,main-wsl")

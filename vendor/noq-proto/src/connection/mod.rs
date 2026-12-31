@@ -207,12 +207,21 @@ impl FreshPathProbe {
 // `dcSCTP`'s 1191-byte single-chunk limit, while native UDP and other custom
 // transports remain completely untouched.
 const MIORTC_MAPPED_PREFIX: [u8; 8] = [0xfd, 0x15, 0x07, 0x0a, 0x51, 0x0b, 0x00, 0x04];
+const SYNTHETIC_MAPPED_PREFIX: [u8; 6] = [0xfd, 0x15, 0x07, 0x0a, 0x51, 0x0b];
 const MIORTC_PLPMTU_CAP: u16 = 1160;
 
 #[inline]
 fn is_miortc_network_path(network_path: FourTuple) -> bool {
     match network_path.remote().ip() {
         core::net::IpAddr::V6(v6) => v6.octets()[..8] == MIORTC_MAPPED_PREFIX,
+        core::net::IpAddr::V4(_) => false,
+    }
+}
+
+#[inline]
+fn is_synthetic_mapped_network_path(network_path: FourTuple) -> bool {
+    match network_path.remote().ip() {
+        core::net::IpAddr::V6(v6) => v6.octets()[..6] == SYNTHETIC_MAPPED_PREFIX,
         core::net::IpAddr::V4(_) => false,
     }
 }
@@ -2320,9 +2329,25 @@ impl Connection {
         if self
             .find_validated_path_on_network_path(network_path)
             .is_none()
+            && !is_synthetic_mapped_network_path(network_path)
+            && !self.paths.iter().any(|(id, existing)| {
+                self.abandoned_paths.contains(id)
+                    && (existing.data.network_path.remote == network_path.remote
+                        || network_path.is_probably_same_path(&existing.data.network_path))
+            })
             && self.n0_nat_traversal.client_side().is_ok()
             && self.miocube.nat_traversal_probes_permitted
             && !self.nat_traversal_probes_paused(network_path.remote.ip().to_canonical().is_ipv6())
+            && self
+                .miocube
+                .nat_traversal_probe_gate
+                .as_ref()
+                .is_none_or(|permit| {
+                    permit(SocketAddr::new(
+                        network_path.remote.ip().to_canonical(),
+                        network_path.remote.port(),
+                    ))
+                })
         {
             let token = self.rng.random();
             let stats = &mut self.path_stats.get_mut(path_id).frame_tx;
@@ -5677,7 +5702,8 @@ impl Connection {
                     let path = &mut self
                         .path_mut(path_id)
                         .expect("payload is processed only after the path becomes known");
-                    if network_path.remote == path.network_path.remote {
+                    let on_existing_remote = network_path.remote == path.network_path.remote;
+                    if on_existing_remote {
                         // PATH_CHALLENGE on active path, possible off-path packet
                         // forwarding attack. Send a non-probing packet to recover the
                         // active path. See

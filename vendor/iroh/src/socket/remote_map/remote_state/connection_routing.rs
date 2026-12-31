@@ -332,6 +332,134 @@ impl<'a> PathSelectionContext<'a> {
     }
 }
 
+/// Minimum hold-down window between lateral primary switches (same tier or
+/// downgrades) when the current primary is healthy, preventing rapid RTT-jitter
+/// ping-ponging across seconds (`ADR-0019` / `ADR-0026`).
+const PRIMARY_SWITCH_HOLDDOWN: Duration = Duration::from_secs(5);
+
+/// Stabilization window a healthy `P0 Direct` (`PrivateLan` / `Public`)
+/// primary must hold with current ACKs and zero PTOs before redundant relay
+/// (`iroh-relay` / `member-relay`) and idle secondary direct subflows are
+/// garbage-collected (`ADR-0026` / `MIO-81`).
+pub(super) const DIRECT_PRIMARY_STABLE_GC_GRACE: Duration = Duration::from_secs(18);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum PrimaryPathTier {
+    /// P0 Direct PrivateLan (LAN / same-subnet direct UDP or TCP).
+    DirectPrivateLan = 0,
+    /// P0 Direct Public (direct internet UDP or TCP).
+    DirectPublic = 1,
+    /// P0.5 Overlay direct (third-party tunnel/VPN or hairpin direct path).
+    OverlayDirect = 2,
+    /// Data-relay path (`member-relay` or external `iroh-relay`, ordered
+    /// strictly by user `policy.data_relays` rank via `PathSelector`).
+    DataRelay = 3,
+}
+
+impl PrimaryPathTier {
+    pub(super) fn is_p0_direct(self) -> bool {
+        matches!(self, Self::DirectPrivateLan | Self::DirectPublic)
+    }
+
+    pub(super) fn is_relay(self) -> bool {
+        matches!(self, Self::DataRelay)
+    }
+}
+
+/// Enforces `ADR-0019` / `ADR-0026` / `ADR-0040` primary stability invariants:
+/// 1. An active healthy `P0 Direct` primary MUST NOT downgrade to any relay
+///    merely due to transient RTT spikes or jitter; downgrade is permitted
+///    only when the direct primary is suspect (sustained send-side PTO stall),
+///    unqualified/dead, or demoted to `Backup` by the peer.
+/// 2. When the current primary is healthy, lateral switches (same tier, or
+///    downgrades) are held down for `PRIMARY_SWITCH_HOLDDOWN` (5s) so primary
+///    selection cannot ping-pong multiple times within seconds. Strictly
+///    superior tier upgrades (`DataRelay -> Overlay -> Public -> PrivateLan`)
+///    and explicit `policy.data_relays` rank upgrades (`selector_priority_upgrade`)
+///    are never delayed by hold-down.
+pub(super) fn apply_direct_downgrade_and_holddown_guard(
+    current: Option<(PathId, PrimaryPathTier)>,
+    proposed: Option<(PathId, PrimaryPathTier)>,
+    current_healthy: bool,
+    current_remote_backup: bool,
+    selector_priority_upgrade: bool,
+    last_switch: Option<Instant>,
+    now: Instant,
+) -> Option<PathId> {
+    let Some((proposed_id, proposed_tier)) = proposed else {
+        return current.map(|(id, _)| id);
+    };
+    let Some((current_id, current_tier)) = current else {
+        return Some(proposed_id);
+    };
+    if current_id == proposed_id {
+        return Some(current_id);
+    }
+    if !current_healthy || current_remote_backup {
+        return Some(proposed_id);
+    }
+    // 1. Never downgrade an active healthy P0 Direct primary to any relay.
+    if current_tier.is_p0_direct() && proposed_tier.is_relay() {
+        return Some(current_id);
+    }
+    // 2. Allow strictly superior tier upgrades and explicit policy priority
+    //    upgrades immediately; hold down lateral switches or downgrades within
+    //    the hold-down window.
+    if !selector_priority_upgrade
+        && proposed_tier >= current_tier
+        && last_switch
+            .is_some_and(|at| now.saturating_duration_since(at) < PRIMARY_SWITCH_HOLDDOWN)
+    {
+        return Some(current_id);
+    }
+    Some(proposed_id)
+}
+
+fn classify_primary_tier(
+    conn_state: &ConnectionState,
+    binding: &transports::PathBinding,
+    interfaces: Option<&netwatch::interfaces::State>,
+    local_reflexive_ips: Option<&BTreeSet<IpAddr>>,
+) -> PrimaryPathTier {
+    if binding.is_relay() {
+        return PrimaryPathTier::DataRelay;
+    }
+    if let Some(member) = &conn_state.member_paths {
+        if member.policy.is_member_relay_custom(binding) {
+            return PrimaryPathTier::DataRelay;
+        }
+        if member.policy.is_direct_custom(binding) {
+            return PrimaryPathTier::DirectPublic;
+        }
+    }
+    match &binding.address {
+        transports::FourTuple::Ip { local, remote } => {
+            #[cfg(not(wasm_browser))]
+            let pinned_ifindex = conn_state.pinned_interface_index_for_binding(binding);
+            #[cfg(wasm_browser)]
+            let pinned_ifindex: Option<u32> = None;
+            let is_hairpin = local_reflexive_ips
+                .is_some_and(|reflexive| reflexive.contains(&remote.ip().to_canonical()));
+            if is_hairpin {
+                return PrimaryPathTier::OverlayDirect;
+            }
+            match member_udp::scope_with_routed_state(
+                *local,
+                pinned_ifindex,
+                remote.ip(),
+                interfaces,
+            ) {
+                Some(netwatch::AddressScope::PrivateLan) => PrimaryPathTier::DirectPrivateLan,
+                Some(netwatch::AddressScope::Public) => PrimaryPathTier::DirectPublic,
+                Some(netwatch::AddressScope::Overlay) => PrimaryPathTier::OverlayDirect,
+                None => PrimaryPathTier::DirectPublic,
+            }
+        }
+        transports::FourTuple::Relay { .. } => PrimaryPathTier::DataRelay,
+        transports::FourTuple::Custom { .. } => PrimaryPathTier::DataRelay,
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ConnectionRouting {
     Ordinary,
@@ -347,6 +475,10 @@ pub(super) struct RoutingDecision {
     mode: ConnectionRouting,
     standby_on_direct: bool,
     standby_recycle_direct_custom: bool,
+    direct_primary_stable_for_gc: bool,
+    non_direct_primary_stable_for_gc: bool,
+    retained_fallback_relay_id: Option<PathId>,
+    active_business_paths: Vec<PathId>,
     health_interval: Option<Duration>,
     return_business_to_relay: bool,
 }
@@ -524,6 +656,7 @@ impl ConnectionRouting {
         }
         let fused = self.is_member();
         let mut stream_paths = Vec::new();
+        let mut selector_priority_upgrade = false;
         let selected_for_conn = if matches!(self, Self::Control { .. })
             && let Some(exact) = conn_state.retained_control_custom.as_ref()
         {
@@ -532,6 +665,7 @@ impl ConnectionRouting {
             conn_state.paths.iter().find_map(|(id, path)| (matches!(&path.address, transports::FourTuple::Custom { remote, .. } if remote == exact) && conn_state.may_select(path)).then_some(*id))
         } else if let Some(selector) = selector {
             let decision = selector.select(&context);
+            selector_priority_upgrade = decision.priority_upgrade;
             let selected = decision.for_connection(conn_state, &conn).or(current);
             stream_paths = decision.stream_paths;
             selected
@@ -555,6 +689,146 @@ impl ConnectionRouting {
             stream_paths = decision.stream_paths;
             selected
         };
+        drop(context);
+
+        let is_retained_control = matches!(self, Self::Control { .. })
+            && conn_state.retained_control_custom.is_some();
+        let selected_for_conn = if fused && !is_retained_control {
+            let current_with_tier = current_id.and_then(|id| {
+                conn_state.paths.get(&id).map(|binding| {
+                    (
+                        id,
+                        classify_primary_tier(
+                            conn_state,
+                            binding,
+                            interfaces,
+                            local_reflexive_ips,
+                        ),
+                    )
+                })
+            });
+            let proposed_with_tier = selected_for_conn.and_then(|id| {
+                conn_state.paths.get(&id).map(|binding| {
+                    (
+                        id,
+                        classify_primary_tier(
+                            conn_state,
+                            binding,
+                            interfaces,
+                            local_reflexive_ips,
+                        ),
+                    )
+                })
+            });
+            let current_healthy = current_id.is_some_and(|id| {
+                current.is_some()
+                    && !conn_state.suspect_paths.contains_key(&id)
+                    && conn_state.paths.get(&id).is_some_and(|binding| {
+                        conn_state.may_select(binding) && conn_state.path_is_qualified(id, conn)
+                    })
+                    && conn.path(id).is_some()
+            });
+            let current_remote_backup = current_id.is_some_and(|id| {
+                conn.path(id).and_then(|path| path.remote_status()) == Some(PathStatus::Backup)
+            });
+            let last_switch = conn_state
+                .member_paths
+                .as_ref()
+                .and_then(|member| member.last_primary_switch);
+            let guarded = apply_direct_downgrade_and_holddown_guard(
+                current_with_tier,
+                proposed_with_tier,
+                current_healthy,
+                current_remote_backup,
+                selector_priority_upgrade,
+                last_switch,
+                now,
+            );
+            if guarded != selected_for_conn {
+                stream_paths.retain(|(owner, id)| {
+                    *owner == conn_state.connection_id && Some(*id) == guarded
+                });
+            }
+            guarded
+        } else {
+            selected_for_conn
+        };
+
+        let selected_tier = selected_for_conn.and_then(|id| {
+            conn_state.paths.get(&id).map(|binding| {
+                classify_primary_tier(conn_state, binding, interfaces, local_reflexive_ips)
+            })
+        });
+        let (
+            direct_primary_stable_for_gc,
+            non_direct_primary_stable_for_gc,
+            retained_fallback_relay_id,
+        ) = if let Some(member) = &mut conn_state.member_paths {
+            if selected_for_conn.is_some() && selected_for_conn != current_id {
+                member.last_primary_switch = Some(now);
+            }
+            let selected_stable_stats = selected_for_conn.and_then(|id| {
+                if conn_state.suspect_paths.contains_key(&id) {
+                    return None;
+                }
+                let stats = conn.path_stats(id)?;
+                let not_stalling = stats.ack_pending_since.is_none_or(|since| {
+                    now.saturating_duration_since(Instant::from(since))
+                        < MEMBER_DIRECT_ACK_STALL_MIN
+                });
+                (stats.pto_count == 0 && member.has_current_ack(id, &stats) && not_stalling)
+                    .then_some((id, stats))
+            });
+            let primary_stable = if let Some((sel_id, stats)) = selected_stable_stats {
+                let since = match member.direct_primary_stable_since {
+                    Some((prev_id, since)) if prev_id == sel_id => since,
+                    _ => {
+                        member.direct_primary_stable_since = Some((sel_id, now));
+                        now
+                    }
+                };
+                let fresh_or_idle_clean = health_interval
+                    .is_some_and(|interval| has_fresh_ack(&stats, now, interval))
+                    || (!member.policy.business_active() && stats.ack_pending_since.is_none());
+                fresh_or_idle_clean
+                    && now.saturating_duration_since(since) >= DIRECT_PRIMARY_STABLE_GC_GRACE
+            } else {
+                member.direct_primary_stable_since = None;
+                false
+            };
+            let is_p0_direct = selected_tier.is_some_and(PrimaryPathTier::is_p0_direct);
+            if primary_stable && is_p0_direct {
+                (true, false, None)
+            } else if primary_stable {
+                let selected_is_iroh_relay = selected_for_conn
+                    .and_then(|id| conn_state.paths.get(&id))
+                    .is_some_and(|binding| binding.is_relay());
+                let fallback_relay = (!selected_is_iroh_relay).then(|| {
+                    conn_state
+                        .paths
+                        .iter()
+                        .filter(|(id, binding)| {
+                            Some(**id) != selected_for_conn
+                                && binding.is_relay()
+                                && !conn_state.suspect_paths.contains_key(*id)
+                                && conn_state.path_is_qualified(**id, conn)
+                        })
+                        .min_by_key(|(id, _)| {
+                            let rtt = conn
+                                .path_stats(**id)
+                                .map(|s| s.rtt)
+                                .unwrap_or(Duration::MAX);
+                            (rtt, **id)
+                        })
+                        .map(|(id, _)| *id)
+                }).flatten();
+                (false, true, fallback_relay)
+            } else {
+                (false, false, None)
+            }
+        } else {
+            (false, false, None)
+        };
 
         let selected_binding = selected_for_conn.and_then(|id| conn_state.paths.get(&id));
         let standby_on_direct = conn_state.member_paths.as_ref().is_some_and(|member| {
@@ -563,7 +837,9 @@ impl ConnectionRouting {
                 && selected_for_conn.is_some_and(|id| {
                     !conn_state.suspect_paths.contains_key(&id)
                         && conn.path_stats(id).is_some_and(|stats| {
-                            member.has_current_ack(id, &stats) && context.has_fresh_ack(&stats)
+                            member.has_current_ack(id, &stats)
+                                && health_interval
+                                    .is_some_and(|interval| has_fresh_ack(&stats, now, interval))
                         })
                 })
         });
@@ -585,6 +861,7 @@ impl ConnectionRouting {
                 binding.is_relay() || member.policy.is_member_relay_custom(binding)
             })
         });
+        let mut active_business_paths = Vec::new();
         if fused {
             let mut seen_bindings = Vec::new();
             let mut business_paths = Vec::new();
@@ -644,6 +921,7 @@ impl ConnectionRouting {
             } else {
                 (None, None)
             };
+            active_business_paths = business_paths.clone();
             conn.set_member_business_paths(selected_for_conn, &business_paths, origin, new_split);
         }
 
@@ -670,6 +948,10 @@ impl ConnectionRouting {
             mode: self,
             standby_on_direct,
             standby_recycle_direct_custom,
+            direct_primary_stable_for_gc,
+            non_direct_primary_stable_for_gc,
+            retained_fallback_relay_id,
+            active_business_paths,
             health_interval,
             return_business_to_relay,
         })
@@ -682,11 +964,26 @@ impl RoutingDecision {
         state: &ConnectionState,
         binding: &transports::PathBinding,
     ) -> bool {
-        self.standby_recycle_direct_custom
+        (self.standby_recycle_direct_custom || self.direct_primary_stable_for_gc)
             && state
                 .member_paths
                 .as_ref()
                 .is_some_and(|member| member.policy.is_direct_custom(binding))
+    }
+
+    pub(super) fn should_recycle_redundant_relay(
+        &self,
+        state: &ConnectionState,
+        id: PathId,
+        binding: &transports::PathBinding,
+    ) -> bool {
+        let is_relay_like = state.member_paths.as_ref().is_some_and(|member| {
+            binding.is_relay() || member.policy.is_member_relay_custom(binding)
+        });
+        is_relay_like
+            && (self.direct_primary_stable_for_gc
+                || (self.non_direct_primary_stable_for_gc
+                    && Some(id) != self.retained_fallback_relay_id))
     }
 
     pub(super) fn is_selected(
@@ -728,11 +1025,14 @@ impl RoutingDecision {
     ) -> bool {
         state.member_paths.as_ref().is_some_and(|member| {
             conn.business_on_path(id)
+                || self.active_business_paths.contains(&id)
                 || member
                     .new_path_probes
                     .get(&id)
                     .is_some_and(|(deadline, _)| now < *deadline)
                 || (!self.standby_on_direct
+                    && !self.direct_primary_stable_for_gc
+                    && !self.should_recycle_redundant_relay(state, id, binding)
                     && !(self.standby_recycle_direct_custom
                         && member.policy.is_direct_custom(binding))
                     && self.selected.and_then(|id| state.paths.get(&id)) != Some(binding)
@@ -1103,6 +1403,10 @@ mod secondary_recovery_tests {
             mode: ConnectionRouting::Member,
             standby_on_direct: true,
             standby_recycle_direct_custom: false,
+            direct_primary_stable_for_gc: false,
+            non_direct_primary_stable_for_gc: false,
+            retained_fallback_relay_id: None,
+            active_business_paths: Vec::new(),
             health_interval: Some(MEMBER_REEVALUATION_INTERVAL),
             return_business_to_relay: false,
         }
@@ -1226,6 +1530,146 @@ mod secondary_recovery_tests {
             ),
             (false, true),
             "retained_for_recovery path must remain open"
+        );
+    }
+
+    #[test]
+    fn p0_direct_vetoes_relay_downgrade_while_healthy_and_enforces_lateral_holddown() {
+        let now = Instant::now() + Duration::from_secs(30);
+        let direct_v4 = PathId::from(1u32);
+        let direct_v6 = PathId::from(2u32);
+        let private_lan = PathId::from(3u32);
+        let member_relay = PathId::from(4u32);
+        let external_relay = PathId::from(0u32);
+
+        // 1. Healthy P0 Direct Public MUST NOT downgrade to external iroh-relay or member-relay
+        //    merely due to transient RTT spikes.
+        assert_eq!(
+            apply_direct_downgrade_and_holddown_guard(
+                Some((direct_v4, PrimaryPathTier::DirectPublic)),
+                Some((external_relay, PrimaryPathTier::DataRelay)),
+                true,
+                false,
+                false,
+                None,
+                now,
+            ),
+            Some(direct_v4),
+            "healthy P0 Direct must veto downgrade to external relay"
+        );
+        assert_eq!(
+            apply_direct_downgrade_and_holddown_guard(
+                Some((direct_v4, PrimaryPathTier::DirectPublic)),
+                Some((member_relay, PrimaryPathTier::DataRelay)),
+                true,
+                false,
+                true,
+                None,
+                now,
+            ),
+            Some(direct_v4),
+            "healthy P0 Direct must veto downgrade to member-relay even if relay rank flag set"
+        );
+
+        // 2. Once P0 Direct becomes suspect (`current_healthy == false` due to sustained
+        //    send-side PTO stall), downgrade to relay proceeds immediately.
+        assert_eq!(
+            apply_direct_downgrade_and_holddown_guard(
+                Some((direct_v4, PrimaryPathTier::DirectPublic)),
+                Some((external_relay, PrimaryPathTier::DataRelay)),
+                false,
+                false,
+                false,
+                Some(now - Duration::from_secs(1)),
+                now,
+            ),
+            Some(external_relay),
+            "stalled/suspect P0 Direct must downgrade to relay immediately"
+        );
+
+        // 3. Peer-initiated Backup demotion (`current_remote_backup == true`) is honored immediately.
+        assert_eq!(
+            apply_direct_downgrade_and_holddown_guard(
+                Some((direct_v4, PrimaryPathTier::DirectPublic)),
+                Some((external_relay, PrimaryPathTier::DataRelay)),
+                true,
+                true,
+                false,
+                Some(now - Duration::from_secs(1)),
+                now,
+            ),
+            Some(external_relay),
+            "remote Backup demotion must allow immediate failover"
+        );
+
+        // 4. Lateral switch (Public -> Public) within 5s hold-down is suppressed to stop ping-ponging,
+        //    while strictly superior tier upgrades (Public -> PrivateLan, Relay -> Public) and explicit
+        //    `policy.data_relays` rank upgrades (`selector_priority_upgrade == true` in either
+        //    ExternalRelay <-> MemberRelay direction) proceed immediately.
+        assert_eq!(
+            apply_direct_downgrade_and_holddown_guard(
+                Some((direct_v4, PrimaryPathTier::DirectPublic)),
+                Some((direct_v6, PrimaryPathTier::DirectPublic)),
+                true,
+                false,
+                false,
+                Some(now - Duration::from_secs(2)),
+                now,
+            ),
+            Some(direct_v4),
+            "lateral switch within hold-down window must be suppressed"
+        );
+        assert_eq!(
+            apply_direct_downgrade_and_holddown_guard(
+                Some((direct_v4, PrimaryPathTier::DirectPublic)),
+                Some((direct_v6, PrimaryPathTier::DirectPublic)),
+                true,
+                false,
+                false,
+                Some(now - PRIMARY_SWITCH_HOLDDOWN),
+                now,
+            ),
+            Some(direct_v6),
+            "lateral switch after hold-down window is permitted"
+        );
+        assert_eq!(
+            apply_direct_downgrade_and_holddown_guard(
+                Some((member_relay, PrimaryPathTier::DataRelay)),
+                Some((external_relay, PrimaryPathTier::DataRelay)),
+                true,
+                false,
+                true,
+                Some(now - Duration::from_secs(1)),
+                now,
+            ),
+            Some(external_relay),
+            "explicit policy.data_relays priority upgrade (ExternalRelay > MemberRelay) bypasses lateral hold-down"
+        );
+        assert_eq!(
+            apply_direct_downgrade_and_holddown_guard(
+                Some((direct_v4, PrimaryPathTier::DirectPublic)),
+                Some((private_lan, PrimaryPathTier::DirectPrivateLan)),
+                true,
+                false,
+                false,
+                Some(now - Duration::from_secs(1)),
+                now,
+            ),
+            Some(private_lan),
+            "superior tier upgrade (Public -> PrivateLan) must never wait for hold-down"
+        );
+        assert_eq!(
+            apply_direct_downgrade_and_holddown_guard(
+                Some((external_relay, PrimaryPathTier::DataRelay)),
+                Some((direct_v4, PrimaryPathTier::DirectPublic)),
+                true,
+                false,
+                false,
+                Some(now - Duration::from_secs(1)),
+                now,
+            ),
+            Some(direct_v4),
+            "superior tier upgrade (Relay -> DirectPublic) must never wait for hold-down"
         );
     }
 }

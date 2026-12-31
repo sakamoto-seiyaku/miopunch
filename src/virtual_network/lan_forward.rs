@@ -1084,9 +1084,11 @@ impl FlowContext {
                 _ = self.clock.wait_until(deadline) => continue,
                 next = inbox.recv(), if pending.is_none() => {
                     let Some((session, Outbound::Echo(request), _)) = next else { return Ok(()) };
-                    // Never let an old generation occupy the new window. Drop
-                    // excess probes without evicting an outstanding request.
-                    window.retain(|probe| probe.session == session);
+                    // Never let an old generation or an already-expired probe
+                    // occupy the window when `inbox.recv()` wins `select!` on
+                    // the same wakeup tick as `clock.wait_until(deadline)`.
+                    let now = self.clock.now();
+                    window.retain(|probe| probe.session == session && now < probe.deadline);
                     if window.len() < ECHO_WINDOW
                         && !window.iter().any(|probe| probe.request[6..] == request[6..])
                     {

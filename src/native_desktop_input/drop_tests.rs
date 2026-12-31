@@ -127,11 +127,15 @@ async fn grant_drop_files(
     receiver: &NativeClient,
     sender: &NativeClient,
 ) -> Result<p2panda_core::Hash, ClientError> {
+    let previous = receiver
+        .service_rule_status(crate::service_policy::Service::Files)
+        .await?
+        .revision;
     receiver
         .set_service_rule(
             receiver.status().await.node.node_id,
             crate::service_policy::Service::Files,
-            None,
+            previous,
             crate::service_policy::ServiceRule {
                 allowed: [sender.status().await.node.node_id].into(),
                 ..Default::default()

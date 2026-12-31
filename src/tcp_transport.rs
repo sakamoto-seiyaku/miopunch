@@ -670,6 +670,7 @@ impl TcpTransport {
             }
             retained.owners += 1;
             retained.established_data = true;
+            retained.from_punch_listener = false;
             retained.abandon_requested = false;
         }
         Ok(TcpCircuitLease {
@@ -899,6 +900,14 @@ impl PendingTcpPath {
     pub(crate) fn commit(mut self) {
         self.committed = true;
         commit_pending_route(&self.shared.pending_paths, self.connection_id, self.peer);
+        if let Some(channel) = self.shared.channels.lock().unwrap().get(&self.peer).cloned() {
+            let mut guard = channel.lock().unwrap();
+            if guard.active && !*guard.cancel.borrow() {
+                guard.established_data = true;
+                guard.from_punch_listener = false;
+                guard.abandon_requested = false;
+            }
+        }
     }
 }
 
@@ -951,6 +960,7 @@ impl TcpCircuitLease {
             self.pending = false;
         }
         channel.established_data = true;
+        channel.from_punch_listener = false;
         // A validated path has now taken over this physical circuit, superseding
         // any older path's abandon request that arrived while handshaking.
         channel.abandon_requested = false;
@@ -1329,6 +1339,15 @@ impl Shared {
         let mut guard = channel.lock().unwrap();
         if guard.pending_owners != 0 {
             guard.abandon_requested = true;
+            return;
+        }
+        if guard.dial_in_flight
+            && !guard.active
+            && !guard.quic_associated
+            && !guard.established_data
+        {
+            // An older QUIC connection's drain completion can arrive after a new
+            // outbound dial has already inserted a fresh unassociated channel.
             return;
         }
         guard.active = false;
@@ -1863,9 +1882,14 @@ struct TcpAddressSnapshot {
 
 impl TcpAddressSnapshot {
     fn from_interfaces(state: State) -> Self {
+        let ordered_ips = state
+            .ordered_local_ips()
+            .into_iter()
+            .filter(|ip| state.is_live_global_ip_routable(*ip))
+            .collect();
         Self {
             // Re-evaluate current exclusions even if the OS state is unchanged.
-            ordered_ips: state.ordered_local_ips(),
+            ordered_ips,
             interfaces: Some(state),
         }
     }
@@ -2151,6 +2175,63 @@ impl CustomSender for TcpSender {
     }
 }
 
+#[cfg(windows)]
+async fn maybe_pin_windows_tcp_socket_to_physical_interface(
+    socket: &TcpSocket,
+    local: SocketAddr,
+) {
+    use std::num::NonZeroU32;
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, setsockopt,
+    };
+
+    let source = local.ip().to_canonical();
+    if source.is_unspecified() || source.is_loopback() {
+        return;
+    }
+    let state = netwatch::interfaces::State::new().await;
+    let Some(ifindex) = state.interfaces.values().find_map(|iface| {
+        let matches = iface.is_up()
+            && !iface.is_tunnel()
+            && !netwatch::interfaces::is_excluded_virtual_interface(iface)
+            && iface.index() != 0
+            && iface.addrs().any(|net| net.addr().to_canonical() == source);
+        matches.then(|| iface.index())
+    }) else {
+        return;
+    };
+    let Some(non_zero) = NonZeroU32::new(ifindex) else {
+        return;
+    };
+    let raw = socket.as_raw_socket() as usize;
+    if local.is_ipv4() {
+        let opt = non_zero.get().to_be_bytes();
+        // SAFETY: `raw` is a live Winsock IPv4 TCP socket handle and `opt` is a 4-byte buffer.
+        let _ = unsafe {
+            setsockopt(
+                raw,
+                IPPROTO_IP,
+                IP_UNICAST_IF,
+                opt.as_ptr(),
+                opt.len() as i32,
+            )
+        };
+    } else {
+        let opt = non_zero.get().to_ne_bytes();
+        // SAFETY: `raw` is a live Winsock IPv6 TCP socket handle and `opt` is a 4-byte buffer.
+        let _ = unsafe {
+            setsockopt(
+                raw,
+                IPPROTO_IPV6,
+                IPV6_UNICAST_IF,
+                opt.as_ptr(),
+                opt.len() as i32,
+            )
+        };
+    }
+}
+
 async fn connect_from_listener(local: SocketAddr, target: SocketAddr) -> io::Result<TcpStream> {
     check_tcp_route(local, target)?;
     let socket = if local.is_ipv4() {
@@ -2166,6 +2247,8 @@ async fn connect_from_listener(local: SocketAddr, target: SocketAddr) -> io::Res
         target_os = "ios"
     ))]
     socket.set_reuseport(true)?;
+    #[cfg(windows)]
+    maybe_pin_windows_tcp_socket_to_physical_interface(&socket, local).await;
     socket.bind(local)?;
     #[cfg(feature = "nat-lab-test-hooks")]
     eprintln!("TCP_DIAL_START local={local} target={target}");
@@ -2194,6 +2277,15 @@ fn ensure_channel_from(
     }
     let channel = {
         let mut channels = shared.channels.lock().unwrap();
+        let stale_closed = channels.get(&target).is_some_and(|existing| {
+            let guard = existing.lock().unwrap();
+            guard.sender.is_closed()
+                || *guard.cancel.borrow()
+                || (!guard.active && !guard.dial_in_flight && guard.owners == 0)
+        });
+        if stale_closed {
+            channels.remove(&target);
+        }
         if !channels.contains_key(&target) && channels.len() >= MAX_CIRCUITS {
             return Err(io::Error::new(
                 io::ErrorKind::OutOfMemory,
@@ -2295,10 +2387,11 @@ fn remove_channel(shared: &Shared, peer: SocketAddr, channel: &Arc<Mutex<Channel
         let mut prepared = channel.lock().unwrap();
         prepared.active = false;
         prepared.inbound_preface = None;
-        if prepared.owners != 0 && !prepared.established_data {
+        if prepared.owners != 0 && !prepared.established_data && prepared.pending_queue.is_some() {
             // A failed physical dial still belongs to this preparation lease.
-            // Preserve its queue so an incoming socket can still win. Neither
-            // error exit may replace the cancellation owner before retirement.
+            // Preserve its queue so an incoming socket can still win. Once an
+            // active stream has consumed and dropped `pending_queue`, its
+            // sender is closed and must be evicted for fresh circuits.
             return;
         }
         prepared.pending_queue.take();
@@ -2335,7 +2428,10 @@ fn remove_inactive_channel(
                 return false;
             }
             still_inactive = true;
-            if prepared.owners != 0 && !prepared.established_data {
+            if prepared.owners != 0
+                && !prepared.established_data
+                && prepared.pending_queue.is_some()
+            {
                 return true;
             }
             prepared.pending_queue.take();
@@ -2615,7 +2711,10 @@ async fn run_stream(
                 && socket_peer.port() != remote.port()
                 && !channels.contains_key(&socket_peer)
                 && !is_excluded_virtual_ip(remote.ip())
-                && channels.contains_key(&remote)
+                && channels.get(&remote).is_some_and(|existing| {
+                    let guard = existing.lock().unwrap();
+                    !guard.active && guard.pending_queue.is_some()
+                })
             {
                 remote
             } else {
@@ -4499,5 +4598,190 @@ mod tests {
             format!("{expected:?}"),
             "wildcard TCP listener must report the connected socket's concrete local IP (not 0.0.0.0) so routed scope classification sees the real interface IP"
         );
+    }
+
+    #[tokio::test]
+    async fn remove_channel_evicts_consumed_queue_even_with_pending_preparation_lease() {
+        let traffic = Arc::new(Traffic::default());
+        let transport = TcpTransport::new(Ipv4Addr::LOCALHOST, traffic).with_punching();
+        let _endpoint = transport.bind().unwrap();
+        let peer_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let peer_addr = peer_listener.local_addr().unwrap();
+
+        let lease = transport.prime(peer_addr).unwrap();
+        let (mut accepted, _) = peer_listener.accept().await.unwrap();
+        let mut preface = [0u8; 6];
+        accepted.read_exact(&mut preface).await.unwrap();
+        accepted.write_all(&encode(peer_addr)).await.unwrap();
+
+        let shared = transport.shared.lock().unwrap().upgrade().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if lease.channel.lock().unwrap().active {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("primed TCP circuit should activate after preface exchange");
+
+        // Close the accepted socket while `lease` is still held as an uncommitted
+        // preparation lease (`owners == 1 && !established_data`). `run_stream`
+        // already consumed and dropped `pending_queue`, so `remove_channel` MUST
+        // evict the closed channel instead of leaving a BrokenPipe zombie entry.
+        drop(accepted);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let evicted = shared
+                    .channels
+                    .lock()
+                    .unwrap()
+                    .get(&peer_addr)
+                    .is_none_or(|current| !Arc::ptr_eq(current, &lease.channel));
+                if evicted {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("closed stream with consumed pending_queue must be evicted even while preparation lease lives");
+
+        let replacement = ensure_channel(&shared, peer_addr).unwrap();
+        assert!(!Arc::ptr_eq(&replacement, &lease.channel));
+        assert!(!replacement.lock().unwrap().sender.is_closed());
+        drop(lease);
+    }
+
+    #[tokio::test]
+    async fn reverse_dial_advertising_active_outbound_listener_opens_separate_inbound_circuit() {
+        let traffic = Arc::new(Traffic::default());
+        let transport_a = TcpTransport::new(Ipv4Addr::LOCALHOST, traffic).with_punching();
+        let _endpoint_a = transport_a.bind().unwrap();
+        let shared_a = transport_a.shared.lock().unwrap().upgrade().unwrap();
+        let addr_a = shared_a.locals[0];
+
+        let listener_b = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+
+        let outbound_to_b = ensure_channel(&shared_a, addr_b).unwrap();
+        let (mut b_accepted, _) = listener_b.accept().await.unwrap();
+        let mut preface = [0u8; 6];
+        b_accepted.read_exact(&mut preface).await.unwrap();
+        b_accepted.write_all(&encode(addr_b)).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if outbound_to_b.lock().unwrap().active {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("outbound circuit A -> B should become active");
+
+        // Now B initiates an ordinary reverse dial from an ephemeral port to A,
+        // advertising `addr_b` in its TCP preface while `shared_a.channels[addr_b]`
+        // is already active (`pending_queue == None`).
+        let mut reverse_from_b = TcpStream::connect(addr_a).await.unwrap();
+        let reverse_ephemeral = reverse_from_b.local_addr().unwrap();
+        reverse_from_b.write_all(&encode(addr_b)).await.unwrap();
+        let mut reverse_reply = [0u8; 6];
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            reverse_from_b.read_exact(&mut reverse_reply),
+        )
+        .await
+        .expect("reverse dial should not stall")
+        .expect("reverse dial should not be rejected as AlreadyExists");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let has_inbound = shared_a
+                    .channels
+                    .lock()
+                    .unwrap()
+                    .get(&reverse_ephemeral)
+                    .is_some_and(|ch| ch.lock().unwrap().active);
+                if has_inbound {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reverse dial should register an active inbound circuit under socket_peer");
+        assert!(outbound_to_b.lock().unwrap().active);
+    }
+
+    #[tokio::test]
+    async fn committed_punch_listener_channel_permits_subsequent_shared_connections() {
+        let transport =
+            TcpTransport::new(Ipv4Addr::LOCALHOST, Arc::new(Traffic::default())).with_punching();
+        let _ep = transport.bind().expect("bind transport");
+        let round_listener = transport
+            .bind_punch_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, 40000)))
+            .expect("open round punch listener");
+        let punch_addr = round_listener.local_addr();
+
+        let mut peer_sock = TcpStream::connect(punch_addr).await.unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+        peer_sock.write_all(&encode(peer_addr)).await.unwrap();
+        let mut preface = [0u8; 6];
+        peer_sock.read_exact(&mut preface).await.unwrap();
+
+        let shared = transport.shared.lock().unwrap().upgrade().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if shared
+                    .channels
+                    .lock()
+                    .unwrap()
+                    .get(&peer_addr)
+                    .is_some_and(|ch| ch.lock().unwrap().active)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("inbound punch listener socket should activate");
+
+        let custom = TcpTransport::address(peer_addr);
+        // Before commit, an unrelated shared connection (202) cannot send
+        // ordinary application data over an uncommitted punch-listener circuit.
+        assert_eq!(
+            shared.path_qualification(&custom, 202),
+            CustomPathQualification::ValidationOnly
+        );
+
+        // Once connection 101 commits the verified circuit, it becomes a normal
+        // shared transport channel (`established_data = true, from_punch_listener = false`)
+        // for subsequent shared connections (202) as well.
+        PendingTcpPath {
+            shared: shared.clone(),
+            connection_id: 101,
+            peer: peer_addr,
+            local_opens: false,
+            committed: false,
+        }
+        .commit();
+        assert_eq!(
+            shared.path_qualification(&custom, 202),
+            CustomPathQualification::Unguarded
+        );
+        let channel = shared
+            .channels
+            .lock()
+            .unwrap()
+            .get(&peer_addr)
+            .cloned()
+            .unwrap();
+        let guard = channel.lock().unwrap();
+        assert!(guard.established_data);
+        assert!(!guard.from_punch_listener);
     }
 }

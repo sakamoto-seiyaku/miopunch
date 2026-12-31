@@ -592,6 +592,7 @@ impl ActiveRelayActor {
                     let Some(at) = pending else { return BackoffWake::Shutdown; };
                     self.note_demand(at);
                     if parked_idle {
+                        self.unavailable.send_replace(false);
                         return BackoffWake::Retry;
                     }
                 }
@@ -652,6 +653,7 @@ impl ActiveRelayActor {
         ));
         self.my_relay
             .set_status(&self.url, RelayConnectionState::Connecting);
+        self.unavailable.send_replace(false);
         let client = match self.run_dialing().instrument(info_span!("dialing")).await {
             Some(Ok(client)) => client,
             Some(Err(err)) => {
@@ -1294,6 +1296,9 @@ pub(super) struct RelayActor {
     known_relay_tokens: BTreeMap<RelayUrl, Option<RelayAuthToken>>,
     /// Failed home relay timestamps for bounded failover cooldown hysteresis.
     failed_homes: BTreeMap<RelayUrl, Instant>,
+    /// Most recent allowed relay candidate reported by net_report, used to resume
+    /// Home Relay selection if `home_relay_signaling_enabled` is toggled back on.
+    last_report_home: Option<RelayUrl>,
     /// The tasks for the [`ActiveRelayActor`]s in `active_relays` above.
     active_relay_tasks: JoinSet<()>,
     cancel_token: CancellationToken,
@@ -1466,6 +1471,7 @@ pub(crate) struct HomeRelayWatch {
     inner: Watchable<Option<RelayStatus>>,
     all: Watchable<BTreeMap<RelayUrl, RelayStatus>>,
     relay_map_updates: Arc<watch::Sender<u64>>,
+    signaling_enabled: Arc<AtomicBool>,
 }
 
 impl Default for HomeRelayWatch {
@@ -1475,6 +1481,7 @@ impl Default for HomeRelayWatch {
             inner: Watchable::new(None),
             all: Watchable::new(BTreeMap::new()),
             relay_map_updates: Arc::new(relay_map_updates),
+            signaling_enabled: Arc::new(AtomicBool::new(true)),
         }
     }
 }
@@ -1541,6 +1548,20 @@ impl HomeRelayWatch {
             .send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 
+    pub(crate) fn signaling_enabled(&self) -> bool {
+        self.signaling_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn set_signaling_enabled(&self, enabled: bool) {
+        let prev = self
+            .signaling_enabled
+            .swap(enabled, std::sync::atomic::Ordering::AcqRel);
+        if prev != enabled {
+            self.notify_relay_map_change();
+        }
+    }
+
     fn subscribe_relay_map_change(&self) -> watch::Receiver<u64> {
         self.relay_map_updates.subscribe()
     }
@@ -1578,9 +1599,14 @@ impl RelayActor {
             known_relay_urls,
             known_relay_tokens,
             failed_homes: BTreeMap::new(),
+            last_report_home: None,
             active_relay_tasks: JoinSet::new(),
             cancel_token,
         }
+    }
+
+    fn home_relay_signaling_enabled(&self) -> bool {
+        self.config.my_relay.signaling_enabled()
     }
 
     fn relay_transport_allowed(&self, url: &RelayUrl) -> bool {
@@ -1672,7 +1698,9 @@ impl RelayActor {
 
         // Independent observation permission must not be a prerequisite for
         // registering an allowed relay. Reports may improve it later.
-        if let Some(url) = self.config.initial_home.clone() {
+        if self.home_relay_signaling_enabled()
+            && let Some(url) = self.config.initial_home.clone()
+        {
             self.config
                 .my_relay
                 .set(url.clone(), RelayConnectionState::Connecting);
@@ -1693,6 +1721,15 @@ impl RelayActor {
                         self.failed_homes.remove(url);
                     }
                     self.prune_expired_failed_homes(now);
+                    if !self.home_relay_signaling_enabled() {
+                        home_retry.as_mut().set_none();
+                        home_backoff = Self::build_home_failover_backoff();
+                        if self.config.my_relay.get().is_some() {
+                            self.config.my_relay.clear();
+                            self.set_home_relay(None).await;
+                        }
+                        continue;
+                    }
                     if sync.home_removed || !sync.updated_urls.is_empty() {
                         home_retry.as_mut().set_none();
                         home_backoff = Self::build_home_failover_backoff();
@@ -1744,16 +1781,35 @@ impl RelayActor {
                                 self.set_home_relay(Some(candidate.clone())).await;
                             }
                         }
-                    } else if self.config.resource_policy.independent_uses
-                        && let Some(next) = self.pick_allowed_relay(now)
-                    {
-                        self.config
-                            .my_relay
-                            .set(next.clone(), RelayConnectionState::Connecting);
-                        self.set_home_relay(Some(next)).await;
+                    } else {
+                        let resumed = if self.config.resource_policy.independent_uses
+                            || self.config.initial_home.is_some()
+                        {
+                            self.pick_allowed_relay(now)
+                        } else {
+                            self.last_report_home
+                                .as_ref()
+                                .filter(|url| {
+                                    self.config.relay_map.contains(url)
+                                        && self.relay_transport_allowed(url)
+                                        && !self.is_in_failover_cooldown(url, now)
+                                })
+                                .cloned()
+                                .or_else(|| self.pick_allowed_relay(now))
+                        };
+                        if let Some(next) = resumed {
+                            self.config
+                                .my_relay
+                                .set(next.clone(), RelayConnectionState::Connecting);
+                            self.set_home_relay(Some(next)).await;
+                        }
                     }
                 }
                 _ = home_status.updated(), if self.config.initial_home.is_some() || self.config.my_relay.get().is_some() => {
+                    if !self.home_relay_signaling_enabled() {
+                        home_retry.as_mut().set_none();
+                        continue;
+                    }
                     let now = Instant::now();
                     self.prune_expired_failed_homes(now);
                     if let Some(status) = home_status.get() {
@@ -1786,6 +1842,9 @@ impl RelayActor {
                 }
                 _ = &mut home_retry, if home_retry.is_some() => {
                     home_retry.as_mut().set_none();
+                    if !self.home_relay_signaling_enabled() {
+                        continue;
+                    }
                     let now = Instant::now();
                     self.prune_expired_failed_homes(now);
                     let cur_url = self.config.my_relay.get().map(|s| s.url().clone());
@@ -2022,6 +2081,14 @@ impl RelayActor {
                 }
                 best.map(|(_, _, url)| url)
             });
+        self.last_report_home = report_candidate.clone();
+        if !self.home_relay_signaling_enabled() {
+            if self.config.my_relay.get().is_some() {
+                self.config.my_relay.clear();
+                self.set_home_relay(None).await;
+            }
+            return;
+        }
 
         let prev_active = prev.as_ref().filter(|status| {
             (status.is_connected() || status.is_connecting())
@@ -3528,6 +3595,130 @@ mod tests {
             matches!(promoted, Ok(ActiveRelayMessage::SetHomeRelay(true))),
             "expected promotion to custom_high, got {promoted:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn home_relay_signaling_disabled_suppresses_home_residency_and_allows_toggle_and_data_relay()
+    {
+        let relay_a: RelayUrl = "https://relay-a.example.com".parse().unwrap();
+        let relay_b: RelayUrl = "https://relay-b.example.com".parse().unwrap();
+        let peer = SecretKey::from_bytes(&[11u8; 32]).public();
+        let secret_key = SecretKey::from_bytes(&[12u8; 32]);
+        let relay_map = RelayMap::from_iter([relay_a.clone(), relay_b.clone()]);
+        let my_relay = super::HomeRelayWatch::default();
+        my_relay.set_signaling_enabled(false);
+
+        let config = Config {
+            initial_home: Some(relay_a.clone()),
+            resource_policy: crate::endpoint::RelayResourcePolicy::default(),
+            my_relay: my_relay.clone(),
+            secret_key,
+            dns_resolver: DnsResolver::new(),
+            proxy_url: None,
+            min_protocol_version: crate::RelayProtocolVersion::OLDEST,
+            ipv6_reported: Arc::new(AtomicBool::new(false)),
+            tls_config: CaTlsConfig::insecure_skip_verify()
+                .client_config(default_provider())
+                .expect("infallible"),
+            metrics: Default::default(),
+            relay_map,
+        };
+        let (recv_tx, _recv_rx) = mpsc::channel(4);
+        let cancel_token = CancellationToken::new();
+        let mut actor = RelayActor::new(config, recv_tx, cancel_token.clone());
+
+        // Pre-populate handles so we can assert SetHomeRelay notifications without dialing.
+        let (inbox_a_tx, mut inbox_a_rx) = mpsc::channel(8);
+        let (prio_a_tx, _prio_a_rx) = mpsc::channel(4);
+        let (dg_a_tx, _dg_a_rx) = mpsc::channel(4);
+        let (_unavail_a_tx, unavail_a_rx) = tokio::sync::watch::channel(false);
+        actor.active_relays.insert(
+            relay_a.clone(),
+            ActiveRelayHandle {
+                inbox_addr: inbox_a_tx,
+                prio_inbox_addr: prio_a_tx,
+                datagrams_send_queue: dg_a_tx,
+                unavailable: unavail_a_rx,
+                stop_token: CancellationToken::new(),
+                auth_token: None,
+            },
+        );
+        let (inbox_b_tx, _inbox_b_rx) = mpsc::channel(8);
+        let (prio_b_tx, _prio_b_rx) = mpsc::channel(4);
+        let (dg_b_tx, _dg_b_rx) = mpsc::channel(4);
+        let (_unavail_b_tx, unavail_b_rx) = tokio::sync::watch::channel(false);
+        actor.active_relays.insert(
+            relay_b.clone(),
+            ActiveRelayHandle {
+                inbox_addr: inbox_b_tx,
+                prio_inbox_addr: prio_b_tx,
+                datagrams_send_queue: dg_b_tx,
+                unavailable: unavail_b_rx,
+                stop_token: CancellationToken::new(),
+                auth_token: None,
+            },
+        );
+
+        // 1. Network change report while signaling is disabled must leave my_relay == None.
+        let mut report = Report::default();
+        report.preferred_relay = Some(relay_a.clone());
+        actor.on_network_change(report).await;
+        assert!(
+            my_relay.get().is_none(),
+            "home relay must stay None when home_relay_signaling_enabled is false"
+        );
+        assert!(
+            inbox_a_rx.try_recv().is_err(),
+            "must not send SetHomeRelay(true) while home relay signaling is disabled"
+        );
+
+        // 2. On-demand DataRelay route resolution still succeeds while signaling is disabled.
+        let route = actor
+            .resolve_send_route(relay_b.clone(), peer, None)
+            .await
+            .expect("on-demand DataRelay must remain usable when Home Relay signaling is off");
+        assert_eq!(route.url, relay_b);
+
+        // 3. Run the actor loop: startup must NOT dial initial_home while disabled.
+        let (msg_tx, msg_rx) = mpsc::channel(8);
+        let task = tokio::spawn(actor.run(msg_rx));
+        tokio::task::yield_now().await;
+        assert!(
+            my_relay.get().is_none(),
+            "startup must suppress initial_home when signaling is disabled"
+        );
+
+        // 4. Toggling signaling back to `true` immediately resumes Home Relay selection.
+        my_relay.set_signaling_enabled(true);
+        let enabled_msg = tokio::time::timeout(Duration::from_secs(2), inbox_a_rx.recv())
+            .await
+            .expect("expected SetHomeRelay(true) after re-enabling signaling");
+        assert!(
+            matches!(enabled_msg, Some(ActiveRelayMessage::SetHomeRelay(true))),
+            "expected SetHomeRelay(true) on relay_a, got {enabled_msg:?}"
+        );
+        assert_eq!(
+            my_relay.get().as_ref().map(|s| s.url().clone()),
+            Some(relay_a.clone())
+        );
+
+        // 5. Toggling signaling back to `false` clears my_relay and demotes the home handle.
+        my_relay.set_signaling_enabled(false);
+        let demoted_msg = tokio::time::timeout(Duration::from_secs(2), inbox_a_rx.recv())
+            .await
+            .expect("expected SetHomeRelay(false) after disabling signaling");
+        assert!(
+            matches!(demoted_msg, Some(ActiveRelayMessage::SetHomeRelay(false))),
+            "expected SetHomeRelay(false) on relay_a, got {demoted_msg:?}"
+        );
+        assert!(
+            my_relay.get().is_none(),
+            "my_relay must clear immediately when signaling is toggled off"
+        );
+
+        drop(msg_tx);
+        cancel_token.cancel();
+        let _ = task.await;
     }
 }
 

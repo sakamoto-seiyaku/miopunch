@@ -82,6 +82,11 @@ fn https_observer_target(observer: &iroh::RelayUrl) -> Option<(String, String)> 
 }
 
 pub(crate) trait ObservationEndpoint: Sync {
+    fn route_observation_source(
+        &self,
+        configured: SocketAddr,
+        destination: SocketAddr,
+    ) -> io::Result<SocketAddr>;
     fn binding_route_generation(
         &self,
         source: SocketAddr,
@@ -101,6 +106,13 @@ pub(crate) trait ObservationEndpoint: Sync {
 macro_rules! observation_endpoint {
     ($ty:ty) => {
         impl ObservationEndpoint for $ty {
+            fn route_observation_source(
+                &self,
+                configured: SocketAddr,
+                destination: SocketAddr,
+            ) -> io::Result<SocketAddr> {
+                <$ty>::route_direct_binding(self, configured, destination)
+            }
             fn binding_route_generation(
                 &self,
                 source: SocketAddr,
@@ -228,9 +240,7 @@ async fn observe_with_source(
         };
         let mut source = source.unwrap_or(listener);
         if source.ip().is_unspecified() {
-            let route = std::net::UdpSocket::bind((source.ip(), 0))?;
-            route.connect(destination)?;
-            source.set_ip(route.local_addr()?.ip());
+            source = endpoint.route_observation_source(source, destination)?;
         }
         if iroh::address_scope::is_link_local_ipv6_route_mismatch(source.ip(), destination.ip()) {
             return Err(io::Error::new(
@@ -309,7 +319,12 @@ async fn observe_with_source(
             require_live_stream: !is_https,
         })
     };
-    let result = tokio::time::timeout(Duration::from_secs(3), async {
+    let per_ip_timeout = if https_observer_target(observer).is_some() {
+        Duration::from_millis(2600)
+    } else {
+        Duration::from_secs(3)
+    };
+    let result = tokio::time::timeout(per_ip_timeout, async {
         tokio::select! {
             _ = request.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "TCP STUN query superseded")),
             result = operation => result,

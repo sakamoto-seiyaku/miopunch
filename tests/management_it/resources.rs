@@ -1416,7 +1416,7 @@ async fn default_lan_discovery_publishes_and_local_disclosure_choices_are_respec
     assert!(!bundled.member_data_relay_disabled);
     assert!(bundled.disabled_uses.is_empty());
     assert_eq!(bundled.relay_map(ResourceUse::DataRelay).unwrap().len(), 4);
-    assert_eq!(bundled.udp_stun_resources().len(), 2);
+    assert_eq!(bundled.udp_stun_resources().len(), 4);
     assert_eq!(bundled.tcp_stun_resources().len(), 1);
     bundled.replacement = Some(Vec::new());
     bundled.port_mapping = PortMapping::disabled();

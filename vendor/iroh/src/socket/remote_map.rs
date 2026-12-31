@@ -1,9 +1,9 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     future::poll_fn,
     hash::Hash,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     task::{Context, Poll, Waker, ready},
 };
 
@@ -84,6 +84,54 @@ pub(crate) struct RemoteMap {
     tasks: Tasks,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct InFlightCustomHandshakes {
+    active_counts: HashMap<CustomAddr, usize>,
+    deferred_abandon: HashSet<CustomAddr>,
+}
+
+#[derive(Debug)]
+pub(crate) struct CustomHandshakeGuard {
+    mapped_addrs: MappedAddrs,
+    addrs: Vec<CustomAddr>,
+}
+
+impl Drop for CustomHandshakeGuard {
+    fn drop(&mut self) {
+        let mut to_abandon = Vec::new();
+        {
+            let mut state = self
+                .mapped_addrs
+                .in_flight_custom_handshakes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for addr in &self.addrs {
+                let became_zero = match state.active_counts.get_mut(addr) {
+                    Some(count) if *count > 1 => {
+                        *count -= 1;
+                        false
+                    }
+                    Some(_) => {
+                        state.active_counts.remove(addr);
+                        true
+                    }
+                    None => false,
+                };
+                if became_zero && state.deferred_abandon.remove(addr) {
+                    to_abandon.push(addr.clone());
+                }
+            }
+        }
+        if let Some(senders) = &self.mapped_addrs.custom_route_senders {
+            for addr in &to_abandon {
+                for sender in senders {
+                    sender.path_abandoned(addr);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MappedAddrs {
     #[cfg(not(wasm_browser))]
@@ -96,6 +144,9 @@ pub(crate) struct MappedAddrs {
     pub(super) custom_addrs: AddrMap<CustomAddr, CustomMappedAddr>,
     /// None only for synthetic path contexts; real sockets supply their senders.
     pub(super) custom_route_senders: Option<Vec<Arc<dyn transports::custom::CustomSender>>>,
+    /// Reference-counted in-flight QUIC handshakes (`Connecting` / `Accepting`)
+    /// using custom carriers before `AddConnection` registers `ConnectionState`.
+    pub(super) in_flight_custom_handshakes: Arc<Mutex<InFlightCustomHandshakes>>,
 }
 
 impl MappedAddrs {
@@ -129,7 +180,41 @@ impl MappedAddrs {
         })
     }
 
+    pub(crate) fn acquire_custom_handshake(
+        &self,
+        mut addrs: Vec<CustomAddr>,
+    ) -> Option<CustomHandshakeGuard> {
+        if self.custom_route_senders.is_none() || addrs.is_empty() {
+            return None;
+        }
+        let mut seen = HashSet::with_capacity(addrs.len());
+        addrs.retain(|addr| seen.insert(addr.clone()));
+        if addrs.is_empty() {
+            return None;
+        }
+        {
+            let mut state = self
+                .in_flight_custom_handshakes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for addr in &addrs {
+                *state.active_counts.entry(addr.clone()).or_insert(0) += 1;
+            }
+        }
+        Some(CustomHandshakeGuard {
+            mapped_addrs: self.clone(),
+            addrs,
+        })
+    }
+
     pub(crate) fn notify_custom_path_associated(&self, address: &CustomAddr) {
+        {
+            let mut state = self
+                .in_flight_custom_handshakes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.deferred_abandon.remove(address);
+        }
         if let Some(senders) = &self.custom_route_senders {
             for sender in senders {
                 sender.path_associated(address);
@@ -138,6 +223,17 @@ impl MappedAddrs {
     }
 
     pub(crate) fn notify_custom_path_abandoned(&self, address: &CustomAddr) {
+        {
+            let mut state = self
+                .in_flight_custom_handshakes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if state.active_counts.get(address).copied().unwrap_or(0) > 0 {
+                state.deferred_abandon.insert(address.clone());
+                return;
+            }
+            state.deferred_abandon.remove(address);
+        }
         if let Some(senders) = &self.custom_route_senders {
             for sender in senders {
                 sender.path_abandoned(address);
@@ -360,12 +456,15 @@ struct Tasks {
     /// The path selector used by all [`RemoteStateActor`]s spawned by this map.
     path_selector: Arc<dyn PathSelector>,
     connection_path_selector: Option<Arc<dyn ConnectionPathSelector>>,
+    /// Whether physical uplinks are preferred over third-party system VPN/TUN routes.
+    physical_egress_preferred: Arc<AtomicBool>,
     /// The tracing span for this endpoint, to be used as parent span for `RemoteStateActor` tasks.
     span: Span,
 }
 
 impl RemoteMap {
     /// Creates a new [`RemoteMap`].
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         metrics: Arc<SocketMetrics>,
         local_direct_addrs: n0_watcher::Direct<BTreeSet<DirectAddr>>,
@@ -374,6 +473,7 @@ impl RemoteMap {
         shutdown_token: CancellationToken,
         path_selector: Arc<dyn PathSelector>,
         connection_path_selector: Option<Arc<dyn ConnectionPathSelector>>,
+        physical_egress_preferred: Arc<AtomicBool>,
         span: Span,
     ) -> Self {
         Self {
@@ -390,6 +490,7 @@ impl RemoteMap {
                 poll_cleanup_waker: None,
                 path_selector,
                 connection_path_selector,
+                physical_egress_preferred,
                 span,
             },
         }
@@ -556,6 +657,7 @@ impl Tasks {
             self.address_lookup.clone(),
             self.path_selector.clone(),
             self.connection_path_selector.clone(),
+            self.physical_egress_preferred.clone(),
         )
         .start(
             initial_msgs,
@@ -805,6 +907,7 @@ mod tests {
             shutdown_token.clone(),
             Arc::new(BiasedRttPathSelector::default()),
             None,
+            Arc::new(AtomicBool::new(true)),
             Span::none(),
         );
         let guards = (

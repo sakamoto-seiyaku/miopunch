@@ -7,7 +7,9 @@
 
 use std::{collections::BTreeSet, rc::Rc};
 
-use miocube_types::{NodeId, VerifyingKeyId, host_ipc::LocalApiSecret};
+use miocube_types::{
+    NodeId, VerifyingKeyId, host_ipc::LocalApiSecret, network_policy::LocalEgressMode,
+};
 use nsh_base::{button, input};
 use nsh_core::{
     Color,
@@ -3347,8 +3349,7 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                             ui.send(Action::SaveLocalNetworkPrefs(
                                                 LocalNetworkPrefs {
                                                     listen_port: next_port,
-                                                    pause_member_relay_on_metered: cur
-                                                        .pause_member_relay_on_metered,
+                                                    ..cur
                                                 },
                                             ));
                                             port_error.set(None);
@@ -3371,8 +3372,7 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                                             ui.send(Action::SaveLocalNetworkPrefs(
                                                 LocalNetworkPrefs {
                                                     listen_port: None,
-                                                    pause_member_relay_on_metered: cur
-                                                        .pause_member_relay_on_metered,
+                                                    ..cur
                                                 },
                                             ));
                                             port_error.set(None);
@@ -3417,8 +3417,51 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
                 move |next| {
                     let cur = local_prefs.get_untracked();
                     ui.send(Action::SaveLocalNetworkPrefs(LocalNetworkPrefs {
-                        listen_port: cur.listen_port,
                         pause_member_relay_on_metered: next,
+                        ..cur
+                    }));
+                },
+                p,
+            )),
+    );
+
+    let egress_mode_card = m3_card(ExpressivePos::Middle, p).child(
+        m3_row_shell()
+            .child(
+                view()
+                    .flex_row()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(m3_icon_badge(UiIcon::Network, p))
+                    .child(
+                        view()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .gap(px(2.0))
+                            .child(m3_item_title("优先直连物理网卡", p))
+                            .child(
+                                text("优先经物理网卡直连与探测，绕过系统全局 VPN。")
+                                    .text_size(px(12.0))
+                                    .text_color(p.text_2),
+                            ),
+                    ),
+            )
+            .child(m3_switch(
+                Some(SharedString::from("优先直连物理网卡")),
+                move || local_prefs.get().egress_mode.prefers_physical_uplink(),
+                false,
+                move |next| {
+                    let cur = local_prefs.get_untracked();
+                    ui.send(Action::SaveLocalNetworkPrefs(LocalNetworkPrefs {
+                        egress_mode: if next {
+                            LocalEgressMode::PhysicalPreferred
+                        } else {
+                            LocalEgressMode::StrictSystemTunnel
+                        },
+                        ..cur
                     }));
                 },
                 p,
@@ -3549,6 +3592,7 @@ fn relay_page(ui: Ui, p: UiPalette) -> AnyElement {
             m3_group()
                 .child(local_port_card)
                 .child(metered_pause_card)
+                .child(egress_mode_card)
                 .child(member_relay_card)
                 .child(status_card),
         );

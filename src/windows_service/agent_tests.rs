@@ -2407,14 +2407,15 @@ async fn reconfigure_remains_sticky_when_a_new_idr_replaces_the_queued_idr() {
         .unwrap()
     );
 
-    for seq in 2..=5u64 {
+    let replacement_seq = (crate::windows_service::agent_protocol::P3_VIDEO_CAPACITY + 2) as u64;
+    for seq in 2..=replacement_seq {
         assert!(
             tx.send_p3_video_frame(AgentVideoFrame {
                 stream_id: 1,
                 frame: Frame {
                     sequence: seq,
                     capture_us: seq * 1000,
-                    random_access: seq == 5,
+                    random_access: seq == replacement_seq,
                     data: vec![seq as u8; 128],
                 },
                 reconfigured: false,
@@ -2459,7 +2460,7 @@ async fn reconfigure_remains_sticky_when_a_new_idr_replaces_the_queued_idr() {
     let idr = &frames[0];
     assert!(idr.reconfigured);
     assert!(idr.media.frame.random_access);
-    assert_eq!(idr.media.frame.sequence, 5);
+    assert_eq!(idr.media.frame.sequence, replacement_seq);
     assert_eq!(idr.media.scope.epoch, 1);
 }
 
