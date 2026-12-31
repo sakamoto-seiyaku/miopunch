@@ -4257,11 +4257,21 @@ async fn notification_acl_and_status_round_trip_through_the_cli() {
             .lines()
             .find(|line| line.starts_with("notifications"))
             .unwrap();
+        // Subtractive ACL (`members: true` when enabled via `acl service ... on`):
+        // `deny` records an explicit exclusion; `allow` clears that exclusion without
+        // storing a redundant explicit allow entry.
         let expected_rule = format!("{peer}:{rule}");
-        assert_eq!(
-            row.split_whitespace().collect::<Vec<_>>(),
-            ["notifications", state, expected_rule.as_str()]
-        );
+        if rule == "deny" {
+            assert_eq!(
+                row.split_whitespace().collect::<Vec<_>>(),
+                ["notifications", state, expected_rule.as_str()]
+            );
+        } else {
+            assert_eq!(
+                row.split_whitespace().collect::<Vec<_>>(),
+                ["notifications", state]
+            );
+        }
         let (exit, json) = run_local_cli(server, "acl show --json").await;
         assert_eq!(exit, 0);
         let acl: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -4272,7 +4282,11 @@ async fn notification_acl_and_status_round_trip_through_the_cli() {
             .find(|row| row["service"] == "notifications")
             .unwrap();
         assert_eq!(row["enabled"], state == "on");
-        assert_eq!(row["peer_rules"][peer.as_str()], rule == "allow");
+        if rule == "deny" {
+            assert_eq!(row["peer_rules"][peer.as_str()], false);
+        } else {
+            assert!(row["peer_rules"].get(peer.as_str()).is_none());
+        }
 
         let (exit, json) = run_local_cli(server, "status --json").await;
         assert_eq!(exit, 0);
