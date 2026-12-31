@@ -1,7 +1,7 @@
 # Windows 路线 2（Parsec 风格 `LocalSystem` 服务 + Session N `SYSTEM` DesktopAgent + User UI）一手技术调研
 
 > 日期：2026-12-08  
-> 关联规格与决策：`docs/specs/client/hosts.md`、`docs/specs/services/input.md`、`docs/specs/services/stream.md`、`docs/adr/0025-desktop-stream-session-and-input-arbitration.md`、`docs/adr/0027-parsec-aligned-desktop-stream-pipeline.md`  
+> 关联决策：`docs/adr/0025-desktop-stream-session-and-input-arbitration.md`、`docs/adr/0027-parsec-aligned-desktop-stream-pipeline.md`、`docs/adr/0028-windows-service-desktop-agent-and-user-companion.md`  
 > 目标：为 MioCube Win-Win **Step 2**（解决锁屏／UAC 桌面采集 `0x80070005`、管理员窗口 UIPI 键鼠拦截、开机无人值守联网与锁屏唤醒）提供经 Microsoft Learn 一手文档、成熟开源实现（Chromium Remote Desktop / Sunshine / RustDesk / Deskflow）与本仓库代码实证支撑的架构与风险清单。
 
 ---

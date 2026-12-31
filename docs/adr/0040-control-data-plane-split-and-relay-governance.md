@@ -1,42 +1,31 @@
-# ADR-0040：控制面与数据面解耦、分级中继角色及全网签名治理
+# ADR-0040：控制面与数据面解耦、三平面用户有序优先级主导及全网签名治理
 
 Status: accepted
-Date: 2026-12-25
+Date: 2026-12-31
 
 ## 背景与问题（Context）
 
-当用户希望完全脱离官方公共中继、部署自建高带宽转发节点或运行纯 P2P 广域网直连时，旧有单层中继假设暴露出三类结构性缺陷：一是地址观察／打洞信令与大流量数据中继耦合，关掉外部中继就会顺带丧失广域网打洞协调能力；二是只靠外部 `iroh-relay` 迫使自建用户准备公网域名与 HTTPS 证书，而只靠网内普通节点又无法覆盖浏览器 WSS 与 HTTPS 443 穿透；三是如果允许单台设备按对端局部拒走某个中继，极易出现双端可用中继交集为空的控制面与数据面死锁。
+当用户希望脱离第三方公共中继、自建无域名高带宽转发节点、将 `MQTT`／`IRC` 设为首选或唯一信令，或运行零外部转发的纯 P2P 直连网络时，耦合式网络配置会暴露出四类结构性缺陷：一是把地址观察、~2 KB 打洞信令与大流量数据中继绑在一起，关掉外部数据中继即丧失广域网打洞协调能力；二是若代码暗自把 `MQTT`／`IRC` 硬编码为“永久常驻却永远排在 `iroh-relay` 之后”或把数据中继写死为不可重排的固定层级，既在空闲态浪费 7×24h 外部 TCP 连接，又会违背用户显式调整的优先级甚至在删除 `iroh-relay` 后失联；三是只靠外部 `iroh-relay` 迫使自建者准备域名与 TLS 证书；四是允许单机按对端局部拉黑某个中继会导致双端可用中继交集为空的死锁。
 
 ## 决策（Decision）
 
-1. **第一刀——控制面（Observation & Signaling）与数据面（DataRelay）解耦**：
-   - 地址观察采用扁平统一可编辑列表（同层涵盖 HTTP/3 & HTTP/1.1 Obs、QAD 与 STUN，不设繁琐内部分类开关）；仅获单目标 IP 时允许 1 样本平滑降级基础直连打洞，具备 2+ 异构目标 IP 时自动启用对称 NAT 步长预测；
-   - 微字节级加密打洞协调信令与高带宽业务 `DataRelay` 彻底分离。关闭全部外部 `DataRelay` 即可获得纯粹且能协调广域网打洞的 Pure P2P 数据面，无需暴露互斥的“4 模式单选开关”。
-2. **第二刀——外部盲中继与网内三档成员中继并存，确立 `P0 → P3` 四级选路瀑布**：
-   - **外部盲中继（`External Relay`）**：零成员身份的 `iroh-relay`，承载浏览器宿主与 HTTPS 443 严苛穿透，支持独立 `auth_token`（严禁拼入公开 `RelayUrl`）；
-   - **网内成员转发三档角色**：① `Dedicated Relay Peer`（管理员指定的专职大带宽节点，支持固定端口／公网提示与常驻热会话，免域名与 TLS 证书门槛直接转发原始 QUIC UDP 数据报，并支持可选 `relay-only` 业务隔离，不继承 `members: true` 访问权）；② `Opportunistic Member Relay`（普通桌面成员默认开启机会中继，延续 [ADR-0023](0023-default-member-data-relay.md)）；③ `No Relay`（移动／计量网络默认关闭）；
-   - **统一选路阶梯**：`P0 Direct（物理 LAN mDNS > 公网直连）→ P1 Dedicated Relay Peer 与自建外部 Relay（按 RTT／吞吐择优）→ P2 普通成员机会中继 → P3 官方公共兜底 Relay`。
-3. **第三刀——全网签名治理收口，明确否决单端局部拒走开关**：
-   - 地址观察列表、自建外部 Relay、专职中继 Peer 指派及 `P2 / P3` 启用策略均由创世／管理员经 p2panda 签名全网下发（彻底禁用 `P3` 官方兜底前必须执行连通性预检，邀请码打包当前生效引导快照）；单机只保留本地监听端口与本机流量计费转发豁免；
-   - **明确否决“单 peer 拒走某中继”的局部配置**：根除成员间中继集合交集为空导致的失联死锁。
+1. **控制面（`Observation` + `Signaling`）与数据面（`DataRelay`）三平面正交解耦**：
+   - 将**地址观察（`policy.observation`）**、**轻量加密协调信令（`policy.signaling`）**与**高带宽业务数据中继（`policy.data_relays`）**拆为三张彼此独立的有序策略表。即使关闭或清空全部外部 `DataRelay`，节点仍可依托观察与信令完成纯 P2P 广域网直连打洞；任何仅用于 `Signaling` 的入口绝不暗中承载业务数据中继。
+2. **三张策略表均以用户编排顺序为唯一运行权威，严禁代码硬编码层级反客为主**：
+   - **有序地址观察（`policy.observation`）**：采用同层涵盖 `HttpsObserve`（HTTP/3 及同连接双栈回退）、`IrohQad` 与 `Stun` 的扁平有序列表。**探测必须绑定节点真实打洞 QUIC UDP socket（含 `PhysicalPreferred` 物理上联直绑 socket，见 [ADR-0019](0019-miopunch-application-on-p2panda-and-iroh.md)）并严格按表序依次执行**，按 IPv4/IPv6 地址族收齐足够异构目标 IP 样本即提前止损（单目标 IP 平滑执行基础直连打洞，2+ 异构目标 IP 自动解锁对称 NAT 步长预测），严禁另开临时随机 UDP 端口取样或把排在首位的 `HttpsObserve` 倒置成末位兜底。
+   - **协议中立有序信令与单活外部驻留（`policy.signaling`）**：同表统一编排 `IrohRelay`、`MemberRelay`、`Mqtt` 与 `Irc`（握手安全边界见 [ADR-0039](0039-browser-webrtc-relay-and-wss-fallback.md)）。**被叫驻留**：节点仅在表中排位最高且当前健康的**单一**外部信令入口（`IrohRelay`／`Mqtt`／`Irc`）上维持常驻监听，排位更低的外部信令保持零连接待机（`Idle`），仅当前序入口不可达时才按序激活替补（若 `IrohRelay` 未启用信令或排在健康的 `Mqtt`／`Irc` 之后，则绝不在该 `IrohRelay` 上维持常驻 Home 连接）；已启用的 `MemberRelay` 信令零额外连接复用既有成员会话。**主叫寻址**：严格按 `policy.signaling` 表序阶梯拨号，无论默认排序、`Mqtt`/`Irc` 置顶还是彻底移除 `IrohRelay` 均遵循同一调度规则。
+   - **有序数据中继与跨载体统一 `rank` 择优（`policy.data_relays`）**：当 `P0 Direct`（`PrivateLan > Public`，见 [ADR-0026](0026-symmetric-multipath-ack-and-path-coordination.md)）不可达时，数据中继的首拨建路与后台择优升级**严格服从 `policy.data_relays` 的 0-based `rank` 顺序**，同表统一调度三类载体：① `Dedicated Relay Peer`（管理员指派的网内高带宽节点，支持固定端口／公网提示与热会话，免域名与 TLS 证书直接一跳转发 QUIC UDP，可选 `relay-only` 业务隔离角色以排除正式成员默认 ACL）；② `External Blind Relay`（零成员身份的外部 `iroh-relay`，支撑浏览器 WSS 与 HTTPS 443 穿透，支持独立 `auth_token` 且严禁拼入公开 `RelayUrl`）；③ `Opportunistic Member Relay`（非计量桌面成员一跳转发，严守 [ADR-0023](0023-default-member-data-relay.md) 外层直连不嵌套约束）。严禁因排位更低的信令中继已处于连接态而抢占或阻断更高优先级 `DataRelay` 的拨号与切换；官方默认策略仅提供开箱初始顺序，用户的任意重排与裁剪原样生效。
+3. **全网签名治理收口与单机本地偏好边界**：
+   - `observation`、`signaling`、`data_relays` 与 `Dedicated Relay Peer` 指派由创世／管理员经 p2panda 签名全网一致复制（修改导致无可用联系路径前执行连通性预检，新签发邀请码内嵌当前生效引导快照），**明确否决“单机按对端局部拒走某中继”的碎片开关**以根除交集为空死锁；
+   - 单机本地配置（`LocalNetworkPrefs`）严格限定于本机物理与计费属性：固定监听端口、计量网络豁免替他人转发（`pause_member_relay_on_metered`）以及本机出站物理网卡优选模式（`PhysicalPreferred` 默认／`StrictSystemTunnel`）。
 
 ## 取舍与后果（Consequences & Trade-offs）
 
-- **优势**：以最小概念集同时满足“零证书自建高带宽中继”、“浏览器／443 严苛穿透”与“纯 P2P 零外部流量”三类诉求，且全网配置天然一致、不产生局部交集黑洞。
-- **代价**：中继拓扑变更为全网治理动作，单机无法为特定对端定制例外黑名单；引入 `relay-only` 角色需在服务 ACL 判定中显式排除其 `members: true` 继承。
-- **待界定（TBD）议题指针**（留待后续专项定案，不提前写死）：
-  1. 自建裸公网 IP + 自签 TLS 证书的 SHA-256 指纹钉扎格式、轮换机制及浏览器 WSS 兼容约束；
-  2. 创世根密钥（`anchor.root`）与日常管理员（`Access::Manage`）在关闭 `P3` 官方兜底等治理动作上的权限切线与并发冲突合并细则；
-  3. 自建外部中继 `auth_token` 在 p2panda 复制中的信封加密分发、退网成员吊销轮换及来宾（Guest）访问边界；
-  4. `Dedicated Relay Peer` 默认带宽／并发配额、`relay-only` 在各端设备列表的展示形态，以及设置页「网络中继与控制面」最终 UI 交互。
+- **优势**：一套正交无特例的有序表模型同时覆盖开箱默认、零证书自建高带宽节点、`MQTT`/`IRC` 主信令、无 `iroh-relay` 纯自主拓扑与纯 P2P 直连，且空闲态外部信令连接收敛至最多 1 条、数据路径严格忠于用户优先级。
+- **代价**：控制面与中继列表属于全网治理配置，单台设备不能针对特定对端维护私有中继黑名单；`relay-only` 节点须在服务 ACL 核权时显式排除正式成员默认放行。
+- **待界定（TBD）后续专项议题**：
+  1. 自建裸公网 IP + 自签 TLS 证书外部盲中继的 SHA-256 指纹钉扎、轮换及浏览器 WSS 兼容限制；
+  2. 创世根密钥与日常管理员在裁剪全网兜底信令／中继时的权限切线与并发编辑合并细则；
+  3. 自建外部盲中继 `auth_token` 在签名复制中的加密信封分发、成员移除后的令牌轮换及来宾访问边界；
+  4. `Dedicated Relay Peer` 资源配额与 `relay-only` 设备在各端工作台的展示细节。
 - **一手调研依据**：[自建地址观察（Obs）与数据中继（Relay）架构调研](../research/2026-12-08-self-hosted-obs-and-relay-research.md)。
-
-## 现行规范（Owning Specs）
-
-- [资源许可、维护预算与原生首拨](../specs/network/dial.md)
-- [路径资格、维护与换路](../specs/network/paths.md)
-- [一跳成员数据中继](../specs/network/relay.md)
-- [受限联系与业务放行](../specs/network/contact.md)
-- [共享成员会话、待命与按流分路](../specs/network/session.md)
-- [成员、管理记录与状态复制](../specs/identity/authorization.md)
-- [服务访问、单一 ACL 与限时来宾](../specs/identity/access.md)

@@ -1,6 +1,6 @@
 # MioCube Codebase Map
 
-High-signal navigation map of the repository for agents and reviewers. For behavioral contracts start from [docs/specs/README.md](../specs/README.md); for domain vocabulary see [GLOSSARY.md](../../GLOSSARY.md); for mandatory engineering rules see [CODING_STANDARDS.md](../../CODING_STANDARDS.md).
+High-signal navigation map of the repository for agents and reviewers. For domain vocabulary start from [GLOSSARY.md](../../GLOSSARY.md); for irreversible architectural decisions see [docs/adr/README.md](../adr/README.md); for mandatory engineering rules see [CODING_STANDARDS.md](../../CODING_STANDARDS.md).
 
 ## 1. Top-Level Workspace Layout
 
@@ -18,7 +18,7 @@ High-signal navigation map of the repository for agents and reviewers. For behav
 | `vendor/` | `[patch.crates-io]` forks (11 crates) | 10 workspace vendored transport/sync crates + frozen `js-sys`. See [vendor/PATCH_LEDGER.md](../../vendor/PATCH_LEDGER.md). |
 | `assets/icons/` | Single-source brand icons | 14 filter-free SVGs (`F2` light / `D3` dark / `M2` mono) + `tokens.json`. See [assets/icons/README.md](../../assets/icons/README.md). |
 | `scripts/` | Build, cache, ops & verification drivers | Unified Cargo cache, cross-platform builds, Windows/Linux/Android ops, icon pipeline, legacy Plane wrapper, and docs checks. |
-| `docs/` & `archive/` | Living docs vs. historical archive | Active specs, ADRs, research, evidence summaries, and agent guides under `docs/`; superseded/historical records under [archive/README.md](../../archive/README.md). |
+| `docs/` & `archive/` | Living docs vs. historical archive | Active ADRs, research, evidence summaries, and agent guides under `docs/`; superseded/historical records (including retired static specs) under [archive/README.md](../../archive/README.md). |
 
 ## 2. Main Workspace Crates (`crates/*`)
 
@@ -95,9 +95,8 @@ Entry point: `lib.rs` (APP_ID `org.miocube.onboarding`) and `main.rs` (`host-run
 
 ## 6. Documentation & Archive Map
 
-- `docs/specs/` ([README.md](../specs/README.md)) — Living behavioral specifications across 5 modules (`identity/`, `network/`, `services/`, `client/`, `architecture/`).
-- `docs/adr/` ([README.md](../adr/README.md)) — Flat `NNNN-slug.md` architectural decision records grouped by the same 5 modules.
+- `docs/adr/` ([README.md](../adr/README.md)) — Flat `NNNN-slug.md` architectural decision records grouped by the 5 domain modules (`Identity`, `Network`, `Services`, `Client & Hosts`, `Architecture & Security`).
 - `docs/research/` ([README.md](../research/README.md)) — Primary technical studies (advisory, not product decisions).
-- `docs/evidence/` ([README.md](../evidence/README.md)) — Lightweight baseline summaries and threshold JSONs referenced by active specs/ADRs (bulk raw logs/pcaps/prototypes live on Git branch `archive/evidence-and-prototypes-2026-12-25`).
+- `docs/evidence/` ([README.md](../evidence/README.md)) — Lightweight baseline summaries and threshold JSONs referenced by active ADRs and `vendor/*/UPSTREAM.md` (bulk raw logs/pcaps/prototypes live on Git branch `archive/evidence-and-prototypes-2026-12-25`).
 - `docs/agents/` — Agent workflow contracts: [domain.md](domain.md), [codebase-map.md](codebase-map.md), [issue-tracker.md](issue-tracker.md), [triage-labels.md](triage-labels.md), [wayfinding.md](wayfinding.md), [build-cache.md](build-cache.md).
-- `archive/` ([README.md](../../archive/README.md)) — Superseded ADRs (`archive/adr-superseded/`), 2026 ticket notes (`archive/notes-2026/`), design history, and retired Go/OpenSpec implementations (`archive/legacy-go-openspec-2026-09-28/`).
+- `archive/` ([README.md](../../archive/README.md)) — Superseded ADRs (`archive/adr-superseded/`), retired static specs (`archive/specs-retired-2026-12-31/`), 2026 ticket notes (`archive/notes-2026/`), design history, and retired Go/OpenSpec implementations (`archive/legacy-go-openspec-2026-09-28/`).

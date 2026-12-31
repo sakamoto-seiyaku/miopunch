@@ -55,7 +55,7 @@ Cartographer owns active user stories, release scope (`Project` + `Milestone`), 
 - Standalone long-term Backlog issues live directly under team `MIO` without forcing a Project wrapper.
 - Historical Plane `MIOPUNCH-1..306` records (frozen 2026-12-11) are preserved read-only in `archive/plane-miopunch-export/work-items.json` with migration mappings in `archive/plane-miopunch-export/migration-map.json`.
 
-Use the [module specifications](../specs/README.md) for current behavior and link the owning spec when updating a story. When splitting work, give each ticket a minimal real entry-point check and an early failure check. Use [triage labels](triage-labels.md) when triaging standalone Backlog issues.
+Use [ADRs](../adr/README.md) and [GLOSSARY.md](../../GLOSSARY.md) for architectural constraints and canonical domain vocabulary, and publish feature specs directly to Cartographer (`/to-spec`). When splitting work, give each ticket a minimal real entry-point check and an early failure check. Use [triage labels](triage-labels.md) when triaging standalone Backlog issues.
 
 ## Wayfinding operations
 

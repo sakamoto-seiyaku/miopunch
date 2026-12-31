@@ -22,6 +22,8 @@ FORBIDDEN_LINK_SUBSTRINGS = (
     "prototypes/scheme-2-v3.html",
     "docs/notes/",
     "/notes/2026-",
+    "docs/specs/",
+    "../specs/",
 )
 
 FORBIDDEN_ACTIVE_PHRASES = (
@@ -42,10 +44,14 @@ def collect_active_markdown_files() -> list[Path]:
         p = ROOT / name
         if p.is_file():
             files.append(p)
-    for rel_dir in ("docs", "assets"):
+    for rel_dir in ("docs", "assets", ".agents"):
         base = ROOT / rel_dir
         if base.is_dir():
             files.extend(sorted(base.rglob("*.md")))
+    for rel_readme in ("platform/nsh-onboarding/README.md", "platform/linux/README.md", "platform/browser/README.md"):
+        p = ROOT / rel_readme
+        if p.is_file():
+            files.append(p)
     vendor_dir = ROOT / "vendor"
     if vendor_dir.is_dir():
         files.extend(sorted(vendor_dir.rglob("UPSTREAM.md")))
@@ -173,10 +179,11 @@ def check_matt_and_domain_contracts(errors: list[str]) -> None:
         "docs/agents/issue-tracker.md",
         "docs/agents/triage-labels.md",
         "docs/agents/build-cache.md",
-        "docs/specs/README.md",
-        "docs/specs/client/ui-v4.md",
-        "docs/specs/client/local-api-and-cli.md",
-        "docs/specs/architecture/security.md",
+        "docs/adr/README.md",
+        "docs/adr/0019-miopunch-application-on-p2panda-and-iroh.md",
+        "docs/adr/0020-shared-member-business-connection.md",
+        "docs/adr/0023-default-member-data-relay.md",
+        "docs/adr/0026-symmetric-multipath-ack-and-path-coordination.md",
         "docs/adr/0035-p2panda-signed-network-authority.md",
         "docs/adr/0036-network-secret-and-restricted-admission-boundary.md",
         "docs/adr/0037-genesis-backup-node-replacement-and-migration.md",
@@ -193,6 +200,8 @@ def check_matt_and_domain_contracts(errors: list[str]) -> None:
 
     if (ROOT / "GLOSSARY-MAP.md").exists():
         errors.append("GLOSSARY-MAP.md must not exist (MioCube uses a single root GLOSSARY.md)")
+    if (ROOT / "docs/specs").exists():
+        errors.append("docs/specs/ must not exist on active branch (specs publish to Cartographer via /to-spec)")
     if (ROOT / "docs/prototypes").exists():
         errors.append("docs/prototypes/ must not exist on active branch")
     if (ROOT / "docs/notes").exists():
@@ -201,6 +210,8 @@ def check_matt_and_domain_contracts(errors: list[str]) -> None:
     glossary = (ROOT / "GLOSSARY.md").read_text(encoding="utf-8") if (ROOT / "GLOSSARY.md").is_file() else ""
     if "_Avoid_" not in glossary:
         errors.append("GLOSSARY.md: missing '_Avoid_' forbidden-synonym annotations")
+    if "归属：" in glossary or "src/" in glossary:
+        errors.append("GLOSSARY.md: must contain pure domain definitions only (no '归属：' spec links or 'src/' code paths)")
     for heading in ("Identity", "Network", "Services", "Client", "Architecture"):
         if heading not in glossary:
             errors.append(f"GLOSSARY.md: missing 5-module section heading containing '{heading}'")
@@ -213,8 +224,8 @@ def check_matt_and_domain_contracts(errors: list[str]) -> None:
     if "PRs as a request surface: no." not in issue_tracker:
         errors.append("docs/agents/issue-tracker.md: missing 'PRs as a request surface: no.'")
 
-    # Ensure stale phrases do not remain in active specs, ADRs, or src/desktop_stream.rs header
-    active_check_targets = list((ROOT / "docs/specs").rglob("*.md")) + list((ROOT / "docs/adr").glob("*.md"))
+    # Ensure stale phrases and Owning Specs sections do not remain in active ADRs or src/desktop_stream.rs header
+    active_check_targets = list((ROOT / "docs/adr").glob("*.md"))
     ds_rs = ROOT / "src/desktop_stream.rs"
     if ds_rs.is_file():
         ds_head = "\n".join(ds_rs.read_text(encoding="utf-8").splitlines()[:25])
@@ -224,6 +235,8 @@ def check_matt_and_domain_contracts(errors: list[str]) -> None:
     for p in active_check_targets:
         txt = p.read_text(encoding="utf-8")
         rel = p.relative_to(ROOT)
+        if "Owning Specs" in txt:
+            errors.append(f"{rel}: contains retired 'Owning Specs' section")
         for bad_phrase in FORBIDDEN_ACTIVE_PHRASES:
             if bad_phrase in txt:
                 errors.append(f"{rel}: contains retired phrase '{bad_phrase}'")

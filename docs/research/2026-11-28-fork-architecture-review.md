@@ -4,7 +4,7 @@
 
 审查时首选验证管理记录的提交与发布。同一份成员授权在磁盘和运行时有两个可观察的生效点，取消时序可能让节点持续使用旧视图。下文保留审查时的发现，实施决定和实际验收单列。
 
-下列结论记录 11 月 28 日的实施。现行[状态复制](../specs/identity/authorization.md#大历史分批交付)、[凭证恢复](../specs/identity/genesis.md)和[可靠通道](../specs/network/channel.md)分别维护。
+下列结论记录 11 月 28 日的实施。现行架构决策见 [ADR-0035](../adr/0035-p2panda-signed-network-authority.md) 与 [ADR-0021](../adr/0021-business-channel-continuity.md)。
 
 ## 本次实施决定
 
@@ -103,7 +103,7 @@ RTC 验证调用旧的 start_probe。它给当前物理路径设置持续的同�
 
 **验收入口**　locality 把 ACK 偏好与探测持有者放在一起。leverage 覆盖 RTC 验证和适用的后台检查。用原连接在成功和取消后观察普通 Backup ACK 的回程。
 
-src/rtc_transport.rs:901（历史路径 `../../src/rtc_transport.rs`） · [vendor/iroh/src/socket/remote_map/remote_state.rs:2152](../../vendor/iroh/src/socket/remote_map/remote_state.rs#L2152) · [vendor/iroh/src/socket/remote_map/remote_state.rs:2260](../../vendor/iroh/src/socket/remote_map/remote_state.rs#L2260) · [vendor/noq/src/path.rs:297](../../vendor/noq/src/path.rs#L297) · [vendor/noq-proto/src/connection/mod.rs:3191](../../vendor/noq-proto/src/connection/mod.rs#L3191) · [vendor/noq-proto/src/tests/multipath.rs:3146](../../vendor/noq-proto/src/tests/multipath.rs#L3146) · [原连接回程确认](../specs/network/paths.md#原连接上的修复与回落)
+src/rtc_transport.rs:901（历史路径 `../../src/rtc_transport.rs`） · [vendor/iroh/src/socket/remote_map/remote_state.rs:2152](../../vendor/iroh/src/socket/remote_map/remote_state.rs#L2152) · [vendor/iroh/src/socket/remote_map/remote_state.rs:2260](../../vendor/iroh/src/socket/remote_map/remote_state.rs#L2260) · [vendor/noq/src/path.rs:297](../../vendor/noq/src/path.rs#L297) · [vendor/noq-proto/src/connection/mod.rs:3191](../../vendor/noq-proto/src/connection/mod.rs#L3191) · [vendor/noq-proto/src/tests/multipath.rs:3146](../../vendor/noq-proto/src/tests/multipath.rs#L3146) · [同路径确认与选路协同](../adr/0026-symmetric-multipath-ack-and-path-coordination.md)
 
 ### 增强 UDP 的取消晚于首次观察地址解析
 

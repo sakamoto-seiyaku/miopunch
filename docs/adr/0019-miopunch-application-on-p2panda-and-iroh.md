@@ -1,28 +1,22 @@
-# ADR-0019：MioCube 直接基于修改版 p2panda 与 iroh 构建融合端点
+# ADR-0019：直接基于修改版 p2panda 与 iroh 构建融合端点及物理网卡优选直绑
 
 Status: accepted
-Date: 2026-11-19（2026-12-05 修订）
-Supersedes: ADR-0012（成员联网兼容范围部分，与 ADR-0039 共同接替）
+Date: 2026-12-31
+Supersedes: ADR-0012
 
 ## 背景与问题（Context）
 
-早期版本在上游 `iroh` 外部叠加了一层应用级拨号调度与路径过滤。双层调度在真实多网卡与企业 VPN 环境下暴露出严重摩擦：两套调度器各自争抢拨号预算、上层无法感知底层真实 socket 绑定寿命，且虚拟隧道地址反复抢跑并饿死物理局域网 UDP；与此同时，成员联网的验收对象已收敛至同版 MioCube 与既有中继协议，无需再为无关外部调用方冻结协议栈内部接口。
+在上游 `iroh` 外部另叠应用级拨号器与路径过滤器时，两套调度器会争抢探测预算且上层无法感知底层 socket 的真实接口寿命；当宿主机开启全局企业 VPN 或透明代理 TUN 接管默认路由（`0.0.0.0/0`、`::/0`）及私网路由时，系统默认选路会把地址观察与公私网打洞报文全部塞进虚拟隧道，导致物理公网 IPv4/IPv6 直连饿死与隧道套娃。同时，成员联网的互操作目标已明确为同版 MioCube 与标准中继协议，无需为外部第三方库调用方冻结传输内部接口。
 
 ## 决策（Decision）
 
-1. **直接消费仓库内修改版 `p2panda` 与 `iroh`（含 `noq` / `noq-proto`）**：将原生首拨、本地物理网卡与三级地址作用域（`Address scope`）识别、候选排序、资源预算及单一路径路由状态机集中收口到 `iroh` 融合端点内。
-2. **明确两套上游的兼容边界**：`iroh` / `noq` 面向 MioCube 成员联网演进（含 [ADR-0026](0026-symmetric-multipath-ack-and-path-coordination.md) 同路径确认与双端协同选路），所有改动同步记录在对应 `vendor/*/UPSTREAM.md`；`p2panda` 保持上游库契约兼容以便复用管理与复制语义。
+1. **直接维护仓库内修改版 `iroh`（含 `noq` / `noq-proto` / `netwatch`）与 `p2panda`**：将原生建路、本地 socket 句柄、三级地址作用域识别、候选排序、资源预算及多路径路由状态机统一收口至 `iroh` 融合端点内；`iroh` / `noq` 面向 MioCube 成员联网演进（含 [ADR-0026](0026-symmetric-multipath-ack-and-path-coordination.md)），`p2panda` 保持上游库契约兼容以复用签名日志与因果同步语义。
+2. **本机出站默认物理上联优选（`PhysicalPreferred`），保留严格遵循系统隧道开关（`StrictSystemTunnel`）**：
+   - 默认 `PhysicalPreferred` 下，当检测到第三方 VPN 或代理虚拟网卡劫持默认路由或私网路由时，融合端点直接绑定有网关的物理上联网卡（Wi-Fi／以太网／蜂窝）收发**地址观察（`Obs` / `QAD` / `STUN`）以及 `PrivateLan` 与 `Public`（IPv4/IPv6）直连探测和打洞流量**，并与用户可选的本机固定监听端口协同工作，防止全局 VPN 吞噬公私网直连能力；
+   - 当用户显式在本机启用 `StrictSystemTunnel` 时，关闭物理网卡旁路直绑，严格交由操作系统当前路由表与隧道出口承载全部外发流量。
 
 ## 取舍与后果（Consequences & Trade-offs）
 
-- **优势**：消除双层调度竞态、统一取消与资源寿命管理，能够直接在传输层落实物理局域网优先、同路径 `PATH_ACK` 采样隔离与多 VPN 物理直绑旁路。
-- **代价**：接受长期维护较大规模 vendored fork 的升级与合并成本；上游版本升级须对照 `UPSTREAM.md` 逐项验证补丁语义。
+- **优势**：消除双层调度竞态；开启全局 VPN／代理软件的设备仍能稳定发现真实公网 IPv4/IPv6 映射并建立物理局域网或公网直连，同时为合规强隧道场景保留显式本地开关。
+- **代价**：需长期维护 vendored 传输栈补丁（在 `vendor/PATCH_LEDGER.md` 与各 `UPSTREAM.md` 跟踪）；`PhysicalPreferred` 在多网卡切网时须由融合端点同步维护物理绑定 socket 池的生灭。
 - **调研与实测依据**：[p2panda / iroh 融合架构复盘](../research/2026-11-28-fork-architecture-review.md) · [原生切换验收](../evidence/native-iroh-cutover-155.md) · [网络切换实测](../evidence/native-network-change-205.md)。
-
-## 现行规范（Owning Specs）
-
-- [应用、依赖分工与兼容范围](../specs/architecture/dependencies.md)
-- [路径资格、维护与换路](../specs/network/paths.md)
-- [资源许可、维护预算与原生首拨](../specs/network/dial.md)
-- [增强 UDP 的特征、打法与预算](../specs/network/udp.md)
-- [传输拥塞控制与宿主调度](../specs/architecture/scheduling.md)

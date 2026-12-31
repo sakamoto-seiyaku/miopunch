@@ -9,7 +9,7 @@ Android 提供相机扫码。Windows 可以读取一张二维码图片，或粘�
 批准加入后，在设备列表里验证两端身份与角色。创世设备可以逐项确认任命、
 撤销管理员和移除设备。普通管理员可以发出自己的邀请、批准申请和移除普通成员。
 
-产品宿主与实验覆盖范围见[客户端与宿主](../../docs/specs/client/hosts.md)。
+产品宿主与特权进程边界见 [ADR-0022](../../docs/adr/0022-native-shell-ux.md)、[ADR-0028](../../docs/adr/0028-windows-service-desktop-agent-and-user-companion.md) 与 [ADR-0032](../../docs/adr/0032-android-client-vpn-and-platform-bridges.md)。
 
 ## 构建
 

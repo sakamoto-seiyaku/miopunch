@@ -1,6 +1,6 @@
 # MioCube 技术调研档案
 
-本目录收录支撑架构取舍的一手技术调研与实验分析（遵循 `research` 技能约定）。调研结论不自动构成产品规范；已采纳的行为契约以[模块规范](../specs/README.md)为准，架构取舍见 [ADR](../adr/README.md)。
+本目录收录支撑架构取舍的一手技术调研与实验分析（遵循 `research` 技能约定）。调研结论不自动构成产品决策；已采纳的架构决策见 [ADR](../adr/README.md)，领域术语见 [GLOSSARY.md](../../GLOSSARY.md)，功能规格与交付状态在 Cartographer（`MIO-*`）维护。
 
 ## 现存专题调研
 

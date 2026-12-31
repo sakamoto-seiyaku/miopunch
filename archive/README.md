@@ -1,6 +1,6 @@
 # MioCube archive
 
-Use the [module specifications](../docs/specs/README.md) for current behavior and the [glossary](../GLOSSARY.md) for terms.
+Use the [glossary](../GLOSSARY.md) for canonical domain terms and [ADRs](../docs/adr/README.md) for active architectural decisions. Active user stories and behavioral specs are tracked in Cartographer (`MIO-*`).
 
 ## Design history
 
@@ -14,11 +14,12 @@ These dated records preserve the alternatives considered and the conditions obse
 
 The [design history directory](design-history/) also contains the supporting research and earlier drafts, under their original dates and names. Runtime qualification and reproduction records remain with their [implementation notes](notes-2026/README.md) or under `docs/evidence/`.
 
-## Retired implementations
+## Retired implementations and static specs
 
 - [Earlier POC](_legacy_poc_v0/README.md)
 - [Earlier OpenSpec snapshot](openspec-specs/)
 - [Go/Android prototype, OpenSpec workspace and lab](legacy-go-openspec-2026-09-28/README.md)
+- [Retired 5-module static specs (2026-12-31)](specs-retired-2026-12-31/README.md) — retired upon adopting Matt `domain-modeling` / `to-spec` (`GLOSSARY.md` + `docs/adr/` + Cartographer specs)
 
 ## Superseded ADRs and implementation notes
 

@@ -4,7 +4,7 @@
 
 ## 173 的通道测量与默认值依据
 
-本次测量使用 `ResourceConfig.business_channel` 的 `ChannelPolicy`：恢复窗口 60,000 ms，单通道每方向 256 KiB，节点每方向的基础池 2 MiB。现行各类通道的上限见[通道规范](../specs/network/channel.md)。配置在原节点资源文件保存并由原生节点启动使用。接收窗口随进度交换，允许两端配置不同额度。
+本次测量使用 `ResourceConfig.business_channel` 的 `ChannelPolicy`：恢复窗口 60,000 ms，单通道每方向 256 KiB，节点每方向的基础池 2 MiB（后续按 [ADR-0021](../adr/0021-business-channel-continuity.md) 取消应用层额外配额并交由 QUIC 全权流控）。配置在原节点资源文件保存并由原生节点启动使用。接收窗口随进度交换，允许两端配置不同额度。
 
 在两节点、两个真实应用 socket、自有回环 MQTT 联系和 TCP 数据路径的 debug 测量中，双向各 4 MiB 共 8 MiB 数据逐字节核对通过，耗时 3.5215 秒，合计约 2.38 MB/s。发送保留峰值每节点为 262,144 字节，接收保留峰值为 65,563 字节。整个测试进程的 RSS 从 60,788 KiB 增至 78,600 KiB，后者包含两节点、独立发送/接收数据数组共 16 MiB 和传输运行时。记录在 `/tmp/miopunch-173-rx-green/measure.log`。
 

@@ -10,7 +10,7 @@ description: >-
 
 # MioCube UI v4 设计、原型与跨平台本地化工作流
 
-在起草任何 MioCube UI 方案、HTML 原型或 `platform/nsh-onboarding/src/*_v4.rs` 视图改动前，必须先遵循 [UI v4 产品界面设计铁律](../../../docs/specs/client/ui-v4.md) 与 [CODING_STANDARDS.md §4](../../../CODING_STANDARDS.md)，并按本工作流执行。
+在起草任何 MioCube UI 方案、HTML 原型或 `platform/nsh-onboarding/src/*_v4.rs` 视图改动前，必须先遵循 [CODING_STANDARDS.md §4](../../../CODING_STANDARDS.md)、[ADR-0022](../../../docs/adr/0022-native-shell-ux.md) 及本技能内聚的 UI v4 契约执行。
 
 ## 1. HTML 先行与安全迭代纪律
 
@@ -60,3 +60,8 @@ description: >-
 1. **先锁定后端真实能力与交互骨架**（1 位逻辑/工程守门者给出不可越界清单与极简信息架构），**未定骨架前不堆视觉细节**。
 2. **主画布过「少到不能再少」审校**：由极简产品视角删减一切非首屏必需的文字、按钮、徽章与表头。
 3. **分平台并行本地化精修**：Win11 / macOS / Android / iOS 各设独立评审者，**输入明确约束「不得修改交互逻辑」**；统一回填并做 Playwright 多端浅/暗截图验收后再交付。
+
+## 6. 主题令牌、偏好持久化与单设备串流上限不变量
+
+- **主题与色彩系统（`theme_v4.rs`）**：`AppearanceMode::{System, Light, Dark}` + 6 种 `AccentPreset`（`Cobalt` 默认 `#2563EB`、`Indigo`、`Teal`、`Emerald`、`Amber`、`Slate`）+ `PlatformSkin::{FluentWin11, Material3Android, AppleDesktop}`。业务视图必须消费语义 `UiPalette` 令牌，禁止写死亮色十六进制色值；主按钮与文本在浅色/暗色下均须满足 WCAG 2.1 AA（正文对比度 `>= 4.5:1`）。
+- **界面偏好原子持久化（`ui-preferences.json`）**：保存主题、透镜选择、按 `slot_key:cause_code` 抑制的体检提示与按对端 `NodeId` 绑定的 `PeerStreamCaps`（`max_fps`: 不限/120/60/30/15；`max_bitrate_kbps`: 自动/50M/20M/10M/5M，新建串流时在前端拦截收敛请求上限）。写盘采用同目录临时文件原子替换；Windows 服务伴随模式重定向至 `%LOCALAPPDATA%\MioCube\ui-preferences.json`，严禁触碰 `C:\ProgramData\MioCube` 机器级目录。

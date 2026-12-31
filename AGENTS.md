@@ -11,12 +11,12 @@ paths such as `/home/js/Git/miopunch`.
 
 ### Domain docs
 
-Look up current behavior in the owning [module specification](docs/specs/README.md)
-and canonical vocabulary in the [glossary](GLOSSARY.md). For product UI and hosts,
-start with [UI v4 design laws & contract](docs/specs/client/ui-v4.md) and
-[client and host contracts](docs/specs/client/hosts.md). Read the relevant
-[ADR](docs/adr/README.md) for architectural trade-offs. When changing a term or decision,
-follow the [domain guide](docs/agents/domain.md).
+Look up canonical vocabulary in the [glossary](GLOSSARY.md), irreversible
+architectural trade-offs in [ADRs](docs/adr/README.md), and active behavioral
+specs/stories in Cartographer (`MIO-*`, see [issue-tracker.md](docs/agents/issue-tracker.md)).
+For product UI and hosts, start with [ADR-0022](docs/adr/0022-native-shell-ux.md),
+[CODING_STANDARDS.md §4](CODING_STANDARDS.md), and `.agents/skills/miocube-ui-design/SKILL.md`.
+When changing a term or architectural decision, follow the [domain guide](docs/agents/domain.md).
 
 ### Codebase map & coding standards
 
@@ -50,7 +50,7 @@ follow the [domain guide](docs/agents/domain.md).
   sandbox/swarm boundaries, Windows dual-machine Session-1 verification, and UI v4
   HTML-first prototyping / cross-platform localization craft.
 - **Product UI ironclad laws:** Every lens (Daily, Dev, Mesh, Settings, Day-0) MUST
-  obey [UI v4 design laws](docs/specs/client/ui-v4.md) and
+  obey [ADR-0022](docs/adr/0022-native-shell-ux.md) and
   [CODING_STANDARDS.md §4](CODING_STANDARDS.md): visual restraint over text walls,
   progressive disclosure into native sheets/subpages, strict outbound/inbound separation
   with zero duplication, and **fixed interaction logic across platforms while strictly
