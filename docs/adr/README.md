@@ -15,12 +15,12 @@
 
 ## 2. 网络与路径（Network）
 
-- [ADR-0020 · 同一对成员设备的控制同步与全部业务收敛单条共享 QUIC 连接](0020-shared-member-business-connection.md) — 控制管理同步与全部应用业务共用唯一融合 QUIC 会话，禁止旁路轮询连接，实行就绪门控首拨与离线单调指数退避。
+- [ADR-0020 · 同一对成员设备的控制同步与全部业务收敛单条共享 QUIC 连接](0020-shared-member-business-connection.md) — 控制管理同步与全部应用业务共用唯一融合 QUIC 会话，禁止旁路轮询连接，实行就绪门控首拨、离线单调指数退避及增量入网不中断在途打洞。
 - [ADR-0021 · 可靠业务通道保留原业务对象，健康流交由 QUIC 流控](0021-business-channel-continuity.md) — 数据与控制分流跨短断流保住原 shell、socket 与文件偏移，不叠应用层固定窗口，60 秒有界恢复窗内接回原对象。
 - [ADR-0023 · 成员一跳数据中继、计量网络转发豁免与外层直连不变量](0023-default-member-data-relay.md) — 非计量桌面成员默认开启一跳 `MID1` 机会转发（计量网络仅豁免替他人转发、仍正常消费中继），强制外层直连禁嵌套 `iroh-relay`，以真实背压替代固定限速。
-- [ADR-0026 · 全双工同路径 PATH_ACK、三级地址作用域、双端协同与中继路径收敛](0026-symmetric-multipath-ack-and-path-coordination.md) — 同路径 `PATH_ACK` 隔离拥塞采样，双端协同主路径并设连续 PTO 降级迟滞，`P0 Direct` 稳定后主动回收冗余中继子流，劣化第三方 `Overlay` 可退让健康数据中继。
+- [ADR-0026 · 全双工同路径 PATH_ACK、三级地址作用域、双端协同与中继路径收敛](0026-symmetric-multipath-ack-and-path-coordination.md) — 同路径 `PATH_ACK` 隔离拥塞采样，双向对称探测配合 1-RTT 认证对端反射候选（`prflx`）自动建路，双端协同主路径、连续 PTO 降级迟滞并主动回收冗余中继子流。
 - [ADR-0039 · 协议中立的受限控制信令、浏览器 WebRTC/WSS 建路与原生 Socket 身份解耦](0039-browser-webrtc-relay-and-wss-fallback.md) — 端到端加密受限控制握手与底层信令载体（`iroh-relay`／成员代传／`MQTT`／`IRC`）解耦，准入前禁交付 `early-data`，浏览器采用 WebRTC + WSS，原生本地 socket 句柄与 IP 解耦。
-- [ADR-0040 · 控制面与数据面解耦、三平面用户有序优先级主导及全网签名治理](0040-control-data-plane-split-and-relay-governance.md) — 解耦 `Observation`、`Signaling` 与 `DataRelay` 三张有序表并严格按用户顺序执行（真实打洞 socket 有序观察、单活外部信令驻留、跨载体统一 `rank` 数据中继择优），全网签名下发并划清本机物理偏好边界。
+- [ADR-0040 · 控制面与数据面解耦、三平面用户有序优先级主导及全网签名治理](0040-control-data-plane-split-and-relay-governance.md) — 解耦 `Observation`、`Signaling` 与 `DataRelay` 三张有序表并按用户优先级主导（真实打洞 socket 跨提供方多出口分簇观察、单活外部信令驻留、跨载体统一 `rank` 数据中继择优），全网签名下发并划清本机物理偏好边界。
 
 ## 3. 业务服务（Services）
 
@@ -39,7 +39,7 @@
 
 ## 5. 系统架构与安全（Architecture & Security）
 
-- [ADR-0019 · 直接基于修改版 p2panda 与 iroh 构建融合端点及物理网卡优选直绑](0019-miopunch-application-on-p2panda-and-iroh.md) — 将原生建路、作用域与多路径路由收口至 vendored `iroh`/`noq` 融合端点，确立默认 `PhysicalPreferred` 物理上联网卡直绑（覆盖地址观察与公私网直连打洞，配 `StrictSystemTunnel` 本地开关）。
+- [ADR-0019 · 直接基于修改版 p2panda 与 iroh 构建融合端点及物理网卡优选直绑](0019-miopunch-application-on-p2panda-and-iroh.md) — 将原生建路、作用域与多路径路由收口至 vendored `iroh`/`noq` 融合端点，确立默认 `PhysicalPreferred` 仅在本地隧道劫持时介入绑定载波活跃且下一跳可达的物理网卡（配 `StrictSystemTunnel` 本地开关）。
 - [ADR-0030 · 无人值守启动信任 OS 隔离边界，受保护传输强制 256-bit 流量套件](0030-local-trust-boundary-and-256bit-transport-security.md) — 运行态信任 OS DACL／DPAPI 与目录权限，离线导出强制口令加密信封；TLS 1.3 握手期 fail-closed 强制 256-bit 流量套件并沿 `tls-ring` 跟随上游 PQC 演进。
 
 ---
